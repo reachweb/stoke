@@ -212,7 +212,18 @@ pub(crate) fn parse_dotenv_value(raw: &str) -> String {
         while let Some(ch) = chars.next() {
             if first == '"' && ch == '\\' {
                 if let Some(escaped) = chars.next() {
-                    out.push(escaped);
+                    match escaped {
+                        'n' => out.push('\n'),
+                        'r' => out.push('\r'),
+                        't' => out.push('\t'),
+                        '"' => out.push('"'),
+                        '\\' => out.push('\\'),
+                        '$' => out.push('$'),
+                        other => {
+                            out.push('\\');
+                            out.push(other);
+                        }
+                    }
                 }
                 continue;
             }
@@ -271,4 +282,44 @@ pub(crate) fn resolve_workspace_signing_key(dotenv: &HashMap<String, String>) ->
         }
     }
     generate_ephemeral_signing_key()
+}
+
+pub(crate) fn resolve_workspace_asset_url(dotenv: &HashMap<String, String>) -> Option<String> {
+    let raw = std::env::var("ASSET_URL")
+        .ok()
+        .or_else(|| dotenv.get("ASSET_URL").cloned())
+        .map(|v| v.trim().to_owned())
+        .filter(|v| !v.is_empty())?;
+    match stoke_templates::sanitize_asset_base_url(&raw) {
+        Some(valid) => Some(valid),
+        None => {
+            tracing::warn!(
+                target: "stoke::config",
+                "ignoring invalid ASSET_URL (expected clean http:// or https:// base URL without credentials, query, fragment, or traversal)"
+            );
+            None
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_dotenv_value_unescapes_double_quoted_pem_newlines_only() {
+        let double_quoted =
+            r#""-----BEGIN PRIVATE KEY-----\nMIIEowIBAAKCAQEA\n-----END PRIVATE KEY-----\n""#;
+        assert_eq!(
+            parse_dotenv_value(double_quoted),
+            "-----BEGIN PRIVATE KEY-----\nMIIEowIBAAKCAQEA\n-----END PRIVATE KEY-----\n"
+        );
+
+        let single_quoted = r#"'literal\nnot-newline'"#;
+        assert_eq!(parse_dotenv_value(single_quoted), r"literal\nnot-newline");
+
+        assert_eq!(parse_dotenv_value(r#""a\"b\\c\td\re\$f\x""#), "a\"b\\c\td\re$f\\x");
+        assert_eq!(parse_dotenv_value("plain # inline comment"), "plain");
+        assert_eq!(parse_dotenv_value("#1B1B1F"), "#1B1B1F");
+    }
 }

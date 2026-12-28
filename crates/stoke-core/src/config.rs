@@ -50,6 +50,12 @@ pub const MAX_AI_EMBEDDING_CACHE_TTL_DAYS: u32 = 3_650;
 /// Default maximum attachment size (10 MiB) read for multimodal AI calls.
 pub const DEFAULT_AI_MAX_ATTACHMENT_BYTES: u64 = 10 * 1024 * 1024;
 
+/// Default debounce delay (in seconds) before a queued Git sync job runs.
+pub const DEFAULT_GIT_DISPATCH_DELAY_SECONDS: u64 = 60;
+
+/// Maximum allowed debounce delay (in seconds) before a queued Git sync job runs (1 hour).
+pub const MAX_GIT_DISPATCH_DELAY_SECONDS: u64 = 3_600;
+
 /// Reserved internal failover provider name managed by Stoke's `App` boot wiring.
 pub const INTERNAL_AI_FAILOVER_PROVIDER_NAME: &str = "stoke-default";
 
@@ -435,8 +441,24 @@ pub struct DiskSettings {
     pub connect_timeout_ms: Option<u64>,
     /// Optional S3 per-attempt request timeout in milliseconds (`S3Disk::timeout`).
     pub timeout_ms: Option<u64>,
+    /// Optional S3 server-side encryption mode (e.g. `"AES256"` or `"aws:kms"`, `S3Disk::server_side_encryption`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server_side_encryption: Option<String>,
+    /// Optional AWS KMS key ID, ARN, or alias (`S3Disk::kms_key_id`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kms_key_id: Option<String>,
+    /// Whether to enable S3 Bucket Keys for KMS encryption (`S3Disk::bucket_key_enabled`).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub bucket_key_enabled: bool,
+    /// Optional S3 object storage class (e.g. `"STANDARD_IA"`, `S3Disk::storage_class`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub storage_class: Option<String>,
     /// Default object visibility (`"public"` or `"private"`).
     pub visibility: String,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 impl Default for DiskSettings {
@@ -452,6 +474,10 @@ impl Default for DiskSettings {
             path_style: false,
             connect_timeout_ms: None,
             timeout_ms: None,
+            server_side_encryption: None,
+            kms_key_id: None,
+            bucket_key_enabled: false,
+            storage_class: None,
             visibility: "public".to_string(),
         }
     }
@@ -530,32 +556,207 @@ impl Default for MediaConfig {
     }
 }
 
-/// Optional Git versioning and auto-commit configuration.
+/// Remote push mode for automated and Control Panel Git pushes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GitPushMode {
+    /// Push directly to `git.branch`.
+    #[default]
+    Direct,
+    /// Push commits to `git.pr_branch` and open or update a GitHub Pull Request against `git.branch`.
+    PullRequest,
+}
+
+impl GitPushMode {
+    /// Canonical lowercase configuration string for this push mode.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Direct => "direct",
+            Self::PullRequest => "pull_request",
+        }
+    }
+}
+
+/// Strategy used when a push is rejected as non-fast-forward because the remote branch advanced.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GitConflictStrategy {
+    /// Never auto-rebase; fail cleanly and surface divergence in the Control Panel.
+    FailFast,
+    /// Fetch and attempt a clean rebase onto remote; immediately `rebase --abort` and fail on conflict.
+    #[default]
+    RebaseOrFail,
+    /// Fetch and attempt a clean rebase; on conflict `rebase --abort`, push to a conflict branch, and open a PR.
+    RebaseThenPr,
+}
+
+impl GitConflictStrategy {
+    /// Canonical lowercase configuration string for this conflict strategy.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::FailFast => "fail_fast",
+            Self::RebaseOrFail => "rebase_or_fail",
+            Self::RebaseThenPr => "rebase_then_pr",
+        }
+    }
+}
+
+/// Authentication mechanism used for non-interactive remote Git operations.
+///
+/// Secret credentials (private keys, tokens) are NEVER stored in `config/stoke.yaml`; they are
+/// loaded lazily at execution time from `.env` (`STOKE_GIT_*` secret variables).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GitAuthMethod {
+    /// No remote credentials configured (local commits only).
+    #[default]
+    None,
+    /// GitHub App installation authentication (RS256 JWT -> short-lived 1h `ghs_` token).
+    GithubApp,
+    /// Fine-grained GitHub PAT (`github_pat_...`) or generic HTTPS Git token.
+    Pat,
+    /// Per-repository SSH Deploy Key with pinned `known_hosts` verification.
+    SshDeployKey,
+}
+
+impl GitAuthMethod {
+    /// Canonical lowercase configuration string for this authentication method.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::GithubApp => "github_app",
+            Self::Pat => "pat",
+            Self::SshDeployKey => "ssh_deploy_key",
+        }
+    }
+}
+
+/// Background queue and Statamic-style debounced batching configuration for Git automation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct GitQueueConfig {
+    /// Dispatch Git commit/push work to the durable `git` queue instead of blocking HTTP saves.
+    pub enabled: bool,
+    /// Debounce delay in seconds (`0..=3600`) coalescing burst edits into a single commit.
+    pub dispatch_delay_seconds: u64,
+    /// Optional single-process debounced fallback inside `stoke serve` when `QUEUE_CONNECTION=sync`.
+    pub in_process_fallback: bool,
+}
+
+impl Default for GitQueueConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            dispatch_delay_seconds: DEFAULT_GIT_DISPATCH_DELAY_SECONDS,
+            in_process_fallback: false,
+        }
+    }
+}
+
+/// Non-secret remote Git / GitHub authentication metadata (`config/stoke.yaml`).
+///
+/// Actual secrets live exclusively in `.env` (`STOKE_GIT_GITHUB_APP_PRIVATE_KEY*`,
+/// `STOKE_GIT_TOKEN`, `STOKE_GIT_SSH_PRIVATE_KEY*`) and are never serialized to YAML.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct GitAuthConfig {
+    /// Selected authentication method (`none` | `github_app` | `pat` | `ssh_deploy_key`).
+    pub method: GitAuthMethod,
+    /// GitHub App numeric ID (or `STOKE_GIT_GITHUB_APP_ID`).
+    #[serde(default, deserialize_with = "deserialize_optional_id_string")]
+    pub github_app_id: Option<String>,
+    /// GitHub App installation numeric ID (or `STOKE_GIT_GITHUB_INSTALLATION_ID`).
+    #[serde(default, deserialize_with = "deserialize_optional_id_string")]
+    pub github_installation_id: Option<String>,
+    /// Optional GitHub Enterprise Server REST API base URL (defaults to `https://api.github.com`).
+    pub github_api_base_url: Option<String>,
+    /// HTTPS username paired with `STOKE_GIT_TOKEN` in `pat` mode (default `x-access-token`).
+    pub username: String,
+    /// Optional `GIT_COMMITTER_NAME` override (auto-resolved for GitHub App bots when unset).
+    pub bot_name: Option<String>,
+    /// Optional `GIT_COMMITTER_EMAIL` override (auto-resolved for GitHub App bots when unset).
+    pub bot_email: Option<String>,
+    /// Optional custom `known_hosts` file path for `ssh_deploy_key` (defaults to embedded GitHub keys).
+    pub ssh_known_hosts_path: Option<String>,
+}
+
+impl Default for GitAuthConfig {
+    fn default() -> Self {
+        Self {
+            method: GitAuthMethod::None,
+            github_app_id: None,
+            github_installation_id: None,
+            github_api_base_url: None,
+            username: "x-access-token".to_string(),
+            bot_name: None,
+            bot_email: None,
+            ssh_known_hosts_path: None,
+        }
+    }
+}
+
+/// Optional Git versioning, queued background sync, and GitHub push configuration.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct GitConfig {
     /// Whether Git integration is active.
     pub enabled: bool,
+    /// Target publication branch for content commits and pushes.
+    pub branch: String,
+    /// Git remote name used for fetch and push operations (default `"origin"`).
+    pub remote: String,
     /// Automatically commit content mutations when enabled.
     pub auto_commit: bool,
+    /// Automatically push commits to the configured remote (opt-in, default `false`).
+    pub auto_push: bool,
     /// Include the configured local media folder (and `.meta/*.yaml` sidecars) in Git status,
     /// diffs, commits, and auto-commits. Defaults to `true`; has no effect for remote disks
     /// (such as S3) or unsafe/out-of-repo media roots.
     pub track_media: bool,
-    /// Target branch for content commits.
-    pub branch: String,
     /// Commit message template supporting `{collection}`, `{action}`, `{slug}`.
     pub commit_template: String,
+    /// Commit message template for debounced batch commits supporting `{count}`, `{summary}`.
+    pub batch_commit_template: String,
+    /// Background queue and debouncing policy.
+    pub queue: GitQueueConfig,
+    /// Publishing mode (`direct` vs `pull_request` for protected branches).
+    pub push_mode: GitPushMode,
+    /// Head branch used when `push_mode` is `pull_request`.
+    pub pr_branch: String,
+    /// Branch prefix used for automated conflict-recovery pull requests.
+    pub pr_branch_prefix: String,
+    /// Open automated pull requests as drafts when `true`.
+    pub pr_draft: bool,
+    /// Non-fast-forward conflict handling strategy.
+    pub conflict_strategy: GitConflictStrategy,
+    /// Opt-in `[skip ci]` commit trailer (default `false`; avoid with required PR status checks).
+    pub commit_ci_skip: bool,
+    /// Non-secret remote authentication metadata (secrets live strictly in `.env`).
+    pub auth: GitAuthConfig,
 }
 
 impl Default for GitConfig {
     fn default() -> Self {
         Self {
             enabled: false,
-            auto_commit: false,
-            track_media: true,
             branch: "main".to_string(),
+            remote: "origin".to_string(),
+            auto_commit: false,
+            auto_push: false,
+            track_media: true,
             commit_template: "content({collection}): {action} {slug}".to_string(),
+            batch_commit_template: "content: update {count} files ({summary})".to_string(),
+            queue: GitQueueConfig::default(),
+            push_mode: GitPushMode::Direct,
+            pr_branch: "stoke/content".to_string(),
+            pr_branch_prefix: "stoke/".to_string(),
+            pr_draft: false,
+            conflict_strategy: GitConflictStrategy::RebaseOrFail,
+            commit_ci_skip: false,
+            auth: GitAuthConfig::default(),
         }
     }
 }
@@ -905,7 +1106,9 @@ impl StokeConfig {
         let path = path.as_ref();
         match read_capped_file(path, MAX_CONFIG_BYTES) {
             Ok(raw) => Self::load_from_str_with_env(&raw, env).map_err(|err| err.with_path(path)),
-            Err(ConfigError::Io { source, .. }) if source.kind() == std::io::ErrorKind::NotFound => {
+            Err(ConfigError::Io { source, .. })
+                if source.kind() == std::io::ErrorKind::NotFound =>
+            {
                 let mut config = Self::default();
                 config.apply_env_overrides(env)?;
                 config.validate()?;
@@ -933,14 +1136,83 @@ impl StokeConfig {
         if let Some(val) = env("STOKE_GIT_ENABLED") {
             self.git.enabled = parse_env_bool("STOKE_GIT_ENABLED", &val)?;
         }
+        if let Some(val) = env("STOKE_GIT_BRANCH") {
+            self.git.branch = val;
+        }
+        if let Some(val) = env("STOKE_GIT_REMOTE") {
+            self.git.remote = val;
+        }
         if let Some(val) = env("STOKE_GIT_AUTO_COMMIT") {
             self.git.auto_commit = parse_env_bool("STOKE_GIT_AUTO_COMMIT", &val)?;
+        }
+        if let Some(val) = env("STOKE_GIT_AUTO_PUSH") {
+            self.git.auto_push = parse_env_bool("STOKE_GIT_AUTO_PUSH", &val)?;
         }
         if let Some(val) = env("STOKE_GIT_TRACK_MEDIA") {
             self.git.track_media = parse_env_bool("STOKE_GIT_TRACK_MEDIA", &val)?;
         }
-        if let Some(val) = env("STOKE_GIT_BRANCH") {
-            self.git.branch = val;
+        if let Some(val) = env("STOKE_GIT_QUEUE_ENABLED") {
+            self.git.queue.enabled = parse_env_bool("STOKE_GIT_QUEUE_ENABLED", &val)?;
+        }
+        if let Some(val) = env("STOKE_GIT_DISPATCH_DELAY_SECONDS") {
+            self.git.queue.dispatch_delay_seconds =
+                parse_env_u64("STOKE_GIT_DISPATCH_DELAY_SECONDS", &val)?;
+        }
+        if let Some(val) = env("STOKE_GIT_IN_PROCESS_FALLBACK") {
+            self.git.queue.in_process_fallback =
+                parse_env_bool("STOKE_GIT_IN_PROCESS_FALLBACK", &val)?;
+        }
+        if let Some(val) = env("STOKE_GIT_PUSH_MODE") {
+            self.git.push_mode = parse_env_git_push_mode("STOKE_GIT_PUSH_MODE", &val)?;
+        }
+        if let Some(val) = env("STOKE_GIT_PR_BRANCH") {
+            self.git.pr_branch = val;
+        }
+        if let Some(val) = env("STOKE_GIT_PR_BRANCH_PREFIX") {
+            self.git.pr_branch_prefix = val;
+        }
+        if let Some(val) = env("STOKE_GIT_PR_DRAFT") {
+            self.git.pr_draft = parse_env_bool("STOKE_GIT_PR_DRAFT", &val)?;
+        }
+        if let Some(val) = env("STOKE_GIT_CONFLICT_STRATEGY") {
+            self.git.conflict_strategy =
+                parse_env_git_conflict_strategy("STOKE_GIT_CONFLICT_STRATEGY", &val)?;
+        }
+        if let Some(val) = env("STOKE_GIT_COMMIT_CI_SKIP") {
+            self.git.commit_ci_skip = parse_env_bool("STOKE_GIT_COMMIT_CI_SKIP", &val)?;
+        }
+        if let Some(val) = env("STOKE_GIT_AUTH_METHOD") {
+            self.git.auth.method = parse_env_git_auth_method("STOKE_GIT_AUTH_METHOD", &val)?;
+        }
+        if let Some(val) = env("STOKE_GIT_GITHUB_APP_ID") {
+            let trimmed = val.trim();
+            self.git.auth.github_app_id = (!trimmed.is_empty()).then(|| trimmed.to_string());
+        }
+        if let Some(val) = env("STOKE_GIT_GITHUB_INSTALLATION_ID") {
+            let trimmed = val.trim();
+            self.git.auth.github_installation_id =
+                (!trimmed.is_empty()).then(|| trimmed.to_string());
+        }
+        if let Some(val) = env("STOKE_GIT_GITHUB_API_BASE_URL") {
+            let trimmed = val.trim();
+            self.git.auth.github_api_base_url =
+                (!trimmed.is_empty()).then(|| trimmed.to_string());
+        }
+        if let Some(val) = env("STOKE_GIT_USERNAME") {
+            self.git.auth.username = val;
+        }
+        if let Some(val) = env("STOKE_GIT_BOT_NAME") {
+            let trimmed = val.trim();
+            self.git.auth.bot_name = (!trimmed.is_empty()).then(|| trimmed.to_string());
+        }
+        if let Some(val) = env("STOKE_GIT_BOT_EMAIL") {
+            let trimmed = val.trim();
+            self.git.auth.bot_email = (!trimmed.is_empty()).then(|| trimmed.to_string());
+        }
+        if let Some(val) = env("STOKE_GIT_SSH_KNOWN_HOSTS_PATH") {
+            let trimmed = val.trim();
+            self.git.auth.ssh_known_hosts_path =
+                (!trimmed.is_empty()).then(|| trimmed.to_string());
         }
 
         if let Some(val) = env("STOKE_CACHE_ENABLED") {
@@ -1280,6 +1552,70 @@ impl StokeConfig {
                             ),
                         });
                     }
+                    for (field_name, field_val, forbid_whitespace) in [
+                        (
+                            "storage.disks[].server_side_encryption",
+                            disk.server_side_encryption.as_deref(),
+                            true,
+                        ),
+                        (
+                            "storage.disks[].kms_key_id",
+                            disk.kms_key_id.as_deref(),
+                            false,
+                        ),
+                        (
+                            "storage.disks[].storage_class",
+                            disk.storage_class.as_deref(),
+                            true,
+                        ),
+                    ] {
+                        if let Some(raw) = field_val {
+                            let trimmed = raw.trim();
+                            if trimmed.is_empty()
+                                || raw.chars().any(char::is_control)
+                                || (forbid_whitespace && trimmed.chars().any(char::is_whitespace))
+                            {
+                                errors.push(ConfigError::InvalidField {
+                                    field: field_name,
+                                    message: format!(
+                                        "s3 disk '{disk_name}' {field_name} must be a non-empty value without control characters{}",
+                                        if forbid_whitespace {
+                                            " or whitespace"
+                                        } else {
+                                            ""
+                                        }
+                                    ),
+                                });
+                            }
+                        }
+                    }
+                    let sse_mode = disk
+                        .server_side_encryption
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|v| !v.is_empty());
+                    let is_kms_sse = sse_mode.is_some_and(|mode| mode.starts_with("aws:kms"));
+                    if disk
+                        .kms_key_id
+                        .as_deref()
+                        .is_some_and(|v| !v.trim().is_empty())
+                        && !is_kms_sse
+                    {
+                        errors.push(ConfigError::InvalidField {
+                            field: "storage.disks[].kms_key_id",
+                            message: format!(
+                                "s3 disk '{disk_name}' kms_key_id requires server_side_encryption to be a KMS mode (e.g. 'aws:kms')"
+                            ),
+                        });
+                    }
+                    if disk.bucket_key_enabled && !is_kms_sse {
+                        errors.push(ConfigError::InvalidField {
+                            field: "storage.disks[].bucket_key_enabled",
+                            message: format!(
+                                "s3 disk '{disk_name}' bucket_key_enabled requires server_side_encryption to be a KMS mode (e.g. 'aws:kms')"
+                            ),
+                        });
+                    }
                 }
                 other => {
                     errors.push(ConfigError::InvalidField {
@@ -1404,12 +1740,21 @@ impl StokeConfig {
             }
         }
 
-        if !is_valid_git_branch(&self.git.branch) {
+        if !is_valid_git_branch_name(&self.git.branch) {
             errors.push(ConfigError::InvalidField {
                 field: "git.branch",
                 message: format!(
-                    "invalid git branch '{}' (must be non-empty, not start with '-', and contain no '..', whitespace, or control characters)",
+                    "invalid git branch '{}' (must satisfy git check-ref-format rules and not start with '-')",
                     self.git.branch
+                ),
+            });
+        }
+        if !is_valid_git_remote_name(&self.git.remote) {
+            errors.push(ConfigError::InvalidField {
+                field: "git.remote",
+                message: format!(
+                    "invalid git remote '{}' (must match [A-Za-z0-9._-]+ and not start with '-' or '.')",
+                    self.git.remote
                 ),
             });
         }
@@ -1418,6 +1763,125 @@ impl StokeConfig {
                 field: "git.commit_template",
                 message: "must not be empty".to_string(),
             });
+        }
+        if self.git.batch_commit_template.trim().is_empty() {
+            errors.push(ConfigError::InvalidField {
+                field: "git.batch_commit_template",
+                message: "must not be empty".to_string(),
+            });
+        }
+        if self.git.queue.dispatch_delay_seconds > MAX_GIT_DISPATCH_DELAY_SECONDS {
+            errors.push(ConfigError::InvalidField {
+                field: "git.queue.dispatch_delay_seconds",
+                message: format!("must be at most {MAX_GIT_DISPATCH_DELAY_SECONDS} seconds"),
+            });
+        }
+        if !is_valid_git_branch_name(&self.git.pr_branch) {
+            errors.push(ConfigError::InvalidField {
+                field: "git.pr_branch",
+                message: format!(
+                    "invalid pull request branch '{}' (must satisfy git check-ref-format rules and not start with '-')",
+                    self.git.pr_branch
+                ),
+            });
+        } else if self.git.push_mode == GitPushMode::PullRequest
+            && self.git.pr_branch == self.git.branch
+        {
+            errors.push(ConfigError::InvalidField {
+                field: "git.pr_branch",
+                message: format!(
+                    "must differ from git.branch ('{}') when git.push_mode is 'pull_request'",
+                    self.git.branch
+                ),
+            });
+        }
+        if !is_valid_git_branch_prefix(&self.git.pr_branch_prefix) {
+            errors.push(ConfigError::InvalidField {
+                field: "git.pr_branch_prefix",
+                message: format!(
+                    "invalid pull request branch prefix '{}' (must satisfy git ref-name rules and not start with '-')",
+                    self.git.pr_branch_prefix
+                ),
+            });
+        }
+        if let Some(ref app_id) = self.git.auth.github_app_id
+            && !is_valid_numeric_id(app_id)
+        {
+            errors.push(ConfigError::InvalidField {
+                field: "git.auth.github_app_id",
+                message: format!(
+                    "invalid GitHub App ID '{app_id}' (expected 1-20 ASCII digits)"
+                ),
+            });
+        }
+        if let Some(ref inst_id) = self.git.auth.github_installation_id
+            && !is_valid_numeric_id(inst_id)
+        {
+            errors.push(ConfigError::InvalidField {
+                field: "git.auth.github_installation_id",
+                message: format!(
+                    "invalid GitHub installation ID '{inst_id}' (expected 1-20 ASCII digits)"
+                ),
+            });
+        }
+        if let Some(ref api_url) = self.git.auth.github_api_base_url
+            && !is_valid_https_api_base_url(api_url)
+        {
+            errors.push(ConfigError::InvalidField {
+                field: "git.auth.github_api_base_url",
+                message: "must be an https:// URL with a host and no embedded credentials, query, fragment, or whitespace".to_string(),
+            });
+        }
+        if self.git.auth.username.trim().is_empty()
+            || self
+                .git
+                .auth
+                .username
+                .chars()
+                .any(|c| c.is_whitespace() || c.is_control() || matches!(c, '@' | ':' | '/'))
+        {
+            errors.push(ConfigError::InvalidField {
+                field: "git.auth.username",
+                message: "must be non-empty and contain no whitespace, control characters, '@', ':', or '/'".to_string(),
+            });
+        }
+        if let Some(ref bot_name) = self.git.auth.bot_name
+            && (bot_name.trim().is_empty()
+                || bot_name
+                    .chars()
+                    .any(|c| c.is_control() || matches!(c, '<' | '>')))
+        {
+            errors.push(ConfigError::InvalidField {
+                field: "git.auth.bot_name",
+                message: "must be non-empty and contain no control characters or angle brackets"
+                    .to_string(),
+            });
+        }
+        if let Some(ref bot_email) = self.git.auth.bot_email
+            && (bot_email.trim().is_empty()
+                || !bot_email.contains('@')
+                || bot_email
+                    .chars()
+                    .any(|c| c.is_whitespace() || c.is_control() || matches!(c, '<' | '>')))
+        {
+            errors.push(ConfigError::InvalidField {
+                field: "git.auth.bot_email",
+                message: "must be a valid email address without whitespace, control characters, or angle brackets".to_string(),
+            });
+        }
+        if let Some(ref known_hosts) = self.git.auth.ssh_known_hosts_path {
+            let trimmed = known_hosts.trim();
+            if trimmed.is_empty()
+                || known_hosts.chars().any(|c| c.is_control() || c == '"')
+                || trimmed.eq_ignore_ascii_case("none")
+                || trimmed == "/dev/null"
+            {
+                errors.push(ConfigError::InvalidField {
+                    field: "git.auth.ssh_known_hosts_path",
+                    message: "must be a valid file path without quotes or control characters, and must not be 'none' or '/dev/null'"
+                        .to_string(),
+                });
+            }
         }
 
         if self.auth.remember_days == 0 || self.auth.remember_days > MAX_AUTH_REMEMBER_DAYS {
@@ -1739,6 +2203,10 @@ fn find_unknown_config_key(value: &serde_json::Value) -> Option<String> {
         "path_style",
         "connect_timeout_ms",
         "timeout_ms",
+        "server_side_encryption",
+        "kms_key_id",
+        "bucket_key_enabled",
+        "storage_class",
         "visibility",
     ];
     const MEDIA_KEYS: &[&str] = &[
@@ -1751,10 +2219,32 @@ fn find_unknown_config_key(value: &serde_json::Value) -> Option<String> {
     const MEDIA_PRESET_KEYS: &[&str] = &["width", "height", "fit", "quality", "format"];
     const GIT_KEYS: &[&str] = &[
         "enabled",
-        "auto_commit",
-        "track_media",
         "branch",
+        "remote",
+        "auto_commit",
+        "auto_push",
+        "track_media",
         "commit_template",
+        "batch_commit_template",
+        "queue",
+        "push_mode",
+        "pr_branch",
+        "pr_branch_prefix",
+        "pr_draft",
+        "conflict_strategy",
+        "commit_ci_skip",
+        "auth",
+    ];
+    const GIT_QUEUE_KEYS: &[&str] = &["enabled", "dispatch_delay_seconds", "in_process_fallback"];
+    const GIT_AUTH_KEYS: &[&str] = &[
+        "method",
+        "github_app_id",
+        "github_installation_id",
+        "github_api_base_url",
+        "username",
+        "bot_name",
+        "bot_email",
+        "ssh_known_hosts_path",
     ];
     const CACHE_KEYS: &[&str] = &["enabled", "ttl_seconds"];
     const AUTH_KEYS: &[&str] = &["remember_days"];
@@ -1846,10 +2336,20 @@ fn find_unknown_config_key(value: &serde_json::Value) -> Option<String> {
             }
         }
     }
-    if let Some(git) = root.get("git").and_then(serde_json::Value::as_object)
-        && let Some(k) = find_unknown_in_object(git, "git", GIT_KEYS)
-    {
-        return Some(k);
+    if let Some(git) = root.get("git").and_then(serde_json::Value::as_object) {
+        if let Some(k) = find_unknown_in_object(git, "git", GIT_KEYS) {
+            return Some(k);
+        }
+        if let Some(queue) = git.get("queue").and_then(serde_json::Value::as_object)
+            && let Some(k) = find_unknown_in_object(queue, "git.queue", GIT_QUEUE_KEYS)
+        {
+            return Some(k);
+        }
+        if let Some(git_auth) = git.get("auth").and_then(serde_json::Value::as_object)
+            && let Some(k) = find_unknown_in_object(git_auth, "git.auth", GIT_AUTH_KEYS)
+        {
+            return Some(k);
+        }
     }
     if let Some(cache) = root.get("cache").and_then(serde_json::Value::as_object)
         && let Some(k) = find_unknown_in_object(cache, "cache", CACHE_KEYS)
@@ -1950,11 +2450,155 @@ fn normalize_site_url(url: &str) -> String {
     }
 }
 
-fn is_valid_git_branch(branch: &str) -> bool {
-    !branch.is_empty()
-        && !branch.starts_with('-')
-        && !branch.contains("..")
-        && !branch.chars().any(|c| c.is_whitespace() || c.is_control())
+/// Validates a Git branch name against `git check-ref-format` rules and option-injection guards.
+#[must_use]
+pub fn is_valid_git_branch_name(branch: &str) -> bool {
+    if branch.is_empty()
+        || branch.len() > 255
+        || branch == "@"
+        || branch.starts_with('-')
+        || branch.starts_with('.')
+        || branch.starts_with('/')
+        || branch.ends_with('/')
+        || branch.ends_with('.')
+        || branch.contains("..")
+        || branch.contains("//")
+        || branch.contains("@{")
+    {
+        return false;
+    }
+    if branch.chars().any(|c| {
+        c.is_whitespace()
+            || c.is_control()
+            || matches!(c, '\\' | '~' | '^' | ':' | '?' | '*' | '[')
+    }) {
+        return false;
+    }
+    branch.split('/').all(|seg| {
+        !seg.is_empty()
+            && !seg.starts_with('.')
+            && !seg.ends_with('.')
+            && !seg.ends_with(".lock")
+    })
+}
+
+/// Validates a Git branch prefix (such as `"stoke/"` or `"cms/content"`).
+#[must_use]
+pub fn is_valid_git_branch_prefix(prefix: &str) -> bool {
+    if prefix.is_empty() || prefix.len() > 128 || prefix.contains("//") {
+        return false;
+    }
+    let trimmed = prefix.strip_suffix('/').unwrap_or(prefix);
+    is_valid_git_branch_name(trimmed)
+}
+
+/// Validates a Git remote name (`^[A-Za-z0-9._-]+$`, not starting with `-` or `.`, no `..`).
+#[must_use]
+pub fn is_valid_git_remote_name(remote: &str) -> bool {
+    !remote.is_empty()
+        && remote.len() <= 64
+        && !remote.starts_with('-')
+        && !remote.starts_with('.')
+        && !remote.contains("..")
+        && remote
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
+
+fn is_valid_numeric_id(value: &str) -> bool {
+    !value.is_empty() && value.len() <= 20 && value.bytes().all(|b| b.is_ascii_digit())
+}
+
+fn is_valid_https_api_base_url(raw: &str) -> bool {
+    if raw.is_empty() || raw.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return false;
+    }
+    let Some(rest) = raw.strip_prefix("https://") else {
+        return false;
+    };
+    if rest.is_empty() || rest.contains('?') || rest.contains('#') {
+        return false;
+    }
+    let authority = rest.split('/').next().unwrap_or("");
+    if authority.is_empty() || authority.contains('@') {
+        return false;
+    }
+    let host = if let Some(bracketed) = authority.strip_prefix('[') {
+        bracketed.split(']').next().unwrap_or("")
+    } else {
+        authority.split(':').next().unwrap_or("")
+    };
+    !host.is_empty()
+}
+
+/// Deserializes an optional numeric identifier field that may be specified in YAML as either an
+/// integer (`123456`), a string (`"123456"` or `"${STOKE_GIT_GITHUB_APP_ID}"`), an empty string,
+/// or `null`.
+fn deserialize_optional_id_string<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum StringOrU64 {
+        Str(String),
+        Num(u64),
+    }
+
+    match Option::<StringOrU64>::deserialize(deserializer)? {
+        None => Ok(None),
+        Some(StringOrU64::Num(n)) => Ok(Some(n.to_string())),
+        Some(StringOrU64::Str(s)) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                Ok(None)
+            } else {
+                Ok(Some(trimmed.to_string()))
+            }
+        }
+    }
+}
+
+fn parse_env_git_push_mode(var: &'static str, raw: &str) -> Result<GitPushMode, ConfigError> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "direct" => Ok(GitPushMode::Direct),
+        "pull_request" | "pr" => Ok(GitPushMode::PullRequest),
+        _ => Err(ConfigError::InvalidEnvOverride {
+            var,
+            value: raw.to_string(),
+            expected: "git push mode (direct/pull_request)",
+        }),
+    }
+}
+
+fn parse_env_git_conflict_strategy(
+    var: &'static str,
+    raw: &str,
+) -> Result<GitConflictStrategy, ConfigError> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "fail_fast" => Ok(GitConflictStrategy::FailFast),
+        "rebase_or_fail" => Ok(GitConflictStrategy::RebaseOrFail),
+        "rebase_then_pr" => Ok(GitConflictStrategy::RebaseThenPr),
+        _ => Err(ConfigError::InvalidEnvOverride {
+            var,
+            value: raw.to_string(),
+            expected: "git conflict strategy (fail_fast/rebase_or_fail/rebase_then_pr)",
+        }),
+    }
+}
+
+fn parse_env_git_auth_method(var: &'static str, raw: &str) -> Result<GitAuthMethod, ConfigError> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "none" => Ok(GitAuthMethod::None),
+        "github_app" => Ok(GitAuthMethod::GithubApp),
+        "pat" => Ok(GitAuthMethod::Pat),
+        "ssh_deploy_key" => Ok(GitAuthMethod::SshDeployKey),
+        _ => Err(ConfigError::InvalidEnvOverride {
+            var,
+            value: raw.to_string(),
+            expected: "git auth method (none/github_app/pat/ssh_deploy_key)",
+        }),
+    }
 }
 
 fn is_valid_mime_type(mime: &str) -> bool {
@@ -2258,7 +2902,10 @@ mod tests {
         assert_eq!(expected.brand.name, "Stoke");
         assert_eq!(expected.brand.accent_hex, "#1B1B1F");
         assert_eq!(expected.brand.cp_prefix, "/cp");
-        assert_eq!(expected.default_site().map(|s| s.handle.as_str()), Some("default"));
+        assert_eq!(
+            expected.default_site().map(|s| s.handle.as_str()),
+            Some("default")
+        );
         assert_eq!(expected.storage.default_disk, "public");
         assert_eq!(expected.media.max_width, 4096);
         assert_eq!(expected.media.max_height, 4096);
@@ -2541,11 +3188,9 @@ brand:
     #[test]
     fn semantic_validation_catches_invalid_configurations() {
         // Bad hex color
-        let bad_hex = StokeConfig::load_from_str_with_env(
-            "brand:\n  accent_hex: 'not-a-color'\n",
-            no_env(),
-        )
-        .expect_err("bad hex must fail");
+        let bad_hex =
+            StokeConfig::load_from_str_with_env("brand:\n  accent_hex: 'not-a-color'\n", no_env())
+                .expect_err("bad hex must fail");
         assert!(matches!(
             bad_hex,
             ConfigError::InvalidHexColor {
@@ -2561,11 +3206,8 @@ brand:
         assert_eq!(short_hex.brand.accent_hex, "#f80");
 
         // Missing leading slash on cp_prefix
-        let bad_cp = StokeConfig::load_from_str_with_env(
-            "brand:\n  cp_prefix: 'cp'\n",
-            no_env(),
-        )
-        .expect_err("cp_prefix without leading / must fail");
+        let bad_cp = StokeConfig::load_from_str_with_env("brand:\n  cp_prefix: 'cp'\n", no_env())
+            .expect_err("cp_prefix without leading / must fail");
         assert!(matches!(
             bad_cp,
             ConfigError::InvalidPathPrefix {
@@ -2575,11 +3217,8 @@ brand:
         ));
 
         // Missing leading slash on mcp.http_path
-        let bad_mcp = StokeConfig::load_from_str_with_env(
-            "mcp:\n  http_path: 'mcp'\n",
-            no_env(),
-        )
-        .expect_err("mcp.http_path without leading / must fail");
+        let bad_mcp = StokeConfig::load_from_str_with_env("mcp:\n  http_path: 'mcp'\n", no_env())
+            .expect_err("mcp.http_path without leading / must fail");
         assert!(matches!(
             bad_mcp,
             ConfigError::InvalidPathPrefix {
@@ -2628,9 +3267,8 @@ sites:
         assert!(matches!(zero_sites, ConfigError::NoSitesConfigured));
 
         // Zero media dimensions / MCP rate limit
-        let zero_width =
-            StokeConfig::load_from_str_with_env("media:\n  max_width: 0\n", no_env())
-                .expect_err("max_width 0 must fail");
+        let zero_width = StokeConfig::load_from_str_with_env("media:\n  max_width: 0\n", no_env())
+            .expect_err("max_width 0 must fail");
         assert!(matches!(
             zero_width,
             ConfigError::InvalidField {
@@ -2639,9 +3277,8 @@ sites:
             }
         ));
 
-        let zero_rpm =
-            StokeConfig::load_from_str_with_env("mcp:\n  rate_limit_rpm: 0\n", no_env())
-                .expect_err("rate_limit_rpm 0 must fail");
+        let zero_rpm = StokeConfig::load_from_str_with_env("mcp:\n  rate_limit_rpm: 0\n", no_env())
+            .expect_err("rate_limit_rpm 0 must fail");
         assert!(matches!(
             zero_rpm,
             ConfigError::InvalidField {
@@ -2651,11 +3288,9 @@ sites:
         ));
 
         // Invalid boolean env override
-        let bad_bool = StokeConfig::load_from_str_with_env(
-            "{}",
-            env_from(&[("STOKE_GIT_ENABLED", "maybe")]),
-        )
-        .expect_err("invalid bool override must fail");
+        let bad_bool =
+            StokeConfig::load_from_str_with_env("{}", env_from(&[("STOKE_GIT_ENABLED", "maybe")]))
+                .expect_err("invalid bool override must fail");
         assert!(matches!(
             bad_bool,
             ConfigError::InvalidEnvOverride {
@@ -2889,10 +3524,7 @@ sites:
 
         // Invalid site handle characters.
         for bad_handle in ["", "en/us", "en us", "en.us"] {
-            let yaml = format!(
-                "sites:\n  - handle: {:?}\n    default: true\n",
-                bad_handle
-            );
+            let yaml = format!("sites:\n  - handle: {:?}\n    default: true\n", bad_handle);
             let err = StokeConfig::load_from_str_with_env(&yaml, no_env())
                 .expect_err("invalid site handle must fail");
             assert!(matches!(
@@ -3056,16 +3688,75 @@ git:
             }
         ));
 
-        // Valid S3 disk with private visibility succeeds.
+        // Valid S3 disk with private visibility, KMS encryption, and storage class succeeds.
         let valid_s3 = StokeConfig::load_from_str_with_env(
-            "storage:\n  disks:\n    public:\n      driver: s3\n      bucket: my-assets\n      visibility: private\n",
+            "storage:\n  disks:\n    public:\n      driver: s3\n      bucket: my-assets\n      visibility: private\n      server_side_encryption: aws:kms\n      kms_key_id: alias/stoke-media\n      bucket_key_enabled: true\n      storage_class: STANDARD_IA\n",
             no_env(),
         )
         .expect("valid s3 disk should pass");
         assert_eq!(valid_s3.storage.disks["public"].driver, "s3");
+        assert_eq!(
+            valid_s3.storage.disks["public"]
+                .server_side_encryption
+                .as_deref(),
+            Some("aws:kms")
+        );
+        assert_eq!(
+            valid_s3.storage.disks["public"].kms_key_id.as_deref(),
+            Some("alias/stoke-media")
+        );
+        assert!(valid_s3.storage.disks["public"].bucket_key_enabled);
+        assert_eq!(
+            valid_s3.storage.disks["public"].storage_class.as_deref(),
+            Some("STANDARD_IA")
+        );
+
+        // S3 encryption / storage class validation catches invalid or contradictory settings.
+        for (bad_s3_yaml, expected_field) in [
+            (
+                "storage:\n  disks:\n    public:\n      driver: s3\n      bucket: b\n      kms_key_id: alias/k\n",
+                "storage.disks[].kms_key_id",
+            ),
+            (
+                "storage:\n  disks:\n    public:\n      driver: s3\n      bucket: b\n      server_side_encryption: AES256\n      kms_key_id: alias/k\n",
+                "storage.disks[].kms_key_id",
+            ),
+            (
+                "storage:\n  disks:\n    public:\n      driver: s3\n      bucket: b\n      server_side_encryption: AES256\n      bucket_key_enabled: true\n",
+                "storage.disks[].bucket_key_enabled",
+            ),
+            (
+                "storage:\n  disks:\n    public:\n      driver: s3\n      bucket: b\n      server_side_encryption: \"   \"\n",
+                "storage.disks[].server_side_encryption",
+            ),
+            (
+                "storage:\n  disks:\n    public:\n      driver: s3\n      bucket: b\n      server_side_encryption: \"AES256\\nX-Bad\"\n",
+                "storage.disks[].server_side_encryption",
+            ),
+            (
+                "storage:\n  disks:\n    public:\n      driver: s3\n      bucket: b\n      storage_class: \"STANDARD IA\"\n",
+                "storage.disks[].storage_class",
+            ),
+        ] {
+            let err = StokeConfig::load_from_str_with_env(bad_s3_yaml, no_env())
+                .expect_err("invalid S3 encryption/storage_class config must fail");
+            assert!(
+                matches!(err, ConfigError::InvalidField { field, .. } if field == expected_field),
+                "expected {expected_field}, got {err:?} for:\n{bad_s3_yaml}"
+            );
+        }
 
         // Invalid git branches.
-        for bad_branch in ["", "   ", "-main", "--upload-pack=x", "main..dev", "a b", "a\nb", "a\u{0007}b"] {
+        for bad_branch in [
+            "",
+            "   ",
+            "-main",
+            "--upload-pack=x",
+            "main..dev",
+            "a b",
+            "a\nb",
+            "a\u{0007}b",
+        ] {
             let quoted = serde_json::to_string(bad_branch).expect("valid JSON/YAML scalar");
             let yaml = format!("git:\n  branch: {quoted}\n");
             let err = StokeConfig::load_from_str_with_env(&yaml, no_env())
@@ -3124,7 +3815,14 @@ git:
         ));
 
         // Invalid MIME entries.
-        for bad_mime in ["", "image", "image/", "/png", "image/png/extra", "image/png; q=1"] {
+        for bad_mime in [
+            "",
+            "image",
+            "image/",
+            "/png",
+            "image/png/extra",
+            "image/png; q=1",
+        ] {
             let yaml = format!("media:\n  allowed_mime_types:\n    - {:?}\n", bad_mime);
             let err = StokeConfig::load_from_str_with_env(&yaml, no_env())
                 .expect_err("invalid MIME type must fail");
@@ -3176,10 +3874,12 @@ git:
             no_env(),
         )
         .expect("explicit opt-in to image/svg+xml must validate as a valid MIME type");
-        assert!(opt_in
-            .media
-            .allowed_mime_types
-            .contains(&"image/svg+xml".to_string()));
+        assert!(
+            opt_in
+                .media
+                .allowed_mime_types
+                .contains(&"image/svg+xml".to_string())
+        );
     }
 
     #[test]
@@ -3187,11 +3887,9 @@ git:
         let default_cfg = StokeConfig::default();
         assert_eq!(default_cfg.auth.remember_days, DEFAULT_AUTH_REMEMBER_DAYS);
 
-        let yaml_cfg = StokeConfig::load_from_str_with_env(
-            "auth:\n  remember_days: 14\n",
-            no_env(),
-        )
-        .expect("valid auth.remember_days");
+        let yaml_cfg =
+            StokeConfig::load_from_str_with_env("auth:\n  remember_days: 14\n", no_env())
+                .expect("valid auth.remember_days");
         assert_eq!(yaml_cfg.auth.remember_days, 14);
 
         let env_cfg = StokeConfig::load_from_str_with_env(
@@ -3201,11 +3899,8 @@ git:
         .expect("env override auth.remember_days");
         assert_eq!(env_cfg.auth.remember_days, 7);
 
-        let zero_err = StokeConfig::load_from_str_with_env(
-            "auth:\n  remember_days: 0\n",
-            no_env(),
-        )
-        .unwrap_err();
+        let zero_err = StokeConfig::load_from_str_with_env("auth:\n  remember_days: 0\n", no_env())
+            .unwrap_err();
         assert!(matches!(
             zero_err,
             ConfigError::InvalidField {
@@ -3214,11 +3909,9 @@ git:
             }
         ));
 
-        let high_err = StokeConfig::load_from_str_with_env(
-            "auth:\n  remember_days: 401\n",
-            no_env(),
-        )
-        .unwrap_err();
+        let high_err =
+            StokeConfig::load_from_str_with_env("auth:\n  remember_days: 401\n", no_env())
+                .unwrap_err();
         assert!(matches!(
             high_err,
             ConfigError::InvalidField {
@@ -3372,7 +4065,10 @@ ai:
         for (bad_yaml, expected_field) in [
             ("ai:\n  max_steps: 0\n", "ai.max_steps"),
             ("ai:\n  max_steps: 26\n", "ai.max_steps"),
-            ("ai:\n  max_tokens_per_request: 0\n", "ai.max_tokens_per_request"),
+            (
+                "ai:\n  max_tokens_per_request: 0\n",
+                "ai.max_tokens_per_request",
+            ),
             ("ai:\n  daily_token_budget: 0\n", "ai.daily_token_budget"),
             ("ai:\n  rate_limit_rpm: 0\n", "ai.rate_limit_rpm"),
             ("ai:\n  provider: stoke-default\n", "ai.provider"),
@@ -3406,11 +4102,9 @@ ai:
             );
         }
 
-        let bad_tier = StokeConfig::load_from_str_with_env(
-            "",
-            env_from(&[("STOKE_AI_MODEL_TIER", "ultra")]),
-        )
-        .expect_err("invalid tier must fail");
+        let bad_tier =
+            StokeConfig::load_from_str_with_env("", env_from(&[("STOKE_AI_MODEL_TIER", "ultra")]))
+                .expect_err("invalid tier must fail");
         assert!(matches!(
             bad_tier,
             ConfigError::InvalidEnvOverride {
@@ -3531,11 +4225,9 @@ git:
         .expect("env override false");
         assert!(!env_disabled.git.track_media);
 
-        let env_invalid = StokeConfig::load_from_str_with_env(
-            "",
-            env_from(&[("STOKE_GIT_TRACK_MEDIA", "nope")]),
-        )
-        .expect_err("invalid bool");
+        let env_invalid =
+            StokeConfig::load_from_str_with_env("", env_from(&[("STOKE_GIT_TRACK_MEDIA", "nope")]))
+                .expect_err("invalid bool");
         assert!(matches!(
             env_invalid,
             ConfigError::InvalidEnvOverride {
@@ -3628,5 +4320,244 @@ storage:
         assert_eq!(s3_cfg.storage.active_local_asset_root(), None);
         assert_eq!(s3_cfg.storage.local_disk_root("s3"), None);
         assert_eq!(s3_cfg.storage.active_local_public_url_prefix(), None);
+    }
+
+    #[test]
+    fn git_automation_config_defaults_yaml_env_overrides_and_validation() {
+        // Legacy minimal git config remains 100% backward-compatible with safe defaults.
+        let legacy = StokeConfig::load_from_str_with_env(
+            r#"
+git:
+  enabled: true
+  auto_commit: true
+  branch: main
+  commit_template: "content({collection}): {action} {slug}"
+"#,
+            no_env(),
+        )
+        .expect("legacy git yaml must load cleanly");
+        assert!(legacy.git.enabled);
+        assert!(legacy.git.auto_commit);
+        assert!(!legacy.git.auto_push);
+        assert_eq!(legacy.git.remote, "origin");
+        assert!(legacy.git.queue.enabled);
+        assert_eq!(
+            legacy.git.queue.dispatch_delay_seconds,
+            DEFAULT_GIT_DISPATCH_DELAY_SECONDS
+        );
+        assert!(!legacy.git.queue.in_process_fallback);
+        assert_eq!(legacy.git.push_mode, GitPushMode::Direct);
+        assert_eq!(legacy.git.pr_branch, "stoke/content");
+        assert_eq!(legacy.git.pr_branch_prefix, "stoke/");
+        assert!(!legacy.git.pr_draft);
+        assert_eq!(
+            legacy.git.conflict_strategy,
+            GitConflictStrategy::RebaseOrFail
+        );
+        assert!(!legacy.git.commit_ci_skip);
+        assert_eq!(legacy.git.auth.method, GitAuthMethod::None);
+        assert_eq!(legacy.git.auth.username, "x-access-token");
+
+        // Full YAML config with numeric & string GitHub IDs parses cleanly.
+        let full = StokeConfig::load_from_str_with_env(
+            r#"
+git:
+  enabled: true
+  branch: production
+  remote: upstream
+  auto_commit: true
+  auto_push: true
+  track_media: false
+  commit_template: "cms({collection}): {action} {slug}"
+  batch_commit_template: "cms: sync {count} files ({summary})"
+  queue:
+    enabled: true
+    dispatch_delay_seconds: 120
+    in_process_fallback: true
+  push_mode: pull_request
+  pr_branch: cms/content
+  pr_branch_prefix: cms/
+  pr_draft: true
+  conflict_strategy: rebase_then_pr
+  commit_ci_skip: true
+  auth:
+    method: github_app
+    github_app_id: 987654
+    github_installation_id: "12345678"
+    github_api_base_url: https://github.example.com/api/v3
+    username: x-access-token
+    bot_name: "Stoke Publisher"
+    bot_email: "stoke-bot@example.com"
+    ssh_known_hosts_path: /etc/stoke/known_hosts
+"#,
+            no_env(),
+        )
+        .expect("full git automation yaml must parse cleanly");
+        assert_eq!(full.git.remote, "upstream");
+        assert!(full.git.auto_push);
+        assert_eq!(full.git.queue.dispatch_delay_seconds, 120);
+        assert!(full.git.queue.in_process_fallback);
+        assert_eq!(full.git.push_mode, GitPushMode::PullRequest);
+        assert_eq!(full.git.pr_branch, "cms/content");
+        assert_eq!(full.git.pr_branch_prefix, "cms/");
+        assert!(full.git.pr_draft);
+        assert_eq!(
+            full.git.conflict_strategy,
+            GitConflictStrategy::RebaseThenPr
+        );
+        assert!(full.git.commit_ci_skip);
+        assert_eq!(full.git.auth.method, GitAuthMethod::GithubApp);
+        assert_eq!(full.git.auth.github_app_id.as_deref(), Some("987654"));
+        assert_eq!(
+            full.git.auth.github_installation_id.as_deref(),
+            Some("12345678")
+        );
+        assert_eq!(
+            full.git.auth.github_api_base_url.as_deref(),
+            Some("https://github.example.com/api/v3")
+        );
+
+        // Environment overrides take precedence over YAML.
+        let overridden = StokeConfig::load_from_str_with_env(
+            "",
+            env_from(&[
+                ("STOKE_GIT_ENABLED", "true"),
+                ("STOKE_GIT_REMOTE", "github"),
+                ("STOKE_GIT_AUTO_PUSH", "true"),
+                ("STOKE_GIT_QUEUE_ENABLED", "false"),
+                ("STOKE_GIT_DISPATCH_DELAY_SECONDS", "30"),
+                ("STOKE_GIT_PUSH_MODE", "pull_request"),
+                ("STOKE_GIT_PR_DRAFT", "true"),
+                ("STOKE_GIT_CONFLICT_STRATEGY", "fail_fast"),
+                ("STOKE_GIT_COMMIT_CI_SKIP", "true"),
+                ("STOKE_GIT_AUTH_METHOD", "pat"),
+                ("STOKE_GIT_GITHUB_APP_ID", "42"),
+                ("STOKE_GIT_GITHUB_INSTALLATION_ID", "99"),
+                ("STOKE_GIT_USERNAME", "oauth2"),
+            ]),
+        )
+        .expect("env overrides must succeed");
+        assert!(overridden.git.enabled);
+        assert_eq!(overridden.git.remote, "github");
+        assert!(overridden.git.auto_push);
+        assert!(!overridden.git.queue.enabled);
+        assert_eq!(overridden.git.queue.dispatch_delay_seconds, 30);
+        assert_eq!(overridden.git.push_mode, GitPushMode::PullRequest);
+        assert!(overridden.git.pr_draft);
+        assert_eq!(
+            overridden.git.conflict_strategy,
+            GitConflictStrategy::FailFast
+        );
+        assert!(overridden.git.commit_ci_skip);
+        assert_eq!(overridden.git.auth.method, GitAuthMethod::Pat);
+        assert_eq!(overridden.git.auth.github_app_id.as_deref(), Some("42"));
+        assert_eq!(
+            overridden.git.auth.github_installation_id.as_deref(),
+            Some("99")
+        );
+        assert_eq!(overridden.git.auth.username, "oauth2");
+
+        // Validation guards reject option injection, invalid refs, excessive delays, and bad URLs.
+        for (label, yaml, expected_field) in [
+            (
+                "dash remote",
+                "git:\n  remote: -origin\n",
+                "git.remote",
+            ),
+            (
+                "slash remote",
+                "git:\n  remote: origin/evil\n",
+                "git.remote",
+            ),
+            (
+                "lock branch",
+                "git:\n  branch: main.lock\n",
+                "git.branch",
+            ),
+            (
+                "reflog branch",
+                "git:\n  branch: main@{1}\n",
+                "git.branch",
+            ),
+            (
+                "excessive delay",
+                "git:\n  queue:\n    dispatch_delay_seconds: 3601\n",
+                "git.queue.dispatch_delay_seconds",
+            ),
+            (
+                "bad pr branch",
+                "git:\n  pr_branch: -bad\n",
+                "git.pr_branch",
+            ),
+            (
+                "pr branch equals target branch in pull_request mode",
+                "git:\n  branch: main\n  push_mode: pull_request\n  pr_branch: main\n",
+                "git.pr_branch",
+            ),
+            (
+                "bad pr prefix",
+                "git:\n  pr_branch_prefix: stoke//bad\n",
+                "git.pr_branch_prefix",
+            ),
+            (
+                "non-numeric app id",
+                "git:\n  auth:\n    github_app_id: abc\n",
+                "git.auth.github_app_id",
+            ),
+            (
+                "http api url",
+                "git:\n  auth:\n    github_api_base_url: http://api.github.com\n",
+                "git.auth.github_api_base_url",
+            ),
+            (
+                "userinfo api url",
+                "git:\n  auth:\n    github_api_base_url: https://user:pass@api.github.com\n",
+                "git.auth.github_api_base_url",
+            ),
+            (
+                "username with at-sign",
+                "git:\n  auth:\n    username: user@host\n",
+                "git.auth.username",
+            ),
+            (
+                "bot email without at",
+                "git:\n  auth:\n    bot_email: not-an-email\n",
+                "git.auth.bot_email",
+            ),
+            (
+                "known_hosts disabled via none",
+                "git:\n  auth:\n    ssh_known_hosts_path: none\n",
+                "git.auth.ssh_known_hosts_path",
+            ),
+            (
+                "known_hosts disabled via /dev/null",
+                "git:\n  auth:\n    ssh_known_hosts_path: /dev/null\n",
+                "git.auth.ssh_known_hosts_path",
+            ),
+            (
+                "known_hosts with double quote",
+                "git:\n  auth:\n    ssh_known_hosts_path: '/tmp/bad\"hosts'\n",
+                "git.auth.ssh_known_hosts_path",
+            ),
+        ] {
+            let err = StokeConfig::load_from_str_with_env(yaml, no_env())
+                .expect_err(&format!("{label} must fail validation"));
+            assert!(
+                matches!(err, ConfigError::InvalidField { field, .. } if field == expected_field),
+                "unexpected error for {label}: {err:?}"
+            );
+        }
+
+        // Invalid enum env overrides return InvalidEnvOverride.
+        let bad_mode =
+            StokeConfig::load_from_str_with_env("", env_from(&[("STOKE_GIT_PUSH_MODE", "force")]))
+                .expect_err("invalid push mode must fail");
+        assert!(matches!(
+            bad_mode,
+            ConfigError::InvalidEnvOverride {
+                var: "STOKE_GIT_PUSH_MODE",
+                ..
+            }
+        ));
     }
 }

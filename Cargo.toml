@@ -10,7 +10,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.3.0"
+version = "0.4.0"
 edition = "2024"
 rust-version = "1.99"
 license = "MIT"
@@ -20,6 +20,7 @@ repository = "https://github.com/reachweb/stoke"
 [workspace.dependencies]
 ammonia = "4.2"
 arc-swap = "1"
+aws-lc-rs = { version = "1.20", default-features = false, features = ["aws-lc-sys", "alloc", "prebuilt-nasm"] }
 base64 = "0.23"
 blake3 = "1"
 chrono = { version = "0.4", features = ["serde"] }
@@ -37,7 +38,7 @@ image-webp = "0.2"
 imagesize = { version = "0.15", default-features = false, features = ["jpeg", "png", "gif", "webp", "heif", "ico", "bmp"] }
 indexmap = { version = "2", features = ["serde"] }
 jsonschema = { version = "0.64", default-features = false, features = ["idna"] }
-laravel-rust = { version = "0.5.0", default-features = false, features = [
+laravel-rust = { version = "0.7.0", default-features = false, features = [
     "ai",
     "inertia",
     "minijinja",
@@ -202,6 +203,14 @@ path = "tests/integration/multisite.rs"
 [[test]]
 name = "cp_ai_inbox"
 path = "tests/integration/cp_ai_inbox.rs"
+
+[[test]]
+name = "git_automation"
+path = "tests/integration/git_automation.rs"
+
+[[test]]
+name = "cp_git_push"
+path = "tests/integration/cp_git_push.rs"
 
 [[test]]
 name = "security_suite"

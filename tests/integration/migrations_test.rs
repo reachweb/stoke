@@ -49,6 +49,8 @@ async fn all_migrations_execute_cleanly_on_sqlite(_app: Application) -> laravel:
         "agent_conversation_messages",
         "entry_embeddings",
         "ai_proposals",
+        "git_pending_mutations",
+        "git_sync_runs",
     ];
 
     for table in expected_tables {
@@ -59,11 +61,10 @@ async fn all_migrations_execute_cleanly_on_sqlite(_app: Application) -> laravel:
     }
 
     // Confirm `content_fts` was created as a SQLite FTS5 virtual table with Porter stemmer.
-    let fts_sql: Option<String> = db::query!(
-        "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'content_fts'"
-    )
-    .scalar()
-    .await?;
+    let fts_sql: Option<String> =
+        db::query!("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'content_fts'")
+            .scalar()
+            .await?;
     let fts_sql = fts_sql.expect("content_fts definition in sqlite_master");
     assert!(
         fts_sql.to_ascii_lowercase().contains("using fts5"),
@@ -75,16 +76,13 @@ async fn all_migrations_execute_cleanly_on_sqlite(_app: Application) -> laravel:
     );
 
     // Verify `user_roles` uses a composite PRIMARY KEY (user_id, role_id).
-    let user_roles_sql: Option<String> = db::query!(
-        "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'user_roles'"
-    )
-    .scalar()
-    .await?;
+    let user_roles_sql: Option<String> =
+        db::query!("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'user_roles'")
+            .scalar()
+            .await?;
     let user_roles_sql = user_roles_sql.expect("user_roles definition in sqlite_master");
     assert!(
-        user_roles_sql
-            .to_ascii_lowercase()
-            .contains("primary key"),
+        user_roles_sql.to_ascii_lowercase().contains("primary key"),
         "expected composite primary key on user_roles, got: {user_roles_sql}"
     );
 
@@ -94,14 +92,13 @@ async fn all_migrations_execute_cleanly_on_sqlite(_app: Application) -> laravel:
         name: String,
     }
 
-    let index_names: Vec<String> = db::query!(
-        "SELECT name FROM sqlite_master WHERE type = 'index' AND name IS NOT NULL"
-    )
-    .select_as::<IndexRow>()
-    .await?
-    .into_iter()
-    .map(|row| row.name)
-    .collect();
+    let index_names: Vec<String> =
+        db::query!("SELECT name FROM sqlite_master WHERE type = 'index' AND name IS NOT NULL")
+            .select_as::<IndexRow>()
+            .await?
+            .into_iter()
+            .map(|row| row.name)
+            .collect();
 
     for expected_index in [
         "jobs_queue_id_index",
@@ -133,12 +130,19 @@ async fn all_migrations_execute_cleanly_on_sqlite(_app: Application) -> laravel:
         "webhook_deliveries_endpoint_id_index",
         "webhook_deliveries_status_index",
         "webhook_deliveries_created_at_index",
-        "agent_conversations_participant_type_participant_id_updated_at_index",
+        "agent_conversations_participant_index",
         "agent_conversations_updated_at_index",
         "agent_conversation_messages_conversation_id_id_index",
-        "agent_conversation_messages_conversation_id_status_created_at_index",
+        "agent_conversation_messages_status_index",
         "entry_embeddings_entry_id_site_unique",
         "entry_embeddings_collection_site_status_index",
+        "git_pending_mutations_batch_id_index",
+        "git_pending_mutations_created_at_index",
+        "git_pending_mutations_batch_id_id_index",
+        "git_sync_runs_job_id_index",
+        "git_sync_runs_status_index",
+        "git_sync_runs_created_at_index",
+        "git_sync_runs_triggered_by_user_id_index",
     ] {
         assert!(
             index_names.iter().any(|name| name == expected_index),
@@ -147,7 +151,9 @@ async fn all_migrations_execute_cleanly_on_sqlite(_app: Application) -> laravel:
     }
 
     assert!(
-        !index_names.iter().any(|name| name == "revisions_entry_id_index"),
+        !index_names
+            .iter()
+            .any(|name| name == "revisions_entry_id_index"),
         "redundant standalone `revisions_entry_id_index` should be removed"
     );
     assert!(
@@ -240,7 +246,10 @@ async fn user_role_crud_attachment_and_cascade_delete(_app: Application) -> lara
     .await?;
     assert_eq!(
         role.permission_list(),
-        vec!["entries.view".to_owned(), "entries.edit:articles".to_owned()]
+        vec![
+            "entries.view".to_owned(),
+            "entries.edit:articles".to_owned()
+        ]
     );
 
     update!(role {
@@ -264,12 +273,10 @@ async fn user_role_crud_attachment_and_cascade_delete(_app: Application) -> lara
     user.delete().await?;
     assert!(User::find(user_id).await?.is_none());
 
-    let pivot_count: i64 = db::query!(
-        "SELECT COUNT(*) FROM user_roles WHERE user_id = {user_id}"
-    )
-    .scalar()
-    .await?
-    .unwrap_or(0);
+    let pivot_count: i64 = db::query!("SELECT COUNT(*) FROM user_roles WHERE user_id = {user_id}")
+        .scalar()
+        .await?
+        .unwrap_or(0);
     assert_eq!(pivot_count, 0);
 
     // Role itself still exists and can be deleted independently.
@@ -501,13 +508,21 @@ async fn editorial_review_revision_and_audit_log_crud(_app: Application) -> lara
 #[laravel::test]
 fn rbac_permission_matcher_handles_exact_scoped_and_wildcards() {
     // Exact unscoped match
-    assert!(User::permission_matches("entries.publish", "entries.publish", None));
+    assert!(User::permission_matches(
+        "entries.publish",
+        "entries.publish",
+        None
+    ));
     assert!(User::permission_matches(
         "entries.publish",
         "entries.publish",
         Some("articles")
     ));
-    assert!(!User::permission_matches("entries.edit", "entries.publish", None));
+    assert!(!User::permission_matches(
+        "entries.edit",
+        "entries.publish",
+        None
+    ));
 
     // Exact scoped match
     assert!(User::permission_matches(
@@ -527,14 +542,26 @@ fn rbac_permission_matcher_handles_exact_scoped_and_wildcards() {
     ));
 
     // Global wildcard
-    assert!(User::permission_matches("*", "entries.publish", Some("articles")));
+    assert!(User::permission_matches(
+        "*",
+        "entries.publish",
+        Some("articles")
+    ));
     assert!(User::permission_matches("*", "users.delete", None));
 
     // Namespace wildcard
-    assert!(User::permission_matches("entries.*", "entries.publish", Some("articles")));
+    assert!(User::permission_matches(
+        "entries.*",
+        "entries.publish",
+        Some("articles")
+    ));
     assert!(User::permission_matches("entries.*", "entries.view", None));
     assert!(!User::permission_matches("entries.*", "assets.view", None));
-    assert!(!User::permission_matches("entries.*", "entries_archive.view", None));
+    assert!(!User::permission_matches(
+        "entries.*",
+        "entries_archive.view",
+        None
+    ));
 
     // Scoped namespace wildcard
     assert!(User::permission_matches(
@@ -584,11 +611,17 @@ fn rbac_permission_matcher_handles_exact_scoped_and_wildcards() {
     assert!(!User::permission_matches("entries.*", "entries. ", None));
     assert!(!User::permission_matches("*", ".foo", None));
     assert!(!User::permission_matches("*", "entries..", None));
-    assert!(!User::permission_matches("entries.publish:", "entries.publish", None));
+    assert!(!User::permission_matches(
+        "entries.publish:",
+        "entries.publish",
+        None
+    ));
 }
 
 #[laravel::test(app = db_test_app)]
-async fn user_rbac_checks_scoped_wildcard_and_super_admin(_app: Application) -> laravel::Result<()> {
+async fn user_rbac_checks_scoped_wildcard_and_super_admin(
+    _app: Application,
+) -> laravel::Result<()> {
     let articles_editor = create!(Role {
         handle: "articles_editor",
         title: "Articles Editor",
@@ -629,7 +662,11 @@ async fn user_rbac_checks_scoped_wildcard_and_super_admin(_app: Application) -> 
         .await?;
     assert!(eager_editor.has_role("articles_editor").await?);
     assert!(!eager_editor.has_role("admin").await?);
-    assert!(eager_editor.can("entries.publish", Some("articles")).await?);
+    assert!(
+        eager_editor
+            .can("entries.publish", Some("articles"))
+            .await?
+    );
     assert!(!eager_editor.can("entries.publish", Some("pages")).await?);
 
     // Wildcard `"entries.*"` role grants across collections but not other namespaces.
@@ -659,7 +696,11 @@ async fn user_rbac_checks_scoped_wildcard_and_super_admin(_app: Application) -> 
     assert!(!super_admin.can("   ", None).await?);
     assert!(!super_admin.can("entries.publish", Some("")).await?);
     assert!(!super_admin.can("entries.publish", Some("   ")).await?);
-    assert!(!super_admin.can("entries.publish:articles", Some("pages")).await?);
+    assert!(
+        !super_admin
+            .can("entries.publish:articles", Some("pages"))
+            .await?
+    );
     assert!(!super_admin.has_role("articles_editor").await?);
 
     Ok(())
@@ -913,13 +954,19 @@ async fn maintenance_prune_honors_laravel_env_retention_and_fails_closed_on_inva
         .for_testing(env!("CARGO_MANIFEST_DIR"))
         .with_envs([
             ("APP_ENV", "testing"),
-            ("APP_KEY", "base64:dGVzdC1zdG9rZS1wcnVuZS1lbnYta2V5LTMyYnl0ZXM="),
+            (
+                "APP_KEY",
+                "base64:dGVzdC1zdG9rZS1wcnVuZS1lbnYta2V5LTMyYnl0ZXM=",
+            ),
             ("DB_CONNECTION", "sqlite"),
             ("DATABASE_URL", "sqlite::memory:"),
             ("STOKE_PRUNE_AUDIT_LOGS_DAYS", "0"),
         ])
         .create();
-    app_zero.command("migrate --force").await.assert_successful();
+    app_zero
+        .command("migrate --force")
+        .await
+        .assert_successful();
 
     app_zero
         .scope(async || {
@@ -957,7 +1004,10 @@ async fn maintenance_prune_honors_laravel_env_retention_and_fails_closed_on_inva
         .for_testing(env!("CARGO_MANIFEST_DIR"))
         .with_envs([
             ("APP_ENV", "testing"),
-            ("APP_KEY", "base64:dGVzdC1zdG9rZS1wcnVuZS1iYWQta2V5LTMyYnl0ZXM="),
+            (
+                "APP_KEY",
+                "base64:dGVzdC1zdG9rZS1wcnVuZS1iYWQta2V5LTMyYnl0ZXM=",
+            ),
             ("DB_CONNECTION", "sqlite"),
             ("DATABASE_URL", "sqlite::memory:"),
             ("STOKE_PRUNE_AUDIT_LOGS_DAYS", "never"),
@@ -981,7 +1031,9 @@ async fn maintenance_prune_honors_laravel_env_retention_and_fails_closed_on_inva
     let bad_res = app_bad.command("maintenance:prune").await;
     bad_res.assert_exit_code(1);
     assert!(
-        bad_res.error_output().contains("STOKE_PRUNE_AUDIT_LOGS_DAYS"),
+        bad_res
+            .error_output()
+            .contains("STOKE_PRUNE_AUDIT_LOGS_DAYS"),
         "expected invalid env error on stderr, got: {:?}",
         bad_res.error_output()
     );

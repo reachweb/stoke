@@ -57,6 +57,7 @@ export default function SettingsAiPage() {
 
     const cpPrefix = props.brand?.cpPrefix?.replace(/\/+$/, '') || '/cp';
     const aiSettingsUrl = `${cpPrefix}/settings/ai`;
+    const gitSettingsUrl = `${cpPrefix}/settings/git`;
 
     const [enabled, setEnabled] = React.useState(aiSettings.enabled);
     const [draftOnlyPolicy, setDraftOnlyPolicy] = React.useState(aiSettings.draftOnlyPolicy);
@@ -383,6 +384,7 @@ export default function SettingsAiPage() {
                         settingsUrl={settingsUrl}
                         aiSettingsUrl={aiSettingsUrl}
                         tokensUrl={tokensUrl}
+                        gitSettingsUrl={gitSettingsUrl}
                     />
 
                     {/* Main Settings Canvas */}
@@ -393,6 +395,7 @@ export default function SettingsAiPage() {
                                 settingsUrl={settingsUrl}
                                 aiSettingsUrl={aiSettingsUrl}
                                 tokensUrl={tokensUrl}
+                                gitSettingsUrl={gitSettingsUrl}
                             />
 
                             {/* Page Header (`frame:11lvduaw8u`, `frame:ykplltfkyr`) */}

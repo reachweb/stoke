@@ -11,8 +11,8 @@ use super::budget::{
     daily_token_budget_date_utc, daily_token_budget_key_for_date, daily_token_usage,
 };
 use super::config::{
-    AiCapability, capability_policy_enabled, is_capability_provider_ready, is_provider_configured,
-    provider_name_for_capability, provider_supports_capability,
+    AiCapability, ai_provider_supports_capability, capability_policy_enabled,
+    is_capability_provider_ready, is_provider_configured, provider_name_for_capability,
 };
 
 /// Safe, secret-free status entry for one configured provider in [`AiStatusReport`].
@@ -127,7 +127,7 @@ impl AiStatusReport {
             };
             let capabilities = AiCapability::ALL
                 .into_iter()
-                .filter(|cap| provider_supports_capability(provider_cfg, *cap, &ai_config.providers))
+                .filter(|cap| ai_provider_supports_capability(ai_config, name, *cap))
                 .collect();
 
             if configured && !matches!(provider_cfg, ProviderConfig::Failover(_)) {
@@ -150,12 +150,8 @@ impl AiStatusReport {
         for cap in AiCapability::ALL {
             let policy_enabled = capability_policy_enabled(&stoke_config.ai, cap);
             let provider = provider_name_for_capability(ai_config, cap).to_owned();
-            let provider_configured = is_capability_provider_ready(
-                &provider,
-                cap,
-                ai_config,
-                &stoke_config.ai,
-            );
+            let provider_configured =
+                is_capability_provider_ready(&provider, cap, ai_config, &stoke_config.ai);
             let ready = stoke_config.ai.enabled && policy_enabled && provider_configured;
             configured_capabilities.insert(cap.as_str().to_owned(), ready);
             capabilities.push(AiCapabilityStatus {
@@ -244,10 +240,7 @@ pub fn configured_capabilities_map(
 /// Builds a live [`AiStatusReport`] using the active Laravel cache (daily token spend) and
 /// operational database (`agent_conversations` count), gracefully tolerating unmigrated tables
 /// without creating empty SQLite database files on disk.
-pub async fn build_ai_status_report(
-    stoke_config: &StokeConfig,
-    ai_config: &Ai,
-) -> AiStatusReport {
+pub async fn build_ai_status_report(stoke_config: &StokeConfig, ai_config: &Ai) -> AiStatusReport {
     let date_utc = daily_token_budget_date_utc();
     let used_tokens = read_daily_token_usage_readonly().await;
 

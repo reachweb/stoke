@@ -8,13 +8,22 @@ homepage.workspace = true
 repository.workspace = true
 
 [dependencies]
+aws-lc-rs.workspace = true
+base64.workspace = true
 chrono.workspace = true
 gix.workspace = true
+regex.workspace = true
+reqwest.workspace = true
+rustls.workspace = true
 serde.workspace = true
+serde_json.workspace = true
 stoke-core.workspace = true
+tempfile.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 tracing.workspace = true
+ulid.workspace = true
+url.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

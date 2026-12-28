@@ -51,7 +51,7 @@ pub use static_export::{
 pub use vite::{
     DEFAULT_SITE_BUILD_DIR, SiteViteResolver, VITE_MANIFEST_MISSING_PREFIX,
     is_vite_manifest_missing_error, public_static_file_exists, read_validated_hot_origin,
-    resolve_public_asset_url,
+    resolve_public_asset_url, sanitize_asset_base_url,
 };
 
 /// Crate version identifier for diagnostics.

@@ -135,6 +135,11 @@ pub async fn show_login() -> laravel::Result<Response> {
 /// (preventing concurrent brute-force TOCTOU bursts past the 5-attempt cap) while preserving the
 /// Paraframe `frame:z4z0csskqi` remaining-attempts countdown on the `password` field and emitting
 /// `LoginThrottled`, `LoginFailed`, and `LoggedIn` events.
+///
+/// Note (`laravel-rust v0.6.0+`): `auth.validate(...)` also enforces Laravel's built-in 5/minute
+/// per-(login, IP network) throttle and clears it on success. Stoke's stricter 5/15-minute guard
+/// runs first so locked accounts always receive the Paraframe 15-minute countdown message on
+/// `password` while both limits clear together upon successful sign-in.
 pub async fn login(
     auth: Auth<User>,
     session: Session,
@@ -228,9 +233,8 @@ fn is_truthy_flag(raw: &str) -> bool {
 
 async fn requested_all_devices_logout(request: &mut Request) -> bool {
     if request.uri().query().is_some_and(|raw| {
-        url::form_urlencoded::parse(raw.as_bytes()).any(|(k, v)| {
-            matches!(k.as_ref(), "all_devices" | "allDevices") && is_truthy_flag(&v)
-        })
+        url::form_urlencoded::parse(raw.as_bytes())
+            .any(|(k, v)| matches!(k.as_ref(), "all_devices" | "allDevices") && is_truthy_flag(&v))
     }) {
         return true;
     }
@@ -376,7 +380,10 @@ pub async fn store_setup(
         );
     }
     auth.login(&user).await?;
-    inertia.flash("success", format!("Welcome to {}, {}!", config.brand.name, user.name));
+    inertia.flash(
+        "success",
+        format!("Welcome to {}, {}!", config.brand.name, user.name),
+    );
 
     Ok(Redirect::to(cp_url(&config.brand.cp_prefix, "")))
 }

@@ -300,16 +300,18 @@ fn check_compose_worker_queues(root: &Path, out: &mut Vec<UpgradeAdvisory>) {
             continue;
         };
         if contents.contains("queue:work")
-            && (!contents.contains("webhooks") || !contents.contains("ai"))
+            && (!contents.contains("webhooks")
+                || !contents.contains("ai")
+                || !contents.contains("git"))
         {
             out.push(UpgradeAdvisory {
                 severity: AdvisorySeverity::Info,
                 code: "outdated_worker_queues".to_owned(),
                 path: Some(rel.to_owned()),
                 message: format!(
-                    "`{rel}` runs `queue:work` without subscribing to all Stoke v0.3+ queues (`default,workflows,webhooks,ai`)."
+                    "`{rel}` runs `queue:work` without subscribing to all Stoke queues (`default,workflows,webhooks,ai,git`)."
                 ),
-                hint: "Update worker commands to `stoke queue:work --queue=default,workflows,webhooks,ai` so scheduled publishes, webhooks, and background AI jobs all drain.".to_owned(),
+                hint: "Update worker commands to `stoke queue:work --queue=default,workflows,webhooks,ai,git` so scheduled publishes, webhooks, background AI, and Git sync jobs all drain.".to_owned(),
             });
         }
     }

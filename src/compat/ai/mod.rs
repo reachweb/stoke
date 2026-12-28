@@ -1,4 +1,4 @@
-//! Compatibility adapter isolating Stoke from `laravel::ai` `0.5.x` APIs.
+//! Compatibility adapter isolating Stoke from `laravel::ai` `0.7.x` APIs.
 //!
 //! All built-in AI capability checks, provider readiness inspection, daily token budget
 //! enforcement, per-user shared-store rate limiting, bounded media attachments, and
@@ -26,10 +26,10 @@ pub use budget::{
     daily_token_usage, has_daily_token_budget_remaining, record_daily_token_usage,
 };
 pub use config::{
-    AiCapability, AiEnvBaseline, AiUnavailable, build_ai_config_for_workspace,
-    build_ai_config_from_baseline, capability_policy_enabled, current_ai_env_baseline,
-    ensure_ai_alt_text_enabled, ensure_ai_capability, is_provider_configured,
-    model_tier_to_laravel, provider_name_for_capability, provider_supports_capability,
+    AiCapability, AiEnvBaseline, AiUnavailable, ai_provider_supports_capability,
+    build_ai_config_for_workspace, build_ai_config_from_baseline, capability_policy_enabled,
+    current_ai_env_baseline, ensure_ai_alt_text_enabled, ensure_ai_capability,
+    is_provider_configured, model_tier_to_laravel, provider_name_for_capability,
     resolve_live_ai_config,
 };
 pub(crate) use config::{configure_laravel_ai_from_stoke, sanitize_unregistered_ai_defaults};

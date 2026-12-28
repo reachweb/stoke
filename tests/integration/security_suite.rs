@@ -1509,7 +1509,7 @@ async fn tm16_csrf_rejects_cross_site_cp_and_broadcasting_mutations_with_403()
         assert_eq!(csrf_entry.status(), 403);
         assert_eq!(csrf_entry.header("x-csrf-error"), Some("token-mismatch"));
 
-        // 3. Cross-site POST /cp/git/commit without CSRF token -> 403 + X-CSRF-Error
+        // 3. Cross-site POST /cp/git/commit, /cp/git/push & PUT /cp/settings/git without CSRF -> 403
         let csrf_git = app
             .post("/cp/git/commit")
             .with_cookies_from(&login_resp)
@@ -1519,6 +1519,32 @@ async fn tm16_csrf_rejects_cross_site_cp_and_broadcasting_mutations_with_403()
             .await;
         assert_eq!(csrf_git.status(), 403);
         assert_eq!(csrf_git.header("x-csrf-error"), Some("token-mismatch"));
+
+        let csrf_git_push = app
+            .post("/cp/git/push")
+            .with_cookies_from(&login_resp)
+            .header("sec-fetch-site", "cross-site")
+            .header("accept", "application/json")
+            .json(json!({}))
+            .await;
+        assert_eq!(csrf_git_push.status(), 403);
+        assert_eq!(
+            csrf_git_push.header("x-csrf-error"),
+            Some("token-mismatch")
+        );
+
+        let csrf_git_settings = app
+            .put("/cp/settings/git")
+            .with_cookies_from(&login_resp)
+            .header("sec-fetch-site", "cross-site")
+            .header("accept", "application/json")
+            .json(json!({ "autoPush": true }))
+            .await;
+        assert_eq!(csrf_git_settings.status(), 403);
+        assert_eq!(
+            csrf_git_settings.header("x-csrf-error"),
+            Some("token-mismatch")
+        );
 
         // 4. Cross-site POST /broadcasting/auth without CSRF token -> 403 + X-CSRF-Error
         let csrf_broadcast = app

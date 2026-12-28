@@ -12,11 +12,11 @@ use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
-use minijinja::{AutoEscape, Environment, ErrorKind as MiniJinjaErrorKind, UndefinedBehavior, Value};
-use notify::{EventKind, PathOp, RecommendedWatcher};
-use notify_debouncer_full::{
-    DebounceEventResult, Debouncer, RecommendedCache, new_debouncer,
+use minijinja::{
+    AutoEscape, Environment, ErrorKind as MiniJinjaErrorKind, UndefinedBehavior, Value,
 };
+use notify::{EventKind, PathOp, RecommendedWatcher};
+use notify_debouncer_full::{DebounceEventResult, Debouncer, RecommendedCache, new_debouncer};
 use serde::Serialize;
 
 use stoke_core::fs::{SafePath, SafePathError};
@@ -41,9 +41,8 @@ pub const DEFAULT_TEMPLATE_FUEL: u64 = 1_000_000;
 pub const DEFAULT_WATCHER_DEBOUNCE: Duration = Duration::from_millis(100);
 
 /// Allowed template file extensions scanned and served by [`TemplateEngine`].
-pub const ALLOWED_TEMPLATE_EXTENSIONS: &[&str] = &[
-    "html", "htm", "jinja", "jinja2", "j2", "xml", "txt", "json",
-];
+pub const ALLOWED_TEMPLATE_EXTENSIONS: &[&str] =
+    &["html", "htm", "jinja", "jinja2", "j2", "xml", "txt", "json"];
 
 /// Maximum template file size read by the loader (4 MiB).
 const MAX_TEMPLATE_FILE_BYTES: u64 = 4 * 1024 * 1024;
@@ -241,6 +240,8 @@ pub struct TemplateEngineConfig {
     /// Whether `vite()` may read `public/hot` for local Vite HMR dev mode (default `false`;
     /// enable strictly in `APP_ENV=local`).
     pub allow_vite_hmr: bool,
+    /// Optional CDN base URL (`ASSET_URL`) prepended to built Vite manifest paths (`v0.7.0`).
+    pub asset_url: Option<String>,
 }
 
 impl Default for TemplateEngineConfig {
@@ -255,6 +256,7 @@ impl Default for TemplateEngineConfig {
             translator: Arc::new(DefaultTemplateTranslator),
             public_dir: None,
             allow_vite_hmr: false,
+            asset_url: None,
         }
     }
 }
@@ -273,6 +275,7 @@ impl TemplateEngineConfig {
             translator: Arc::new(DefaultTemplateTranslator),
             public_dir: None,
             allow_vite_hmr: false,
+            asset_url: None,
         }
     }
 
@@ -336,6 +339,13 @@ impl TemplateEngineConfig {
     #[must_use]
     pub const fn with_vite_hmr(mut self, allow: bool) -> Self {
         self.allow_vite_hmr = allow;
+        self
+    }
+
+    /// Sets an optional CDN base URL (`ASSET_URL`) for production `vite()` manifest assets.
+    #[must_use]
+    pub fn with_asset_url(mut self, asset_url: Option<String>) -> Self {
+        self.asset_url = asset_url;
         self
     }
 }
@@ -547,8 +557,7 @@ impl TemplateEngine {
         if validate_template_name(name).is_err() {
             return false;
         }
-        SafePath::resolve(&self.templates_root, name)
-            .is_ok_and(|safe| safe.as_path().is_file())
+        SafePath::resolve(&self.templates_root, name).is_ok_and(|safe| safe.as_path().is_file())
     }
 
     /// Renders `name` with any `Serialize` context.
@@ -561,11 +570,7 @@ impl TemplateEngine {
     }
 
     /// Renders `name` with a pre-built [`minijinja::Value`] (such as [`crate::lazy_entry::LazyCascadeContext`]).
-    pub fn render_template_value(
-        &self,
-        name: &str,
-        ctx: Value,
-    ) -> Result<String, TemplateError> {
+    pub fn render_template_value(&self, name: &str, ctx: Value) -> Result<String, TemplateError> {
         if let Err(reason) = validate_template_name(name) {
             return Err(TemplateError::UnsafePath {
                 path: name.to_owned(),
@@ -759,8 +764,11 @@ fn build_environment(templates_root: &Path, config: &TemplateEngineConfig) -> En
             .parent()
             .map_or_else(|| PathBuf::from("public"), |parent| parent.join("public"))
     });
-    let vite_resolver =
-        Arc::new(SiteViteResolver::new(public_dir).with_allow_hmr(config.allow_vite_hmr));
+    let vite_resolver = Arc::new(
+        SiteViteResolver::new(public_dir)
+            .with_allow_hmr(config.allow_vite_hmr)
+            .with_asset_url(config.asset_url.as_deref()),
+    );
     register_vite_functions(&mut env, vite_resolver);
 
     let root = templates_root.to_path_buf();
@@ -872,7 +880,9 @@ pub fn validate_template_name(name: &str) -> Result<(), String> {
             return Err(format!("disallowed path segment {seg:?}"));
         }
         if seg.starts_with('.') {
-            return Err(format!("hidden/dotfile template segment {seg:?} is forbidden"));
+            return Err(format!(
+                "hidden/dotfile template segment {seg:?} is forbidden"
+            ));
         }
         segment_count += 1;
         last_segment = seg;
@@ -926,7 +936,13 @@ fn discover_template_names(root: &Path) -> Result<Vec<String>, TemplateError> {
     let mut out = Vec::new();
     let mut visited_dirs = std::collections::HashSet::new();
     visited_dirs.insert(canonical_root.clone());
-    walk_template_dir(&canonical_root, &canonical_root, 0, &mut visited_dirs, &mut out)?;
+    walk_template_dir(
+        &canonical_root,
+        &canonical_root,
+        0,
+        &mut visited_dirs,
+        &mut out,
+    )?;
     out.sort();
     out.dedup();
     Ok(out)
@@ -1048,24 +1064,26 @@ fn minijinja_error_to_diagnostic(
     err: &minijinja::Error,
 ) -> ValidationDiagnostic {
     let root = root_minijinja_error(err);
-    let template_name = root.name().or_else(|| err.name()).unwrap_or(fallback_template);
+    let template_name = root
+        .name()
+        .or_else(|| err.name())
+        .unwrap_or(fallback_template);
     let file = prefix_templates_path(template_name);
 
-    let (field_path, actual_snippet) = if let (Some(src), Some(range)) =
-        (root.template_source(), root.range())
-    {
-        let (line, col) = compute_line_col(src, range.start);
-        let snippet = slice_char_safe(src, range.start, range.end);
-        (Some(format!("line {line}, col {col}")), snippet)
-    } else if let Some(line) = root.line().or_else(|| err.line()) {
-        (Some(format!("line {line}")), String::new())
-    } else {
-        (None, String::new())
-    };
+    let (field_path, actual_snippet) =
+        if let (Some(src), Some(range)) = (root.template_source(), root.range()) {
+            let (line, col) = compute_line_col(src, range.start);
+            let snippet = slice_char_safe(src, range.start, range.end);
+            (Some(format!("line {line}, col {col}")), snippet)
+        } else if let Some(line) = root.line().or_else(|| err.line()) {
+            (Some(format!("line {line}")), String::new())
+        } else {
+            (None, String::new())
+        };
 
     let detail_text = root.detail().unwrap_or("");
-    let is_recursion_limit = detail_text.contains("recursion limit")
-        || err.to_string().contains("recursion limit");
+    let is_recursion_limit =
+        detail_text.contains("recursion limit") || err.to_string().contains("recursion limit");
 
     let (rule, expected, fix_hint) = if is_recursion_limit {
         (
@@ -1483,7 +1501,11 @@ mod tests {
                 fields: vec![
                     BlueprintFieldEntry::Inline(make_field("title", FieldType::Text, true)),
                     BlueprintFieldEntry::Inline(make_field("subtitle", FieldType::Text, true)),
-                    BlueprintFieldEntry::Inline(make_field("summary_md", FieldType::Markdown, true)),
+                    BlueprintFieldEntry::Inline(make_field(
+                        "summary_md",
+                        FieldType::Markdown,
+                        true,
+                    )),
                     BlueprintFieldEntry::Inline(author_field),
                     BlueprintFieldEntry::Inline(related_field),
                 ],
@@ -1552,25 +1574,155 @@ mod tests {
         };
 
         // Cycle: cyc_a <-> cyc_b
-        let cyc_a = mk("cyc_a", "en", None, "cyc-a", Some("Cycle A"), None, None, None, vec!["cyc_b"]);
-        let cyc_b = mk("cyc_b", "en", None, "cyc-b", Some("Cycle B"), None, None, None, vec!["cyc_a"]);
+        let cyc_a = mk(
+            "cyc_a",
+            "en",
+            None,
+            "cyc-a",
+            Some("Cycle A"),
+            None,
+            None,
+            None,
+            vec!["cyc_b"],
+        );
+        let cyc_b = mk(
+            "cyc_b",
+            "en",
+            None,
+            "cyc-b",
+            Some("Cycle B"),
+            None,
+            None,
+            None,
+            vec!["cyc_a"],
+        );
 
         // Diamond DAG: dia_a -> {dia_b, dia_c} -> dia_d
-        let dia_d = mk("dia_d", "en", None, "dia-d", Some("Diamond D"), Some("**Deep**"), None, None, vec![]);
-        let dia_b = mk("dia_b", "en", None, "dia-b", Some("Diamond B"), None, None, None, vec!["dia_d"]);
-        let dia_c = mk("dia_c", "en", None, "dia-c", Some("Diamond C"), None, None, None, vec!["dia_d"]);
-        let dia_a = mk("dia_a", "en", None, "dia-a", Some("Diamond A"), None, None, None, vec!["dia_b", "dia_c"]);
+        let dia_d = mk(
+            "dia_d",
+            "en",
+            None,
+            "dia-d",
+            Some("Diamond D"),
+            Some("**Deep**"),
+            None,
+            None,
+            vec![],
+        );
+        let dia_b = mk(
+            "dia_b",
+            "en",
+            None,
+            "dia-b",
+            Some("Diamond B"),
+            None,
+            None,
+            None,
+            vec!["dia_d"],
+        );
+        let dia_c = mk(
+            "dia_c",
+            "en",
+            None,
+            "dia-c",
+            Some("Diamond C"),
+            None,
+            None,
+            None,
+            vec!["dia_d"],
+        );
+        let dia_a = mk(
+            "dia_a",
+            "en",
+            None,
+            "dia-a",
+            Some("Diamond A"),
+            None,
+            None,
+            None,
+            vec!["dia_b", "dia_c"],
+        );
 
         // Depth-4 chain: c0 -> c1 -> c2 -> c3 -> c4
-        let c4 = mk("c4", "en", None, "c4", Some("Chain 4"), None, None, None, vec![]);
-        let c3 = mk("c3", "en", None, "c3", Some("Chain 3"), None, None, None, vec!["c4"]);
-        let c2 = mk("c2", "en", None, "c2", Some("Chain 2"), None, None, None, vec!["c3"]);
-        let c1 = mk("c1", "en", None, "c1", Some("Chain 1"), None, None, None, vec!["c2"]);
-        let c0 = mk("c0", "en", None, "c0", Some("Chain 0"), None, None, None, vec!["c1"]);
+        let c4 = mk(
+            "c4",
+            "en",
+            None,
+            "c4",
+            Some("Chain 4"),
+            None,
+            None,
+            None,
+            vec![],
+        );
+        let c3 = mk(
+            "c3",
+            "en",
+            None,
+            "c3",
+            Some("Chain 3"),
+            None,
+            None,
+            None,
+            vec!["c4"],
+        );
+        let c2 = mk(
+            "c2",
+            "en",
+            None,
+            "c2",
+            Some("Chain 2"),
+            None,
+            None,
+            None,
+            vec!["c3"],
+        );
+        let c1 = mk(
+            "c1",
+            "en",
+            None,
+            "c1",
+            Some("Chain 1"),
+            None,
+            None,
+            None,
+            vec!["c2"],
+        );
+        let c0 = mk(
+            "c0",
+            "en",
+            None,
+            "c0",
+            Some("Chain 0"),
+            None,
+            None,
+            None,
+            vec!["c1"],
+        );
 
         // Multi-site origin_id inheritance: art_en <- art_fr (non-localizable author ignores FR override)
-        let author_en = mk("auth_en", "en", None, "author-en", Some("Root Author"), None, None, None, vec![]);
-        let author_wrong = mk("auth_wrong", "en", None, "author-wrong", Some("Wrong Author"), None, None, None, vec![]);
+        let author_en = mk(
+            "auth_en",
+            "en",
+            None,
+            "author-en",
+            Some("Root Author"),
+            None,
+            None,
+            None,
+            vec![],
+        );
+        let author_wrong = mk(
+            "auth_wrong",
+            "en",
+            None,
+            "author-wrong",
+            Some("Wrong Author"),
+            None,
+            None,
+            None,
+            vec![],
+        );
         let art_en = mk(
             "art_en",
             "en",
@@ -1595,8 +1747,21 @@ mod tests {
         );
 
         for e in [
-            cyc_a, cyc_b, dia_d, dia_b, dia_c, dia_a, c4, c3, c2, c1, c0, author_en, author_wrong,
-            art_en, art_fr,
+            cyc_a,
+            cyc_b,
+            dia_d,
+            dia_b,
+            dia_c,
+            dia_a,
+            c4,
+            c3,
+            c2,
+            c1,
+            c0,
+            author_en,
+            author_wrong,
+            art_en,
+            art_fr,
         ] {
             graph.entries_by_id.insert(e.id.clone(), e);
         }
@@ -1656,7 +1821,10 @@ mod tests {
         assert!(out.contains("AUTH:Root Author|"), "got: {out}");
         assert!(out.contains("RAW_AUTH:auth_en"), "got: {out}");
         // Untrusted `<script>` inside raw markdown is HTML-escaped on bare `.jinja`!
-        assert!(out.contains("&lt;script&gt;alert(1)&lt;&#x2f;script&gt;"), "got: {out}");
+        assert!(
+            out.contains("&lt;script&gt;alert(1)&lt;&#x2f;script&gt;"),
+            "got: {out}"
+        );
 
         // 2. Cycle terminates with LazyEntrySummary { truncated: true }.
         let cyc = Value::from_object(LazyEntry::new(
@@ -1676,7 +1844,10 @@ mod tests {
         let dia_out = engine
             .render_template_value("diamond.html", context! { entry => dia })
             .unwrap();
-        assert_eq!(dia_out, "<p><strong>Deep</strong></p>\n|<p><strong>Deep</strong></p>\n");
+        assert_eq!(
+            dia_out,
+            "<p><strong>Deep</strong></p>\n|<p><strong>Deep</strong></p>\n"
+        );
 
         // 4. Depth-4 chain hydrates c3 as full LazyEntry and truncates c4.
         let chain = Value::from_object(LazyEntry::new(
@@ -1696,15 +1867,15 @@ mod tests {
         let json_out = engine
             .render_template_value("json_out.html", context! { entry => cyc_json_entry })
             .unwrap();
-        assert!(!json_out.contains("\"raw\""), "tojson must omit raw: {json_out}");
+        assert!(
+            !json_out.contains("\"raw\""),
+            "tojson must omit raw: {json_out}"
+        );
         assert!(json_out.contains("\"truncated\":true"), "got: {json_out}");
 
         // 6. Strict mode: declared optional Blueprint field (`subtitle`) succeeds, typo fails.
-        let strict_engine = TemplateEngine::with_config(
-            &tpl_dir,
-            TemplateEngineConfig::for_validation(),
-        )
-        .unwrap();
+        let strict_engine =
+            TemplateEngine::with_config(&tpl_dir, TemplateEngineConfig::for_validation()).unwrap();
         fs::write(tpl_dir.join("strict_ok.html"), "{{ entry.subtitle }}").unwrap();
         fs::write(tpl_dir.join("strict_typo.html"), "{{ entry.typo_field }}").unwrap();
 
@@ -1808,12 +1979,16 @@ mod tests {
         );
 
         // Recursive macro hits recursion limit 64.
-        let macro_err = engine.render_template("inf_macro.html", context! {}).unwrap_err();
+        let macro_err = engine
+            .render_template("inf_macro.html", context! {})
+            .unwrap_err();
         let macro_diag = macro_err.to_validation_diagnostic();
         assert_eq!(macro_diag.rule, "template_recursion_limit");
 
         // Self-including template wraps recursion limit in BadInclude; diagnostic walks `.source()`.
-        let inc_err = engine.render_template("self_inc.html", context! {}).unwrap_err();
+        let inc_err = engine
+            .render_template("self_inc.html", context! {})
+            .unwrap_err();
         let inc_diag = inc_err.to_validation_diagnostic();
         assert_eq!(inc_diag.rule, "template_recursion_limit");
 
@@ -1825,7 +2000,10 @@ mod tests {
         assert_eq!(diag.rule, "template_syntax");
         assert_eq!(diag.file, "templates/broken.html");
         assert!(
-            diag.field_path.as_deref().unwrap_or("").starts_with("line 3"),
+            diag.field_path
+                .as_deref()
+                .unwrap_or("")
+                .starts_with("line 3"),
             "expected line 3, got: {:?}",
             diag.field_path
         );
@@ -1887,7 +2065,9 @@ mod tests {
             "v1: Stoke"
         );
 
-        let watcher = engine.watch_with_debounce(Duration::from_millis(25)).unwrap();
+        let watcher = engine
+            .watch_with_debounce(Duration::from_millis(25))
+            .unwrap();
 
         // Give OS watcher a brief moment to attach before modifying file.
         thread::sleep(Duration::from_millis(50));
@@ -1906,7 +2086,10 @@ mod tests {
         }
 
         watcher.stop();
-        assert!(updated, "expected TemplateWatcher to hot-reload live.html to v2");
+        assert!(
+            updated,
+            "expected TemplateWatcher to hot-reload live.html to v2"
+        );
     }
 
     #[test]
@@ -1915,15 +2098,29 @@ mod tests {
         let tpl_dir = dir.path().join("templates");
         fs::create_dir_all(&tpl_dir).unwrap();
         fs::write(tpl_dir.join("missing.html"), "{{ missing.a.b }}").unwrap();
-        fs::write(tpl_dir.join("if_missing.html"), "{% if missing %}Y{% else %}N{% endif %}").unwrap();
+        fs::write(
+            tpl_dir.join("if_missing.html"),
+            "{% if missing %}Y{% else %}N{% endif %}",
+        )
+        .unwrap();
 
         let chainable = TemplateEngine::with_config(
             &tpl_dir,
             TemplateEngineConfig::default().with_undefined_behavior(UndefinedBehavior::Chainable),
         )
         .unwrap();
-        assert_eq!(chainable.render_template("missing.html", context! {}).unwrap(), "");
-        assert_eq!(chainable.render_template("if_missing.html", context! {}).unwrap(), "N");
+        assert_eq!(
+            chainable
+                .render_template("missing.html", context! {})
+                .unwrap(),
+            ""
+        );
+        assert_eq!(
+            chainable
+                .render_template("if_missing.html", context! {})
+                .unwrap(),
+            "N"
+        );
 
         let semi = TemplateEngine::with_config(
             &tpl_dir,
@@ -1931,7 +2128,11 @@ mod tests {
         )
         .unwrap();
         assert!(semi.render_template("missing.html", context! {}).is_err());
-        assert_eq!(semi.render_template("if_missing.html", context! {}).unwrap(), "N");
+        assert_eq!(
+            semi.render_template("if_missing.html", context! {})
+                .unwrap(),
+            "N"
+        );
 
         let strict = TemplateEngine::with_config(
             &tpl_dir,
@@ -1939,7 +2140,11 @@ mod tests {
         )
         .unwrap();
         assert!(strict.render_template("missing.html", context! {}).is_err());
-        assert!(strict.render_template("if_missing.html", context! {}).is_err());
+        assert!(
+            strict
+                .render_template("if_missing.html", context! {})
+                .is_err()
+        );
     }
 
     #[cfg(unix)]
@@ -1958,7 +2163,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn lazy_entry_hides_draft_relations_inherits_undeclared_origin_fields_and_blocks_system_key_fallback() {
+    async fn lazy_entry_hides_draft_relations_inherits_undeclared_origin_fields_and_blocks_system_key_fallback()
+     {
         let dir = TempDir::new().unwrap();
         let tpl_dir = dir.path().join("templates");
         fs::create_dir_all(&tpl_dir).unwrap();
@@ -2004,11 +2210,15 @@ mod tests {
                 FieldValue::String("auth_en".to_owned()),
             ]),
         );
-        graph.entries_by_id.insert(en_clone.id.clone(), Arc::new(en_clone));
+        graph
+            .entries_by_id
+            .insert(en_clone.id.clone(), Arc::new(en_clone));
 
         let mut fr_clone = (*graph.entries_by_id["art_fr"]).clone();
         fr_clone.published_at = None;
-        graph.entries_by_id.insert(fr_clone.id.clone(), Arc::new(fr_clone));
+        graph
+            .entries_by_id
+            .insert(fr_clone.id.clone(), Arc::new(fr_clone));
         graph.rebuild_indexes_and_validation();
         let graph = Arc::new(graph);
 
@@ -2017,7 +2227,10 @@ mod tests {
             graph.entry("art_fr").unwrap().clone(),
         ));
         let mut base = IndexMap::new();
-        base.insert("published_at".to_owned(), Value::from("1999-01-01T00:00:00Z"));
+        base.insert(
+            "published_at".to_owned(),
+            Value::from("1999-01-01T00:00:00Z"),
+        );
         let ctx = Value::from_object(LazyCascadeContext::new(base, Some(lazy_fr)));
 
         let engine = TemplateEngine::new(&tpl_dir).unwrap();
@@ -2028,6 +2241,9 @@ mod tests {
 
         // `draft_rel` must be omitted from public renders; undeclared `extra_origin` inherited via origin_id;
         // unset `published_at` must NOT inherit ancestor/base `1999-01-01`.
-        assert_eq!(out, "REL:auth_en,|EXT:inherited-val|RAW_EXT:inherited-val|PUB:");
+        assert_eq!(
+            out,
+            "REL:auth_en,|EXT:inherited-val|RAW_EXT:inherited-val|PUB:"
+        );
     }
 }

@@ -46,6 +46,11 @@ export interface SharedGitSummary {
     isRepo?: boolean;
     branch: string;
     ahead: number;
+    behind?: number;
+    syncing?: boolean;
+    hasConflict?: boolean;
+    syncStatus?: string | null;
+    prUrl?: string | null;
     syncedLabel: string;
 }
 

@@ -390,6 +390,7 @@ export default function SettingsTokensPage() {
                         settingsUrl={settingsUrl}
                         aiSettingsUrl={`${settingsUrl}/ai`}
                         tokensUrl={`${settingsUrl}/tokens`}
+                        gitSettingsUrl={`${settingsUrl}/git`}
                     />
 
                     {/* Main Tokens Workspace */}
@@ -400,6 +401,7 @@ export default function SettingsTokensPage() {
                                 settingsUrl={settingsUrl}
                                 aiSettingsUrl={`${settingsUrl}/ai`}
                                 tokensUrl={`${settingsUrl}/tokens`}
+                                gitSettingsUrl={`${settingsUrl}/git`}
                             />
 
                             {/* Page Header (`frame:g9a0kmamko`) */}

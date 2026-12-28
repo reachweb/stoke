@@ -1,13 +1,13 @@
 # `laravel-rust` Compatibility Layer & Adapter Contracts
 
-> **Verified baseline:** `laravel-rust` `v0.5.0` (`inertia-laravel-rust` `v0.1.2`, `laravel-vite-rust` `v0.1.1`)  
+> **Verified baseline:** `laravel-rust` `v0.7.0` (`inertia-laravel-rust` `v0.1.2`, `laravel-vite-rust` `v0.1.2`)  
 > **Rust toolchain:** Edition `2024`, MSRV `1.99`  
 > **References:** [R0.1_laravel_rust_api_audit.md](research/R0.1_laravel_rust_api_audit.md), [R7.1_laravel_rust_0_4_upgrade_and_modernization_spec.md](research/R7.1_laravel_rust_0_4_upgrade_and_modernization_spec.md), [R8.1_laravel_rust_0_5_upgrade_and_ai_sdk_spec.md](research/R8.1_laravel_rust_0_5_upgrade_and_ai_sdk_spec.md)  
 > **Smoke suite:** [framework_smoke.rs](../tests/integration/framework_smoke.rs)
 
-## 1. Verified `laravel-rust` v0.5.0 baseline
+## 1. Verified `laravel-rust` v0.7.0 baseline
 
-Stoke depends on `laravel-rust = "0.5.0"` with these Cargo features enabled in root `Cargo.toml`:
+Stoke depends on `laravel-rust = "0.7.0"` with these Cargo features enabled in root `Cargo.toml`:
 
 - `ai` — Built-in Laravel AI SDK (`laravel::ai`, zero-config-safe at boot when provider API keys are unset; keys are checked lazily per call)
 - `inertia` — Inertia.js v3 integration (`laravel::inertia`)
@@ -59,13 +59,29 @@ Stoke depends on `laravel-rust = "0.5.0"` with these Cargo features enabled in r
 13. **IPv6 `/64` rate-limiting & stateless `Auth::validate` (`v0.5.0`):**
     - `request.ip_network()` preserves exact IPv4 addresses and buckets IPv6 clients by `/64` prefix. CP login throttling (`src/http/handlers/cp/auth.rs`) uses `request.ip_network()` while recording exact `request.ip()` in `LoginThrottled` audit logs; `ReverbHardeningMiddleware` applies matching IPv6 `/64` bucketing.
     - `Auth::validate` works on stateless routes without session middleware.
-14. **Localization (`laravel::lang`, `v0.5.0`):**
-    - `APP_LOCALE` and `APP_FALLBACK_LOCALE` configure the default language; `stoke lang:publish <locale>` publishes framework messages into `lang/<locale>.json`.
-    - `crates/stoke-templates` stays context-free via `TemplateTranslator` (`DefaultTemplateTranslator` English passthrough), passing the active `RenderScope` site's `locale` into `__(text, ...)` and `trans_choice(count, singular, plural, ...)`. `AppState` binds `LaravelTemplateTranslator` to `laravel::lang` with an RAII locale restore guard (keeping `public::resolve`, `stoke build --static`, Split-Screen Live Preview, and Streamable HTTP MCP previews aligned to each site's `site.locale`), and `public::resolve` sets `laravel::lang::set_locale(&resolved_site.locale)` per request.
+14. **Localization (`laravel::lang`, `v0.5.0`–`v0.7.0`):**
+    - `APP_LOCALE` and `APP_FALLBACK_LOCALE` configure the default language; `stoke lang:publish <locale>` publishes framework messages into `lang/<locale>.json`. Traditional Chinese (`zh_TW`, `zh_HK`) no longer falls back to `lang/zh.json` (`v0.6.0` — use `lang/zh_Hant.json`).
+    - `crates/stoke-templates` stays context-free via `TemplateTranslator` (`DefaultTemplateTranslator` English passthrough), passing the active `RenderScope` site's `locale` into `__(text, ...)` and `trans_choice(count, singular, plural, ...)` (rendering `None`/undefined placeholders as `""` to match `v0.7.0`). `AppState` binds `LaravelTemplateTranslator` to `laravel::lang` with an RAII locale restore guard, and `public::resolve` sets `laravel::lang::set_locale(&resolved_site.locale)` per request.
+15. **Isolatable commands (`isolated_for`, `v0.6.0`):**
+    - `#[laravel::console::command(isolated, isolated_for = ...)]` replaces `isolation_lock_expires_at` (`v0.6.0` ignores the old method name). `SkillsSyncCommand` uses `isolated_for = 5.minutes()`. Commands that support `--json` lock-contention payloads (`build`, `maintenance:prune`, `search:reindex`, `ai:alt-text`, `ai:translate`, `upgrade`) continue using explicit `laravel::cache::lock(...)` so stdout stays valid JSON.
+16. **Login throttling (`v0.6.0`) & `Authenticatable` reserved names:**
+    - `auth.attempt(...)` and `auth.validate(...)` enforce five attempts per minute per `(login, ip_network)` by default (`v0.6.0`), returning `429` for JSON clients and clearing the count on success. Stoke's CP login handler (`src/http/handlers/cp/auth.rs`) runs its stricter 5-attempts / 15-minute limiter first to preserve Paraframe's remaining-attempts countdown on `password` while both limiters clear together on success.
+    - `#[derive(Authenticatable)]` reserves `token_can` (for `auth.tokens()` personal access tokens) and recognizes a `two_factor` field for TOTP 2FA.
+17. **S3 configuration, batch deletes, proxy headers & CDN `ASSET_URL` (`v0.6.0`–`v0.7.0`):**
+    - `sync_stoke_disks_to_laravel_filesystems` delegates ambient `AWS_*` env parsing to `S3Disk::from_env(env)` and maps `DiskSettings` fields including `server_side_encryption`, `kms_key_id`, `bucket_key_enabled`, and `storage_class`.
+    - `LaravelStorageDisk::delete_many` delegates to `laravel::storage::Disk::delete_many` (batched S3 `DeleteObjects`), used by `MediaService::delete` to remove an asset and its `.meta/*.yaml` sidecar in one request.
+    - `STOKE_TRUSTED_FORWARDED_HEADERS` maps to `middleware.trust_forwarded_headers(...)` (validated fail-closed against Laravel's 6 known forwarded headers at boot).
+    - `config::app::App::asset_url` (`ASSET_URL`, `v0.7.0`) is wired into `AppState` -> `SiteViteResolver::with_asset_url(...)` so production public `{{ vite(...) }}` tags honor CDN base URLs while ignoring `ASSET_URL` in HMR mode.
+18. **AI SDK `v0.6.0`–`v0.7.0` updates:**
+    - `laravel::ai::tables!()` creates MySQL-safe shortened indexes (`agent_conversations_participant_index`, `agent_conversation_messages_status_index`).
+    - `Ai::supports(name, Modality)` backs `ai_provider_supports_capability`.
+    - `Stream::on_error` is wired into AI Studio SSE streaming (`src/http/handlers/cp/ai_studio.rs`) for immediate lock release and empty-conversation cleanup on mid-stream errors.
+    - Stored conversations keep file references for `from_storage`/`from_path` attachments (`v0.7.0`); Stoke continues attaching assets exclusively through `safe_asset_attachment` (`Attachment::from_bytes`) so attachments remain self-contained and SVG/path-validated.
+    - `workflow:recover` waits until a run is 15 minutes overdue before re-queuing (`v0.7.0`).
 
 ## 2. `src/compat/` adapter contracts
 
-`laravel-rust` follows pre-1.0 SemVer (`0.5.x` patch releases are non-breaking; `0.6` may break public APIs). Control Panel, Workflow, and Media code must go through these adapters instead of coupling to `laravel-rust` `0.x` internals.
+`laravel-rust` follows pre-1.0 SemVer (`0.7.x` patch releases are non-breaking; `0.8` may break public APIs). Control Panel, Workflow, and Media code must go through these adapters instead of coupling to `laravel-rust` `0.x` internals.
 
 ### 2.1 `src/compat/inertia.rs`
 
@@ -111,18 +127,19 @@ Works around two `laravel::storage` constraints: bypasses the 8 MiB `Disk::get()
 | :--- | :--- |
 | `BoxFuture<'a, T>` | `Pin<Box<dyn Future<Output = T> + Send + 'a>>` for object-safe async trait dispatch (`Arc<dyn StokeDisk>`). |
 | `StoredObjectMeta` | `{ size: u64, content_type: Option<String> }` — backend-independent object metadata. |
-| `StokeDisk` (`Send + Sync`) | Object-safe async trait: `put`, `get_bytes(path, max_bytes)`, `exists`, `delete`, `list_files(dir, recursive)`, `list_directories(dir, recursive)`, `create_directory(path)`, `local_path(path)`, `metadata`, `public_url`. |
-| `LaravelStorageDisk` | Wraps `laravel::storage::disk(name)` inside booted app contexts (wired into `AppState` via `StokeDiskMediaAdapter` when `config.storage` selects an `s3` disk). Uses `get_with_limit` (no 8 MiB cap), maps `NotFound` to `Ok(None)`, collects `EntryStream` via `TryStreamExt::try_collect`, and uses `Disk::path` as an optional local fast path when `Some(path)`. |
+| `StokeDisk` (`Send + Sync`) | Object-safe async trait: `put`, `get_bytes(path, max_bytes)`, `exists`, `delete`, `delete_many(paths)`, `list_files(dir, recursive)`, `list_directories(dir, recursive)`, `create_directory(path)`, `local_path(path)`, `metadata`, `public_url`. |
+| `LaravelStorageDisk` | Wraps `laravel::storage::disk(name)` inside booted app contexts (wired into `AppState` via `StokeDiskMediaAdapter` when `config.storage` selects an `s3` disk). Uses `get_with_limit` (no 8 MiB cap), `delete_many` for batched S3 deletes, maps `NotFound` to `Ok(None)`, collects `EntryStream` via `TryStreamExt::try_collect`, and uses `Disk::path` as an optional local fast path when `Some(path)`. |
 | `LocalFsDisk` | Standalone local filesystem disk rooted at a `PathBuf` (configurable `with_url_prefix`, default `"/storage"`), needing no `laravel::context::Context`. Uses atomic temp-file writes, enforces `max_bytes`, guesses MIME types, and rejects absolute paths, `..` traversal, backslashes, control characters, reserved temp prefixes, and symlink escapes. |
 | `StokeDiskMediaAdapter` / `into_media_disk` | Adapts any `Arc<dyn StokeDisk>` (`LaravelStorageDisk` / S3 or `LocalFsDisk`) to `Arc<dyn stoke_media::MediaDisk>`, preserving `MediaError::InvalidPath` and `MediaError::FileTooLarge`. |
 
 ### 2.4 `src/compat/ai/`
 
-Isolates `laravel::ai` `0.5.x` configuration (`config.rs`), fail-closed capability & alt-text guards, shared-cache token budget enforcement & per-user rate limiting (`budget.rs`), bounded media attachments (`attachment.rs`), and secret-free diagnostics (`status.rs`) while keeping `crates/stoke-*` 100% free of `laravel-rust`.
+Isolates `laravel::ai` `0.7.x` configuration (`config.rs`), fail-closed capability & alt-text guards, shared-cache token budget enforcement & per-user rate limiting (`budget.rs`), bounded media attachments (`attachment.rs`), and secret-free diagnostics (`status.rs`) while keeping `crates/stoke-*` 100% free of `laravel-rust`.
 
 | Symbol | Contract |
 | :--- | :--- |
-| `AiCapability` | Stoke-owned capability enum (`Text`, `Embeddings`, `Classification`, `Images`, `Audio`, `Transcription`) with `ALL` and `as_str()`. |
+| `AiCapability` | Stoke-owned capability enum (`Text`, `Embeddings`, `Classification`, `Images`, `Audio`, `Transcription`) with `ALL`, `as_str()`, `to_modality()` (`laravel::ai::Modality`), `From<AiCapability> for Modality`, and `TryFrom<Modality> for AiCapability`. |
+| `ai_provider_supports_capability(&Ai, &str, AiCapability)` | Checks driver modality support via `laravel-rust v0.6.0`'s `Ai::supports(name, modality)` alongside configured default models. |
 | `AiUnavailable` | Fail-closed availability error mapping to `503 ai_not_configured` (master switch off or provider credentials missing) and `403 ai_capability_disabled` (per-capability workspace toggle off), with `into_cp_response()` and `into_laravel_error()`. |
 | `AiStatusReport` | Secret-free diagnostic snapshot (`enabled`, `draft_only_policy`, `alt_text_enabled`, `active_providers`, `providers`, `configured_capabilities`, `capabilities`, `token_budget`, `conversations_count`, `conversations_table_present`) built by `build_ai_status_report`. Never logs or serializes API keys. |
 | `ensure_ai_capability(&StokeConfig, &Ai, AiCapability)` | Verifies master `ai.enabled`, per-capability policy flag, and provider credentials/support (delegated to `ProviderConfig::*_model()`) before any AI SDK call. |
@@ -135,7 +152,7 @@ Isolates `laravel::ai` `0.5.x` configuration (`config.rs`), fail-closed capabili
 
 ## 3. Smoke test coverage
 
-Audited `laravel-rust v0.5.0` APIs and `src/compat/` adapters are tested in [tests/integration/framework_smoke.rs](../tests/integration/framework_smoke.rs):
+Audited `laravel-rust v0.7.0` APIs and `src/compat/` adapters are tested in [tests/integration/framework_smoke.rs](../tests/integration/framework_smoke.rs):
 
 1. **Routing & stateless endpoints:** `Router::fallback`, `{*path}` wildcard catch-all, `RouteGroup::prefix` + `.middleware(...)`, and stateless `routing.routes(...)` (`POST`/`DELETE` `/mcp` with no CSRF/session overhead).
 2. **Inertia v3 & `compat::inertia`:** `render_cp`, `props!`, `inertia::defer` + partial reload resolution, `.live(inertia::on_channel::<...>(...))`, `live_on_private`, `live_on_event`, `normalize_field_path`, `to_inertia_errors`, `to_invalid_input`, and `back_with_field_errors` redirect flashing.
@@ -146,10 +163,11 @@ Audited `laravel-rust v0.5.0` APIs and `src/compat/` adapters are tested in [tes
 7. **Broadcasting:** `#[derive(Event)]` + `#[event(broadcast(private = "...", name = "...", immediately))]` via `broadcast::fake()`.
 8. **Durable workflows & `compat::workflow`:** `WorkflowRunStatus` mapping, `chrono_to_jiff` / `jiff_to_chrono` positive and pre-1970 round-trips, `workflow::fake()`, full `step` -> `sleep` -> `wait_for(review_token(...))` -> `WorkflowController::status/waiting_for/resume_typed` completion, and `WorkflowController::cancel`.
 9. **`v0.5.0` primitives:** `Option<JobId>` unique-job absorption (`Some` vs `None`), `request.ip_network()` IPv6 `/64` bucketing, `laravel::lang` (`get!`, `choice!`, `set_locale`, `lang:publish`), and `laravel::ai::fake()` prompt verification.
+10. **`v0.6.0`–`v0.7.0` primitives:** `Ai::supports` + `Modality` / `ai_provider_supports_capability`, `LaravelStorageDisk::delete_many` (`Disk::delete_many`), `Stream::on_error` stream failure hooks, `middleware.trust_forwarded_headers(...)`, `config::app::App::asset_url` (`ASSET_URL`), and `#[laravel::console::command(..., isolated, isolated_for = ...)]`.
 
-## 4. Upgrade checklist (`laravel-rust` `0.5.x -> 0.6`)
+## 4. Upgrade checklist (`laravel-rust` `0.7.x -> 0.8`)
 
-When upgrading `laravel-rust` across a minor bump (`0.5.x -> 0.6`):
+When upgrading `laravel-rust` across a minor bump (`0.7.x -> 0.8`):
 
 1. **Upstream changelog & MSRV:**
    - Read `laravel-rust`'s `docs/upgrade.md` and `CHANGELOG.md`; check `rust-version` and `edition` in root `Cargo.toml`.
@@ -169,7 +187,7 @@ When upgrading `laravel-rust` across a minor bump (`0.5.x -> 0.6`):
    - Confirm whether `storage::disk(...)` still needs a booted `laravel::context::Context` (keep `LocalFsDisk` either way for standalone `stoke mcp` and unit tests).
 5. **Audit `src/compat/ai/` & `src/services/ai_audit.rs`:**
    - Check `laravel::config::ai::{Ai, ProviderConfig, EmbeddingsCache}`, `laravel::ai::{Middleware, PendingStep, StepResult, Attachment, StoppedBy, prune_conversations}`, `laravel::ai::tables!()`, and `laravel::ai::events::*`.
-   - Verify `ProviderConfig` model accessors (`default_model`, `embedding_model`, `classification_model`, `image_model`, `audio_model`, `transcription_model`) match `provider_supports_capability` and `is_provider_configured`.
+   - Verify `ProviderConfig` model accessors (`default_model`, `embedding_model`, `classification_model`, `image_model`, `audio_model`, `transcription_model`) and `Ai::supports` match `ai_provider_supports_capability` and `is_provider_configured`.
    - Run `cargo test --test ai_foundation` alongside the smoke suite.
 6. **Audit framework surfaces outside `src/compat/`:**
    - **Routing:** `Router::fallback` (`GET`/`HEAD`-only + `ServeDir`), `{*path}`, `routing.routes(...)`, `/api/{fallback}`, and `PreventRequestForgery` (`TokenMismatch` `403` + `X-CSRF-Error: token-mismatch`).

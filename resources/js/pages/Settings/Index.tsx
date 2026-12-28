@@ -39,7 +39,7 @@ import type {
 
 type SettingsPageProps = SharedPageProps & SettingsIndexPayload;
 
-type SettingsTabKey = Exclude<SettingsNavKey, 'ai'>;
+type SettingsTabKey = Exclude<SettingsNavKey, 'ai' | 'git'>;
 
 interface ValidationRunResult {
     valid: boolean;
@@ -92,6 +92,7 @@ export default function SettingsIndexPage() {
     const settingsUrl = `${cpPrefix}/settings`;
     const aiSettingsUrl = `${cpPrefix}/settings/ai`;
     const tokensUrl = `${cpPrefix}/settings/tokens`;
+    const gitSettingsUrl = props.gitSettingsUrl || `${cpPrefix}/settings/git`;
 
     const [activeTab, setActiveTab] = React.useState<SettingsTabKey>(() => {
         if (typeof window === 'undefined') return 'general';
@@ -518,6 +519,7 @@ export default function SettingsIndexPage() {
                         settingsUrl={settingsUrl}
                         aiSettingsUrl={aiSettingsUrl}
                         tokensUrl={tokensUrl}
+                        gitSettingsUrl={gitSettingsUrl}
                         onSelectIndexTab={setActiveTab}
                     />
 
@@ -529,6 +531,7 @@ export default function SettingsIndexPage() {
                                 settingsUrl={settingsUrl}
                                 aiSettingsUrl={aiSettingsUrl}
                                 tokensUrl={tokensUrl}
+                                gitSettingsUrl={gitSettingsUrl}
                                 onSelectIndexTab={setActiveTab}
                             />
 

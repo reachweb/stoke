@@ -370,6 +370,52 @@ pub struct CommitResult {
     pub committed_files: Vec<String>,
 }
 
+/// Transport protocol classified from a configured Git remote URL.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GitRemoteProtocol {
+    Https,
+    Ssh,
+    /// Local filesystem or `file://` remote (rejected in production; test-only).
+    Local,
+    /// Any other scheme (`http://`, `git://`, `ext::`, etc.) — always rejected.
+    Unsupported,
+}
+
+/// Parsed GitHub `owner/repo` pair extracted from a remote URL.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GitHubRepoSlug {
+    pub owner: String,
+    pub repo: String,
+}
+
+impl GitHubRepoSlug {
+    /// Returns `"owner/repo"`.
+    #[must_use]
+    pub fn full_name(&self) -> String {
+        format!("{}/{}", self.owner, self.repo)
+    }
+}
+
+/// Pure-Rust `gix` inspection snapshot of a configured Git remote.
+///
+/// Any embedded credentials (`https://user:pass@host/...`) are stripped from `url` and flagged
+/// via `has_embedded_credentials: true` so callers fail closed without ever leaking secrets.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GitRemoteInfo {
+    pub name: String,
+    pub url: String,
+    pub protocol: GitRemoteProtocol,
+    pub host: Option<String>,
+    pub path: Option<String>,
+    pub has_embedded_credentials: bool,
+    pub upstream_ref: Option<String>,
+    pub github_repo: Option<GitHubRepoSlug>,
+    pub is_github_com: bool,
+}
+
 // =============================================================================
 // Path Validation (Strict Allowlist + Hard Blocklist + Symlink Rejection)
 // =============================================================================
@@ -973,6 +1019,40 @@ impl GitService {
         self.root.as_path()
     }
 
+    /// Exposes the internal in-process write mutex to sibling `remote` operations so commits,
+    /// fetches, rebases, and pushes never contend within a single process.
+    pub(crate) fn write_lock(&self) -> &Arc<Mutex<()>> {
+        &self.write_lock
+    }
+
+    /// Inspects a named Git remote purely via `gix` (zero subprocesses), returning sanitized
+    /// metadata (`url` stripped of userinfo, protocol classification, upstream ref, and parsed
+    /// `owner/repo` slug). Returns `Ok(None)` when the remote is not configured.
+    pub async fn inspect_remote(&self, remote_name: &str) -> Result<Option<GitRemoteInfo>, GitError> {
+        let root = Arc::clone(&self.root);
+        let name = remote_name.to_owned();
+        tokio::task::spawn_blocking(move || read_remote_info_sync(&root, &name))
+            .await
+            .map_err(|err| GitError::Gix {
+                message: format!("remote inspection task failed: {err}"),
+            })?
+    }
+
+    /// Synchronous variant of [`Self::inspect_remote`].
+    pub fn inspect_remote_sync(&self, remote_name: &str) -> Result<Option<GitRemoteInfo>, GitError> {
+        read_remote_info_sync(&self.root, remote_name)
+    }
+
+    /// Lists all configured Git remotes purely via `gix`, sorted deterministically by name.
+    pub async fn list_remotes(&self) -> Result<Vec<GitRemoteInfo>, GitError> {
+        let root = Arc::clone(&self.root);
+        tokio::task::spawn_blocking(move || read_all_remotes_sync(&root))
+            .await
+            .map_err(|err| GitError::Gix {
+                message: format!("list remotes task failed: {err}"),
+            })?
+    }
+
     /// Returns the currently active, safety-validated repo-relative media prefix (trailing `/`)
     /// if local media tracking is enabled and safe for this repository.
     #[must_use]
@@ -1125,6 +1205,20 @@ impl GitService {
         message: &str,
         author: &GitAuthor,
     ) -> Result<CommitResult, GitError> {
+        self.stage_and_commit_with_committer(paths, message, author, None)
+            .await
+    }
+
+    /// Variant of [`Self::stage_and_commit`] allowing an explicit `GIT_COMMITTER_*` identity
+    /// distinct from `GIT_AUTHOR_*` (used by automated GitHub App bot commits so content editors
+    /// retain Git authorship while CI workflows can filter on the bot committer).
+    pub async fn stage_and_commit_with_committer(
+        &self,
+        paths: &[String],
+        message: &str,
+        author: &GitAuthor,
+        committer: Option<&GitAuthor>,
+    ) -> Result<CommitResult, GitError> {
         if paths.is_empty() {
             return Err(GitError::EmptyPathSelection);
         }
@@ -1139,6 +1233,9 @@ impl GitService {
 
         let sanitized_message = sanitize_commit_message(message)?;
         let clean_author = author.sanitized();
+        let clean_committer = committer
+            .map(GitAuthor::sanitized)
+            .unwrap_or_else(|| clean_author.clone());
 
         // Validate repo & every single path off the async runtime before acquiring lock or spawning git.
         let (canonical_root, validated_paths) = {
@@ -1178,10 +1275,12 @@ impl GitService {
         if ["MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD"]
             .iter()
             .any(|name| git_dir.join(name).exists())
+            || git_dir.join("rebase-merge").exists()
+            || git_dir.join("rebase-apply").exists()
         {
             return Err(GitError::CommandFailed {
                 subcommand: "commit".to_owned(),
-                stderr: "cannot commit content while a merge, cherry-pick, or revert is in progress"
+                stderr: "cannot commit content while a merge, rebase, cherry-pick, or revert is in progress"
                     .to_owned(),
             });
         }
@@ -1195,7 +1294,15 @@ impl GitService {
                 .chain(paths.iter().cloned())
                 .collect();
             let index = private.then_some(index.0.as_path());
-            run_git_with_lock_retry(&canonical_root, subcommand, &args, &clean_author, index).await
+            run_git_with_lock_retry(
+                &canonical_root,
+                subcommand,
+                &args,
+                &clean_author,
+                &clean_committer,
+                index,
+            )
+            .await
         };
 
         // Names that only find a file because the disk ignores case are the old side of a rename.
@@ -1333,7 +1440,7 @@ impl GitService {
 // =============================================================================
 
 /// Opens the Git repository rooted strictly at `root` without climbing into parent directories.
-fn open_repo_exact(root: &Path) -> Result<gix::Repository, GitError> {
+pub(crate) fn open_repo_exact(root: &Path) -> Result<gix::Repository, GitError> {
     let canonical_root = fs::canonicalize(root).map_err(|_| GitError::NotARepository {
         root: root.to_path_buf(),
     })?;
@@ -1368,7 +1475,7 @@ fn open_repo_exact(root: &Path) -> Result<gix::Repository, GitError> {
 }
 
 /// Returns `(branch_name, detached, unborn)`.
-fn read_branch_info(repo: &gix::Repository) -> (String, bool, bool) {
+pub(crate) fn read_branch_info(repo: &gix::Repository) -> (String, bool, bool) {
     let Ok(head) = repo.head() else {
         return ("main".to_owned(), false, true);
     };
@@ -1384,6 +1491,377 @@ fn read_branch_info(repo: &gix::Repository) -> (String, bool, bool) {
         (format!("HEAD ({short})"), true, false)
     } else {
         ("HEAD".to_owned(), detached, unborn)
+    }
+}
+
+/// Crate-internal full inspection of all `url` and `pushurl` entries configured for a Git remote.
+///
+/// Used by remote operations (`fetch`, `ls-remote`, `push`) to validate *every* configured URL
+/// fail-closed and select the exact URL matching the operation direction.
+#[derive(Debug, Clone)]
+pub(crate) struct RemoteUrlsInspection {
+    /// Effective fetch URL (`remote.<name>.url`), if present.
+    pub fetch_url: Option<GitRemoteInfo>,
+    /// Effective push URL (`remote.<name>.pushurl`, falling back to `remote.<name>.url`).
+    pub push_url: GitRemoteInfo,
+    /// All parsed `url` and `pushurl` entries configured for this remote.
+    pub all_urls: Vec<GitRemoteInfo>,
+    /// `true` when more than one `remote.<name>.pushurl` entry is configured.
+    pub has_multiple_push_urls: bool,
+}
+
+/// Inspects every configured `url` and `pushurl` entry for a remote using isolated `gix` reads.
+pub(crate) fn read_remote_urls_sync(
+    root: &Path,
+    remote_name: &str,
+) -> Result<Option<RemoteUrlsInspection>, GitError> {
+    let repo = open_repo_exact(root)?;
+    if !stoke_core::config::is_valid_git_remote_name(remote_name) {
+        return Ok(None);
+    }
+
+    let config = repo.config_snapshot();
+    let upstream_ref = repo
+        .head_ref()
+        .ok()
+        .flatten()
+        .and_then(|r| {
+            r.remote_tracking_ref_name(gix::remote::Direction::Fetch)
+                .and_then(Result::ok)
+                .map(|n| {
+                    let s = n.as_bstr().to_str_lossy().into_owned();
+                    s.strip_prefix("refs/remotes/")
+                        .unwrap_or(&s)
+                        .to_owned()
+                })
+        });
+
+    let raw_fetch_urls: Vec<String> = config
+        .strings_by("remote", Some(remote_name.into()), "url")
+        .unwrap_or_default()
+        .into_iter()
+        .map(|v| v.to_str_lossy().trim().to_owned())
+        .filter(|v| !v.is_empty())
+        .collect();
+
+    let raw_push_urls: Vec<String> = config
+        .strings_by("remote", Some(remote_name.into()), "pushurl")
+        .unwrap_or_default()
+        .into_iter()
+        .map(|v| v.to_str_lossy().trim().to_owned())
+        .filter(|v| !v.is_empty())
+        .collect();
+
+    if raw_fetch_urls.is_empty() && raw_push_urls.is_empty() {
+        return Ok(None);
+    }
+
+    let parsed_fetch: Vec<GitRemoteInfo> = raw_fetch_urls
+        .iter()
+        .map(|u| parse_remote_url_info(remote_name, u, upstream_ref.clone()))
+        .collect();
+    let parsed_push: Vec<GitRemoteInfo> = raw_push_urls
+        .iter()
+        .map(|u| parse_remote_url_info(remote_name, u, upstream_ref.clone()))
+        .collect();
+
+    let fetch_url = parsed_fetch.first().cloned();
+    let push_url = parsed_push
+        .last()
+        .cloned()
+        .or_else(|| parsed_fetch.first().cloned())
+        .expect("non-empty fetch or push url");
+
+    let mut all_urls = Vec::with_capacity(parsed_fetch.len() + parsed_push.len());
+    all_urls.extend(parsed_fetch);
+    all_urls.extend(parsed_push);
+
+    Ok(Some(RemoteUrlsInspection {
+        fetch_url,
+        push_url,
+        all_urls,
+        has_multiple_push_urls: raw_push_urls.len() > 1,
+    }))
+}
+
+/// Inspects a single configured remote from `.git/config` using isolated `gix` config reads.
+pub(crate) fn read_remote_info_sync(
+    root: &Path,
+    remote_name: &str,
+) -> Result<Option<GitRemoteInfo>, GitError> {
+    let Some(inspection) = read_remote_urls_sync(root, remote_name)? else {
+        return Ok(None);
+    };
+    let mut info = inspection.push_url;
+    if inspection
+        .all_urls
+        .iter()
+        .any(|u| u.has_embedded_credentials)
+    {
+        info.has_embedded_credentials = true;
+    }
+    Ok(Some(info))
+}
+
+fn read_all_remotes_sync(root: &Path) -> Result<Vec<GitRemoteInfo>, GitError> {
+    let repo = open_repo_exact(root)?;
+    let mut names: BTreeSet<String> = BTreeSet::new();
+    for name in repo.remote_names() {
+        let s = name.to_str_lossy().into_owned();
+        if stoke_core::config::is_valid_git_remote_name(&s) {
+            names.insert(s);
+        }
+    }
+
+    let mut remotes = Vec::with_capacity(names.len());
+    for name in names {
+        if let Some(info) = read_remote_info_sync(root, &name)? {
+            remotes.push(info);
+        }
+    }
+    Ok(remotes)
+}
+
+/// Parses and sanitizes a Git remote URL into [`GitRemoteInfo`].
+///
+/// Recognizes:
+/// - `https://[user[:pass]@]host[:port]/owner/repo[.git]`
+/// - `ssh://[user@]host[:port]/owner/repo[.git]`
+/// - SCP-style `git@host:owner/repo[.git]`
+/// - Local paths & `file://...` (classified as [`GitRemoteProtocol::Local`], blocked in prod)
+/// - Everything else (`http://`, `git://`, `ext::`, etc.) as [`GitRemoteProtocol::Unsupported`]
+#[must_use]
+pub fn parse_remote_url_info(
+    remote_name: &str,
+    raw_url: &str,
+    upstream_ref: Option<String>,
+) -> GitRemoteInfo {
+    let trimmed = raw_url.trim();
+
+    if trimmed.starts_with("ext::") {
+        return GitRemoteInfo {
+            name: remote_name.to_owned(),
+            url: "ext::[BLOCKED]".to_owned(),
+            protocol: GitRemoteProtocol::Unsupported,
+            host: None,
+            path: None,
+            has_embedded_credentials: false,
+            upstream_ref,
+            github_repo: None,
+            is_github_com: false,
+        };
+    }
+
+    if let Ok(mut parsed) = url::Url::parse(trimmed) {
+        let scheme = parsed.scheme().to_ascii_lowercase();
+        let has_embedded_credentials = !parsed.username().is_empty() || parsed.password().is_some();
+
+        match scheme.as_str() {
+            "https" => {
+                let host = parsed.host_str().map(str::to_ascii_lowercase);
+                let clean_path = parsed.path().trim_start_matches('/').to_owned();
+                let github_repo = extract_github_slug_from_path(&clean_path);
+                let is_github_com = host.as_deref() == Some("github.com");
+
+                let _ = parsed.set_username("");
+                let _ = parsed.set_password(None);
+                parsed.set_query(None);
+                parsed.set_fragment(None);
+
+                return GitRemoteInfo {
+                    name: remote_name.to_owned(),
+                    url: parsed.to_string(),
+                    protocol: GitRemoteProtocol::Https,
+                    host,
+                    path: (!clean_path.is_empty()).then_some(clean_path),
+                    has_embedded_credentials,
+                    upstream_ref,
+                    github_repo,
+                    is_github_com,
+                };
+            }
+            "ssh" => {
+                let raw_host = parsed.host_str().map(str::to_ascii_lowercase);
+                let username = parsed.username();
+                let invalid_ssh_target = raw_host
+                    .as_deref()
+                    .is_none_or(|h| !is_safe_ssh_host(h))
+                    || (!username.is_empty() && !is_safe_ssh_username(username));
+                let has_secret = parsed.password().is_some();
+                let _ = parsed.set_password(None);
+                parsed.set_query(None);
+                parsed.set_fragment(None);
+
+                if invalid_ssh_target {
+                    return GitRemoteInfo {
+                        name: remote_name.to_owned(),
+                        url: parsed.to_string(),
+                        protocol: GitRemoteProtocol::Unsupported,
+                        host: None,
+                        path: None,
+                        has_embedded_credentials: has_secret,
+                        upstream_ref,
+                        github_repo: None,
+                        is_github_com: false,
+                    };
+                }
+
+                let host = raw_host;
+                let clean_path = parsed.path().trim_start_matches('/').to_owned();
+                let github_repo = extract_github_slug_from_path(&clean_path);
+                let is_github_com = host.as_deref() == Some("github.com");
+
+                return GitRemoteInfo {
+                    name: remote_name.to_owned(),
+                    url: parsed.to_string(),
+                    protocol: GitRemoteProtocol::Ssh,
+                    host,
+                    path: (!clean_path.is_empty()).then_some(clean_path),
+                    has_embedded_credentials: has_secret,
+                    upstream_ref,
+                    github_repo,
+                    is_github_com,
+                };
+            }
+            "file" => {
+                return GitRemoteInfo {
+                    name: remote_name.to_owned(),
+                    url: trimmed.to_owned(),
+                    protocol: GitRemoteProtocol::Local,
+                    host: None,
+                    path: Some(parsed.path().to_owned()),
+                    has_embedded_credentials: false,
+                    upstream_ref,
+                    github_repo: None,
+                    is_github_com: false,
+                };
+            }
+            _ => {
+                let _ = parsed.set_username("");
+                let _ = parsed.set_password(None);
+                return GitRemoteInfo {
+                    name: remote_name.to_owned(),
+                    url: parsed.to_string(),
+                    protocol: GitRemoteProtocol::Unsupported,
+                    host: parsed.host_str().map(str::to_ascii_lowercase),
+                    path: None,
+                    has_embedded_credentials,
+                    upstream_ref,
+                    github_repo: None,
+                    is_github_com: false,
+                };
+            }
+        }
+    }
+
+    // SCP-style SSH URL: `[user@]host:path` (must contain `:` and must NOT look like a local path
+    // starting with `/` or `.`, and no `/` before `:`).
+    if !trimmed.starts_with('/')
+        && !trimmed.starts_with('.')
+        && let Some((lhs, rhs)) = trimmed.split_once(':')
+        && !lhs.is_empty()
+        && !lhs.contains('/')
+        && !rhs.is_empty()
+        && !trimmed.chars().any(char::is_whitespace)
+    {
+        let (user_part, host_part) = match lhs.split_once('@') {
+            Some((u, h)) => (Some(u), h),
+            None => (None, lhs),
+        };
+        let has_secret = user_part.is_some_and(|u| u.contains(':'));
+        let user_valid = user_part.is_none_or(|u| !has_secret && is_safe_ssh_username(u));
+        let host_valid = is_safe_ssh_host(host_part);
+        if !host_valid || (!user_valid && !has_secret) || rhs.chars().any(char::is_control) {
+            return GitRemoteInfo {
+                name: remote_name.to_owned(),
+                url: trimmed.to_owned(),
+                protocol: GitRemoteProtocol::Unsupported,
+                host: None,
+                path: None,
+                has_embedded_credentials: has_secret,
+                upstream_ref,
+                github_repo: None,
+                is_github_com: false,
+            };
+        }
+        let host = host_part.to_ascii_lowercase();
+        let clean_path = rhs.trim_start_matches('/').to_owned();
+        let github_repo = extract_github_slug_from_path(&clean_path);
+        let is_github_com = host == "github.com";
+        let sanitized_url = match user_part {
+            Some(u) if !has_secret => format!("{u}@{host}:{clean_path}"),
+            _ => format!("{host}:{clean_path}"),
+        };
+        return GitRemoteInfo {
+            name: remote_name.to_owned(),
+            url: sanitized_url,
+            protocol: GitRemoteProtocol::Ssh,
+            host: Some(host),
+            path: Some(clean_path),
+            has_embedded_credentials: has_secret,
+            upstream_ref,
+            github_repo,
+            is_github_com,
+        };
+    }
+
+    // Bare filesystem path (e.g. `/tmp/bare.git` in unit tests).
+    GitRemoteInfo {
+        name: remote_name.to_owned(),
+        url: trimmed.to_owned(),
+        protocol: GitRemoteProtocol::Local,
+        host: None,
+        path: Some(trimmed.to_owned()),
+        has_embedded_credentials: false,
+        upstream_ref,
+        github_repo: None,
+        is_github_com: false,
+    }
+}
+
+fn is_safe_ssh_host(host: &str) -> bool {
+    !host.is_empty()
+        && !host.starts_with('-')
+        && !host.chars().any(|c| {
+            c.is_whitespace() || c.is_control() || matches!(c, '@' | '/' | '\\' | '\'' | '"')
+        })
+}
+
+fn is_safe_ssh_username(user: &str) -> bool {
+    !user.is_empty()
+        && !user.starts_with('-')
+        && !user.chars().any(|c| {
+            c.is_whitespace()
+                || c.is_control()
+                || matches!(c, '@' | ':' | '/' | '\\' | '\'' | '"')
+        })
+}
+
+fn extract_github_slug_from_path(raw_path: &str) -> Option<GitHubRepoSlug> {
+    let trimmed = raw_path.trim_matches('/');
+    let stripped = trimmed.strip_suffix(".git").unwrap_or(trimmed);
+    let mut parts = stripped.split('/');
+    let owner = parts.next()?;
+    let repo = parts.next()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    let valid_seg = |s: &str| {
+        !s.is_empty()
+            && s != "."
+            && s != ".."
+            && !s.contains("..")
+            && s.len() <= 100
+            && s.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    };
+    if valid_seg(owner) && valid_seg(repo) {
+        Some(GitHubRepoSlug {
+            owner: owner.to_owned(),
+            repo: repo.to_owned(),
+        })
+    } else {
+        None
     }
 }
 
@@ -2147,7 +2625,7 @@ impl Drop for PrivateIndex {
 }
 
 /// Waits for another Git process to release the user's index, which is updated after the commit.
-async fn wait_for_index_lock(git_dir: &Path) -> Result<(), GitError> {
+pub(crate) async fn wait_for_index_lock(git_dir: &Path) -> Result<(), GitError> {
     let lock = git_dir.join("index.lock");
     for delay_ms in INDEX_LOCK_BACKOFF_MS {
         if !lock.exists() {
@@ -2169,10 +2647,12 @@ async fn run_git_with_lock_retry(
     subcommand: &str,
     args: &[String],
     author: &GitAuthor,
+    committer: &GitAuthor,
     index: Option<&Path>,
 ) -> Result<String, GitError> {
     for (attempt, &base_delay_ms) in INDEX_LOCK_BACKOFF_MS.iter().enumerate() {
-        let output = run_git_once(canonical_root, subcommand, args, author, index).await?;
+        let output =
+            run_git_once(canonical_root, subcommand, args, author, committer, index).await?;
         if output.status.success() {
             return Ok(String::from_utf8_lossy(&output.stdout).into_owned());
         }
@@ -2217,7 +2697,7 @@ async fn run_git_with_lock_retry(
     })
 }
 
-fn is_index_lock_error(stderr: &str) -> bool {
+pub(crate) fn is_index_lock_error(stderr: &str) -> bool {
     let lower = stderr.to_ascii_lowercase();
     lower.contains("index.lock")
         && (lower.contains("file exists")
@@ -2230,6 +2710,7 @@ async fn run_git_once(
     subcommand: &str,
     args: &[String],
     author: &GitAuthor,
+    committer: &GitAuthor,
     index: Option<&Path>,
 ) -> Result<std::process::Output, GitError> {
     let mut cmd = Command::new("git");
@@ -2251,8 +2732,8 @@ async fn run_git_once(
         .env("LC_ALL", "C")
         .env("GIT_AUTHOR_NAME", &author.name)
         .env("GIT_AUTHOR_EMAIL", &author.email)
-        .env("GIT_COMMITTER_NAME", &author.name)
-        .env("GIT_COMMITTER_EMAIL", &author.email)
+        .env("GIT_COMMITTER_NAME", &committer.name)
+        .env("GIT_COMMITTER_EMAIL", &committer.email)
         // Hardened per-invocation Git config flags (disable ext protocol, gpg pinentry, fsmonitor, and hooks).
         .arg("-c")
         .arg("protocol.ext.allow=never")
@@ -2266,9 +2747,9 @@ async fn run_git_once(
         .arg("-c")
         .arg("core.ignorecase=false")
         .arg("-c")
-        .arg(format!("user.name={}", author.name))
+        .arg(format!("user.name={}", committer.name))
         .arg("-c")
-        .arg(format!("user.email={}", author.email))
+        .arg(format!("user.email={}", committer.email))
         .args(args);
 
     let child = cmd.spawn()?;
@@ -3212,5 +3693,32 @@ mod tests {
                 "expected canonical on-disk path in status: {status:?}"
             );
         }
+    }
+
+    #[test]
+    fn parse_remote_url_rejects_ssh_option_injection_hosts_and_usernames() {
+        for bad in [
+            "-oProxyCommand=sh:acme/repo.git",
+            "git@-oProxyCommand=sh:acme/repo.git",
+            "-oUser@github.com:acme/repo.git",
+            "ssh://-oProxyCommand=sh/acme/repo.git",
+            "ssh://-baduser@github.com/acme/repo.git",
+        ] {
+            let parsed = parse_remote_url_info("origin", bad, None);
+            assert_eq!(
+                parsed.protocol,
+                GitRemoteProtocol::Unsupported,
+                "malicious SSH remote '{bad}' must be classified as Unsupported"
+            );
+        }
+
+        // Standard SCP & ssh:// remotes remain valid.
+        let scp = parse_remote_url_info("origin", "git@github.com:acme/site.git", None);
+        assert_eq!(scp.protocol, GitRemoteProtocol::Ssh);
+        assert_eq!(scp.host.as_deref(), Some("github.com"));
+
+        let ssh_url = parse_remote_url_info("origin", "ssh://git@github.com/acme/site.git", None);
+        assert_eq!(ssh_url.protocol, GitRemoteProtocol::Ssh);
+        assert_eq!(ssh_url.host.as_deref(), Some("github.com"));
     }
 }

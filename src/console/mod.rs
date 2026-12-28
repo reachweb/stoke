@@ -5,6 +5,8 @@ pub mod ai_status;
 pub mod ai_translate;
 pub mod build;
 pub mod dev;
+pub mod git;
+pub mod git_cred;
 pub mod init;
 pub mod mcp;
 pub mod prune;
@@ -23,6 +25,10 @@ pub use ai_status::AiStatusCommand;
 pub use ai_translate::{AiTranslateCliItem, AiTranslateCliReport, AiTranslateCommand};
 pub use build::{BuildCommand, BuildCommandReport, MediaImageRenderer, run_static_build};
 pub use dev::{DevCommand, FrontendPm, FrontendRunner, has_package_dev_script, resolve_frontend_runner};
+pub use git::{
+    GitPushCommand, GitStatusCliReport, GitStatusCommand, GitSyncCliReport, GitSyncCommand,
+};
+pub use git_cred::{GIT_CRED_SUBCOMMAND, is_git_cred_invocation};
 pub use init::InitCommand;
 pub use mcp::{
     McpCommand, build_mcp_server_for_workspace, build_mcp_server_from_state, init_stderr_tracing,
@@ -140,6 +146,71 @@ where
     false
 }
 
+/// Returns `true` when CLI arguments are a bare `stoke` invocation (no subcommand, only safe
+/// no-value global flags) or explicitly ask for top-level `stoke --help` / `stoke -h` before
+/// any subcommand or `--`.
+///
+/// Handled directly in `src/main.rs` so running bare `stoke` outside a configured site (where
+/// no `.env` exists and `APP_ENV` defaults to `production`) prints the branded `Stoke <version>`
+/// command list instead of falling into `laravel-rust`'s `default_to_serve` boot path, and
+/// `stoke --help` displays the Stoke banner rather than `Laravel for Rust`.
+#[must_use]
+pub fn is_top_level_help_or_bare_invocation<I, T>(args: I) -> bool
+where
+    I: IntoIterator<Item = T>,
+    T: AsRef<std::ffi::OsStr>,
+{
+    for raw in args.into_iter().skip(1) {
+        let Some(arg) = raw.as_ref().to_str() else {
+            return false;
+        };
+        if arg == "--" {
+            return false;
+        }
+        if matches!(arg, "-h" | "--help") {
+            return true;
+        }
+        if is_safe_no_value_global_flag(arg) {
+            continue;
+        }
+        return false;
+    }
+    true
+}
+
+/// Renders the branded top-level `Stoke <version>` command list without loading `.env`,
+/// `config/stoke.yaml`, or `StokeCoreProvider` (so it always succeeds in any directory).
+///
+/// # Errors
+///
+/// Returns an error if the lightweight Tokio runtime or command registry cannot be initialized.
+pub fn render_top_level_help(program: Option<&std::ffi::OsStr>) -> Result<String, String> {
+    let bin_name = program
+        .and_then(|p| std::path::Path::new(p).file_name())
+        .and_then(|name| name.to_str())
+        .filter(|name| !name.is_empty())
+        .unwrap_or("stoke")
+        .to_owned();
+
+    let app = laravel::Application::configure()
+        .replace_env(laravel::config::Env::from_iter([("APP_ENV", "local")]))
+        .with_commands(|commands, _| {
+            crate::routes::console::register(commands);
+        })
+        .try_create()
+        .map_err(|err| err.to_string())?;
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|err| format!("failed to start help runtime: {err}"))?;
+
+    Ok(rt.block_on(app.scope(async || {
+        let mut definition = branded_commands_definition().bin_name(bin_name);
+        format_help_text(&definition.render_help())
+    })))
+}
+
 /// Computes a deterministic 16-hex-character isolation lock identifier for a filesystem target
 /// path, resolving relative paths against the current working directory, lexically collapsing `.`
 /// and `..` components, stripping trailing slashes, and canonicalizing the longest existing
@@ -231,8 +302,13 @@ pub(crate) fn load_cli_workspace_state(
     )
     .map_err(|err| format!("invalid Stoke config: {err}"))?;
     let signing_key = workspace_db::resolve_workspace_signing_key(&dotenv);
-    let state =
-        crate::state::AppState::try_from_config_with_signing_key(dir, config, signing_key)?;
+    let asset_url = workspace_db::resolve_workspace_asset_url(&dotenv);
+    let state = crate::state::AppState::try_from_config_with_options(
+        dir,
+        config,
+        signing_key,
+        crate::state::AppStateOptions::default().with_asset_url(asset_url),
+    )?;
     let dotenv_for_reload = std::sync::Arc::new(dotenv);
     state
         .content_store
@@ -421,7 +497,10 @@ where
             }
             return false;
         }
-        return matches!(arg, "ai:status" | "stoke:ai:status");
+        return matches!(
+            arg,
+            "ai:status" | "stoke:ai:status" | "git:status" | "stoke:git:status"
+        );
     }
     false
 }
@@ -523,6 +602,12 @@ where
                     | "stoke:ai:translate"
                     | "build"
                     | "stoke:build"
+                    | "git:push"
+                    | "stoke:git:push"
+                    | "git:status"
+                    | "stoke:git:status"
+                    | "git:sync"
+                    | "stoke:git:sync"
                     | "maintenance:prune"
                     | "stoke:maintenance:prune"
                     | "search:reindex"
@@ -579,7 +664,7 @@ mod tests {
     use super::{
         is_config_tolerant_cli_invocation, is_json_output_cli_invocation,
         is_keyless_cli_invocation, is_readonly_diagnostic_cli_invocation, is_serve_invocation,
-        is_top_level_version_invocation,
+        is_top_level_help_or_bare_invocation, is_top_level_version_invocation,
     };
 
     #[test]
@@ -593,6 +678,27 @@ mod tests {
         assert!(!is_top_level_version_invocation(["stoke", "serve"]));
         assert!(!is_top_level_version_invocation(["stoke", "mcp", "--version"]));
         assert!(!is_top_level_version_invocation(["stoke", "--", "--version"]));
+    }
+
+    #[test]
+    fn top_level_help_or_bare_invocation_matches_bare_and_root_help_only() {
+        assert!(is_top_level_help_or_bare_invocation(["stoke"]));
+        assert!(is_top_level_help_or_bare_invocation(["stoke", "-h"]));
+        assert!(is_top_level_help_or_bare_invocation(["stoke", "--help"]));
+        assert!(is_top_level_help_or_bare_invocation(["stoke", "-q"]));
+        assert!(is_top_level_help_or_bare_invocation(["stoke", "-vv", "-n", "--help"]));
+        assert!(is_top_level_help_or_bare_invocation(["stoke", "-h", "-V"]));
+
+        assert!(!is_top_level_help_or_bare_invocation(["stoke", "-V"]));
+        assert!(!is_top_level_help_or_bare_invocation(["stoke", "--version"]));
+        assert!(!is_top_level_help_or_bare_invocation(["stoke", "serve"]));
+        assert!(!is_top_level_help_or_bare_invocation(["stoke", "serve", "--help"]));
+        assert!(!is_top_level_help_or_bare_invocation(["stoke", "init", "-h"]));
+        assert!(!is_top_level_help_or_bare_invocation(["stoke", "list"]));
+        assert!(!is_top_level_help_or_bare_invocation(["stoke", "help", "serve"]));
+        assert!(!is_top_level_help_or_bare_invocation(["stoke", "--port", "8000"]));
+        assert!(!is_top_level_help_or_bare_invocation(["stoke", "--"]));
+        assert!(!is_top_level_help_or_bare_invocation(["stoke", "--", "--help"]));
     }
 
     #[test]
@@ -645,6 +751,12 @@ mod tests {
         // Read-only diagnostic CLI commands (e.g. `ai:status`) work without APP_KEY while
         // keeping `CACHE_STORE` intact for live database/Redis diagnostics.
         assert!(is_readonly_diagnostic_cli_invocation(["stoke", "ai:status"]));
+        assert!(is_readonly_diagnostic_cli_invocation(["stoke", "git:status"]));
+        assert!(is_readonly_diagnostic_cli_invocation([
+            "stoke",
+            "stoke:git:status",
+            "--json"
+        ]));
         assert!(is_readonly_diagnostic_cli_invocation(["stoke", "ai:status", "--json"]));
         assert!(is_readonly_diagnostic_cli_invocation(["stoke", "stoke:ai:status"]));
         assert!(is_readonly_diagnostic_cli_invocation(["stoke", "-q", "ai:status", "--json"]));
@@ -688,6 +800,9 @@ mod tests {
     #[test]
     fn json_output_cli_invocation_routes_json_commands_to_stderr_tracing_only() {
         assert!(is_json_output_cli_invocation(["stoke", "ai:status", "--json"]));
+        assert!(is_json_output_cli_invocation(["stoke", "git:status", "--json"]));
+        assert!(is_json_output_cli_invocation(["stoke", "git:sync", "--json"]));
+        assert!(is_json_output_cli_invocation(["stoke", "git:push", "--json"]));
         assert!(is_json_output_cli_invocation(["stoke", "-q", "stoke:ai:status", "--json"]));
         assert!(is_json_output_cli_invocation([
             "stoke",

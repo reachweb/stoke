@@ -115,6 +115,10 @@ pub struct DevCommand {
     #[arg(long)]
     pub reverb: bool,
 
+    /// Also start a local queue worker (`stoke queue:work --queue=default,workflows,webhooks,ai,git`).
+    #[arg(long)]
+    pub worker: bool,
+
     /// Skip starting the workspace frontend dev server (`vp dev` / `npm run dev`).
     #[arg(long)]
     pub no_frontend: bool,
@@ -294,6 +298,30 @@ impl DevCommand {
                 }
                 Err(err) => {
                     console.warn(format!("Could not start `stoke reverb:start`: {err}"));
+                }
+            }
+        }
+
+        // 2b. Optionally spawn `stoke queue:work --queue=default,workflows,webhooks,ai,git`.
+        if self.worker {
+            console.info(
+                "Starting local queue worker (`stoke queue:work --queue=default,workflows,webhooks,ai,git`)...",
+            );
+            let mut worker_cmd = Command::new(&current_exe);
+            worker_cmd
+                .current_dir(&workspace_root)
+                .args(["queue:work", "--queue=default,workflows,webhooks,ai,git"])
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .kill_on_drop(true);
+            configure_child_process_group(&mut worker_cmd);
+            match worker_cmd.spawn() {
+                Ok(mut child) => {
+                    attach_prefixed_logs(&mut child, "worker", &mut log_tasks);
+                    aux_children.push(("worker", child));
+                }
+                Err(err) => {
+                    console.warn(format!("Could not start `stoke queue:work`: {err}"));
                 }
             }
         }

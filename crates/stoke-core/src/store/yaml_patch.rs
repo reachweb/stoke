@@ -339,6 +339,8 @@ fn is_fixed_struct_path(path: &[String]) -> bool {
             | ["storage"]
             | ["media"]
             | ["git"]
+            | ["git", "queue"]
+            | ["git", "auth"]
             | ["cache"]
             | ["auth"]
             | ["mcp"]
