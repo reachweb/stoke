@@ -462,16 +462,14 @@ async fn load_active_conflict(
     remote: Option<&GitRemoteInfo>,
     git_cfg: &GitConfig,
 ) -> Option<GitActiveConflictDto> {
-    let rows = GitSyncRun::query()
+    // Filter `mode != 'commit_only'` directly in SQL so >10 local `commit_only` runs never hide
+    // an unresolved remote conflict or protected-branch rejection.
+    let latest_push = GitSyncRun::query()
+        .filter(GitSyncRun::mode.ne("commit_only"))
         .order_by(GitSyncRun::id.desc())
-        .limit(10)
-        .get()
+        .first()
         .await
-        .ok()?;
-
-    // Inspect the latest push-capable sync run so local `commit_only` runs never hide an
-    // unresolved remote conflict or protected-branch rejection.
-    let latest_push = rows.into_iter().find(|r| r.mode != "commit_only")?;
+        .ok()??;
     if latest_push.status != "conflict" {
         return None;
     }
@@ -1702,6 +1700,7 @@ pub async fn conflict_push_branch(
     let payload: ConflictPushBranchPayload = read_optional_json_payload(&mut request).await?;
 
     let mut conflicted_files: Vec<String> = Vec::new();
+    let mut matched_run = false;
     if let Some(raw_id) = payload
         .run_id
         .as_deref()
@@ -1712,17 +1711,21 @@ pub async fn conflict_push_branch(
             .first()
             .await
     {
+        matched_run = true;
         conflicted_files = parse_conflicted_files(run.conflicted_files.as_deref());
     }
 
-    if conflicted_files.is_empty()
-        && let Ok(Some(latest_conflict)) = GitSyncRun::query()
-            .filter(GitSyncRun::status.eq("conflict"))
+    // Only fall back when no explicit `run_id` was matched, and only if the latest push-capable
+    // run is currently in `"conflict"` (never pull unrelated files from an older resolved conflict).
+    if !matched_run
+        && let Ok(Some(latest_push)) = GitSyncRun::query()
+            .filter(GitSyncRun::mode.ne("commit_only"))
             .order_by(GitSyncRun::id.desc())
             .first()
             .await
+        && latest_push.status == "conflict"
     {
-        conflicted_files = parse_conflicted_files(latest_conflict.conflicted_files.as_deref());
+        conflicted_files = parse_conflicted_files(latest_push.conflicted_files.as_deref());
     }
 
     let clean_reason: Option<String> = payload
@@ -1885,6 +1888,7 @@ pub async fn retry_sync(
     let orig_mode = GitSyncMode::from_str_lossy(&existing.mode);
     let roles = load_user_roles(&user).await;
     let can_commit = roles_allow_any(&user, &roles, GIT_COMMIT_PERMISSIONS, None);
+    let configured_push_mode = state.content_store.config().git.push_mode;
 
     let retry_mode = match orig_mode {
         GitSyncMode::CommitOnly if !can_commit => {
@@ -1896,6 +1900,23 @@ pub async fn retry_sync(
                 None,
                 "Git",
                 "commit flat-file changes",
+                Some("git"),
+            )
+            .await);
+        }
+        // Never silently downgrade a failed `pull_request` run to a direct push to `main` when
+        // `git.push_mode` is `Direct`; fail closed requiring `git.commit` (consistent with `push`).
+        GitSyncMode::PullRequest
+            if !can_commit && configured_push_mode != stoke_core::config::GitPushMode::PullRequest =>
+        {
+            return Ok(forbidden_response(
+                &user,
+                &request,
+                &cp_prefix,
+                "git.commit",
+                None,
+                "Git",
+                "retry pull-request sync",
                 Some("git"),
             )
             .await);

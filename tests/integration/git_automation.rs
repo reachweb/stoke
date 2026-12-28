@@ -542,3 +542,111 @@ async fn cli_git_status_sync_push_and_prune_git_sync_runs_work_end_to_end() -> l
 
     Ok(())
 }
+
+#[laravel::test]
+async fn queue_disabled_commits_sync_drops_poison_paths_and_worker_health_respects_delay()
+-> laravel::Result<()> {
+    let (_bare, work) = build_git_workspace(true, 300, None);
+    // Explicitly disable `git.queue.enabled: false` while leaving `dispatch_delay_seconds: 300`
+    // and `auto_push: true` — saves must execute synchronously instead of stranding in `jobs`.
+    let cfg_path = work.path().join("config/stoke.yaml");
+    let updated_cfg = fs::read_to_string(&cfg_path)
+        .unwrap()
+        .replace("enabled: true\n    dispatch_delay_seconds: 300", "enabled: false\n    dispatch_delay_seconds: 300");
+    fs::write(&cfg_path, updated_cfg).unwrap();
+
+    let app = git_queue_app(work.path(), Some("github_pat_queueOff1234567890123456"), "database");
+    app.command("migrate --force").await.assert_successful();
+
+    write_file(
+        work.path(),
+        "content/collections/articles/sync-when-queue-off.md",
+        "---\nid: 01JART00000000000000000077\nblueprint: article\ntitle: Direct\nslug: sync-when-queue-off\nstatus: published\n---\nDirect body.\n",
+    );
+
+    app.scope(async || {
+        let state = laravel::resolve::<AppState>().await?;
+        let automation = laravel::resolve::<GitAutomationService>().await?;
+        let git_cfg = state.content_store.config().git.clone();
+
+        // Seed a poison disallowed path alongside a valid mutation before triggering sync.
+        create!(GitPendingMutation {
+            batch_id: None,
+            path: ".env".to_owned(),
+            collection: "secrets".to_owned(),
+            action: "update".to_owned(),
+            slug: "poison".to_owned(),
+            author_name: "System".to_owned(),
+            author_email: "cms@stoke.local".to_owned(),
+            actor_type: "system".to_owned(),
+        })
+        .await?;
+
+        let dispatch = automation
+            .enqueue_auto_mutation(
+                &state,
+                &git_cfg,
+                &["content/collections/articles/sync-when-queue-off.md".to_owned()],
+                "articles",
+                "create",
+                "sync-when-queue-off",
+                &GitAuthor::new("Elena Vance", "elena@fieldnotes.dev"),
+                "cp_user",
+            )
+            .await?
+            .expect("sync dispatch result");
+
+        assert!(
+            !dispatch.queued,
+            "git.queue.enabled: false must execute synchronously, not queue: {dispatch:?}"
+        );
+        assert_eq!(dispatch.status, "pushed");
+
+        // Poison `.env` row must have been dropped cleanly without blocking the batch.
+        let remaining = GitPendingMutation::query().count().await?;
+        assert_eq!(remaining, 0);
+
+        // A healthy `auto_debounced` queued run aged 150s under `dispatch_delay_seconds = 300`
+        // must NOT trigger `worker_likely_idle = true` (threshold is 300 + 120 = 420s).
+        let ts_150s_ago = laravel::now().minus(150.seconds()).timestamp();
+        create!(GitSyncRun {
+            run_id: ulid::Ulid::generate().to_string(),
+            job_id: Some("job-delay-test".to_owned()),
+            trigger: GitSyncTrigger::AutoDebounced.as_str().to_owned(),
+            mode: GitSyncMode::CommitAndPush.as_str().to_owned(),
+            status: "queued".to_owned(),
+            remote: "origin".to_owned(),
+            branch: "main".to_owned(),
+            target_branch: None,
+            commit_hash: None,
+            commits_pushed: 0,
+            pr_url: None,
+            pr_number: None,
+            conflicted_files: None,
+            triggered_by_user_id: None,
+            attempts: 0,
+            duration_ms: None,
+            error_code: None,
+            error_message: None,
+            dispatched_at: ts_150s_ago,
+            completed_at: None,
+        })
+        .await?;
+        let health = app::services::git_automation::check_git_worker_health().await;
+        assert!(
+            !health.worker_likely_idle,
+            "300s debounced run aged 150s must not be flagged as idle: {health:?}"
+        );
+
+        Ok::<_, laravel::Error>(())
+    })
+    .await?;
+
+    // Verify `resolve_workspace_git_secrets` does NOT bleed CWD `.env` secrets into another workspace.
+    let other_ws = TempDir::new().expect("other workspace");
+    write_file(other_ws.path(), ".env", "STOKE_GIT_TOKEN=ghp_other_workspace_only\n");
+    let resolved = app::services::git_automation::resolve_workspace_git_secrets(other_ws.path());
+    assert_eq!(resolved.resolve_token().ok(), Some("ghp_other_workspace_only"));
+
+    Ok(())
+}

@@ -1410,7 +1410,7 @@ struct UpdateGitSettingsPayload {
     #[serde(default, alias = "queue_enabled")]
     queue_enabled: Option<bool>,
     #[serde(default, alias = "dispatch_delay_seconds")]
-    dispatch_delay_seconds: Option<u64>,
+    dispatch_delay_seconds: Option<i64>,
     #[serde(default, alias = "in_process_fallback")]
     in_process_fallback: Option<bool>,
     #[serde(default, alias = "push_mode")]
@@ -1589,9 +1589,29 @@ impl<S: Send + Sync> FromRequest<S> for ValidatedGitSettingsUpdate {
             .await
             .map_err(error_to_axum_response)?;
 
-        let mut updated = (*app_state.content_store.config()).clone();
+        let effective = app_state.content_store.config();
+        let mut updated = (*effective).clone();
         let original_cp_prefix = updated.brand.cp_prefix.clone();
         let mut errors = Vec::new();
+
+        let dispatch_delay_seconds = match payload.dispatch_delay_seconds {
+            None => None,
+            Some(raw) => match u64::try_from(raw) {
+                Ok(secs) if secs <= stoke_core::config::MAX_GIT_DISPATCH_DELAY_SECONDS => {
+                    Some(secs)
+                }
+                _ => {
+                    errors.push(FieldError::new(
+                        "dispatchDelaySeconds",
+                        format!(
+                            "Queue dispatch delay must be between 0 and {} seconds.",
+                            stoke_core::config::MAX_GIT_DISPATCH_DELAY_SECONDS
+                        ),
+                    ));
+                    None
+                }
+            },
+        };
 
         let push_mode = match payload.push_mode.as_deref() {
             None => None,
@@ -1647,30 +1667,50 @@ impl<S: Send + Sync> FromRequest<S> for ValidatedGitSettingsUpdate {
             },
         };
 
+        // Compare every incoming field against the live effective `git` config so untouched
+        // fields are never written over `${...}` placeholders or active `STOKE_GIT_*` overrides
+        // in `config/stoke.yaml` (matching `ValidatedSettingsUpdate` & `ValidatedAiSettingsUpdate`).
+        let base = &effective.git;
+        let norm_branch = payload.branch.map(|s| s.trim().to_owned());
+        let norm_remote = payload.remote.map(|s| s.trim().to_owned());
+        let norm_commit_tpl = payload.commit_template.map(|s| s.trim().to_owned());
+        let norm_batch_tpl = payload.batch_commit_template.map(|s| s.trim().to_owned());
+        let norm_pr_branch = payload.pr_branch.map(|s| s.trim().to_owned());
+        let norm_pr_prefix = payload.pr_branch_prefix.map(|s| s.trim().to_owned());
+        let norm_app_id = normalize_nullable_string(payload.github_app_id);
+        let norm_inst_id = normalize_nullable_string(payload.github_installation_id);
+        let norm_username = payload.username.map(|s| s.trim().to_owned());
+        let norm_bot_name = normalize_nullable_string(payload.bot_name);
+        let norm_bot_email = normalize_nullable_string(payload.bot_email);
+
         let patch = GitSettingsPatch {
-            enabled: payload.enabled,
-            branch: payload.branch.map(|s| s.trim().to_owned()),
-            remote: payload.remote.map(|s| s.trim().to_owned()),
-            auto_commit: payload.auto_commit,
-            auto_push: payload.auto_push,
-            track_media: payload.track_media,
-            commit_template: payload.commit_template.map(|s| s.trim().to_owned()),
-            batch_commit_template: payload.batch_commit_template.map(|s| s.trim().to_owned()),
-            queue_enabled: payload.queue_enabled,
-            dispatch_delay_seconds: payload.dispatch_delay_seconds,
-            in_process_fallback: payload.in_process_fallback,
-            push_mode,
-            pr_branch: payload.pr_branch.map(|s| s.trim().to_owned()),
-            pr_branch_prefix: payload.pr_branch_prefix.map(|s| s.trim().to_owned()),
-            pr_draft: payload.pr_draft,
-            conflict_strategy,
-            commit_ci_skip: payload.commit_ci_skip,
-            auth_method,
-            github_app_id: normalize_nullable_string(payload.github_app_id),
-            github_installation_id: normalize_nullable_string(payload.github_installation_id),
-            username: payload.username.map(|s| s.trim().to_owned()),
-            bot_name: normalize_nullable_string(payload.bot_name),
-            bot_email: normalize_nullable_string(payload.bot_email),
+            enabled: payload.enabled.filter(|&v| v != base.enabled),
+            branch: norm_branch.filter(|v| v != &base.branch),
+            remote: norm_remote.filter(|v| v != &base.remote),
+            auto_commit: payload.auto_commit.filter(|&v| v != base.auto_commit),
+            auto_push: payload.auto_push.filter(|&v| v != base.auto_push),
+            track_media: payload.track_media.filter(|&v| v != base.track_media),
+            commit_template: norm_commit_tpl.filter(|v| v != &base.commit_template),
+            batch_commit_template: norm_batch_tpl.filter(|v| v != &base.batch_commit_template),
+            queue_enabled: payload.queue_enabled.filter(|&v| v != base.queue.enabled),
+            dispatch_delay_seconds: dispatch_delay_seconds
+                .filter(|&v| v != base.queue.dispatch_delay_seconds),
+            in_process_fallback: payload
+                .in_process_fallback
+                .filter(|&v| v != base.queue.in_process_fallback),
+            push_mode: push_mode.filter(|&v| v != base.push_mode),
+            pr_branch: norm_pr_branch.filter(|v| v != &base.pr_branch),
+            pr_branch_prefix: norm_pr_prefix.filter(|v| v != &base.pr_branch_prefix),
+            pr_draft: payload.pr_draft.filter(|&v| v != base.pr_draft),
+            conflict_strategy: conflict_strategy.filter(|&v| v != base.conflict_strategy),
+            commit_ci_skip: payload.commit_ci_skip.filter(|&v| v != base.commit_ci_skip),
+            auth_method: auth_method.filter(|&v| v != base.auth.method),
+            github_app_id: norm_app_id.filter(|v| v != &base.auth.github_app_id),
+            github_installation_id: norm_inst_id
+                .filter(|v| v != &base.auth.github_installation_id),
+            username: norm_username.filter(|v| v != &base.auth.username),
+            bot_name: norm_bot_name.filter(|v| v != &base.auth.bot_name),
+            bot_email: norm_bot_email.filter(|v| v != &base.auth.bot_email),
         };
 
         patch.apply(&mut updated.git);
@@ -1918,20 +1958,70 @@ pub async fn git_update(
     {
         env_overrides.push("STOKE_GIT_DISPATCH_DELAY_SECONDS");
     }
+    if let Some(req_val) = patch.in_process_fallback
+        && effective.git.queue.in_process_fallback != req_val
+    {
+        env_overrides.push("STOKE_GIT_IN_PROCESS_FALLBACK");
+    }
     if let Some(req_val) = patch.push_mode
         && effective.git.push_mode != req_val
     {
         env_overrides.push("STOKE_GIT_PUSH_MODE");
+    }
+    if let Some(ref req_val) = patch.pr_branch
+        && &effective.git.pr_branch != req_val
+    {
+        env_overrides.push("STOKE_GIT_PR_BRANCH");
+    }
+    if let Some(ref req_val) = patch.pr_branch_prefix
+        && &effective.git.pr_branch_prefix != req_val
+    {
+        env_overrides.push("STOKE_GIT_PR_BRANCH_PREFIX");
+    }
+    if let Some(req_val) = patch.pr_draft
+        && effective.git.pr_draft != req_val
+    {
+        env_overrides.push("STOKE_GIT_PR_DRAFT");
     }
     if let Some(req_val) = patch.conflict_strategy
         && effective.git.conflict_strategy != req_val
     {
         env_overrides.push("STOKE_GIT_CONFLICT_STRATEGY");
     }
+    if let Some(req_val) = patch.commit_ci_skip
+        && effective.git.commit_ci_skip != req_val
+    {
+        env_overrides.push("STOKE_GIT_COMMIT_CI_SKIP");
+    }
     if let Some(req_val) = patch.auth_method
         && effective.git.auth.method != req_val
     {
         env_overrides.push("STOKE_GIT_AUTH_METHOD");
+    }
+    if let Some(ref req_val) = patch.github_app_id
+        && &effective.git.auth.github_app_id != req_val
+    {
+        env_overrides.push("STOKE_GIT_GITHUB_APP_ID");
+    }
+    if let Some(ref req_val) = patch.github_installation_id
+        && &effective.git.auth.github_installation_id != req_val
+    {
+        env_overrides.push("STOKE_GIT_GITHUB_INSTALLATION_ID");
+    }
+    if let Some(ref req_val) = patch.username
+        && &effective.git.auth.username != req_val
+    {
+        env_overrides.push("STOKE_GIT_USERNAME");
+    }
+    if let Some(ref req_val) = patch.bot_name
+        && &effective.git.auth.bot_name != req_val
+    {
+        env_overrides.push("STOKE_GIT_BOT_NAME");
+    }
+    if let Some(ref req_val) = patch.bot_email
+        && &effective.git.auth.bot_email != req_val
+    {
+        env_overrides.push("STOKE_GIT_BOT_EMAIL");
     }
 
     record_cp_audit(

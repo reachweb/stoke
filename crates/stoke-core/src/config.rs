@@ -2145,7 +2145,7 @@ fn deserialize_stoke_config(value: serde_json::Value) -> Result<StokeConfig, Con
 
 fn extract_unknown_config_key(value: &serde_json::Value, detail: &str) -> Option<String> {
     let bare = parse_serde_unknown_field_name(detail)?;
-    find_unknown_config_key(value).or_else(|| Some(bare.to_owned()))
+    find_unknown_config_key(value, Some(bare)).or_else(|| Some(bare.to_owned()))
 }
 
 fn parse_serde_unknown_field_name(detail: &str) -> Option<&str> {
@@ -2154,24 +2154,35 @@ fn parse_serde_unknown_field_name(detail: &str) -> Option<&str> {
     Some(&rest[..end])
 }
 
-fn find_unknown_in_object(
+fn collect_unknown_in_object(
     obj: &serde_json::Map<String, serde_json::Value>,
     prefix: &str,
     allowed: &[&str],
+    preferred_leaf: Option<&str>,
+    fallback: &mut Option<String>,
 ) -> Option<String> {
     for key in obj.keys() {
         if !allowed.contains(&key.as_str()) {
-            return Some(if prefix.is_empty() {
+            let dotted = if prefix.is_empty() {
                 key.clone()
             } else {
                 format!("{prefix}.{key}")
-            });
+            };
+            if preferred_leaf.is_none() || preferred_leaf == Some(key.as_str()) {
+                return Some(dotted);
+            }
+            if fallback.is_none() {
+                *fallback = Some(dotted);
+            }
         }
     }
     None
 }
 
-fn find_unknown_config_key(value: &serde_json::Value) -> Option<String> {
+fn find_unknown_config_key(
+    value: &serde_json::Value,
+    preferred_leaf: Option<&str>,
+) -> Option<String> {
     const ROOT_KEYS: &[&str] = &[
         "brand", "sites", "storage", "media", "git", "cache", "auth", "mcp", "ai",
     ];
@@ -2283,34 +2294,51 @@ fn find_unknown_config_key(value: &serde_json::Value) -> Option<String> {
     ];
 
     let root = value.as_object()?;
-    if let Some(k) = find_unknown_in_object(root, "", ROOT_KEYS) {
+    let mut fallback: Option<String> = None;
+
+    if let Some(k) = collect_unknown_in_object(root, "", ROOT_KEYS, preferred_leaf, &mut fallback) {
         return Some(k);
     }
     if let Some(brand) = root.get("brand").and_then(serde_json::Value::as_object)
-        && let Some(k) = find_unknown_in_object(brand, "brand", BRAND_KEYS)
+        && let Some(k) =
+            collect_unknown_in_object(brand, "brand", BRAND_KEYS, preferred_leaf, &mut fallback)
     {
         return Some(k);
     }
     if let Some(sites) = root.get("sites").and_then(serde_json::Value::as_array) {
         for (idx, site) in sites.iter().enumerate() {
             if let Some(obj) = site.as_object()
-                && let Some(k) = find_unknown_in_object(obj, &format!("sites[{idx}]"), SITE_KEYS)
+                && let Some(k) = collect_unknown_in_object(
+                    obj,
+                    &format!("sites[{idx}]"),
+                    SITE_KEYS,
+                    preferred_leaf,
+                    &mut fallback,
+                )
             {
                 return Some(k);
             }
         }
     }
     if let Some(storage) = root.get("storage").and_then(serde_json::Value::as_object) {
-        if let Some(k) = find_unknown_in_object(storage, "storage", STORAGE_KEYS) {
+        if let Some(k) = collect_unknown_in_object(
+            storage,
+            "storage",
+            STORAGE_KEYS,
+            preferred_leaf,
+            &mut fallback,
+        ) {
             return Some(k);
         }
         if let Some(disks) = storage.get("disks").and_then(serde_json::Value::as_object) {
             for (disk_name, disk_val) in disks {
                 if let Some(obj) = disk_val.as_object()
-                    && let Some(k) = find_unknown_in_object(
+                    && let Some(k) = collect_unknown_in_object(
                         obj,
                         &format!("storage.disks.{disk_name}"),
                         DISK_KEYS,
+                        preferred_leaf,
+                        &mut fallback,
                     )
                 {
                     return Some(k);
@@ -2319,16 +2347,20 @@ fn find_unknown_config_key(value: &serde_json::Value) -> Option<String> {
         }
     }
     if let Some(media) = root.get("media").and_then(serde_json::Value::as_object) {
-        if let Some(k) = find_unknown_in_object(media, "media", MEDIA_KEYS) {
+        if let Some(k) =
+            collect_unknown_in_object(media, "media", MEDIA_KEYS, preferred_leaf, &mut fallback)
+        {
             return Some(k);
         }
         if let Some(presets) = media.get("presets").and_then(serde_json::Value::as_object) {
             for (preset_name, preset_val) in presets {
                 if let Some(obj) = preset_val.as_object()
-                    && let Some(k) = find_unknown_in_object(
+                    && let Some(k) = collect_unknown_in_object(
                         obj,
                         &format!("media.presets.{preset_name}"),
                         MEDIA_PRESET_KEYS,
+                        preferred_leaf,
+                        &mut fallback,
                     )
                 {
                     return Some(k);
@@ -2337,51 +2369,82 @@ fn find_unknown_config_key(value: &serde_json::Value) -> Option<String> {
         }
     }
     if let Some(git) = root.get("git").and_then(serde_json::Value::as_object) {
-        if let Some(k) = find_unknown_in_object(git, "git", GIT_KEYS) {
+        if let Some(k) =
+            collect_unknown_in_object(git, "git", GIT_KEYS, preferred_leaf, &mut fallback)
+        {
             return Some(k);
         }
         if let Some(queue) = git.get("queue").and_then(serde_json::Value::as_object)
-            && let Some(k) = find_unknown_in_object(queue, "git.queue", GIT_QUEUE_KEYS)
+            && let Some(k) = collect_unknown_in_object(
+                queue,
+                "git.queue",
+                GIT_QUEUE_KEYS,
+                preferred_leaf,
+                &mut fallback,
+            )
         {
             return Some(k);
         }
         if let Some(git_auth) = git.get("auth").and_then(serde_json::Value::as_object)
-            && let Some(k) = find_unknown_in_object(git_auth, "git.auth", GIT_AUTH_KEYS)
+            && let Some(k) = collect_unknown_in_object(
+                git_auth,
+                "git.auth",
+                GIT_AUTH_KEYS,
+                preferred_leaf,
+                &mut fallback,
+            )
         {
             return Some(k);
         }
     }
     if let Some(cache) = root.get("cache").and_then(serde_json::Value::as_object)
-        && let Some(k) = find_unknown_in_object(cache, "cache", CACHE_KEYS)
+        && let Some(k) =
+            collect_unknown_in_object(cache, "cache", CACHE_KEYS, preferred_leaf, &mut fallback)
     {
         return Some(k);
     }
     if let Some(auth) = root.get("auth").and_then(serde_json::Value::as_object)
-        && let Some(k) = find_unknown_in_object(auth, "auth", AUTH_KEYS)
+        && let Some(k) =
+            collect_unknown_in_object(auth, "auth", AUTH_KEYS, preferred_leaf, &mut fallback)
     {
         return Some(k);
     }
     if let Some(mcp) = root.get("mcp").and_then(serde_json::Value::as_object)
-        && let Some(k) = find_unknown_in_object(mcp, "mcp", MCP_KEYS)
+        && let Some(k) =
+            collect_unknown_in_object(mcp, "mcp", MCP_KEYS, preferred_leaf, &mut fallback)
     {
         return Some(k);
     }
     if let Some(ai) = root.get("ai").and_then(serde_json::Value::as_object) {
-        if let Some(k) = find_unknown_in_object(ai, "ai", AI_KEYS) {
+        if let Some(k) =
+            collect_unknown_in_object(ai, "ai", AI_KEYS, preferred_leaf, &mut fallback)
+        {
             return Some(k);
         }
         if let Some(emb) = ai.get("embeddings").and_then(serde_json::Value::as_object)
-            && let Some(k) = find_unknown_in_object(emb, "ai.embeddings", AI_EMBEDDINGS_KEYS)
+            && let Some(k) = collect_unknown_in_object(
+                emb,
+                "ai.embeddings",
+                AI_EMBEDDINGS_KEYS,
+                preferred_leaf,
+                &mut fallback,
+            )
         {
             return Some(k);
         }
         if let Some(ai_media) = ai.get("media").and_then(serde_json::Value::as_object)
-            && let Some(k) = find_unknown_in_object(ai_media, "ai.media", AI_MEDIA_KEYS)
+            && let Some(k) = collect_unknown_in_object(
+                ai_media,
+                "ai.media",
+                AI_MEDIA_KEYS,
+                preferred_leaf,
+                &mut fallback,
+            )
         {
             return Some(k);
         }
     }
-    None
+    fallback
 }
 
 fn is_valid_hex_color(value: &str) -> bool {
@@ -2523,12 +2586,59 @@ fn is_valid_https_api_base_url(raw: &str) -> bool {
     if authority.is_empty() || authority.contains('@') {
         return false;
     }
-    let host = if let Some(bracketed) = authority.strip_prefix('[') {
-        bracketed.split(']').next().unwrap_or("")
+
+    let (host, port_str) = if let Some(after_open) = authority.strip_prefix('[') {
+        let Some((ipv6_host, after_close)) = after_open.split_once(']') else {
+            return false;
+        };
+        let Ok(v6) = ipv6_host.parse::<std::net::Ipv6Addr>() else {
+            return false;
+        };
+        if crate::net::is_blocked_ip(std::net::IpAddr::V6(v6), false) {
+            return false;
+        }
+        let port = if after_close.is_empty() {
+            None
+        } else if let Some(p) = after_close.strip_prefix(':') {
+            Some(p)
+        } else {
+            return false;
+        };
+        (ipv6_host, port)
+    } else if let Some((h, p)) = authority.split_once(':') {
+        if p.contains(':') {
+            return false;
+        }
+        (h, Some(p))
     } else {
-        authority.split(':').next().unwrap_or("")
+        (authority, None)
     };
-    !host.is_empty()
+
+    if let Some(port) = port_str {
+        if port.is_empty() || !port.bytes().all(|b| b.is_ascii_digit()) {
+            return false;
+        }
+        let Ok(parsed_port) = port.parse::<u16>() else {
+            return false;
+        };
+        if parsed_port == 0 {
+            return false;
+        }
+    }
+
+    if host.is_empty() {
+        return false;
+    }
+    if let Ok(v4) = host.parse::<std::net::Ipv4Addr>() {
+        return !crate::net::is_blocked_ip(std::net::IpAddr::V4(v4), false);
+    }
+
+    let lower = host.trim_end_matches('.').to_ascii_lowercase();
+    if lower.is_empty() || lower == "localhost" || lower.ends_with(".localhost") {
+        return false;
+    }
+    host.bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b':'))
 }
 
 /// Deserializes an optional numeric identifier field that may be specified in YAML as either an
@@ -3302,10 +3412,18 @@ sites:
 
     #[test]
     fn denies_unknown_fields_in_top_level_and_nested_sections() {
-        // Guard: every key serialized by `StokeConfig::default()` must be recognized by the
+        // Guard: every key serialized by `StokeConfig::default()` — plus fully-populated
+        // `DiskSettings` fields guarded by `skip_serializing_if` — must be recognized by the
         // unknown-key walker so newly added config fields are never misclassified.
-        let default_json = serde_json::to_value(StokeConfig::default()).expect("serialize default");
-        assert_eq!(find_unknown_config_key(&default_json), None);
+        let mut full_cfg = StokeConfig::default();
+        if let Some(disk) = full_cfg.storage.disks.get_mut("public") {
+            disk.server_side_encryption = Some("aws:kms".to_owned());
+            disk.kms_key_id = Some("arn:aws:kms:us-east-1:123456789012:key/test".to_owned());
+            disk.bucket_key_enabled = true;
+            disk.storage_class = Some("STANDARD_IA".to_owned());
+        }
+        let default_json = serde_json::to_value(full_cfg).expect("serialize full config");
+        assert_eq!(find_unknown_config_key(&default_json, None), None);
 
         let cases = [
             ("unknown_top_level: true\n", "unknown_top_level"),
@@ -3325,6 +3443,14 @@ sites:
                 "media.presets.thumb.unknown_preset",
             ),
             ("git:\n  unknown_git: true\n", "git.unknown_git"),
+            (
+                "git:\n  queue:\n    unknown_queue: true\n",
+                "git.queue.unknown_queue",
+            ),
+            (
+                "git:\n  auth:\n    unknown_auth_field: true\n",
+                "git.auth.unknown_auth_field",
+            ),
             ("cache:\n  unknown_cache: true\n", "cache.unknown_cache"),
             ("auth:\n  unknown_auth: true\n", "auth.unknown_auth"),
             ("mcp:\n  unknown_mcp: true\n", "mcp.unknown_mcp"),
@@ -3337,7 +3463,32 @@ sites:
                 "ai:\n  media:\n    unknown_ai_media: true\n",
                 "ai.media.unknown_ai_media",
             ),
+            // Multiple unknown keys across sections: `key` must align with serde's `detail`.
+            (
+                "git:\n  future_git: true\nbrand:\n  future_brand: true\n",
+                "git.future_git",
+            ),
         ];
+
+        // `github_api_base_url` validation rejects SSRF literal IPs, bad ports, and broken brackets.
+        for bad_api_url in [
+            "https://169.254.169.254/latest/meta-data",
+            "https://127.0.0.1/api/v3",
+            "https://[::1]/api/v3",
+            "https://localhost/api/v3",
+            "https://api.github.com:0",
+            "https://api.github.com:99999",
+            "https://[bad",
+        ] {
+            assert!(
+                !is_valid_https_api_base_url(bad_api_url),
+                "expected invalid github_api_base_url: {bad_api_url}"
+            );
+        }
+        assert!(is_valid_https_api_base_url("https://api.github.com"));
+        assert!(is_valid_https_api_base_url(
+            "https://github.example.com:8443/api/v3"
+        ));
 
         for (yaml, expected_key) in cases {
             let err = StokeConfig::load_from_str_with_env(yaml, no_env())

@@ -2016,9 +2016,7 @@ impl AppState {
             return;
         }
 
-        let use_automation = git_cfg.queue.enabled
-            || git_cfg.queue.dispatch_delay_seconds > 0
-            || git_cfg.auto_push;
+        let use_automation = git_cfg.queue.enabled || git_cfg.auto_push;
 
         if use_automation
             && laravel::context::Context::current().is_some()

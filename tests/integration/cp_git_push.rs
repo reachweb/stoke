@@ -1052,3 +1052,280 @@ async fn cp_git_csrf_blocks_cross_site_mutations_and_allows_valid_csrf_token() -
 
     Ok(())
 }
+
+#[laravel::test]
+async fn cp_settings_git_preserves_git_placeholders_env_overrides_and_validates_delay()
+-> laravel::Result<()> {
+    let (_bare, work) = build_git_workspace(false);
+
+    // Put `${...}` placeholders directly under `git:` to verify saving an unrelated Git setting
+    // (even when submitting a full 23-field payload) never clobbers placeholders or bakes env vars.
+    write_file(
+        work.path(),
+        "config/stoke.yaml",
+        r#"
+brand:
+  name: Fieldnotes
+sites:
+  - handle: default
+    name: Fieldnotes
+    locale: en
+    url_prefix: /
+    url: "${APP_URL:-http://127.0.0.1:8000}"
+    default: true
+git:
+  enabled: true
+  branch: "${STOKE_TEST_GIT_BRANCH:-main}"
+  remote: origin
+  auto_commit: false
+  auto_push: false
+  push_mode: direct
+  pr_draft: false
+  auth:
+    method: pat
+    github_app_id: "${STOKE_TEST_APP_ID:-123456}"
+"#,
+    );
+
+    let automation = GitAutomationService::new();
+    automation.set_overrides(GitAutomationOverrides {
+        allow_local_remotes_for_tests: true,
+        github_client_override: None,
+        secrets_override: Some(GitAuthSecrets::default().with_token(TEST_SECRET_TOKEN)),
+    });
+    let app = app::app::configure_with_root(work.path())
+        .for_testing(env!("CARGO_MANIFEST_DIR"))
+        .with_envs([
+            ("APP_ENV", "testing"),
+            ("APP_KEY", "base64:dGVzdC1zdG9rZS1naXQtYXV0b21hdGlvbi1rZXktMzI="),
+            ("APP_URL", "http://localhost:8000"),
+            ("DB_CONNECTION", "sqlite"),
+            ("DATABASE_URL", "sqlite::memory:"),
+            ("QUEUE_CONNECTION", "sync"),
+            ("CACHE_STORE", "database"),
+            ("BROADCAST_CONNECTION", "discard"),
+            ("STOKE_GIT_PR_DRAFT", "true"),
+        ])
+        .with_services(move |services| {
+            services.instance(automation);
+        })
+        .refresh_database()
+        .create();
+
+    let admin = app.scope(create_super_admin).await?;
+
+    // 1. Submit a full payload with untouched resolved values + 1 changed flag (`commitCiSkip`).
+    let save_resp = app
+        .put("/cp/settings/git")
+        .acting_as(&admin)
+        .header("Accept", "application/json")
+        .json(json!({
+            "enabled": true,
+            "branch": "main",
+            "remote": "origin",
+            "autoCommit": false,
+            "autoPush": false,
+            "prDraft": true,
+            "commitCiSkip": true,
+            "authMethod": "pat",
+            "githubAppId": "123456",
+        }))
+        .await;
+    save_resp.assert_ok();
+
+    let yaml = fs::read_to_string(work.path().join("config/stoke.yaml")).expect("read yaml");
+    assert!(
+        yaml.contains("${STOKE_TEST_GIT_BRANCH:-main}"),
+        "git.branch placeholder was clobbered:\n{yaml}"
+    );
+    assert!(
+        yaml.contains("${STOKE_TEST_APP_ID:-123456}"),
+        "git.auth.github_app_id placeholder was clobbered:\n{yaml}"
+    );
+    assert!(
+        yaml.contains("pr_draft: false"),
+        "STOKE_GIT_PR_DRAFT env override was baked into config/stoke.yaml:\n{yaml}"
+    );
+    assert!(
+        yaml.contains("commit_ci_skip: true"),
+        "changed field must still be persisted:\n{yaml}"
+    );
+
+    // 2. Explicitly attempting to flip `prDraft` to `false` while `STOKE_GIT_PR_DRAFT=true`
+    //    reports `STOKE_GIT_PR_DRAFT` in `envOverrides`.
+    let override_resp = app
+        .put("/cp/settings/git")
+        .acting_as(&admin)
+        .header("Accept", "application/json")
+        .json(json!({ "prDraft": false }))
+        .await;
+    override_resp.assert_ok();
+    let override_json: Value = override_resp.json();
+    let env_list: Vec<&str> = override_json["envOverrides"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(
+        env_list.contains(&"STOKE_GIT_PR_DRAFT"),
+        "expected STOKE_GIT_PR_DRAFT in envOverrides, got: {env_list:?}"
+    );
+
+    // 3. Negative `dispatchDelaySeconds` maps to a clean `dispatchDelaySeconds` field error (not `payload`).
+    let bad_delay = app
+        .put("/cp/settings/git")
+        .acting_as(&admin)
+        .header("Accept", "application/json")
+        .json(json!({ "dispatchDelaySeconds": -1 }))
+        .await;
+    assert_eq!(bad_delay.status(), 422);
+    let bad_json: Value = bad_delay.json();
+    assert!(
+        bad_json["errors"]["dispatchDelaySeconds"]
+            .as_str()
+            .is_some_and(|s| s.contains("0 and 3600")),
+        "expected field error on dispatchDelaySeconds, got: {bad_json}"
+    );
+
+    Ok(())
+}
+
+#[laravel::test]
+async fn cp_git_retry_never_downgrades_pull_request_to_direct_push_and_keeps_conflict_visible()
+-> laravel::Result<()> {
+    let (_bare, work) = build_git_workspace(false);
+    let app = build_cp_git_app(work.path(), "sync", Some(TEST_SECRET_TOKEN));
+
+    let (admin, pusher_only) = app
+        .scope(async || {
+            let admin = create_super_admin().await?;
+            let pusher = create_user_with_permissions(
+                "Git Pusher Only",
+                "pusher-only@fieldnotes.dev",
+                "git-pusher-only",
+                &["git.view", "git.push"],
+            )
+            .await?;
+            Ok::<_, laravel::Error>((admin, pusher))
+        })
+        .await?;
+
+    let failed_pr_run_id = ulid::Ulid::generate().to_string();
+    let conflict_run_id = ulid::Ulid::generate().to_string();
+    app.scope(async || {
+        let now = laravel::now().timestamp();
+        create!(GitSyncRun {
+            run_id: conflict_run_id.clone(),
+            job_id: None,
+            trigger: "manual".to_owned(),
+            mode: "push_only".to_owned(),
+            status: "conflict".to_owned(),
+            remote: "origin".to_owned(),
+            branch: "main".to_owned(),
+            target_branch: None,
+            commit_hash: None,
+            commits_pushed: 0,
+            pr_url: None,
+            pr_number: None,
+            conflicted_files: Some(r#"["content/collections/articles/hello.md"]"#.to_owned()),
+            triggered_by_user_id: Some(admin.id),
+            attempts: 1,
+            duration_ms: Some(15),
+            error_code: Some("rebase_conflict".to_owned()),
+            error_message: Some("Merge conflict on hello.md".to_owned()),
+            dispatched_at: now,
+            completed_at: Some(now),
+        })
+        .await?;
+
+        // Seed 12 newer `commit_only` runs after the conflict — `activeConflict` must remain visible.
+        for _ in 0..12 {
+            create!(GitSyncRun {
+                run_id: ulid::Ulid::generate().to_string(),
+                job_id: None,
+                trigger: "auto_debounced".to_owned(),
+                mode: "commit_only".to_owned(),
+                status: "committed".to_owned(),
+                remote: "origin".to_owned(),
+                branch: "main".to_owned(),
+                target_branch: None,
+                commit_hash: None,
+                commits_pushed: 0,
+                pr_url: None,
+                pr_number: None,
+                conflicted_files: None,
+                triggered_by_user_id: Some(admin.id),
+                attempts: 1,
+                duration_ms: Some(5),
+                error_code: None,
+                error_message: None,
+                dispatched_at: now,
+                completed_at: Some(now),
+            })
+            .await?;
+        }
+
+        // Seed a failed `pull_request` run while `config.git.push_mode == direct`.
+        create!(GitSyncRun {
+            run_id: failed_pr_run_id.clone(),
+            job_id: None,
+            trigger: "manual".to_owned(),
+            mode: "pull_request".to_owned(),
+            status: "failed".to_owned(),
+            remote: "origin".to_owned(),
+            branch: "stoke/conflict-01".to_owned(),
+            target_branch: Some("main".to_owned()),
+            commit_hash: None,
+            commits_pushed: 0,
+            pr_url: None,
+            pr_number: None,
+            conflicted_files: None,
+            triggered_by_user_id: Some(admin.id),
+            attempts: 1,
+            duration_ms: Some(10),
+            error_code: Some("network_error".to_owned()),
+            error_message: Some("transient".to_owned()),
+            dispatched_at: now,
+            completed_at: Some(now),
+        })
+        .await?;
+        Ok::<_, laravel::Error>(())
+    })
+    .await?;
+
+    // 1. Retrying a failed `pull_request` run as a `git.push`-only user in `Direct` mode MUST fail
+    //    closed with 403 instead of downgrading to a direct push to `main`.
+    let retry_resp = app
+        .post(format!("/cp/git/sync/{failed_pr_run_id}/retry"))
+        .acting_as(&pusher_only)
+        .header("Accept", "application/json")
+        .await;
+    assert_eq!(retry_resp.status(), 403);
+
+    // 2. Delete the failed PR run so the older conflict is the latest push-capable run (behind 12
+    //    `commit_only` runs), and confirm `GET /cp/git` still surfaces `activeConflict`.
+    app.scope(async || {
+        GitSyncRun::query()
+            .filter(GitSyncRun::run_id.eq(&failed_pr_run_id))
+            .delete()
+            .await?;
+        Ok::<_, laravel::Error>(())
+    })
+    .await?;
+
+    let index_resp = app
+        .get("/cp/git")
+        .acting_as(&admin)
+        .header("Accept", "application/json")
+        .await;
+    index_resp.assert_ok();
+    let index_json: Value = index_resp.json();
+    assert_eq!(
+        index_json["activeConflict"]["runId"],
+        json!(conflict_run_id),
+        "unresolved conflict must stay visible even after 12 commit_only runs"
+    );
+
+    Ok(())
+}

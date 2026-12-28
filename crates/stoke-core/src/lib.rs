@@ -6,6 +6,7 @@ pub mod config;
 pub mod fs;
 pub mod loader;
 pub mod models;
+pub mod net;
 pub mod query;
 pub mod scaffold;
 pub mod schema;

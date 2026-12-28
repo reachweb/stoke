@@ -563,22 +563,29 @@ impl ServiceProvider for StokeCoreProvider {
             crate::console::is_config_tolerant_cli_invocation(std::env::args_os());
         let readonly_diag_cli =
             crate::console::is_readonly_diagnostic_cli_invocation(std::env::args_os());
+        let explicit_workspace_path_cli =
+            crate::console::has_explicit_workspace_path_arg(std::env::args_os());
         if !keyless_cli
             && !readonly_diag_cli
+            && !explicit_workspace_path_cli
             && let Some(Err(msg)) = self.resolved_key.get()
         {
             return Err(std::io::Error::other(msg.clone()).into());
         }
-        if !config_tolerant_cli && let Some(msg) = self.init_error.get() {
+        if !config_tolerant_cli
+            && !explicit_workspace_path_cli
+            && let Some(msg) = self.init_error.get()
+        {
             return Err(StartupConfigError(msg.clone()).into());
         }
         if !keyless_cli
             && !readonly_diag_cli
+            && !explicit_workspace_path_cli
             && let Some(msg) = self.ai_init_error.get()
         {
             return Err(std::io::Error::other(msg.clone()).into());
         }
-        if keyless_cli || readonly_diag_cli {
+        if keyless_cli || readonly_diag_cli || explicit_workspace_path_cli {
             return Ok(());
         }
         if let Some(parent_dir) = self.sqlite_parent_dir.get()
@@ -674,17 +681,27 @@ laravel::db::migrations!(fn migrations = "database/migrations");
 /// (such as unknown keys written by a newer Stoke version or YAML syntax errors) exit cleanly
 /// with a short message on `stderr` instead of wrapping the failure in framework provider text.
 ///
-/// Only runs raw YAML + schema deserialization (no `${ENV_VAR}` expansion or `STOKE_*` overrides),
-/// so `.env`-dependent placeholders continue through normal boot.
+/// Only reports structural/schema-key failures that `.env` placeholder expansion cannot resolve
+/// (`UnknownKey`, `YamlParse`, `InvalidRootType`, `FileTooLarge`, `Io`); `Deserialize` errors
+/// (such as `${ENV_VAR:-direct}` placeholders in enum fields) proceed through normal `.env`-expanded
+/// boot where genuine errors still surface cleanly via [`StartupConfigError`].
 #[must_use]
 pub fn preflight_cwd_config_error() -> Option<String> {
     let config_path = Path::new("config/stoke.yaml");
     if !config_path.is_file() {
         return None;
     }
-    StokeConfig::load_from_file_raw(config_path)
-        .err()
-        .map(|err| err.to_string())
+    match StokeConfig::load_from_file_raw(config_path) {
+        Ok(_) => None,
+        Err(
+            err @ (stoke_core::config::ConfigError::UnknownKey { .. }
+            | stoke_core::config::ConfigError::YamlParse(_)
+            | stoke_core::config::ConfigError::InvalidRootType
+            | stoke_core::config::ConfigError::FileTooLarge { .. }
+            | stoke_core::config::ConfigError::Io { .. }),
+        ) => Some(err.to_string()),
+        Err(_) => None,
+    }
 }
 
 /// Configure the Stoke Laravel Rust application anchored to the current working directory.
@@ -1295,6 +1312,8 @@ fn is_missing_operational_table_message(raw_message: &str) -> bool {
         "agent_conversation_messages",
         "entry_embeddings",
         "ai_proposals",
+        "git_pending_mutations",
+        "git_sync_runs",
     ];
     OPERATIONAL_TABLES.contains(&table)
 }

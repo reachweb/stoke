@@ -389,8 +389,31 @@ fn diff_fixed_mapping(
     after_map: &Map<String, Value>,
     edits: &mut Vec<ConfigEdit>,
 ) {
+    // Handle keys serialized in `before_map` that vanished in `after_map` (for example fields
+    // annotated with `#[serde(skip_serializing_if = ...)]` that returned to their default).
+    for key in before_map.keys() {
+        if !after_map.contains_key(key) {
+            let mut path = prefix.to_vec();
+            path.push(key.clone());
+            raw_map.shift_remove(key);
+            edits.push(ConfigEdit::DeletePath { path });
+        }
+    }
+
     for (key, after_val) in after_map {
         let Some(before_val) = before_map.get(key) else {
+            // Key was omitted from `before_map` (e.g. `#[serde(skip_serializing_if = ...)]`) and
+            // is now populated in `after_map`.
+            if after_val.is_null() {
+                continue;
+            }
+            let mut path = prefix.to_vec();
+            path.push(key.clone());
+            raw_map.insert(key.clone(), after_val.clone());
+            edits.push(ConfigEdit::SetPath {
+                path,
+                value: after_val.clone(),
+            });
             continue;
         };
         if before_val == after_val {
@@ -705,21 +728,75 @@ fn is_yaml_content_line(line: &str) -> bool {
     !trimmed.is_empty() && !trimmed.starts_with('#')
 }
 
+fn is_seq_item_line(trimmed_start: &str) -> bool {
+    trimmed_start.starts_with("- ")
+        || trimmed_start.starts_with("-\t")
+        || trimmed_start.trim_end() == "-"
+}
+
+fn is_block_scalar_header(val_slice: &str) -> bool {
+    let Some(rest) = val_slice
+        .strip_prefix('|')
+        .or_else(|| val_slice.strip_prefix('>'))
+    else {
+        return false;
+    };
+    if rest.len() > 2 {
+        return false;
+    }
+    let mut saw_chomp = false;
+    let mut saw_indent = false;
+    for ch in rest.chars() {
+        match ch {
+            '+' | '-' if !saw_chomp => saw_chomp = true,
+            '1'..='9' if !saw_indent => saw_indent = true,
+            _ => return false,
+        }
+    }
+    true
+}
+
+fn top_level_doc_end_line(lines: &[&str]) -> Option<usize> {
+    lines.iter().position(|line| {
+        indent(line) == 0
+            && (line.trim() == "..."
+                || line.starts_with("... ")
+                || line.starts_with("...\t"))
+    })
+}
+
 /// Finds the inclusive end line index of a mapping entry starting at `key_line` with indentation
 /// `key_indent` inside `lines[..limit]`, without consuming trailing blank lines or sibling comments.
 fn mapping_entry_end(lines: &[&str], key_line: usize, key_indent: usize, limit: usize) -> usize {
     let mut last_owned = key_line;
+    let mut block_scalar_parent_indent = split_scalar_line(lines[key_line])
+        .filter(|&(_, val, _, _)| is_block_scalar_header(val))
+        .map(|_| key_indent);
+
     for (idx, line) in lines.iter().enumerate().take(limit).skip(key_line + 1) {
+        if let Some(bs_indent) = block_scalar_parent_indent {
+            if line.trim().is_empty() {
+                continue;
+            }
+            if indent(line) > bs_indent {
+                // Lines inside a YAML block scalar (`|` / `>`) belong to the scalar even when
+                // they start with `#`.
+                last_owned = idx;
+                continue;
+            }
+            block_scalar_parent_indent = None;
+        }
+
         if !is_yaml_content_line(line) {
             continue;
         }
         let ind = indent(line);
-        let is_same_indent_seq = ind == key_indent && {
-            let trimmed = line.trim_start();
-            trimmed.starts_with("- ") || trimmed == "-"
-        };
+        let is_same_indent_seq = ind == key_indent && is_seq_item_line(line.trim_start());
         if ind > key_indent || is_same_indent_seq {
             last_owned = idx;
+            if split_scalar_line(line).is_some_and(|(_, val, _, _)| is_block_scalar_header(val)) {
+                block_scalar_parent_indent = Some(ind);
+            }
         } else {
             break;
         }
@@ -787,9 +864,12 @@ fn split_scalar_line(line: &str) -> Option<(&str, &str, &str, &str)> {
     let rest = &body[colon_abs + 1..];
 
     // Find any unquoted inline `#` comment preceded by whitespace (or at start of `rest`).
+    // In YAML 1.2, `'` and `"` only start quoted scalars at the beginning of the value; mid-scalar
+    // quotes/apostrophes in plain scalars (e.g. `Gale's Journal # comment`) are literal characters.
     let bytes = rest.as_bytes();
     let mut in_single = false;
     let mut in_double = false;
+    let mut seen_value_char = false;
     let mut comment_pos = None;
     let mut i = 0;
     while i < bytes.len() {
@@ -812,8 +892,14 @@ fn split_scalar_line(line: &str) -> Option<(&str, &str, &str, &str)> {
             }
         } else {
             match b {
-                b'"' => in_double = true,
-                b'\'' => in_single = true,
+                b'"' if !seen_value_char => {
+                    in_double = true;
+                    seen_value_char = true;
+                }
+                b'\'' if !seen_value_char => {
+                    in_single = true;
+                    seen_value_char = true;
+                }
                 b'#' if i == 0 || bytes[i - 1].is_ascii_whitespace() => {
                     // Include leading spaces before `#` as part of the preserved comment suffix.
                     let mut start = i;
@@ -822,6 +908,9 @@ fn split_scalar_line(line: &str) -> Option<(&str, &str, &str, &str)> {
                     }
                     comment_pos = Some(start);
                     break;
+                }
+                b if !b.is_ascii_whitespace() => {
+                    seen_value_char = true;
                 }
                 _ => {}
             }
@@ -914,8 +1003,9 @@ fn patch_nested_mapping_path(raw: &str, path: &[String], value: Option<&Value>) 
     let eol = detect_eol(raw);
     let lines: Vec<&str> = raw.split_inclusive('\n').collect();
 
+    let doc_end = top_level_doc_end_line(&lines);
     let mut range_start = 0usize;
-    let mut range_end = lines.len();
+    let mut range_end = doc_end.unwrap_or(lines.len());
     let mut mapping_indent = 0usize;
 
     for (depth, key) in path.iter().enumerate() {
@@ -939,7 +1029,7 @@ fn patch_nested_mapping_path(raw: &str, path: &[String], value: Option<&Value>) 
             };
             let rendered = render_indented_kv(key, &tail_value, mapping_indent, eol)?;
             let insert_at = if depth == 0 {
-                lines.len()
+                doc_end.unwrap_or(lines.len())
             } else {
                 (range_start..range_end)
                     .rfind(|&i| is_yaml_content_line(lines[i]))
@@ -1037,7 +1127,7 @@ fn parse_sites_block(raw: &str) -> Option<SitesBlock<'_>> {
     let first_item_line = (sites_key_line + 1..=sites_entry_end)
         .find(|&i| is_yaml_content_line(lines[i]))?;
     let first_trimmed = lines[first_item_line].trim_start();
-    if !(first_trimmed.starts_with("- ") || first_trimmed == "-") {
+    if !is_seq_item_line(first_trimmed) {
         return None;
     }
     let dash_indent = indent(lines[first_item_line]);
@@ -1051,7 +1141,7 @@ fn parse_sites_block(raw: &str) -> Option<SitesBlock<'_>> {
     {
         if is_yaml_content_line(line) && indent(line) == dash_indent {
             let trimmed = line.trim_start();
-            if trimmed.starts_with("- ") || trimmed == "-" {
+            if is_seq_item_line(trimmed) {
                 item_starts.push(idx);
             } else {
                 return None;
@@ -1227,16 +1317,16 @@ fn replace_sites_sequence(raw: &str, entries: &[SiteRewriteEntry]) -> Option<Str
         return None;
     }
 
-    let mut out = raw.to_owned();
-    if !out.is_empty() && !out.ends_with('\n') {
-        out.push_str(eol);
+    let insert_at = top_level_doc_end_line(&lines).unwrap_or(lines.len());
+    let mut prefix = lines[..insert_at].concat();
+    if !prefix.is_empty() && !prefix.ends_with('\n') {
+        prefix.push_str(eol);
     }
-    out.push_str("sites:");
-    out.push_str(eol);
+    let mut inserted = format!("sites:{eol}");
     for entry in entries {
-        out.push_str(&render_site_item_yaml(&entry.value, 2, eol)?);
+        inserted.push_str(&render_site_item_yaml(&entry.value, 2, eol)?);
     }
-    Some(out)
+    Some(format!("{prefix}{inserted}{}", lines[insert_at..].concat()))
 }
 
 #[cfg(test)]
@@ -1331,5 +1421,100 @@ mod tests {
         assert!(!out.contains("track_media"));
         assert!(!out.contains("provider"));
         assert!(!out.contains("null"));
+    }
+
+    #[test]
+    fn patch_stoke_config_handles_skip_serializing_if_disk_fields_block_scalars_and_yaml12_edge_cases() {
+        // 1. Setting & clearing `#[serde(skip_serializing_if = ...)]` fields on existing disk.
+        let raw_s3 = "# Storage\nstorage:\n  disks:\n    s3:\n      driver: s3\n      bucket: my-bucket\n      region: us-east-1\n";
+        let before = StokeConfig::load_from_str_raw(raw_s3).unwrap();
+        let mut with_sse = before.clone();
+        let disk = with_sse.storage.disks.get_mut("s3").unwrap();
+        disk.server_side_encryption = Some("aws:kms".to_owned());
+        disk.kms_key_id = Some("arn:aws:kms:us-east-1:111122223333:key/abc".to_owned());
+        disk.bucket_key_enabled = true;
+        disk.storage_class = Some("STANDARD_IA".to_owned());
+        let patched = patch_stoke_config_yaml(raw_s3, &before, &with_sse).unwrap();
+        assert!(patched.contains("# Storage"));
+        assert!(patched.contains("server_side_encryption: aws:kms"));
+        assert!(patched.contains("bucket_key_enabled: true"));
+        assert!(patched.contains("storage_class: STANDARD_IA"));
+        assert_eq!(StokeConfig::load_from_str_raw(&patched).unwrap(), with_sse);
+
+        // Clearing back to defaults removes those keys cleanly.
+        let cleared = patch_stoke_config_yaml(&patched, &with_sse, &before).unwrap();
+        assert!(cleared.contains("# Storage"));
+        assert!(!cleared.contains("server_side_encryption"));
+        assert!(!cleared.contains("kms_key_id"));
+        assert!(!cleared.contains("bucket_key_enabled"));
+        assert!(!cleared.contains("storage_class"));
+        assert_eq!(StokeConfig::load_from_str_raw(&cleared).unwrap(), before);
+
+        // 2. Block scalar containing `#`-prefixed line does not leave phantom comments behind.
+        let raw_block = "git:\n  enabled: true\n  commit_template: |\n    content({collection}): {action} {slug}\n    # synced by Stoke\nbrand:\n  name: Studio\n";
+        let before = StokeConfig::load_from_str_raw(raw_block).unwrap();
+        let mut after = before.clone();
+        after.git.commit_template = "content: {action} {slug}".to_owned();
+        let out = patch_stoke_config_yaml(raw_block, &before, &after).unwrap();
+        assert!(
+            !out.contains("# synced by Stoke"),
+            "orphaned block scalar line leaked into output:\n{out}"
+        );
+        assert_eq!(StokeConfig::load_from_str_raw(&out).unwrap(), after);
+
+        // 3. Plain scalar containing apostrophe preserves inline `#` comment.
+        let raw_plain = "brand:\n  name: Gale's Journal # editor's note\n";
+        let before = StokeConfig::load_from_str_raw(raw_plain).unwrap();
+        let mut after = before.clone();
+        after.brand.name = "Gale & Daughter".to_owned();
+        let out = patch_stoke_config_yaml(raw_plain, &before, &after).unwrap();
+        assert!(
+            out.contains("# editor's note"),
+            "inline comment after apostrophe was lost:\n{out}"
+        );
+        assert_eq!(StokeConfig::load_from_str_raw(&out).unwrap(), after);
+
+        // 4. Bare-dash `-` sequence items in `sites:` preserve sibling comments.
+        let raw_bare_dash = "# Keep me\nsites:\n-\n  handle: default\n  name: Default\n  default: true\n";
+        let before = StokeConfig::load_from_str_raw(raw_bare_dash).unwrap();
+        let mut after = before.clone();
+        after.sites[0].name = "Main Site".to_owned();
+        let out = patch_stoke_config_yaml(raw_bare_dash, &before, &after).unwrap();
+        assert!(out.contains("# Keep me"), "comments lost on bare-dash sites:\n{out}");
+        assert_eq!(StokeConfig::load_from_str_raw(&out).unwrap(), after);
+
+        // 5. Appending top-level keys inserts before YAML 1.2 `...` document-end marker.
+        let raw_doc_end = "---\n# Keep header comment\nbrand:\n  name: Studio\n...\n";
+        let before = StokeConfig::load_from_str_raw(raw_doc_end).unwrap();
+        let mut after = before.clone();
+        after.ai.enabled = true;
+        let out = patch_stoke_config_yaml(raw_doc_end, &before, &after).unwrap();
+        assert!(out.contains("# Keep header comment"), "comment lost:\n{out}");
+        assert!(out.trim_end().ends_with("..."), "key inserted after `...`:\n{out}");
+        assert_eq!(StokeConfig::load_from_str_raw(&out).unwrap(), after);
+    }
+
+    #[test]
+    fn fixed_struct_paths_cover_all_nested_stoke_config_objects() {
+        fn check_object_paths(prefix: &[String], map: &Map<String, Value>) {
+            for (k, v) in map {
+                let Some(child) = v.as_object() else {
+                    continue;
+                };
+                let mut path = prefix.to_vec();
+                path.push(k.clone());
+                if is_dynamic_defaulted_map_path(&path) {
+                    continue;
+                }
+                assert!(
+                    is_fixed_struct_path(&path),
+                    "nested StokeConfig object path {path:?} missing from is_fixed_struct_path"
+                );
+                check_object_paths(&path, child);
+            }
+        }
+
+        let default_val = serde_json::to_value(StokeConfig::default()).unwrap();
+        check_object_paths(&[], default_val.as_object().unwrap());
     }
 }

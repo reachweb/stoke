@@ -721,6 +721,37 @@ describe('Git/Index.tsx Wave 4 push, sync activity & recovery (T9.6)', () => {
             screen.getByRole('link', { name: 'Switch to Pull Request mode in Settings' }),
         ).toHaveAttribute('href', '/cp/settings/git');
     });
+
+    it('sends mode=push_only when clicking Push PR in pull_request mode so git.push-only users succeed', async () => {
+        mockPageProps = {
+            ...baseSharedProps(),
+            ...sampleGitIndexPayload({
+                canCommit: false,
+                canPush: true,
+                pushConfig: samplePushConfig({ authReady: true, pushMode: 'pull_request' }),
+            }),
+        };
+
+        const fetchMock = vi.fn().mockResolvedValue({
+            ok: true,
+            status: 200,
+            json: async () => ({ ok: true, message: 'Opened PR.' }),
+        });
+        vi.stubGlobal('fetch', fetchMock);
+
+        renderWithProviders(<GitIndexPage />);
+        fireEvent.click(screen.getByTestId('git-push-btn'));
+
+        await waitFor(() => {
+            expect(fetchMock).toHaveBeenCalledWith(
+                '/cp/git/push',
+                expect.objectContaining({
+                    method: 'POST',
+                    body: JSON.stringify({ mode: 'push_only' }),
+                }),
+            );
+        });
+    });
 });
 
 // ===========================================================================
@@ -898,6 +929,59 @@ describe('Settings/Git.tsx Wave 4 Git & GitHub remote settings (T9.6)', () => {
         expect(screen.getByText(/GitHub API base URL \(read-only\)/i)).toBeInTheDocument();
         expect(screen.queryByTestId('input-git-api-base-url')).not.toBeInTheDocument();
     });
+
+    it('submits only changed fields on Save and sends -1 for blank dispatchDelaySeconds', async () => {
+        mockPageProps = {
+            ...baseSharedProps(),
+            ...sampleSettingsGitPayload(),
+        };
+
+        const fetchMock = vi.fn().mockResolvedValue({
+            ok: true,
+            status: 200,
+            json: async () => ({
+                ok: true,
+                gitSettings: samplePushConfig({ commitCiSkip: true }),
+                envOverrides: [],
+                message: 'Git settings saved.',
+            }),
+        });
+        vi.stubGlobal('fetch', fetchMock);
+
+        renderWithProviders(<SettingsGitPage />);
+
+        // Toggle only `commitCiSkip` and save — untouched fields must be omitted from the PUT body.
+        fireEvent.click(screen.getByTestId('switch-git-skip-ci'));
+        fireEvent.click(screen.getByTestId('settings-git-save-btn'));
+
+        await waitFor(() => {
+            expect(fetchMock).toHaveBeenCalledTimes(1);
+        });
+        const [, init] = fetchMock.mock.calls[0] as [string, RequestInit];
+        const parsedBody = JSON.parse(String(init.body)) as Record<string, unknown>;
+        expect(parsedBody).toEqual({ commitCiSkip: true });
+
+        // Blank `dispatchDelaySeconds` must send `-1` (so server returns 422), never silently `60`.
+        fetchMock.mockClear();
+        fetchMock.mockResolvedValueOnce({
+            ok: false,
+            status: 422,
+            json: async () => ({
+                ok: false,
+                errors: { dispatchDelaySeconds: ['Queue dispatch delay must be between 0 and 3600 seconds.'] },
+            }),
+        });
+        const delayInput = screen.getByTestId('input-git-debounce');
+        fireEvent.change(delayInput, { target: { value: '' } });
+        fireEvent.click(screen.getByTestId('settings-git-save-btn'));
+
+        await waitFor(() => {
+            expect(fetchMock).toHaveBeenCalledTimes(1);
+        });
+        const [, delayInit] = fetchMock.mock.calls[0] as [string, RequestInit];
+        const delayBody = JSON.parse(String(delayInit.body)) as Record<string, unknown>;
+        expect(delayBody).toEqual({ commitCiSkip: true, dispatchDelaySeconds: -1 });
+    });
 });
 
 // ===========================================================================
@@ -905,9 +989,9 @@ describe('Settings/Git.tsx Wave 4 Git & GitHub remote settings (T9.6)', () => {
 // ===========================================================================
 
 describe('StudioLayout & SettingsNavRail Git status integration (T9.6)', () => {
-    it('shows crimson conflict indicator in StudioLayout rail and footer when nav.git.hasConflict is true', () => {
+    it('shows crimson conflict indicator in StudioLayout rail and footer even when ahead > 0', () => {
         mockPageProps = baseSharedProps({
-            ahead: 0,
+            ahead: 3,
             hasConflict: true,
             syncing: false,
             syncedLabel: 'conflict',
@@ -924,9 +1008,9 @@ describe('StudioLayout & SettingsNavRail Git status integration (T9.6)', () => {
         expect(screen.getByText('conflict')).toBeInTheDocument();
     });
 
-    it('shows pulsing indigo indicator in StudioLayout rail and footer when nav.git.syncing is true', () => {
+    it('shows pulsing indigo indicator in StudioLayout rail and footer even when ahead > 0', () => {
         mockPageProps = baseSharedProps({
-            ahead: 0,
+            ahead: 2,
             hasConflict: false,
             syncing: true,
             syncedLabel: 'syncing…',

@@ -99,8 +99,18 @@ function formFromDto(cfg: GitPushConfigDto): GitFormState {
     };
 }
 
+function parseDispatchDelaySeconds(raw: string): number {
+    const trimmed = raw.trim();
+    if (!/^-?\d+$/.test(trimmed)) {
+        // Send `-1` so server-side validation returns the canonical `dispatchDelaySeconds` error
+        // instead of silently overwriting a custom value with `60`.
+        return -1;
+    }
+    const parsed = Number.parseInt(trimmed, 10);
+    return Number.isSafeInteger(parsed) ? parsed : -1;
+}
+
 function buildUpdatePayload(form: GitFormState): Record<string, unknown> {
-    const parsedDelay = Number.parseInt(form.dispatchDelaySeconds.trim(), 10);
     return {
         enabled: form.enabled,
         remote: form.remote.trim(),
@@ -111,7 +121,7 @@ function buildUpdatePayload(form: GitFormState): Record<string, unknown> {
         commitTemplate: form.commitTemplate.trim(),
         batchCommitTemplate: form.batchCommitTemplate.trim(),
         queueEnabled: form.queueEnabled,
-        dispatchDelaySeconds: Number.isFinite(parsedDelay) ? parsedDelay : 60,
+        dispatchDelaySeconds: parseDispatchDelaySeconds(form.dispatchDelaySeconds),
         inProcessFallback: form.inProcessFallback,
         pushMode: form.pushMode,
         prBranch: form.prBranch.trim(),
@@ -126,6 +136,21 @@ function buildUpdatePayload(form: GitFormState): Record<string, unknown> {
         botName: form.botName.trim() || null,
         botEmail: form.botEmail.trim() || null,
     };
+}
+
+function buildDiffUpdatePayload(
+    form: GitFormState,
+    baseline: GitFormState,
+): Record<string, unknown> {
+    const next = buildUpdatePayload(form);
+    const prev = buildUpdatePayload(baseline);
+    const diff: Record<string, unknown> = {};
+    for (const [key, value] of Object.entries(next)) {
+        if (value !== prev[key]) {
+            diff[key] = value;
+        }
+    }
+    return diff;
 }
 
 function formsEqual(a: GitFormState, b: GitFormState): boolean {
@@ -266,13 +291,14 @@ export default function SettingsGitPage() {
         setEnvOverrides([]);
 
         try {
+            const payload = buildDiffUpdatePayload(form, savedSnapshot);
             const resp = await cpFetch(
                 saveUrl,
                 {
                     method: 'PUT',
                     credentials: 'same-origin',
                     headers: buildJsonHeaders(),
-                    body: JSON.stringify(buildUpdatePayload(form)),
+                    body: JSON.stringify(payload),
                 },
                 { cpPrefix },
             );
@@ -314,7 +340,7 @@ export default function SettingsGitPage() {
                 setSaving(false);
             }
         }
-    }, [cpPrefix, form, isDirty, saveUrl, saving]);
+    }, [cpPrefix, form, isDirty, saveUrl, savedSnapshot, saving]);
 
     useSaveScope({
         scopeId: 'settings-git',

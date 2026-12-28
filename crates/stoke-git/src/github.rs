@@ -4,17 +4,18 @@
 //! - Testing repository connectivity & push permission (`GET /repos/{owner}/{repo}`)
 //! - Opening or updating CMS Pull Requests (`GET/POST/PATCH /repos/{owner}/{repo}/pulls`)
 
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, SocketAddr};
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use reqwest::StatusCode;
+use reqwest::header::HeaderMap;
 use reqwest::redirect::Policy;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use url::{Host, Url};
 
-use crate::auth::{redact_git_output, sanitize_git_error_message};
+use crate::auth::sanitize_git_error_message;
 use crate::remote::GitRemoteError;
 use crate::repo::{GitAuthor, GitHubRepoSlug};
 
@@ -172,10 +173,11 @@ impl GitHubClient {
             .map_err(|err| map_reqwest_error(err, &[jwt]))?;
 
         let status = response.status();
+        let headers = response.headers().clone();
         let body = read_bounded_text(response, &[jwt]).await?;
 
         if !status.is_success() {
-            return Err(map_github_http_error(status, &body, &[jwt]));
+            return Err(map_github_http_error(status, &headers, &body, &[jwt]));
         }
 
         #[derive(Deserialize)]
@@ -198,7 +200,15 @@ impl GitHubClient {
 
     /// Resolves the GitHub App's bot identity (`{slug}[bot]` and
     /// `{bot_user_id}+{slug}[bot]@users.noreply.github.com`) for `GIT_COMMITTER_*` attribution.
-    pub async fn resolve_app_bot_identity(&self, jwt: &str) -> Result<GitAuthor, GitRemoteError> {
+    ///
+    /// Authenticates `GET /app` with the GitHub App JWT and `GET /users/{slug}[bot]` with
+    /// `installation_token` (when available) rather than the App JWT, because GitHub rejects
+    /// App JWTs on `/users/*` endpoints.
+    pub async fn resolve_app_bot_identity(
+        &self,
+        jwt: &str,
+        installation_token: Option<&str>,
+    ) -> Result<GitAuthor, GitRemoteError> {
         let app_url = format!("{}/app", self.base_url);
         let client = self.build_pinned_client(&app_url).await?;
 
@@ -213,10 +223,11 @@ impl GitHubClient {
             .map_err(|err| map_reqwest_error(err, &[jwt]))?;
 
         let status = response.status();
+        let headers = response.headers().clone();
         let body = read_bounded_text(response, &[jwt]).await?;
 
         if !status.is_success() {
-            return Err(map_github_http_error(status, &body, &[jwt]));
+            return Err(map_github_http_error(status, &headers, &body, &[jwt]));
         }
 
         #[derive(Deserialize)]
@@ -243,17 +254,21 @@ impl GitHubClient {
         let bot_login = format!("{clean_slug}[bot]");
 
         // Best-effort lookup of numeric bot user ID so GitHub links the committer avatar cleanly.
+        // Uses the installation token (never the App JWT, which GitHub rejects on `/users/*`).
         let user_url = format!("{}/users/{clean_slug}%5Bbot%5D", self.base_url);
-        if let Ok(user_resp) = client
+        let mut user_req = client
             .get(&user_url)
             .header("Accept", "application/vnd.github+json")
             .header("X-GitHub-Api-Version", GITHUB_API_VERSION)
-            .header("User-Agent", user_agent())
-            .bearer_auth(jwt)
-            .send()
-            .await
+            .header("User-Agent", user_agent());
+        let mut user_secrets: Vec<&str> = vec![jwt];
+        if let Some(iat) = installation_token.filter(|s| !s.trim().is_empty()) {
+            user_req = user_req.bearer_auth(iat);
+            user_secrets.push(iat);
+        }
+        if let Ok(user_resp) = user_req.send().await
             && user_resp.status().is_success()
-            && let Ok(user_body) = read_bounded_text(user_resp, &[jwt]).await
+            && let Ok(user_body) = read_bounded_text(user_resp, &user_secrets).await
         {
             #[derive(Deserialize)]
             struct BotUser {
@@ -293,10 +308,11 @@ impl GitHubClient {
             .map_err(|err| map_reqwest_error(err, &[token]))?;
 
         let status = response.status();
+        let headers = response.headers().clone();
         let body = read_bounded_text(response, &[token]).await?;
 
         if !status.is_success() {
-            return Err(map_github_http_error(status, &body, &[token]));
+            return Err(map_github_http_error(status, &headers, &body, &[token]));
         }
 
         #[derive(Deserialize)]
@@ -369,10 +385,16 @@ impl GitHubClient {
             .map_err(|err| map_reqwest_error(err, &[token]))?;
 
         let list_status = list_resp.status();
+        let list_headers = list_resp.headers().clone();
         let list_body = read_bounded_text(list_resp, &[token]).await?;
 
         if !list_status.is_success() {
-            return Err(map_github_http_error(list_status, &list_body, &[token]));
+            return Err(map_github_http_error(
+                list_status,
+                &list_headers,
+                &list_body,
+                &[token],
+            ));
         }
 
         #[derive(Deserialize)]
@@ -404,10 +426,16 @@ impl GitHubClient {
                 .map_err(|err| map_reqwest_error(err, &[token]))?;
 
             let patch_status = patch_resp.status();
+            let patch_headers = patch_resp.headers().clone();
             let patch_body = read_bounded_text(patch_resp, &[token]).await?;
 
             if !patch_status.is_success() {
-                return Err(map_github_http_error(patch_status, &patch_body, &[token]));
+                return Err(map_github_http_error(
+                    patch_status,
+                    &patch_headers,
+                    &patch_body,
+                    &[token],
+                ));
             }
 
             let updated: PrSummary =
@@ -438,10 +466,16 @@ impl GitHubClient {
             .map_err(|err| map_reqwest_error(err, &[token]))?;
 
         let create_status = create_resp.status();
+        let create_headers = create_resp.headers().clone();
         let create_body = read_bounded_text(create_resp, &[token]).await?;
 
         if !create_status.is_success() {
-            return Err(map_github_http_error(create_status, &create_body, &[token]));
+            return Err(map_github_http_error(
+                create_status,
+                &create_headers,
+                &create_body,
+                &[token],
+            ));
         }
 
         let created: PrSummary =
@@ -646,105 +680,8 @@ async fn validate_api_url_and_resolve(
 }
 
 /// Checks whether an IP address belongs to a private, loopback, link-local, metadata, CGNAT,
-/// multicast, NAT64, SIIT, Teredo, 6to4, or reserved CIDR (aligned with `src/services/webhooks.rs`).
-pub(crate) fn is_blocked_ip(ip: IpAddr, allow_loopback: bool) -> bool {
-    match ip {
-        IpAddr::V4(v4) => is_blocked_ipv4(v4, allow_loopback),
-        IpAddr::V6(v6) => {
-            if let Some(mapped_v4) = v6.to_ipv4_mapped() {
-                return is_blocked_ipv4(mapped_v4, allow_loopback);
-            }
-
-            let segs = v6.segments();
-            // Deprecated IPv4-compatible IPv6 `::a.b.c.d` (`0:0:0:0:0:0:xxxx:xxxx`, excluding `::` and `::1`).
-            if segs[0] == 0
-                && segs[1] == 0
-                && segs[2] == 0
-                && segs[3] == 0
-                && segs[4] == 0
-                && segs[5] == 0
-                && (segs[6] != 0 || segs[7] > 1)
-            {
-                let embedded = Ipv4Addr::new(
-                    (segs[6] >> 8) as u8,
-                    (segs[6] & 0xff) as u8,
-                    (segs[7] >> 8) as u8,
-                    (segs[7] & 0xff) as u8,
-                );
-                return is_blocked_ipv4(embedded, allow_loopback);
-            }
-            // RFC 2765 / RFC 6052 SIIT IPv4-translated `::ffff:0:0:0/96`.
-            if segs[0] == 0
-                && segs[1] == 0
-                && segs[2] == 0
-                && segs[3] == 0
-                && segs[4] == 0xffff
-                && segs[5] == 0
-            {
-                return true;
-            }
-            // NAT64 well-known prefix `64:ff9b::/96` and RFC 8215 local-use NAT64 `64:ff9b:1::/48`.
-            if segs[0] == 0x0064 && segs[1] == 0xff9b {
-                if segs[2] == 0x0001 {
-                    return true;
-                }
-                if segs[2] == 0 && segs[3] == 0 && segs[4] == 0 && segs[5] == 0 {
-                    let embedded = Ipv4Addr::new(
-                        (segs[6] >> 8) as u8,
-                        (segs[6] & 0xff) as u8,
-                        (segs[7] >> 8) as u8,
-                        (segs[7] & 0xff) as u8,
-                    );
-                    return is_blocked_ipv4(embedded, allow_loopback);
-                }
-            }
-            // RFC 6666 Discard-Only prefix `100::/64`.
-            if segs[0] == 0x0100 && segs[1] == 0 && segs[2] == 0 && segs[3] == 0 {
-                return true;
-            }
-            // RFC 4380 Teredo tunneling `2001:0000::/32`.
-            if segs[0] == 0x2001 && segs[1] == 0x0000 {
-                return true;
-            }
-            // RFC 5180 Benchmarking `2001:2::/48`.
-            if segs[0] == 0x2001 && segs[1] == 0x0002 && segs[2] == 0x0000 {
-                return true;
-            }
-            // RFC 3849 Documentation `2001:db8::/32`.
-            if segs[0] == 0x2001 && segs[1] == 0x0db8 {
-                return true;
-            }
-            // RFC 3056 / RFC 7526 historic 6to4 `2002::/16`.
-            if segs[0] == 0x2002 {
-                return true;
-            }
-
-            if v6.is_unspecified() {
-                return true;
-            }
-            if v6.is_loopback() {
-                return !allow_loopback;
-            }
-            // fc00::/7 (Unique Local Addresses)
-            if (segs[0] & 0xfe00) == 0xfc00 {
-                return true;
-            }
-            // fe80::/10 (Link-Local)
-            if (segs[0] & 0xffc0) == 0xfe80 {
-                return true;
-            }
-            // fec0::/10 (Deprecated Site-Local)
-            if (segs[0] & 0xffc0) == 0xfec0 {
-                return true;
-            }
-            // ff00::/8 (Multicast)
-            if (segs[0] & 0xff00) == 0xff00 {
-                return true;
-            }
-            false
-        }
-    }
-}
+/// multicast, NAT64, SIIT, Teredo, 6to4, or reserved CIDR (shared with `stoke-core` & webhooks).
+pub(crate) use stoke_core::net::is_blocked_ip;
 
 async fn read_bounded_text(
     mut response: reqwest::Response,
@@ -782,47 +719,6 @@ async fn read_bounded_text(
     Ok(String::from_utf8_lossy(&buf).into_owned())
 }
 
-fn is_blocked_ipv4(v4: Ipv4Addr, allow_loopback: bool) -> bool {
-    let [a, b, c, _] = v4.octets();
-    if a == 0 {
-        return true;
-    }
-    if a == 127 {
-        return !allow_loopback;
-    }
-    if a == 10 {
-        return true;
-    }
-    if a == 172 && (16..=31).contains(&b) {
-        return true;
-    }
-    if a == 192 && b == 0 && (c == 0 || c == 2) {
-        return true;
-    }
-    if a == 192 && b == 88 && c == 99 {
-        return true;
-    }
-    if a == 192 && b == 168 {
-        return true;
-    }
-    if a == 169 && b == 254 {
-        return true;
-    }
-    if a == 100 && (64..=127).contains(&b) {
-        return true;
-    }
-    if a == 198 && (18..=19).contains(&b) {
-        return true;
-    }
-    if a == 198 && b == 51 && c == 100 {
-        return true;
-    }
-    if a == 203 && b == 0 && c == 113 {
-        return true;
-    }
-    a >= 224
-}
-
 fn user_agent() -> String {
     format!("stoke-cms/{}", crate::VERSION)
 }
@@ -837,23 +733,94 @@ fn map_reqwest_error(err: reqwest::Error, secrets: &[&str]) -> GitRemoteError {
         details.push_str(&cause.to_string());
         source = cause.source();
     }
-    let clean = redact_git_output(&details, secrets);
     GitRemoteError::Network {
-        message: sanitize_git_error_message(&clean, secrets, MAX_API_ERROR_CHARS),
+        message: sanitize_git_error_message(&details, secrets, MAX_API_ERROR_CHARS),
     }
 }
 
-fn map_github_http_error(status: StatusCode, body: &str, secrets: &[&str]) -> GitRemoteError {
+fn map_github_http_error(
+    status: StatusCode,
+    headers: &HeaderMap,
+    body: &str,
+    secrets: &[&str],
+) -> GitRemoteError {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum GhErrorItem {
+        Text(String),
+        Obj {
+            message: Option<String>,
+            field: Option<String>,
+            code: Option<String>,
+        },
+    }
+
     #[derive(Deserialize)]
     struct GhErrorBody {
         message: Option<String>,
+        errors: Option<Vec<GhErrorItem>>,
     }
 
-    let raw_msg = serde_json::from_str::<GhErrorBody>(body)
-        .ok()
-        .and_then(|e| e.message)
-        .unwrap_or_else(|| body.to_owned());
+    let raw_msg = match serde_json::from_str::<GhErrorBody>(body) {
+        Ok(parsed) => {
+            let mut parts: Vec<String> = Vec::new();
+            if let Some(msg) = parsed.message.filter(|s| !s.trim().is_empty()) {
+                parts.push(msg);
+            }
+            if let Some(items) = parsed.errors {
+                let details: Vec<String> = items
+                    .into_iter()
+                    .filter_map(|item| match item {
+                        GhErrorItem::Text(s) if !s.trim().is_empty() => Some(s),
+                        GhErrorItem::Obj {
+                            message,
+                            field,
+                            code,
+                        } => {
+                            if let Some(m) = message.filter(|s| !s.trim().is_empty()) {
+                                Some(m)
+                            } else {
+                                match (field, code) {
+                                    (Some(f), Some(c)) => Some(format!("{f}: {c}")),
+                                    (None, Some(c)) => Some(c),
+                                    _ => None,
+                                }
+                            }
+                        }
+                        _ => None,
+                    })
+                    .collect();
+                if !details.is_empty() {
+                    parts.push(details.join("; "));
+                }
+            }
+            if parts.is_empty() {
+                body.to_owned()
+            } else {
+                parts.join(": ")
+            }
+        }
+        Err(_) => body.to_owned(),
+    };
     let clean = sanitize_git_error_message(&raw_msg, secrets, MAX_API_ERROR_CHARS);
+
+    if status == StatusCode::FORBIDDEN {
+        let rate_limit_remaining_zero = headers
+            .get("x-ratelimit-remaining")
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| v.trim() == "0");
+        let has_retry_after = headers.contains_key("retry-after");
+        let lower_msg = raw_msg.to_ascii_lowercase();
+        let is_rate_limited = rate_limit_remaining_zero
+            || has_retry_after
+            || lower_msg.contains("rate limit");
+        if is_rate_limited {
+            return GitRemoteError::GitHubApi {
+                status: Some(StatusCode::TOO_MANY_REQUESTS.as_u16()),
+                message: format!("GitHub API HTTP 403 (rate limit): {clean}"),
+            };
+        }
+    }
 
     if matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN) {
         return GitRemoteError::AuthFailed {
@@ -978,7 +945,7 @@ mod tests {
         assert_eq!(iat.token, "ghs_mockInstallationToken1234567890");
 
         let bot = client
-            .resolve_app_bot_identity("jwt.payload.sig")
+            .resolve_app_bot_identity("jwt.payload.sig", Some(&iat.token))
             .await
             .expect("resolve bot");
         assert_eq!(bot.name, "stoke-cms[bot]");
@@ -1021,7 +988,59 @@ mod tests {
         let reqs = handle.await.unwrap();
         assert_eq!(reqs.len(), 8);
         assert!(reqs[0].starts_with("POST /app/installations/999/access_tokens "));
+        assert!(reqs[1].contains("authorization: Bearer jwt.payload.sig"));
+        assert!(reqs[2].starts_with("GET /users/stoke-cms%5Bbot%5D "));
+        assert!(reqs[2].contains("authorization: Bearer ghs_mockInstallationToken1234567890"));
         assert!(reqs[5].starts_with("POST /repos/acme/site/pulls "));
         assert!(reqs[7].starts_with("PATCH /repos/acme/site/pulls/17 "));
+    }
+
+    #[test]
+    fn map_github_http_error_preserves_422_errors_array_and_classifies_403_rate_limits_retryable() {
+        let headers = HeaderMap::new();
+        let err_422 = map_github_http_error(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            &headers,
+            r#"{"message":"Validation Failed","errors":[{"resource":"PullRequest","code":"custom","message":"No commits between main and stoke/content"}]}"#,
+            &[],
+        );
+        match &err_422 {
+            GitRemoteError::GitHubApi {
+                status: Some(422),
+                message,
+            } => {
+                assert!(
+                    message.to_ascii_lowercase().contains("no commits between"),
+                    "422 errors[] lost: {message}"
+                );
+            }
+            other => panic!("expected GitHubApi 422, got {other:?}"),
+        }
+
+        let mut rl_headers = HeaderMap::new();
+        rl_headers.insert("x-ratelimit-remaining", "0".parse().unwrap());
+        let err_403_rl = map_github_http_error(
+            StatusCode::FORBIDDEN,
+            &rl_headers,
+            r#"{"message":"API rate limit exceeded for installation"}"#,
+            &[],
+        );
+        assert!(err_403_rl.is_retryable(), "403 rate limit must be retryable: {err_403_rl:?}");
+        assert!(matches!(
+            err_403_rl,
+            GitRemoteError::GitHubApi {
+                status: Some(429),
+                ..
+            }
+        ));
+
+        let err_403_auth = map_github_http_error(
+            StatusCode::FORBIDDEN,
+            &HeaderMap::new(),
+            r#"{"message":"Resource not accessible by integration"}"#,
+            &[],
+        );
+        assert!(matches!(err_403_auth, GitRemoteError::AuthFailed { .. }));
+        assert!(!err_403_auth.is_retryable());
     }
 }

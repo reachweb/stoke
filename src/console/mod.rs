@@ -390,15 +390,19 @@ where
     )
 }
 
-/// Returns `true` when CLI arguments include an explicit `--path` / `--root` workspace override
-/// before `--`, so preflight checks on `cwd/config/stoke.yaml` do not block targeting another
-/// healthy workspace.
+/// Returns `true` when CLI arguments invoke a Stoke command that accepts a `--path` / `--root`
+/// workspace override AND explicitly supply that flag before `--`, so preflight/boot checks on
+/// `cwd/config/stoke.yaml` (and CWD `APP_KEY`) do not block targeting another healthy workspace.
 #[must_use]
 pub fn has_explicit_workspace_path_arg<I, T>(args: I) -> bool
 where
     I: IntoIterator<Item = T>,
     T: AsRef<std::ffi::OsStr>,
 {
+    let mut first_command: Option<String> = None;
+    let mut saw_unknown_leading_flag = false;
+    let mut has_path_flag = false;
+
     for raw in args.into_iter().skip(1) {
         let Some(arg) = raw.as_ref().to_str() else {
             continue;
@@ -406,14 +410,59 @@ where
         if arg == "--" {
             break;
         }
+        if first_command.is_none() && !saw_unknown_leading_flag {
+            if arg.starts_with('-') {
+                if is_safe_no_value_global_flag(arg) {
+                    continue;
+                }
+                saw_unknown_leading_flag = true;
+                continue;
+            }
+            first_command = Some(arg.to_owned());
+            continue;
+        }
         if matches!(arg, "--path" | "--root")
             || arg.starts_with("--path=")
             || arg.starts_with("--root=")
         {
-            return true;
+            has_path_flag = true;
         }
     }
-    false
+
+    has_path_flag
+        && matches!(
+            first_command.as_deref(),
+            Some(
+                "init"
+                    | "stoke:init"
+                    | "dev"
+                    | "stoke:dev"
+                    | "validate"
+                    | "stoke:validate"
+                    | "build"
+                    | "stoke:build"
+                    | "mcp"
+                    | "stoke:mcp"
+                    | "upgrade"
+                    | "stoke:upgrade"
+                    | "skills:sync"
+                    | "stoke:skills:sync"
+                    | "git:status"
+                    | "stoke:git:status"
+                    | "git:sync"
+                    | "stoke:git:sync"
+                    | "git:push"
+                    | "stoke:git:push"
+                    | "search:reindex"
+                    | "stoke:search:reindex"
+                    | "ai:status"
+                    | "stoke:ai:status"
+                    | "ai:translate"
+                    | "stoke:ai:translate"
+                    | "ai:alt-text"
+                    | "stoke:ai:alt-text"
+            )
+        )
 }
 
 /// Returns `true` when CLI arguments invoke a command that must tolerate a missing, malformed, or
