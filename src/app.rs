@@ -44,6 +44,9 @@ use crate::models::User;
 use crate::routes;
 use crate::services::ai_audit::register_ai_audit_listeners;
 use crate::services::auth_audit::register_auth_audit_listeners;
+use crate::services::git_automation::{
+    GitAutomationService, register_git_job_listeners, spawn_in_process_git_worker,
+};
 use crate::services::mcp_sinks::McpHttpRuntime;
 use crate::services::semantic_search::{
     attach_auto_index_store_hook, spawn_auto_index_out_of_context_worker,
@@ -498,6 +501,7 @@ impl ServiceProvider for StokeCoreProvider {
             include_loopback,
         ));
         app.instance(McpHttpRuntime::new(mcp_auth_state));
+        app.instance(GitAutomationService::new());
         app.instance(active_stoke_config.clone());
         if let Some(ai_baseline) = self.resolved_ai_env_baseline.get().cloned() {
             app.instance(ai_baseline);
@@ -650,6 +654,15 @@ impl ServiceProvider for StokeCoreProvider {
                 None
             };
             attach_auto_index_store_hook(&state.content_store, out_of_context_tx);
+
+            if is_serve
+                && let Ok(git_automation) = app.resolve::<GitAutomationService>().await
+            {
+                let (tx, rx) = tokio::sync::mpsc::channel(64);
+                git_automation.attach_in_process_sender(tx);
+                let _git_worker =
+                    spawn_in_process_git_worker((*state).clone(), (*git_automation).clone(), rx);
+            }
         }
         Ok(())
     }
@@ -723,6 +736,7 @@ pub fn configure_with_root(root_dir: impl Into<PathBuf>) -> ApplicationBuilder {
         .with_events(|events, _| {
             register_ai_audit_listeners(events);
             register_auth_audit_listeners(events);
+            register_git_job_listeners(events);
             register_webhook_job_listeners(events);
         })
         .with_providers(move |providers| {

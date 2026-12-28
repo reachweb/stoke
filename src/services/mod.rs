@@ -1,7 +1,8 @@
-//! Application-level background and integration services (AI audit, auth audit, outgoing webhooks, preview cache, semantic search, etc.).
+//! Application-level background and integration services (AI audit, auth audit, Git automation, outgoing webhooks, preview cache, semantic search, etc.).
 
 pub mod ai_audit;
 pub mod auth_audit;
+pub mod git_automation;
 pub mod mcp_sinks;
 pub mod preview_store;
 pub mod semantic_search;

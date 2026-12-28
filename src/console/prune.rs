@@ -11,7 +11,7 @@ use laravel::stream::TryStreamExt;
 use laravel::time::{Dates as _, Timestamp, ToSpan};
 use serde::{Deserialize, Serialize};
 
-use crate::models::{AuditLog, DraftAutosave, WebhookDelivery};
+use crate::models::{AuditLog, DraftAutosave, GitSyncRun, WebhookDelivery};
 
 /// Environment variable configuring `draft_autosaves` retention in days (`0` disables).
 pub const ENV_PRUNE_AUTOSAVES_DAYS: &str = "STOKE_PRUNE_AUTOSAVES_DAYS";
@@ -25,6 +25,9 @@ pub const ENV_PRUNE_AUDIT_LOGS_DAYS: &str = "STOKE_PRUNE_AUDIT_LOGS_DAYS";
 /// Environment variable configuring `agent_conversations` retention in days (`0` disables).
 pub const ENV_PRUNE_AI_CONVERSATIONS_DAYS: &str = "STOKE_PRUNE_AI_CONVERSATIONS_DAYS";
 
+/// Environment variable configuring `git_sync_runs` retention in days (`0` disables).
+pub const ENV_PRUNE_GIT_SYNCS_DAYS: &str = "STOKE_PRUNE_GIT_SYNCS_DAYS";
+
 /// Default retention window (days) for provisional `draft_autosaves`.
 pub const DEFAULT_PRUNE_AUTOSAVES_DAYS: u64 = 30;
 
@@ -36,6 +39,9 @@ pub const DEFAULT_PRUNE_AUDIT_LOGS_DAYS: u64 = 90;
 
 /// Default retention window (days) for AI `agent_conversations` (`0` disables pruning).
 pub const DEFAULT_PRUNE_AI_CONVERSATIONS_DAYS: u64 = 30;
+
+/// Default retention window (days) for historical `git_sync_runs` (`0` disables pruning).
+pub const DEFAULT_PRUNE_GIT_SYNCS_DAYS: u64 = 30;
 
 /// Default keyset batch size passed to `chunk_by_id`.
 pub const DEFAULT_PRUNE_CHUNK_SIZE: u64 = 200;
@@ -59,6 +65,8 @@ pub struct PruneRetentionConfig {
     pub audit_logs_days: Result<u64, String>,
     /// Parsed `STOKE_PRUNE_AI_CONVERSATIONS_DAYS` or validation error.
     pub ai_conversations_days: Result<u64, String>,
+    /// Parsed `STOKE_PRUNE_GIT_SYNCS_DAYS` or validation error.
+    pub git_syncs_days: Result<u64, String>,
 }
 
 impl Default for PruneRetentionConfig {
@@ -68,6 +76,7 @@ impl Default for PruneRetentionConfig {
             webhook_deliveries_days: Ok(DEFAULT_PRUNE_WEBHOOK_DELIVERIES_DAYS),
             audit_logs_days: Ok(DEFAULT_PRUNE_AUDIT_LOGS_DAYS),
             ai_conversations_days: Ok(DEFAULT_PRUNE_AI_CONVERSATIONS_DAYS),
+            git_syncs_days: Ok(DEFAULT_PRUNE_GIT_SYNCS_DAYS),
         }
     }
 }
@@ -99,6 +108,11 @@ impl PruneRetentionConfig {
                 ENV_PRUNE_AI_CONVERSATIONS_DAYS,
                 DEFAULT_PRUNE_AI_CONVERSATIONS_DAYS,
             ),
+            git_syncs_days: parse_retention_env_value(
+                env.get::<String>(ENV_PRUNE_GIT_SYNCS_DAYS).as_deref(),
+                ENV_PRUNE_GIT_SYNCS_DAYS,
+                DEFAULT_PRUNE_GIT_SYNCS_DAYS,
+            ),
         }
     }
 
@@ -127,6 +141,11 @@ impl PruneRetentionConfig {
                     .as_deref(),
                 ENV_PRUNE_AI_CONVERSATIONS_DAYS,
                 DEFAULT_PRUNE_AI_CONVERSATIONS_DAYS,
+            ),
+            git_syncs_days: parse_retention_env_value(
+                std::env::var(ENV_PRUNE_GIT_SYNCS_DAYS).ok().as_deref(),
+                ENV_PRUNE_GIT_SYNCS_DAYS,
+                DEFAULT_PRUNE_GIT_SYNCS_DAYS,
             ),
         }
     }
@@ -166,6 +185,9 @@ pub struct MaintenancePruneReport {
     /// Pruning summary for AI `agent_conversations` (chunked, transactional, TOCTOU-safe).
     #[serde(default)]
     pub ai_conversations: PruneTableSummary,
+    /// Pruning summary for historical `git_sync_runs`.
+    #[serde(default)]
+    pub git_sync_runs: PruneTableSummary,
 }
 
 /// Isolated CLI command pruning aged operational database records via `chunk_by_id`.
@@ -173,7 +195,7 @@ pub struct MaintenancePruneReport {
 #[command(
     name = "maintenance:prune",
     alias = "stoke:maintenance:prune",
-    about = "Prune expired draft autosaves, old webhook deliveries, aged audit logs, and stale AI conversations"
+    about = "Prune expired draft autosaves, old webhook deliveries, aged audit logs, stale AI conversations, and historical Git sync runs"
 )]
 pub struct MaintenancePruneCommand {
     /// Retention in days for `draft_autosaves` (`0` disables; defaults to STOKE_PRUNE_AUTOSAVES_DAYS or 30).
@@ -191,6 +213,10 @@ pub struct MaintenancePruneCommand {
     /// Retention in days for AI `agent_conversations` (`0` disables; defaults to STOKE_PRUNE_AI_CONVERSATIONS_DAYS or 30).
     #[arg(long)]
     pub ai_conversations_days: Option<u64>,
+
+    /// Retention in days for `git_sync_runs` (`0` disables; defaults to STOKE_PRUNE_GIT_SYNCS_DAYS or 30).
+    #[arg(long)]
+    pub git_syncs_days: Option<u64>,
 
     /// Keyset batch size for `chunk_by_id` (`1..=5000`, default 200).
     #[arg(long, default_value_t = DEFAULT_PRUNE_CHUNK_SIZE)]
@@ -288,13 +314,20 @@ async fn execute_prune(cmd: MaintenancePruneCommand, console: &mut Console) -> l
             return emit_prune_error(console, cmd.json, cmd.dry_run, cmd.chunk_size, &msg);
         }
     };
+    let git_syncs_days = match resolve_retention_days(cmd.git_syncs_days, &env_cfg.git_syncs_days) {
+        Ok(days) => days,
+        Err(msg) => {
+            return emit_prune_error(console, cmd.json, cmd.dry_run, cmd.chunk_size, &msg);
+        }
+    };
 
-    let (draft_autosaves, webhook_deliveries, audit_logs, ai_conversations) =
+    let (draft_autosaves, webhook_deliveries, audit_logs, ai_conversations, git_sync_runs) =
         match run_prune_tables(
             autosaves_days,
             webhooks_days,
             audit_days,
             ai_conversations_days,
+            git_syncs_days,
             cmd.chunk_size,
             cmd.dry_run,
         )
@@ -321,6 +354,7 @@ async fn execute_prune(cmd: MaintenancePruneCommand, console: &mut Console) -> l
         webhook_deliveries,
         audit_logs,
         ai_conversations,
+        git_sync_runs,
     };
 
     if cmd.json {
@@ -335,11 +369,12 @@ async fn execute_prune(cmd: MaintenancePruneCommand, console: &mut Console) -> l
             "Pruned"
         };
         console.info(format!(
-            "{verb} {} draft autosave(s), {} webhook delivery row(s), {} audit log(s), and {} AI conversation(s) (chunk_size={}).",
+            "{verb} {} draft autosave(s), {} webhook delivery row(s), {} audit log(s), {} AI conversation(s), and {} Git sync run(s) (chunk_size={}).",
             report.draft_autosaves.rows,
             report.webhook_deliveries.rows,
             report.audit_logs.rows,
             report.ai_conversations.rows,
+            report.git_sync_runs.rows,
             report.chunk_size,
         ));
     }
@@ -352,9 +387,11 @@ async fn run_prune_tables(
     webhooks_days: u64,
     audit_days: u64,
     ai_conversations_days: u64,
+    git_syncs_days: u64,
     chunk_size: u64,
     dry_run: bool,
 ) -> laravel::Result<(
+    PruneTableSummary,
     PruneTableSummary,
     PruneTableSummary,
     PruneTableSummary,
@@ -407,11 +444,22 @@ async fn run_prune_tables(
         }
     };
 
+    let git_sync_runs = if conn.schema().has_table("git_sync_runs").await? {
+        prune_git_sync_runs(git_syncs_days, chunk_size, dry_run).await?
+    } else {
+        PruneTableSummary {
+            retention_days: git_syncs_days,
+            table_present: false,
+            ..PruneTableSummary::default()
+        }
+    };
+
     Ok((
         draft_autosaves,
         webhook_deliveries,
         audit_logs,
         ai_conversations,
+        git_sync_runs,
     ))
 }
 
@@ -432,6 +480,7 @@ fn emit_prune_error(
             webhook_deliveries: PruneTableSummary::default(),
             audit_logs: PruneTableSummary::default(),
             ai_conversations: PruneTableSummary::default(),
+            git_sync_runs: PruneTableSummary::default(),
         };
         let payload = serde_json::to_string_pretty(&report).map_err(|err| {
             std::io::Error::other(format!("failed to serialize prune error report: {err}"))
@@ -512,6 +561,53 @@ async fn prune_draft_autosaves(
             let deleted = DraftAutosave::query()
                 .filter(DraftAutosave::id.is_in(ids))
                 .filter(DraftAutosave::updated_at.lt(cutoff))
+                .delete()
+                .await?;
+            rows_pruned += deleted;
+        }
+    }
+
+    Ok(PruneTableSummary {
+        retention_days,
+        rows: rows_pruned,
+        chunks,
+        table_present: true,
+    })
+}
+
+async fn prune_git_sync_runs(
+    retention_days: u64,
+    chunk_size: u64,
+    dry_run: bool,
+) -> laravel::Result<PruneTableSummary> {
+    if retention_days == 0 {
+        return Ok(PruneTableSummary {
+            retention_days: 0,
+            rows: 0,
+            chunks: 0,
+            table_present: true,
+        });
+    }
+
+    let cutoff = cutoff_timestamp(retention_days);
+    let mut rows_pruned = 0u64;
+    let mut chunks = 0u64;
+    let mut stream = GitSyncRun::query()
+        .filter(GitSyncRun::created_at.lt(cutoff))
+        .chunk_by_id(chunk_size);
+
+    while let Some(batch) = stream.try_next().await? {
+        if batch.is_empty() {
+            continue;
+        }
+        chunks += 1;
+        let ids: Vec<i64> = batch.iter().map(|row| row.id).collect();
+        if dry_run {
+            rows_pruned += batch.len() as u64;
+        } else {
+            let deleted = GitSyncRun::query()
+                .filter(GitSyncRun::id.is_in(ids))
+                .filter(GitSyncRun::created_at.lt(cutoff))
                 .delete()
                 .await?;
             rows_pruned += deleted;

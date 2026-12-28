@@ -15,7 +15,9 @@
 use std::fs;
 use std::path::Path;
 
-use app::events::{EditorialReviewUpdated, EntrySaved, McpActionLogged, PreviewUpdated};
+use app::events::{
+    EditorialReviewUpdated, EntrySaved, GitSyncUpdated, McpActionLogged, PreviewUpdated,
+};
 use app::http::middleware::reverb_hardening::{ReverbHardeningEnv, ReverbHardeningMiddleware};
 use app::models::{Role, User};
 use app::state::{AppState, PreviewOverlay};
@@ -1375,4 +1377,124 @@ async fn reverb_hardening_enforces_origin_and_throttling_across_cli_path_overrid
     );
 
     Ok(())
+}
+
+#[laravel::test]
+async fn cp_git_channel_broadcasts_immediately_and_enforces_fail_closed_rbac()
+-> laravel::Result<()> {
+    let workspace = build_realtime_workspace();
+    let app = reverb_app(workspace.path());
+
+    app.scope(async || {
+        let broadcasts = broadcast::fake();
+
+        laravel::event::dispatch(GitSyncUpdated {
+            run_id: "01JGITRUN00000000000000001".to_owned(),
+            status: "pushed".to_owned(),
+            mode: "commit_and_push".to_owned(),
+            trigger: "auto_debounced".to_owned(),
+            branch: "main".to_owned(),
+            commits_pushed: 2,
+            pr_url: None,
+            updated_at: "2026-12-28T16:00:00Z".to_owned(),
+        })
+        .await?;
+
+        broadcasts.assert_broadcasted_where::<GitSyncUpdated>(|b| {
+            !b.queued
+                && b.name == "git.sync.updated"
+                && b.channels == ["private-cp.git"]
+                && b.payload["runId"] == "01JGITRUN00000000000000001"
+                && b.payload["status"] == "pushed"
+                && b.payload["commitsPushed"] == 2
+        });
+
+        let admin = create!(User {
+            name: "Git Admin",
+            email: "git-admin@fieldnotes.dev",
+            password: "GitChannelPass2026!",
+            is_super_admin: true,
+        })
+        .await?;
+
+        let writer = create!(User {
+            name: "Plain Writer",
+            email: "writer@fieldnotes.dev",
+            password: "GitChannelPass2026!",
+            is_super_admin: false,
+        })
+        .await?;
+        let writer_role = create!(Role {
+            handle: "articles_only".to_owned(),
+            title: "Articles Only".to_owned(),
+            permissions: json!(["entries.view:articles", "entries.edit:articles"]),
+        })
+        .await?;
+        assign_role(&writer, &writer_role).await?;
+
+        let pusher = create!(User {
+            name: "Git Pusher",
+            email: "pusher@fieldnotes.dev",
+            password: "GitChannelPass2026!",
+            is_super_admin: false,
+        })
+        .await?;
+        let push_role = create!(Role {
+            handle: "git_pusher".to_owned(),
+            title: "Git Pusher".to_owned(),
+            permissions: json!(["git.push"]),
+        })
+        .await?;
+        assign_role(&pusher, &push_role).await?;
+
+        // Guest is rejected.
+        app.post("/broadcasting/auth")
+            .json(json!({
+                "socket_id": TEST_SOCKET_ID,
+                "channel_name": "private-cp.git"
+            }))
+            .await
+            .assert_status(403);
+
+        // User without Git permission is rejected.
+        app.post("/broadcasting/auth")
+            .acting_as(&writer)
+            .json(json!({
+                "socket_id": TEST_SOCKET_ID,
+                "channel_name": "private-cp.git"
+            }))
+            .await
+            .assert_status(403);
+
+        // User with `git.push` (part of GIT_VIEW_PERMISSIONS) is authorized with valid HMAC.
+        let pusher_resp = app
+            .post("/broadcasting/auth")
+            .acting_as(&pusher)
+            .json(json!({
+                "socket_id": TEST_SOCKET_ID,
+                "channel_name": "private-cp.git"
+            }))
+            .await;
+        pusher_resp.assert_ok();
+        let expected_auth = compute_pusher_auth(
+            TEST_REVERB_APP_SECRET,
+            TEST_REVERB_APP_KEY,
+            &format!("{TEST_SOCKET_ID}:private-cp.git"),
+        );
+        let body: Value = pusher_resp.json();
+        assert_eq!(body["auth"], expected_auth);
+
+        // Super-admin is authorized.
+        app.post("/broadcasting/auth")
+            .acting_as(&admin)
+            .json(json!({
+                "socket_id": TEST_SOCKET_ID,
+                "channel_name": "private-cp.git"
+            }))
+            .await
+            .assert_ok();
+
+        Ok(())
+    })
+    .await
 }

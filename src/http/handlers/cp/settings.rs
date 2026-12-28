@@ -26,9 +26,11 @@ use laravel::db::{self, Driver};
 use laravel::http::{IntoResponse, Redirect, Request, Response, StatusCode};
 use laravel::inertia::{Inertia, props};
 use laravel::time::ToSpan;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Value, json};
-use stoke_core::config::{AiModelTier, ConfigError, SiteConfig};
+use stoke_core::config::{
+    AiModelTier, ConfigError, GitAuthMethod, GitConflictStrategy, GitPushMode, SiteConfig,
+};
 use stoke_core::search::{SearchError, SearchIndex, SemanticSearchIndex};
 use stoke_core::store::StoreError;
 use stoke_templates::{FilesystemAssetChecker, ProjectValidator};
@@ -46,11 +48,13 @@ use crate::http::handlers::cp::entries::{
     color_presets_from_config, format_relative_time, json_no_store, read_json_payload,
     record_cp_audit, wants_json_api,
 };
+use crate::http::handlers::cp::git::{project_push_config, project_summary};
 use crate::http::handlers::cp::shared::{extract_site_domain, initials_for_name};
 use crate::http::precognition::{
     error_to_axum_response, precognitive_rejection_for_errors, response_to_axum,
 };
 use crate::models::{AuditLog, EntryEmbedding, McpToken, Role, User};
+use crate::services::git_automation::{GitAutomationService, check_git_worker_health};
 use crate::services::semantic_search::LaravelSemanticSearch;
 use crate::state::AppState;
 
@@ -308,6 +312,20 @@ fn map_config_error(err: &ConfigError) -> FieldError {
             let key = match *field {
                 "brand.name" => "brandName",
                 "brand.accent_hex" => "accentHex",
+                "git.branch" => "branch",
+                "git.remote" => "remote",
+                "git.commit_template" => "commitTemplate",
+                "git.batch_commit_template" => "batchCommitTemplate",
+                "git.queue.dispatch_delay_seconds" => "dispatchDelaySeconds",
+                "git.pr_branch" => "prBranch",
+                "git.pr_branch_prefix" => "prBranchPrefix",
+                "git.auth.github_app_id" => "githubAppId",
+                "git.auth.github_installation_id" => "githubInstallationId",
+                "git.auth.github_api_base_url" => "githubApiBaseUrl",
+                "git.auth.username" => "username",
+                "git.auth.bot_name" => "botName",
+                "git.auth.bot_email" => "botEmail",
+                "git.auth.ssh_known_hosts_path" => "sshKnownHostsPath",
                 f if f.starts_with("sites") => "sites",
                 other => other,
             };
@@ -335,6 +353,7 @@ fn map_config_error(err: &ConfigError) -> FieldError {
 pub async fn index(
     Authenticated(_user): Authenticated<User>,
     state: Inject<AppState>,
+    automation: Inject<GitAutomationService>,
     request: Request,
 ) -> laravel::Result<Response> {
     let config = state.content_store.config();
@@ -387,13 +406,9 @@ pub async fn index(
         "presets": presets,
     });
 
-    let git = json!({
-        "enabled": config.git.enabled,
-        "branch": config.git.branch,
-        "autoCommit": config.git.auto_commit,
-        "trackMedia": config.git.track_media,
-        "commitTemplate": config.git.commit_template,
-    });
+    let secret_presence = automation.resolve_secrets(&state.root_dir).presence();
+    let git = project_push_config(&config.git, secret_presence);
+    let git_settings_url = format!("{cp_prefix}/settings/git");
 
     let now_ts = laravel::now().timestamp();
     let active_token_count: u64 = McpToken::query()
@@ -470,6 +485,7 @@ pub async fn index(
                 "sites": sites,
                 "media": media,
                 "git": git,
+                "gitSettingsUrl": git_settings_url,
                 "mcp": mcp,
                 "users": users,
                 "roles": roles,
@@ -486,6 +502,7 @@ pub async fn index(
             sites,
             media,
             git,
+            gitSettingsUrl => git_settings_url,
             mcp,
             users,
             roles,
@@ -1133,6 +1150,629 @@ pub async fn ai_update(
 
     inertia.flash("success", &message);
     Ok(Redirect::to(format!("{cp_prefix}/settings/ai")).into_response())
+}
+
+// ============================================================================
+// Git Remote & Automation Settings (`T9.5`, Paraframe `frame:9ul5skf7tl`)
+// ============================================================================
+
+/// Deserializes an explicit JSON field that may be a string or `null` into `Some(Option<String>)`,
+/// while keeping omitted fields as `None` via `#[serde(default)]`.
+fn deserialize_nullable_string<'de, D>(deserializer: D) -> Result<Option<Option<String>>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let opt = Option::<String>::deserialize(deserializer)?;
+    Ok(Some(opt))
+}
+
+/// Strictly non-secret Git configuration update payload (`PUT /cp/settings/git`).
+///
+/// Uses `deny_unknown_fields` so any request attempting to submit credentials (`token`,
+/// `githubAppPrivateKey`, `sshPrivateKey`, `secret`, etc.) is rejected fail-closed with `422`
+/// and never written to `config/stoke.yaml`.
+#[derive(Debug, Deserialize, Default)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct UpdateGitSettingsPayload {
+    #[serde(default)]
+    enabled: Option<bool>,
+    #[serde(default)]
+    branch: Option<String>,
+    #[serde(default)]
+    remote: Option<String>,
+    #[serde(default, alias = "auto_commit")]
+    auto_commit: Option<bool>,
+    #[serde(default, alias = "auto_push")]
+    auto_push: Option<bool>,
+    #[serde(default, alias = "track_media")]
+    track_media: Option<bool>,
+    #[serde(default, alias = "commit_template")]
+    commit_template: Option<String>,
+    #[serde(default, alias = "batch_commit_template")]
+    batch_commit_template: Option<String>,
+    #[serde(default, alias = "queue_enabled")]
+    queue_enabled: Option<bool>,
+    #[serde(default, alias = "dispatch_delay_seconds")]
+    dispatch_delay_seconds: Option<u64>,
+    #[serde(default, alias = "in_process_fallback")]
+    in_process_fallback: Option<bool>,
+    #[serde(default, alias = "push_mode")]
+    push_mode: Option<String>,
+    #[serde(default, alias = "pr_branch")]
+    pr_branch: Option<String>,
+    #[serde(default, alias = "pr_branch_prefix")]
+    pr_branch_prefix: Option<String>,
+    #[serde(default, alias = "pr_draft")]
+    pr_draft: Option<bool>,
+    #[serde(default, alias = "conflict_strategy")]
+    conflict_strategy: Option<String>,
+    #[serde(default, alias = "commit_ci_skip")]
+    commit_ci_skip: Option<bool>,
+    #[serde(default, alias = "auth_method")]
+    auth_method: Option<String>,
+    #[serde(
+        default,
+        alias = "github_app_id",
+        deserialize_with = "deserialize_nullable_string"
+    )]
+    github_app_id: Option<Option<String>>,
+    #[serde(
+        default,
+        alias = "github_installation_id",
+        deserialize_with = "deserialize_nullable_string"
+    )]
+    github_installation_id: Option<Option<String>>,
+    #[serde(default)]
+    username: Option<String>,
+    #[serde(
+        default,
+        alias = "bot_name",
+        deserialize_with = "deserialize_nullable_string"
+    )]
+    bot_name: Option<Option<String>>,
+    #[serde(
+        default,
+        alias = "bot_email",
+        deserialize_with = "deserialize_nullable_string"
+    )]
+    bot_email: Option<Option<String>>,
+}
+
+/// Normalized, validated non-secret Git settings patch for `PUT /cp/settings/git`.
+struct GitSettingsPatch {
+    enabled: Option<bool>,
+    branch: Option<String>,
+    remote: Option<String>,
+    auto_commit: Option<bool>,
+    auto_push: Option<bool>,
+    track_media: Option<bool>,
+    commit_template: Option<String>,
+    batch_commit_template: Option<String>,
+    queue_enabled: Option<bool>,
+    dispatch_delay_seconds: Option<u64>,
+    in_process_fallback: Option<bool>,
+    push_mode: Option<GitPushMode>,
+    pr_branch: Option<String>,
+    pr_branch_prefix: Option<String>,
+    pr_draft: Option<bool>,
+    conflict_strategy: Option<GitConflictStrategy>,
+    commit_ci_skip: Option<bool>,
+    auth_method: Option<GitAuthMethod>,
+    github_app_id: Option<Option<String>>,
+    github_installation_id: Option<Option<String>>,
+    username: Option<String>,
+    bot_name: Option<Option<String>>,
+    bot_email: Option<Option<String>>,
+}
+
+impl GitSettingsPatch {
+    fn apply(&self, git: &mut stoke_core::config::GitConfig) {
+        if let Some(v) = self.enabled {
+            git.enabled = v;
+        }
+        if let Some(ref v) = self.branch {
+            git.branch = v.clone();
+        }
+        if let Some(ref v) = self.remote {
+            git.remote = v.clone();
+        }
+        if let Some(v) = self.auto_commit {
+            git.auto_commit = v;
+        }
+        if let Some(v) = self.auto_push {
+            git.auto_push = v;
+        }
+        if let Some(v) = self.track_media {
+            git.track_media = v;
+        }
+        if let Some(ref v) = self.commit_template {
+            git.commit_template = v.clone();
+        }
+        if let Some(ref v) = self.batch_commit_template {
+            git.batch_commit_template = v.clone();
+        }
+        if let Some(v) = self.queue_enabled {
+            git.queue.enabled = v;
+        }
+        if let Some(v) = self.dispatch_delay_seconds {
+            git.queue.dispatch_delay_seconds = v;
+        }
+        if let Some(v) = self.in_process_fallback {
+            git.queue.in_process_fallback = v;
+        }
+        if let Some(v) = self.push_mode {
+            git.push_mode = v;
+        }
+        if let Some(ref v) = self.pr_branch {
+            git.pr_branch = v.clone();
+        }
+        if let Some(ref v) = self.pr_branch_prefix {
+            git.pr_branch_prefix = v.clone();
+        }
+        if let Some(v) = self.pr_draft {
+            git.pr_draft = v;
+        }
+        if let Some(v) = self.conflict_strategy {
+            git.conflict_strategy = v;
+        }
+        if let Some(v) = self.commit_ci_skip {
+            git.commit_ci_skip = v;
+        }
+        if let Some(v) = self.auth_method {
+            git.auth.method = v;
+        }
+        if let Some(ref v) = self.github_app_id {
+            git.auth.github_app_id = v.clone();
+        }
+        if let Some(ref v) = self.github_installation_id {
+            git.auth.github_installation_id = v.clone();
+        }
+        if let Some(ref v) = self.username {
+            git.auth.username = v.clone();
+        }
+        if let Some(ref v) = self.bot_name {
+            git.auth.bot_name = v.clone();
+        }
+        if let Some(ref v) = self.bot_email {
+            git.auth.bot_email = v.clone();
+        }
+    }
+}
+
+fn normalize_nullable_string(raw: Option<Option<String>>) -> Option<Option<String>> {
+    raw.map(|inner| {
+        inner
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+    })
+}
+
+/// Precognition-aware validated payload for `PUT /cp/settings/git`.
+pub struct ValidatedGitSettingsUpdate {
+    patch: GitSettingsPatch,
+    original_cp_prefix: String,
+    request: Request,
+}
+
+impl<S: Send + Sync> FromRequest<S> for ValidatedGitSettingsUpdate {
+    type Rejection = AxumResponse;
+
+    async fn from_request(
+        http_req: laravel::axum::http::Request<Body>,
+        state: &S,
+    ) -> Result<Self, Self::Rejection> {
+        let mut request = Request::from_request(http_req, state)
+            .await
+            .map_err(error_to_axum_response)?;
+        let app_state = laravel::resolve::<AppState>()
+            .await
+            .map_err(error_to_axum_response)?;
+
+        let payload: UpdateGitSettingsPayload = read_json_payload(&mut request)
+            .await
+            .map_err(error_to_axum_response)?;
+
+        let mut updated = (*app_state.content_store.config()).clone();
+        let original_cp_prefix = updated.brand.cp_prefix.clone();
+        let mut errors = Vec::new();
+
+        let push_mode = match payload.push_mode.as_deref() {
+            None => None,
+            Some(raw) => match raw.trim().to_ascii_lowercase().as_str() {
+                "direct" => Some(GitPushMode::Direct),
+                "pull_request" => Some(GitPushMode::PullRequest),
+                other => {
+                    errors.push(FieldError::new(
+                        "pushMode",
+                        format!(
+                            "Invalid push mode '{other}'. Expected 'direct' or 'pull_request'."
+                        ),
+                    ));
+                    None
+                }
+            },
+        };
+
+        let conflict_strategy = match payload.conflict_strategy.as_deref() {
+            None => None,
+            Some(raw) => match raw.trim().to_ascii_lowercase().as_str() {
+                "fail_fast" => Some(GitConflictStrategy::FailFast),
+                "rebase_or_fail" => Some(GitConflictStrategy::RebaseOrFail),
+                "rebase_then_pr" => Some(GitConflictStrategy::RebaseThenPr),
+                other => {
+                    errors.push(FieldError::new(
+                        "conflictStrategy",
+                        format!(
+                            "Invalid conflict strategy '{other}'. Expected 'fail_fast', 'rebase_or_fail', or 'rebase_then_pr'."
+                        ),
+                    ));
+                    None
+                }
+            },
+        };
+
+        let auth_method = match payload.auth_method.as_deref() {
+            None => None,
+            Some(raw) => match raw.trim().to_ascii_lowercase().as_str() {
+                "none" => Some(GitAuthMethod::None),
+                "github_app" => Some(GitAuthMethod::GithubApp),
+                "pat" => Some(GitAuthMethod::Pat),
+                "ssh_deploy_key" => Some(GitAuthMethod::SshDeployKey),
+                other => {
+                    errors.push(FieldError::new(
+                        "authMethod",
+                        format!(
+                            "Invalid auth method '{other}'. Expected 'none', 'github_app', 'pat', or 'ssh_deploy_key'."
+                        ),
+                    ));
+                    None
+                }
+            },
+        };
+
+        let patch = GitSettingsPatch {
+            enabled: payload.enabled,
+            branch: payload.branch.map(|s| s.trim().to_owned()),
+            remote: payload.remote.map(|s| s.trim().to_owned()),
+            auto_commit: payload.auto_commit,
+            auto_push: payload.auto_push,
+            track_media: payload.track_media,
+            commit_template: payload.commit_template.map(|s| s.trim().to_owned()),
+            batch_commit_template: payload.batch_commit_template.map(|s| s.trim().to_owned()),
+            queue_enabled: payload.queue_enabled,
+            dispatch_delay_seconds: payload.dispatch_delay_seconds,
+            in_process_fallback: payload.in_process_fallback,
+            push_mode,
+            pr_branch: payload.pr_branch.map(|s| s.trim().to_owned()),
+            pr_branch_prefix: payload.pr_branch_prefix.map(|s| s.trim().to_owned()),
+            pr_draft: payload.pr_draft,
+            conflict_strategy,
+            commit_ci_skip: payload.commit_ci_skip,
+            auth_method,
+            github_app_id: normalize_nullable_string(payload.github_app_id),
+            github_installation_id: normalize_nullable_string(payload.github_installation_id),
+            username: payload.username.map(|s| s.trim().to_owned()),
+            bot_name: normalize_nullable_string(payload.bot_name),
+            bot_email: normalize_nullable_string(payload.bot_email),
+        };
+
+        patch.apply(&mut updated.git);
+        updated.brand.cp_prefix = original_cp_prefix.clone();
+
+        for err in updated.validate_all() {
+            let mapped = map_config_error(&err);
+            if !errors.iter().any(|e| e.field_path == mapped.field_path) {
+                errors.push(mapped);
+            }
+        }
+
+        if request.is_precognitive() {
+            if let Some(rejection) = precognitive_rejection_for_errors(&request, errors) {
+                return Err(rejection);
+            }
+            return Ok(Self {
+                patch,
+                original_cp_prefix,
+                request,
+            });
+        }
+
+        if !errors.is_empty() {
+            let resp = handle_settings_validation_error(&request, errors)
+                .map_err(error_to_axum_response)?;
+            return Err(response_to_axum(resp));
+        }
+
+        Ok(Self {
+            patch,
+            original_cp_prefix,
+            request,
+        })
+    }
+}
+
+/// `GET /cp/settings/git` — Git remote, background queue, Pull Request & authentication settings
+/// (`T9.5`, Paraframe `frame:9ul5skf7tl`). Strictly secret-free (never exposes `.env` keys/tokens).
+pub async fn git_index(
+    Authenticated(_user): Authenticated<User>,
+    state: Inject<AppState>,
+    automation: Inject<GitAutomationService>,
+    request: Request,
+) -> laravel::Result<Response> {
+    let config = state.content_store.config();
+    let cp_prefix = config.brand.cp_prefix.trim_end_matches('/');
+
+    let secret_presence = automation.resolve_secrets(&state.root_dir).presence();
+    let git_settings = project_push_config(&config.git, secret_presence);
+    let raw_summary = state.git_service.summary(&config.git.branch).await;
+    let summary = project_summary(&raw_summary, config.git.enabled, config.git.auto_commit);
+
+    let remote = if raw_summary.is_repo {
+        state
+            .git_service
+            .inspect_remote(&config.git.remote)
+            .await
+            .ok()
+            .flatten()
+    } else {
+        None
+    };
+    let remotes = if raw_summary.is_repo {
+        state.git_service.list_remotes().await.unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    let worker_health = check_git_worker_health().await;
+
+    let last_saved_row = AuditLog::query()
+        .filter(
+            AuditLog::action.eq("cp.settings.git.update") | AuditLog::action.eq("cp.settings.update"),
+        )
+        .order_by(AuditLog::id.desc())
+        .first()
+        .await
+        .ok()
+        .flatten();
+    let last_saved = if let Some(row) = last_saved_row {
+        let dt = jiff_to_chrono(row.created_at).unwrap_or_else(|_| Utc::now());
+        let actor = match row.actor_id.as_deref() {
+            Some(raw) => {
+                let trimmed = raw.trim();
+                let numeric = trimmed.strip_prefix("user:").unwrap_or(trimmed);
+                if !numeric.is_empty()
+                    && numeric.bytes().all(|b| b.is_ascii_digit())
+                    && let Ok(uid) = numeric.parse::<i64>()
+                    && uid > 0
+                    && let Ok(Some(found)) = User::find(uid).await
+                {
+                    found.name
+                } else {
+                    raw.to_owned()
+                }
+            }
+            None => "Admin".to_owned(),
+        };
+        Some(json!({
+            "dateLabel": dt.format("%b %-d").to_string(),
+            "relativeLabel": format_relative_time(dt, Utc::now()),
+            "actor": actor,
+            "commitHash": row.after_hash.as_deref().map(|h| h.chars().take(7).collect::<String>()),
+        }))
+    } else {
+        None
+    };
+
+    let config_path = "config/stoke.yaml".to_owned();
+    let save_url = format!("{cp_prefix}/settings/git");
+    let test_connection_url = format!("{cp_prefix}/git/test-connection");
+    let git_url = format!("{cp_prefix}/git");
+    let settings_url = format!("{cp_prefix}/settings");
+    let ai_settings_url = format!("{cp_prefix}/settings/ai");
+    let tokens_url = format!("{cp_prefix}/settings/tokens");
+
+    if wants_json_api(&request) {
+        return Ok(json_no_store(
+            StatusCode::OK,
+            json!({
+                "gitSettings": git_settings,
+                "remote": remote,
+                "remotes": remotes,
+                "summary": summary,
+                "workerHealth": worker_health,
+                "lastSaved": last_saved,
+                "configPath": config_path,
+                "saveUrl": save_url,
+                "testConnectionUrl": test_connection_url,
+                "gitUrl": git_url,
+                "settingsUrl": settings_url,
+                "aiSettingsUrl": ai_settings_url,
+                "tokensUrl": tokens_url,
+            }),
+        ));
+    }
+
+    let mut resp = render_cp(
+        "Settings/Git",
+        props! {
+            gitSettings => git_settings,
+            remote,
+            remotes,
+            summary,
+            workerHealth => worker_health,
+            lastSaved => last_saved,
+            configPath => config_path,
+            saveUrl => save_url,
+            testConnectionUrl => test_connection_url,
+            gitUrl => git_url,
+            settingsUrl => settings_url,
+            aiSettingsUrl => ai_settings_url,
+            tokensUrl => tokens_url,
+        },
+    )
+    .into_response();
+    resp.headers_mut().insert(
+        laravel::http::header::CACHE_CONTROL,
+        laravel::http::header::HeaderValue::from_static("private, no-store, max-age=0"),
+    );
+    resp.headers_mut().insert(
+        laravel::http::header::PRAGMA,
+        laravel::http::header::HeaderValue::from_static("no-cache"),
+    );
+    Ok(resp)
+}
+
+/// `PUT /cp/settings/git` — Atomically persists non-secret `git.*` configuration fields into
+/// `config/stoke.yaml` and reloads `ContentStore` live. Gated on `GIT_MANAGE_PERMISSIONS`.
+pub async fn git_update(
+    Authenticated(user): Authenticated<User>,
+    state: Inject<AppState>,
+    automation: Inject<GitAutomationService>,
+    inertia: Inertia,
+    validated: ValidatedGitSettingsUpdate,
+) -> laravel::Result<Response> {
+    let ValidatedGitSettingsUpdate {
+        patch,
+        original_cp_prefix,
+        request,
+    } = validated;
+
+    let (effective, digest, _generation) = match state
+        .content_store
+        .update_config(|cfg| {
+            patch.apply(&mut cfg.git);
+            Ok(())
+        })
+        .await
+    {
+        Ok(res) => res,
+        Err(StoreError::Config(err)) => {
+            return handle_settings_validation_error(&request, vec![map_config_error(&err)]);
+        }
+        Err(err) => {
+            return Err(
+                io::Error::other(format!("Failed to update config/stoke.yaml: {err}")).into(),
+            );
+        }
+    };
+
+    // Clear cached GitHub App installation tokens and Git summary cache so changed remote/branch/
+    // app settings take effect immediately.
+    automation.token_cache().clear().await;
+    state.invalidate_git_summary_cache();
+
+    let mut env_overrides: Vec<&'static str> = Vec::new();
+    if let Some(req_val) = patch.enabled
+        && effective.git.enabled != req_val
+    {
+        env_overrides.push("STOKE_GIT_ENABLED");
+    }
+    if let Some(ref req_val) = patch.branch
+        && &effective.git.branch != req_val
+    {
+        env_overrides.push("STOKE_GIT_BRANCH");
+    }
+    if let Some(ref req_val) = patch.remote
+        && &effective.git.remote != req_val
+    {
+        env_overrides.push("STOKE_GIT_REMOTE");
+    }
+    if let Some(req_val) = patch.auto_commit
+        && effective.git.auto_commit != req_val
+    {
+        env_overrides.push("STOKE_GIT_AUTO_COMMIT");
+    }
+    if let Some(req_val) = patch.auto_push
+        && effective.git.auto_push != req_val
+    {
+        env_overrides.push("STOKE_GIT_AUTO_PUSH");
+    }
+    if let Some(req_val) = patch.track_media
+        && effective.git.track_media != req_val
+    {
+        env_overrides.push("STOKE_GIT_TRACK_MEDIA");
+    }
+    if let Some(req_val) = patch.queue_enabled
+        && effective.git.queue.enabled != req_val
+    {
+        env_overrides.push("STOKE_GIT_QUEUE_ENABLED");
+    }
+    if let Some(req_val) = patch.dispatch_delay_seconds
+        && effective.git.queue.dispatch_delay_seconds != req_val
+    {
+        env_overrides.push("STOKE_GIT_DISPATCH_DELAY_SECONDS");
+    }
+    if let Some(req_val) = patch.push_mode
+        && effective.git.push_mode != req_val
+    {
+        env_overrides.push("STOKE_GIT_PUSH_MODE");
+    }
+    if let Some(req_val) = patch.conflict_strategy
+        && effective.git.conflict_strategy != req_val
+    {
+        env_overrides.push("STOKE_GIT_CONFLICT_STRATEGY");
+    }
+    if let Some(req_val) = patch.auth_method
+        && effective.git.auth.method != req_val
+    {
+        env_overrides.push("STOKE_GIT_AUTH_METHOD");
+    }
+
+    record_cp_audit(
+        &user,
+        "cp.settings.git.update",
+        Some("config/stoke.yaml".to_owned()),
+        Some(format!(
+            "Updated Git settings (enabled={}, remote={}, branch={}, auto_push={}, push_mode={}, conflict_strategy={}, auth={})",
+            effective.git.enabled,
+            effective.git.remote,
+            effective.git.branch,
+            effective.git.auto_push,
+            effective.git.push_mode.as_str(),
+            effective.git.conflict_strategy.as_str(),
+            effective.git.auth.method.as_str(),
+        )),
+        None,
+        Some(digest),
+    )
+    .await;
+
+    state
+        .auto_commit_if_enabled(
+            &["config/stoke.yaml".to_owned()],
+            "config",
+            "update",
+            "git-settings",
+            &stoke_git::GitAuthor::new(&user.name, &user.email),
+        )
+        .await;
+
+    let secret_presence = automation.resolve_secrets(&state.root_dir).presence();
+    let git_settings = project_push_config(&effective.git, secret_presence);
+
+    let cp_prefix = original_cp_prefix.trim_end_matches('/');
+    let message = if env_overrides.is_empty() {
+        "Git settings saved and reloaded.".to_owned()
+    } else {
+        format!(
+            "Saved to config/stoke.yaml, but environment override(s) remain active: {}.",
+            env_overrides.join(", ")
+        )
+    };
+
+    if wants_json_api(&request) {
+        return Ok(json_no_store(
+            StatusCode::OK,
+            json!({
+                "ok": true,
+                "gitSettings": git_settings,
+                "envOverrides": env_overrides,
+                "message": message,
+            }),
+        ));
+    }
+
+    inertia.flash("success", &message);
+    Ok(Redirect::to(format!("{cp_prefix}/settings/git")).into_response())
 }
 
 /// `POST /cp/settings/reindex` — Rebuilds the SQLite FTS5 search index (default) or semantic

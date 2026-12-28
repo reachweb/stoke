@@ -28,6 +28,7 @@ use laravel::routing::Params;
 use laravel::session::Session;
 use serde::Serialize;
 
+use crate::http::handlers::cp::git::GIT_VIEW_PERMISSIONS;
 use crate::http::handlers::cp::shared::initials_for_name;
 use crate::models::{Role, User};
 use crate::state::{AppState, is_valid_preview_channel_token};
@@ -77,6 +78,7 @@ pub fn routes(channel: &mut Channels) {
     channel.private("cp.collection.{handle}", authorize_collection);
     channel.private("cp.ai.inbox", authorize_ai_inbox);
     channel.private("cp.ai.task.{task_id}", authorize_ai_task);
+    channel.private("cp.git", authorize_git);
     channel.presence("cp.entry.{collection}.{id}", authorize_entry_presence);
 }
 
@@ -208,6 +210,16 @@ async fn authorize_ai_task(
     Authenticated(user): Authenticated<User>,
 ) -> laravel::Result<bool> {
     Ok(load_authorized_task_run(&task_id, &user).await?.is_some())
+}
+
+/// Authorizes `private-cp.git` strictly for authenticated Control Panel users who hold at least
+/// one Git view/commit/push/manage or settings permission (fail-closed).
+async fn authorize_git(Authenticated(user): Authenticated<User>) -> laravel::Result<bool> {
+    if user.is_super_admin {
+        return Ok(true);
+    }
+    let roles = load_user_roles(&user).await?;
+    Ok(roles_allow_any(&user, &roles, GIT_VIEW_PERMISSIONS, None))
 }
 
 /// Authorizes `presence-cp.entry.{collection}.{id}` for authenticated users permitted to access an

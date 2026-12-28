@@ -2,6 +2,10 @@ use std::io::Write as _;
 use std::process::ExitCode;
 
 fn main() -> ExitCode {
+    if app::console::is_git_cred_invocation(std::env::args_os()) {
+        return app::console::git_cred::run_from_process_args();
+    }
+
     if app::console::is_top_level_version_invocation(std::env::args_os()) {
         println!("{}", app::console::STOKE_VERSION_BANNER);
         return ExitCode::SUCCESS;
