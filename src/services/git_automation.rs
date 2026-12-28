@@ -25,7 +25,7 @@ use stoke_git::{
 };
 use tokio::sync::mpsc;
 
-use crate::console::workspace_db::parse_dotenv_file;
+use crate::console::workspace_db::{parse_dotenv_file, paths_match};
 use crate::events::GitSyncUpdated;
 use crate::models::{GitPendingMutation, GitSyncRun};
 use crate::state::AppState;
@@ -33,11 +33,25 @@ use crate::state::AppState;
 /// Cross-process cache lock key serializing all Stoke Git commit/fetch/rebase/push runs.
 pub const GIT_SYNC_LOCK_KEY: &str = "stoke:git:sync";
 
-/// Cross-process cache lock TTL (3 minutes, exceeding `GitSyncJob`'s 90s execution timeout).
+/// Cross-process cache lock TTL (3 minutes, periodically refreshed while held).
 const GIT_SYNC_LOCK_TTL_SECS: i64 = 180;
+
+/// Interval (seconds) between background `lock.refresh()` heartbeats while holding `stoke:git:sync`.
+const GIT_SYNC_LOCK_RENEW_INTERVAL_SECS: u64 = 45;
+
+/// Inner execution timeout for queued Git sync jobs (4 minutes — 60s below the 300s job timeout so
+/// SQL telemetry & clean rebase abort complete before worker termination).
+const GIT_SYNC_INNER_TIMEOUT_SECS: u64 = 240;
 
 /// Maximum sanitized error length stored in `git_sync_runs.error_message`.
 const MAX_SYNC_ERROR_CHARS: usize = 512;
+
+/// Byte ceiling for batched commit messages including `Co-authored-by:` trailers (safely below
+/// `stoke_git`'s 4,096-byte `MAX_COMMIT_MESSAGE_BYTES` limit).
+const MAX_BATCH_COMMIT_MESSAGE_BYTES: usize = 3_800;
+
+/// Maximum consecutive 500-row batches drained in a single sync/in-process flush pass.
+const MAX_DRAIN_BATCHES: usize = 10;
 
 /// Number of tries configured on [`GitSyncJob`] and [`GitManualPushJob`].
 const GIT_SYNC_MAX_TRIES: u32 = 4;
@@ -332,35 +346,40 @@ impl GitAutomationService {
         let mode = effective_auto_sync_mode(git_cfg);
         let delay_secs = git_cfg.queue.dispatch_delay_seconds;
         let is_sync_queue = is_sync_queue_connection();
+        let run_sync_directly = is_sync_queue || !git_cfg.queue.enabled;
 
         // Single-process debounced fallback when `QUEUE_CONNECTION=sync` and explicitly opted in.
         if is_sync_queue
+            && git_cfg.queue.enabled
             && git_cfg.queue.in_process_fallback
             && let Some(tx) = self.in_process_tx.get()
         {
-            let _ = tx.try_send(Duration::from_secs(delay_secs));
-            return Ok(Some(GitSyncDispatchResult {
-                run_id: ulid::Ulid::generate().to_string(),
-                job_id: None,
-                status: "queued".to_owned(),
-                mode: mode.as_str().to_owned(),
-                trigger: GitSyncTrigger::AutoDebounced.as_str().to_owned(),
-                queued: true,
-                absorbed_by_unique_lock: false,
-            }));
+            match tx.try_send(Duration::from_secs(delay_secs)) {
+                Ok(()) | Err(mpsc::error::TrySendError::Full(_)) => {
+                    return Ok(Some(GitSyncDispatchResult {
+                        run_id: ulid::Ulid::generate().to_string(),
+                        job_id: None,
+                        status: "queued".to_owned(),
+                        mode: mode.as_str().to_owned(),
+                        trigger: GitSyncTrigger::AutoDebounced.as_str().to_owned(),
+                        queued: true,
+                        absorbed_by_unique_lock: false,
+                    }));
+                }
+                Err(mpsc::error::TrySendError::Closed(_)) => {
+                    tracing::warn!(
+                        target: "stoke::git",
+                        "in-process Git fallback worker channel closed; falling back to synchronous sync"
+                    );
+                }
+            }
         }
 
         let in_http_request = Context::current().is_some_and(|ctx| ctx.is_request());
         let remote = git_cfg.remote.clone();
-        let branch = git_cfg.branch.clone();
-        let target_branch = (mode == GitSyncMode::PullRequest).then(|| git_cfg.branch.clone());
-        let effective_branch = if mode == GitSyncMode::PullRequest {
-            git_cfg.pr_branch.clone()
-        } else {
-            branch
-        };
+        let (effective_branch, target_branch) = effective_sync_branches(git_cfg, mode);
 
-        if in_http_request && !is_sync_queue {
+        if in_http_request && !run_sync_directly {
             let run_id = ulid::Ulid::generate().to_string();
             let run_id_for_finish = run_id.clone();
             context::on_finish_for("stoke:git:auto_sync", move || async move {
@@ -386,64 +405,71 @@ impl GitAutomationService {
             }));
         }
 
-        // If `QUEUE_CONNECTION=sync` without in_process_fallback, execute directly so tests and
-        // zero-worker setups don't block on `delay_secs`.
-        if is_sync_queue {
-            let run_id = ulid::Ulid::generate().to_string();
-            create_sync_run_row(
-                &run_id,
-                None,
-                GitSyncTrigger::AutoDebounced,
-                mode,
-                "queued",
-                &remote,
-                &effective_branch,
-                target_branch.as_deref(),
-                None,
-            )
-            .await?;
-            match self
-                .execute_sync_run(
-                    state,
+        // If `git.queue.enabled == false` or `QUEUE_CONNECTION=sync` without in_process_fallback,
+        // execute directly (draining >500-row bursts in bounded batches).
+        if run_sync_directly {
+            let mut last_result: Option<GitSyncDispatchResult> = None;
+            for _ in 0..MAX_DRAIN_BATCHES {
+                let run_id = ulid::Ulid::generate().to_string();
+                create_sync_run_row(
                     &run_id,
+                    None,
                     GitSyncTrigger::AutoDebounced,
                     mode,
+                    "queued",
+                    &remote,
+                    &effective_branch,
+                    target_branch.as_deref(),
                     None,
-                    1,
-                    false,
-                    false,
                 )
-                .await
-            {
-                Ok(report) => {
-                    return Ok(Some(GitSyncDispatchResult {
-                        run_id: report.run_id,
-                        job_id: None,
-                        status: report.status,
-                        mode: report.mode,
-                        trigger: GitSyncTrigger::AutoDebounced.as_str().to_owned(),
-                        queued: false,
-                        absorbed_by_unique_lock: false,
-                    }));
-                }
-                Err(err) => {
-                    tracing::warn!(
-                        target: "stoke::git",
-                        run_id = %run_id,
-                        error = %err,
-                        "synchronous Git auto-sync failed"
-                    );
-                    return Ok(Some(GitSyncDispatchResult {
-                        run_id,
-                        job_id: None,
-                        status: sync_status_for_error(&err).to_owned(),
-                        mode: mode.as_str().to_owned(),
-                        trigger: GitSyncTrigger::AutoDebounced.as_str().to_owned(),
-                        queued: false,
-                        absorbed_by_unique_lock: false,
-                    }));
+                .await?;
+                match self
+                    .execute_sync_run(
+                        state,
+                        &run_id,
+                        GitSyncTrigger::AutoDebounced,
+                        mode,
+                        None,
+                        1,
+                        false,
+                        false,
+                    )
+                    .await
+                {
+                    Ok(report) => {
+                        last_result = Some(GitSyncDispatchResult {
+                            run_id: report.run_id,
+                            job_id: None,
+                            status: report.status,
+                            mode: report.mode,
+                            trigger: GitSyncTrigger::AutoDebounced.as_str().to_owned(),
+                            queued: false,
+                            absorbed_by_unique_lock: false,
+                        });
+                        if !has_unclaimed_pending_mutations().await.unwrap_or(false) {
+                            break;
+                        }
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            target: "stoke::git",
+                            run_id = %run_id,
+                            error = %err,
+                            "synchronous Git auto-sync failed"
+                        );
+                        return Ok(Some(GitSyncDispatchResult {
+                            run_id,
+                            job_id: None,
+                            status: sync_status_for_error(&err).to_owned(),
+                            mode: mode.as_str().to_owned(),
+                            trigger: GitSyncTrigger::AutoDebounced.as_str().to_owned(),
+                            queued: false,
+                            absorbed_by_unique_lock: false,
+                        }));
+                    }
                 }
             }
+            return Ok(last_result);
         }
 
         let run_id = ulid::Ulid::generate().to_string();
@@ -519,18 +545,40 @@ impl GitAutomationService {
             });
         }
 
+        // Pre-insert the `queued` telemetry row BEFORE `job.dispatch()` so an immediately-popping
+        // worker never races `create_sync_run_row` on `run_id UNIQUE` or observes a missing row.
+        let _ = create_sync_run_row(
+            &run_id,
+            None,
+            GitSyncTrigger::Manual,
+            effective_mode,
+            "queued",
+            &remote,
+            &branch,
+            target_branch.as_deref(),
+            triggered_by_user_id,
+        )
+        .await;
+
         let job = GitManualPushJob {
             run_id: run_id.clone(),
             trigger: GitSyncTrigger::Manual.as_str().to_owned(),
             mode: effective_mode.as_str().to_owned(),
             triggered_by_user_id,
         };
-        let job_id: Option<JobId> = job.dispatch().await.map_err(|err| GitRemoteError::CommandFailed {
-            subcommand: "queue:dispatch".to_owned(),
-            stderr: format!("failed to enqueue manual Git push job: {err}"),
-        })?;
+        let job_id: Option<JobId> = match job.dispatch().await {
+            Ok(dispatched) => dispatched,
+            Err(err) => {
+                let _ = delete_unstarted_queued_run(&run_id).await;
+                return Err(GitRemoteError::CommandFailed {
+                    subcommand: "queue:dispatch".to_owned(),
+                    stderr: format!("failed to enqueue manual Git push job: {err}"),
+                });
+            }
+        };
 
         let Some(job_id) = job_id else {
+            let _ = delete_unstarted_queued_run(&run_id).await;
             return Ok(GitSyncDispatchResult {
                 run_id,
                 job_id: None,
@@ -543,20 +591,21 @@ impl GitAutomationService {
         };
 
         let job_id_str = job_id.to_string();
-        let _ = create_sync_run_row(
-            &run_id,
-            Some(&job_id_str),
-            GitSyncTrigger::Manual,
-            effective_mode,
-            "queued",
-            &remote,
-            &branch,
-            target_branch.as_deref(),
-            triggered_by_user_id,
-        )
-        .await;
-        broadcast_git_sync_updated(&run_id, "queued", effective_mode.as_str(), "manual", &branch, 0, None)
+        let still_queued = attach_job_id_and_check_still_queued(&run_id, &job_id_str)
+            .await
+            .unwrap_or(true);
+        if still_queued {
+            broadcast_git_sync_updated(
+                &run_id,
+                "queued",
+                effective_mode.as_str(),
+                "manual",
+                &branch,
+                0,
+                None,
+            )
             .await;
+        }
 
         Ok(GitSyncDispatchResult {
             run_id,
@@ -569,9 +618,9 @@ impl GitAutomationService {
         })
     }
 
-    /// Executes a single serialized Git sync cycle (cross-process cache lock -> atomic
-    /// `git_pending_mutations` claim -> attributed batch commit -> optional remote push/PR ->
-    /// SQL telemetry update -> immediate Reverb broadcast).
+    /// Executes a single serialized Git sync cycle (cross-process cache lock with periodic
+    /// renewal -> atomic `git_pending_mutations` claim -> attributed batch commit -> optional
+    /// remote push/PR -> SQL telemetry update -> immediate Reverb broadcast).
     ///
     /// When `stage_all_allowlisted_if_no_pending` is `true` (used by `stoke git:sync`), any
     /// uncommitted allowlisted files in the working tree are staged even if no
@@ -588,36 +637,61 @@ impl GitAutomationService {
         stage_all_allowlisted_if_no_pending: bool,
         will_retry_in_queue: bool,
     ) -> Result<GitSyncExecutionReport, GitRemoteError> {
-        let started = Instant::now();
-        let lock = laravel::cache::lock(GIT_SYNC_LOCK_KEY, GIT_SYNC_LOCK_TTL_SECS.seconds())
-            .map_err(|err| GitRemoteError::Network {
-                message: format!("failed to initialize cross-process Git sync lock: {err}"),
-            })?;
+        self.execute_sync_run_with_overrides(
+            state,
+            run_id,
+            trigger,
+            mode,
+            triggered_by_user_id,
+            attempt_number,
+            stage_all_allowlisted_if_no_pending,
+            will_retry_in_queue,
+            None,
+            None,
+        )
+        .await
+    }
 
+    /// Same as [`Self::execute_sync_run`], with optional per-invocation `remote` and `branch`
+    /// overrides (used by `stoke git:push --remote/--branch` so CLI overrides still serialize
+    /// under `stoke:git:sync` and emit full telemetry/Reverb updates).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn execute_sync_run_with_overrides(
+        &self,
+        state: &AppState,
+        run_id: &str,
+        trigger: GitSyncTrigger,
+        mode: GitSyncMode,
+        triggered_by_user_id: Option<i64>,
+        attempt_number: u32,
+        stage_all_allowlisted_if_no_pending: bool,
+        will_retry_in_queue: bool,
+        remote_override: Option<String>,
+        branch_override: Option<String>,
+    ) -> Result<GitSyncExecutionReport, GitRemoteError> {
+        let started = Instant::now();
         let run_id_owned = run_id.to_owned();
         let state_clone = state.clone();
         let this = self.clone();
+        let remote_ov = remote_override.clone();
+        let branch_ov = branch_override.clone();
 
-        let locked = lock
-            .get(|| async move {
-                Ok::<_, laravel::Error>(
-                    this.execute_sync_run_unlocked(
-                        &state_clone,
-                        &run_id_owned,
-                        trigger,
-                        mode,
-                        triggered_by_user_id,
-                        attempt_number,
-                        stage_all_allowlisted_if_no_pending,
-                        will_retry_in_queue,
-                    )
-                    .await,
-                )
-            })
+        let locked = with_git_sync_lock(|| async move {
+            this.execute_sync_run_unlocked(
+                &state_clone,
+                &run_id_owned,
+                trigger,
+                mode,
+                triggered_by_user_id,
+                attempt_number,
+                stage_all_allowlisted_if_no_pending,
+                will_retry_in_queue,
+                remote_ov.as_deref(),
+                branch_ov.as_deref(),
+            )
             .await
-            .map_err(|err| GitRemoteError::Network {
-                message: format!("cross-process Git sync lock error: {err}"),
-            })?;
+        })
+        .await?;
 
         match locked {
             Some(result) => result,
@@ -631,14 +705,14 @@ impl GitAutomationService {
                     },
                 };
                 if !will_retry_in_queue {
-                    let git_cfg = state.content_store.config().git.clone();
-                    let effective_branch = if mode == GitSyncMode::PullRequest
-                        || (mode.should_push() && git_cfg.push_mode == GitPushMode::PullRequest)
-                    {
-                        git_cfg.pr_branch
-                    } else {
-                        git_cfg.branch
-                    };
+                    let mut git_cfg = state.content_store.config().git.clone();
+                    if let Some(ref r) = remote_override {
+                        git_cfg.remote = r.clone();
+                    }
+                    if let Some(ref b) = branch_override {
+                        git_cfg.branch = b.clone();
+                    }
+                    let (effective_branch, _) = effective_sync_branches(&git_cfg, mode);
                     return self
                         .record_and_return_error(
                             state,
@@ -670,18 +744,19 @@ impl GitAutomationService {
         attempt_number: u32,
         stage_all_allowlisted_if_no_pending: bool,
         will_retry_in_queue: bool,
+        remote_override: Option<&str>,
+        branch_override: Option<&str>,
     ) -> Result<GitSyncExecutionReport, GitRemoteError> {
         let started = Instant::now();
-        let git_cfg = state.content_store.config().git.clone();
+        let mut git_cfg = state.content_store.config().git.clone();
+        if let Some(r) = remote_override {
+            git_cfg.remote = r.to_owned();
+        }
+        if let Some(b) = branch_override {
+            git_cfg.branch = b.to_owned();
+        }
         let remote_name = git_cfg.remote.clone();
-        let effective_branch = if mode == GitSyncMode::PullRequest
-            || (mode.should_push() && git_cfg.push_mode == GitPushMode::PullRequest)
-        {
-            git_cfg.pr_branch.clone()
-        } else {
-            git_cfg.branch.clone()
-        };
-        let target_branch = (effective_branch != git_cfg.branch).then(|| git_cfg.branch.clone());
+        let (effective_branch, target_branch) = effective_sync_branches(&git_cfg, mode);
 
         let _ = mark_sync_run_running(
             run_id,
@@ -720,10 +795,47 @@ impl GitAutomationService {
         // 1. Commit stage (if mode includes committing).
         if mode.should_commit() {
             let batch_id = ulid::Ulid::generate().to_string();
-            let claimed = claim_pending_mutations(&batch_id).await.unwrap_or_default();
+            let claimed = match claim_pending_mutations(&batch_id).await {
+                Ok(rows) => rows,
+                Err(err) => {
+                    let remote_err = GitRemoteError::Network {
+                        message: format!("failed to claim pending Git mutations from SQL: {err}"),
+                    };
+                    return self
+                        .record_and_return_error(
+                            state,
+                            run_id,
+                            trigger,
+                            mode,
+                            &effective_branch,
+                            attempt_number,
+                            started,
+                            remote_err,
+                            &active_secrets,
+                            will_retry_in_queue,
+                        )
+                        .await;
+                }
+            };
 
-            if !claimed.is_empty() {
-                if let Some(plan) = build_batch_commit_plan_from_rows(&git_cfg, &claimed) {
+            // Filter out any claimed paths that are no longer allowlisted (for example if
+            // `git.track_media` was disabled during the debounce window) so poison rows never
+            // permanently block valid edits.
+            let (valid_claimed, disallowed_claimed): (Vec<_>, Vec<_>) = claimed
+                .into_iter()
+                .partition(|row| state.git_service.is_allowlisted_path(&row.path));
+            if !disallowed_claimed.is_empty() {
+                let drop_ids: Vec<i64> = disallowed_claimed.iter().map(|r| r.id).collect();
+                tracing::warn!(
+                    target: "stoke::git",
+                    dropped = drop_ids.len(),
+                    "dropping pending Git mutations whose paths are no longer allowlisted"
+                );
+                let _ = delete_mutation_ids(&drop_ids).await;
+            }
+
+            if !valid_claimed.is_empty() {
+                if let Some(plan) = build_batch_commit_plan_from_rows(&git_cfg, &valid_claimed) {
                     let committer = resolve_optional_bot_committer(
                         &state.git_service,
                         &remote_opts,
@@ -751,8 +863,24 @@ impl GitAutomationService {
                             let _ = delete_claimed_mutations(&batch_id).await;
                         }
                         Err(err) => {
-                            // Release claimed mutations so they are retried rather than lost.
-                            let _ = release_claimed_mutations(&batch_id).await;
+                            // Never re-queue permanently invalid paths or commit messages, or the
+                            // same poison batch will fail every future sync forever.
+                            if matches!(
+                                err,
+                                GitError::DisallowedPath { .. }
+                                    | GitError::InvalidCommitMessage { .. }
+                            ) {
+                                tracing::warn!(
+                                    target: "stoke::git",
+                                    batch_id = %batch_id,
+                                    error = %err,
+                                    "dropping non-retryable poison pending Git mutation batch"
+                                );
+                                let _ = delete_claimed_mutations(&batch_id).await;
+                            } else {
+                                // Release transient failures so mutations are retried rather than lost.
+                                let _ = release_claimed_mutations(&batch_id).await;
+                            }
                             let remote_err = map_local_commit_error(err, &active_secrets);
                             return self
                                 .record_and_return_error(
@@ -776,9 +904,27 @@ impl GitAutomationService {
             } else if stage_all_allowlisted_if_no_pending {
                 // CLI `stoke git:sync` fallback when edits happened outside CP/MCP.
                 // Chunk by `MAX_STAGE_PATHS` so large workspaces (>500 changed files) commit cleanly.
-                if let Ok(changes) = state.git_service.status().await
-                    && !changes.is_empty()
-                {
+                let changes = match state.git_service.status().await {
+                    Ok(changes) => changes,
+                    Err(err) => {
+                        let remote_err = map_local_commit_error(err, &active_secrets);
+                        return self
+                            .record_and_return_error(
+                                state,
+                                run_id,
+                                trigger,
+                                mode,
+                                &effective_branch,
+                                attempt_number,
+                                started,
+                                remote_err,
+                                &active_secrets,
+                                will_retry_in_queue,
+                            )
+                            .await;
+                    }
+                };
+                if !changes.is_empty() {
                     let paths: Vec<String> = changes.into_iter().map(|c| c.path).collect();
                     let author = GitAuthor::stoke_default();
                     let committer =
@@ -1135,28 +1281,19 @@ impl GitAutomationService {
     /// Runs a serialized non-interactive `git fetch` under the cross-process `stoke:git:sync`
     /// lock, refreshes the cached repository summary, and returns updated ahead/behind counts.
     pub async fn fetch_remote(&self, state: &AppState) -> Result<FetchResult, GitRemoteError> {
-        let lock = laravel::cache::lock(GIT_SYNC_LOCK_KEY, GIT_SYNC_LOCK_TTL_SECS.seconds())
-            .map_err(|err| GitRemoteError::Network {
-                message: format!("failed to initialize cross-process Git sync lock: {err}"),
-            })?;
-
         let state_clone = state.clone();
         let this = self.clone();
 
-        let locked = lock
-            .get(|| async move {
-                let git_cfg = state_clone.content_store.config().git.clone();
-                let opts = this.build_remote_options(&state_clone.root_dir, git_cfg);
-                let result = state_clone.git_service.fetch_remote(&opts).await;
-                if result.is_ok() {
-                    state_clone.invalidate_git_summary_cache();
-                }
-                Ok::<_, laravel::Error>(result)
-            })
-            .await
-            .map_err(|err| GitRemoteError::Network {
-                message: format!("cross-process Git sync lock error: {err}"),
-            })?;
+        let locked = with_git_sync_lock(|| async move {
+            let git_cfg = state_clone.content_store.config().git.clone();
+            let opts = this.build_remote_options(&state_clone.root_dir, git_cfg);
+            let result = state_clone.git_service.fetch_remote(&opts).await;
+            if result.is_ok() {
+                state_clone.invalidate_git_summary_cache();
+            }
+            result
+        })
+        .await?;
 
         match locked {
             Some(result) => result,
@@ -1187,32 +1324,21 @@ impl GitAutomationService {
         reason: Option<&str>,
         triggered_by_user_id: Option<i64>,
     ) -> Result<GitSyncExecutionReport, GitRemoteError> {
-        let lock = laravel::cache::lock(GIT_SYNC_LOCK_KEY, GIT_SYNC_LOCK_TTL_SECS.seconds())
-            .map_err(|err| GitRemoteError::Network {
-                message: format!("failed to initialize cross-process Git sync lock: {err}"),
-            })?;
-
         let state_clone = state.clone();
         let this = self.clone();
         let files_owned = conflicted_files.to_vec();
         let reason_owned = reason.map(str::to_owned);
 
-        let locked = lock
-            .get(|| async move {
-                Ok::<_, laravel::Error>(
-                    this.push_conflict_branch_unlocked(
-                        &state_clone,
-                        &files_owned,
-                        reason_owned.as_deref(),
-                        triggered_by_user_id,
-                    )
-                    .await,
-                )
-            })
+        let locked = with_git_sync_lock(|| async move {
+            this.push_conflict_branch_unlocked(
+                &state_clone,
+                &files_owned,
+                reason_owned.as_deref(),
+                triggered_by_user_id,
+            )
             .await
-            .map_err(|err| GitRemoteError::Network {
-                message: format!("cross-process Git sync lock error: {err}"),
-            })?;
+        })
+        .await?;
 
         match locked {
             Some(result) => result,
@@ -1467,8 +1593,8 @@ pub struct GitSyncJob {
     queue = "git",
     tries = 4,
     backoff = [10.seconds(), 30.seconds(), 120.seconds()],
-    timeout = 90.seconds(),
-    unique_for = 15.minutes()
+    timeout = 300.seconds(),
+    unique_for = 75.minutes()
 )]
 impl GitSyncJob {
     fn unique_id(&self) -> &str {
@@ -1515,7 +1641,7 @@ pub struct GitManualPushJob {
     queue = "git",
     tries = 4,
     backoff = [10.seconds(), 30.seconds(), 120.seconds()],
-    timeout = 90.seconds(),
+    timeout = 300.seconds(),
     unique_for = 5.minutes()
 )]
 impl GitManualPushJob {
@@ -1554,8 +1680,18 @@ async fn handle_queued_git_job(
     automation.record_attempt_correlation(attempt.id().to_string(), run_id.clone());
     context::add(CTX_GIT_RUN_ID, run_id.clone());
 
+    let trigger = match trigger_raw.as_str() {
+        "manual" => GitSyncTrigger::Manual,
+        "cli" => GitSyncTrigger::Cli,
+        "scheduled" => GitSyncTrigger::Scheduled,
+        _ => GitSyncTrigger::AutoDebounced,
+    };
+    let mode = GitSyncMode::from_str_lossy(&mode_raw);
+
     let git_cfg = state.content_store.config().git.clone();
-    if !git_cfg.enabled {
+    // Only skip automated debounced syncs when `git.enabled == false`; explicit manual/CLI pushes
+    // must behave identically under `QUEUE_CONNECTION=database` and `QUEUE_CONNECTION=sync`.
+    if !git_cfg.enabled && trigger == GitSyncTrigger::AutoDebounced {
         let _ = finish_sync_run_success(
             &run_id,
             "up_to_date",
@@ -1570,21 +1706,24 @@ async fn handle_queued_git_job(
             0,
         )
         .await;
+        broadcast_git_sync_updated(
+            &run_id,
+            "up_to_date",
+            mode.as_str(),
+            trigger.as_str(),
+            &git_cfg.branch,
+            0,
+            None,
+        )
+        .await;
         attempt.delete();
         return Ok(());
     }
 
-    let trigger = match trigger_raw.as_str() {
-        "manual" => GitSyncTrigger::Manual,
-        "cli" => GitSyncTrigger::Cli,
-        "scheduled" => GitSyncTrigger::Scheduled,
-        _ => GitSyncTrigger::AutoDebounced,
-    };
-    let mode = GitSyncMode::from_str_lossy(&mode_raw);
-
     let will_retry_in_queue = attempt.number() < GIT_SYNC_MAX_TRIES;
-    match automation
-        .execute_sync_run(
+    let exec_result = match tokio::time::timeout(
+        Duration::from_secs(GIT_SYNC_INNER_TIMEOUT_SECS),
+        automation.execute_sync_run(
             state,
             &run_id,
             trigger,
@@ -1593,9 +1732,39 @@ async fn handle_queued_git_job(
             attempt.number(),
             false,
             will_retry_in_queue,
-        )
-        .await
+        ),
+    )
+    .await
     {
+        Ok(res) => res,
+        Err(_) => {
+            let timeout_err = GitRemoteError::CommandTimeout {
+                subcommand: "git:sync".to_owned(),
+                timeout_secs: GIT_SYNC_INNER_TIMEOUT_SECS,
+            };
+            let (effective_branch, _) = effective_sync_branches(&git_cfg, mode);
+            let _ = automation
+                .record_and_return_error(
+                    state,
+                    &run_id,
+                    trigger,
+                    mode,
+                    &effective_branch,
+                    attempt.number(),
+                    Instant::now(),
+                    GitRemoteError::CommandTimeout {
+                        subcommand: "git:sync".to_owned(),
+                        timeout_secs: GIT_SYNC_INNER_TIMEOUT_SECS,
+                    },
+                    &[],
+                    will_retry_in_queue,
+                )
+                .await;
+            Err(timeout_err)
+        }
+    };
+
+    match exec_result {
         Ok(_) => Ok(()),
         Err(err) => {
             let secrets = automation.resolve_secrets(&state.root_dir);
@@ -1632,7 +1801,19 @@ async fn on_git_job_processed(event: Event<JobProcessed>) {
     let fallback_run_id = automation
         .as_deref()
         .and_then(|svc| svc.take_attempt_correlation(&job_id_str));
-    let run_id = context::get::<String>(CTX_GIT_RUN_ID).or(fallback_run_id);
+    let mut run_id = context::get::<String>(CTX_GIT_RUN_ID).or(fallback_run_id);
+    if run_id.is_none() {
+        // Cross-worker crash/exhaustion fallback: look up the indexed `job_id` column in SQL so a
+        // run never stays stuck in `"running"`/`"queued"` after another worker crashed mid-attempt.
+        run_id = GitSyncRun::query()
+            .filter(GitSyncRun::job_id.eq(&job_id_str))
+            .order_by(GitSyncRun::id.desc())
+            .first()
+            .await
+            .ok()
+            .flatten()
+            .map(|row| row.run_id);
+    }
 
     let is_terminal = matches!(
         event.outcome,
@@ -1718,8 +1899,20 @@ pub fn spawn_in_process_git_worker(
 ) -> tokio::task::JoinHandle<()> {
     laravel::task::spawn(async move {
         while let Some(mut delay) = rx.recv().await {
-            // Coalesce rapid incoming triggers during the debounce window.
-            let mut deadline = tokio::time::Instant::now() + delay;
+            // Coalesce rapid incoming triggers during the debounce window while capping total wait
+            // so continuous editorial bursts cannot starve commits indefinitely.
+            let first_received = tokio::time::Instant::now();
+            let max_wait = if delay.is_zero() {
+                Duration::ZERO
+            } else {
+                delay
+                    .saturating_mul(3)
+                    .max(Duration::from_secs(30))
+                    .min(Duration::from_secs(300))
+            };
+            let max_deadline = first_received + max_wait;
+            let mut deadline = (first_received + delay).min(max_deadline);
+            let mut channel_closed = false;
             loop {
                 tokio::select! {
                     _ = tokio::time::sleep_until(deadline) => break,
@@ -1727,59 +1920,71 @@ pub fn spawn_in_process_git_worker(
                         match next {
                             Some(next_delay) => {
                                 delay = next_delay;
-                                deadline = tokio::time::Instant::now() + delay;
+                                deadline = (tokio::time::Instant::now() + delay).min(max_deadline);
                             }
-                            None => return,
+                            None => {
+                                // Flush the already-coalesced pending mutations before exiting.
+                                channel_closed = true;
+                                break;
+                            }
                         }
                     }
                 }
             }
 
-            let git_cfg = state.content_store.config().git.clone();
-            if !git_cfg.enabled || !git_cfg.auto_commit {
-                continue;
-            }
-            let mode = effective_auto_sync_mode(&git_cfg);
-            let run_id = ulid::Ulid::generate().to_string();
-            let branch = if mode == GitSyncMode::PullRequest {
-                git_cfg.pr_branch.clone()
-            } else {
-                git_cfg.branch.clone()
-            };
-            let target_branch =
-                (mode == GitSyncMode::PullRequest).then(|| git_cfg.branch.clone());
-            let _ = create_sync_run_row(
-                &run_id,
-                None,
-                GitSyncTrigger::AutoDebounced,
-                mode,
-                "queued",
-                &git_cfg.remote,
-                &branch,
-                target_branch.as_deref(),
-                None,
-            )
-            .await;
-
-            if let Err(err) = automation
-                .execute_sync_run(
-                    &state,
+            for _ in 0..MAX_DRAIN_BATCHES {
+                let git_cfg = state.content_store.config().git.clone();
+                if !git_cfg.enabled || !git_cfg.auto_commit {
+                    break;
+                }
+                let mode = effective_auto_sync_mode(&git_cfg);
+                let run_id = ulid::Ulid::generate().to_string();
+                let (branch, target_branch) = effective_sync_branches(&git_cfg, mode);
+                let _ = create_sync_run_row(
                     &run_id,
+                    None,
                     GitSyncTrigger::AutoDebounced,
                     mode,
+                    "queued",
+                    &git_cfg.remote,
+                    &branch,
+                    target_branch.as_deref(),
                     None,
-                    1,
-                    false,
-                    false,
                 )
-                .await
-            {
-                tracing::warn!(
-                    target: "stoke::git",
-                    run_id = %run_id,
-                    error = %err,
-                    "in-process debounced Git sync failed"
-                );
+                .await;
+
+                match automation
+                    .execute_sync_run(
+                        &state,
+                        &run_id,
+                        GitSyncTrigger::AutoDebounced,
+                        mode,
+                        None,
+                        1,
+                        false,
+                        false,
+                    )
+                    .await
+                {
+                    Ok(_) => {
+                        if !has_unclaimed_pending_mutations().await.unwrap_or(false) {
+                            break;
+                        }
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            target: "stoke::git",
+                            run_id = %run_id,
+                            error = %err,
+                            "in-process debounced Git sync failed"
+                        );
+                        break;
+                    }
+                }
+            }
+
+            if channel_closed {
+                return;
             }
         }
     })
@@ -1805,6 +2010,12 @@ pub async fn check_git_worker_health() -> GitWorkerHealth {
         };
     }
 
+    let dispatch_delay_secs: i64 = laravel::resolve::<AppState>()
+        .await
+        .ok()
+        .and_then(|st| i64::try_from(st.content_store.config().git.queue.dispatch_delay_seconds).ok())
+        .unwrap_or(60);
+
     let queued_rows = GitSyncRun::query()
         .filter(GitSyncRun::status.eq("queued"))
         .order_by(GitSyncRun::dispatched_at.asc())
@@ -1814,15 +2025,26 @@ pub async fn check_git_worker_health() -> GitWorkerHealth {
         .unwrap_or_default();
 
     let queued_count = queued_rows.len();
-    let now_utc = Utc::now();
-    let oldest_queued_seconds = queued_rows.first().and_then(|row| {
+    let now_utc = crate::compat::workflow::jiff_to_chrono(laravel::now().timestamp())
+        .unwrap_or_else(|_| Utc::now());
+    let row_age_secs = |row: &GitSyncRun| -> Option<i64> {
         crate::compat::workflow::jiff_to_chrono(row.dispatched_at)
             .ok()
             .map(|dt| now_utc.signed_duration_since(dt).num_seconds().max(0))
-    });
+    };
 
-    let worker_likely_idle =
-        oldest_queued_seconds.is_some_and(|age| age >= STALLED_QUEUE_THRESHOLD_SECS);
+    let oldest_queued_seconds = queued_rows.first().and_then(row_age_secs);
+    let worker_likely_idle = queued_rows.iter().any(|row| {
+        let Some(age) = row_age_secs(row) else {
+            return false;
+        };
+        let threshold = if row.trigger == GitSyncTrigger::AutoDebounced.as_str() {
+            STALLED_QUEUE_THRESHOLD_SECS.saturating_add(dispatch_delay_secs.max(0))
+        } else {
+            STALLED_QUEUE_THRESHOLD_SECS
+        };
+        age >= threshold
+    });
     let hint = worker_likely_idle.then(|| {
         "Background Git sync is queued — ensure `stoke queue:work --queue=default,workflows,webhooks,ai,git` is running, or run `stoke git:sync`.".to_owned()
     });
@@ -1870,11 +2092,20 @@ pub async fn load_latest_git_sync_snapshot() -> LatestGitSyncSnapshot {
         .iter()
         .any(|r| matches!(r.status.as_str(), "queued" | "running"));
 
-    // Determine unresolved conflict status from the latest push-capable run (so a local
-    // `commit_only` run does not mask an unresolved remote conflict).
-    let latest_push_run = rows.iter().find(|r| r.mode != "commit_only");
-    let has_conflict = latest_push_run.is_some_and(|r| r.status == "conflict");
+    // Determine unresolved conflict status from the latest push-capable run directly in SQL so
+    // >10 local `commit_only` runs never mask an unresolved remote conflict.
+    let latest_push_run = GitSyncRun::query()
+        .filter(GitSyncRun::mode.ne("commit_only"))
+        .order_by(GitSyncRun::id.desc())
+        .first()
+        .await
+        .ok()
+        .flatten();
+    let has_conflict = latest_push_run
+        .as_ref()
+        .is_some_and(|r| r.status == "conflict");
     let pr_url = latest_push_run
+        .as_ref()
         .filter(|r| r.status == "pr_opened")
         .and_then(|r| r.pr_url.clone());
 
@@ -1898,14 +2129,31 @@ pub async fn load_latest_git_sync_snapshot() -> LatestGitSyncSnapshot {
 }
 
 /// Resolves Git secrets lazily from process env with `<workspace_root>/.env` fallback.
+///
+/// When `workspace_root` differs from the current working directory (e.g. CLI `--path /other/site`),
+/// prevents secrets that `Application::run()` loaded from CWD's `.env` into `std::env` from
+/// bleeding into the external workspace while still honoring explicit shell overrides and
+/// `<workspace_root>/.env`.
 #[must_use]
 pub fn resolve_workspace_git_secrets(workspace_root: &Path) -> GitAuthSecrets {
-    let dotenv = parse_dotenv_file(&workspace_root.join(".env"));
+    let target_dotenv = parse_dotenv_file(&workspace_root.join(".env"));
+    let cwd_dotenv: Option<HashMap<String, String>> = std::env::current_dir()
+        .ok()
+        .filter(|cwd| !paths_match(cwd, workspace_root))
+        .map(|cwd| parse_dotenv_file(&cwd.join(".env")));
+
     GitAuthSecrets::from_env_lookup(|key| {
+        if let Some(ref cwd_map) = cwd_dotenv {
+            let explicit_env = std::env::var(key)
+                .ok()
+                .filter(|v| !v.trim().is_empty())
+                .filter(|v| cwd_map.get(key).map(String::as_str) != Some(v.as_str()));
+            return explicit_env.or_else(|| target_dotenv.get(key).cloned());
+        }
         std::env::var(key)
             .ok()
             .filter(|v| !v.trim().is_empty())
-            .or_else(|| dotenv.get(key).cloned())
+            .or_else(|| target_dotenv.get(key).cloned())
     })
 }
 
@@ -2042,14 +2290,45 @@ pub fn build_batch_commit_plan(
         subject.push_str(" [skip ci]");
     }
 
+    // Clamp subject safely on UTF-8 boundaries so the message never violates `MAX_COMMIT_MESSAGE_BYTES`.
+    if subject.len() > 1000 {
+        let mut end = 1000;
+        while end > 0 && !subject.is_char_boundary(end) {
+            end -= 1;
+        }
+        subject.truncate(end);
+    }
+
     let mut message = subject;
     if !co_authors.is_empty() {
-        message.push_str("\n\n");
-        for (idx, co) in co_authors.values().enumerate() {
-            if idx > 0 {
-                message.push('\n');
+        let total_co_authors = co_authors.len();
+        let mut added = 0usize;
+        let mut trailer_block = String::new();
+        for co in co_authors.values() {
+            let line = format!("Co-authored-by: {} <{}>", co.name, co.email);
+            let sep_len = usize::from(!trailer_block.is_empty());
+            // Reserve 64 bytes for an optional overflow summary line.
+            if message.len() + 2 + trailer_block.len() + sep_len + line.len() + 64
+                > MAX_BATCH_COMMIT_MESSAGE_BYTES
+            {
+                break;
             }
-            message.push_str(&format!("Co-authored-by: {} <{}>", co.name, co.email));
+            if !trailer_block.is_empty() {
+                trailer_block.push('\n');
+            }
+            trailer_block.push_str(&line);
+            added += 1;
+        }
+        let omitted = total_co_authors.saturating_sub(added);
+        if !trailer_block.is_empty() || omitted > 0 {
+            message.push_str("\n\n");
+            message.push_str(&trailer_block);
+            if omitted > 0 {
+                if !trailer_block.is_empty() {
+                    message.push('\n');
+                }
+                message.push_str(&format!("... and {omitted} more contributor(s)"));
+            }
         }
     }
 
@@ -2134,13 +2413,85 @@ fn effective_auto_sync_mode(git_cfg: &GitConfig) -> GitSyncMode {
     }
 }
 
-fn sync_status_for_error(err: &GitRemoteError) -> &'static str {
+/// Computes the effective `(branch, target_branch)` pair for a given Git config and sync mode.
+#[must_use]
+pub fn effective_sync_branches(git_cfg: &GitConfig, mode: GitSyncMode) -> (String, Option<String>) {
+    let uses_pr_branch = mode == GitSyncMode::PullRequest
+        || (mode.should_push() && git_cfg.push_mode == GitPushMode::PullRequest);
+    if uses_pr_branch {
+        (git_cfg.pr_branch.clone(), Some(git_cfg.branch.clone()))
+    } else {
+        (git_cfg.branch.clone(), None)
+    }
+}
+
+/// Maps a [`GitRemoteError`] to its persisted/CLI sync status (`"conflict"` vs `"failed"`).
+#[must_use]
+pub const fn sync_status_for_error(err: &GitRemoteError) -> &'static str {
     match err {
         GitRemoteError::RebaseConflict { .. }
         | GitRemoteError::NonFastForward { .. }
         | GitRemoteError::ProtectedBranch { .. } => "conflict",
         _ => "failed",
     }
+}
+
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+/// Acquires the cross-process `stoke:git:sync` cache lock, spawns a scoped heartbeat task calling
+/// `lock.refresh()` every 45 seconds so long operations never lose mutual exclusion, executes `f`,
+/// and guarantees lock release when `f` completes.
+async fn with_git_sync_lock<F, Fut, T>(f: F) -> Result<Option<T>, GitRemoteError>
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = T>,
+{
+    let lock = laravel::cache::lock(GIT_SYNC_LOCK_KEY, GIT_SYNC_LOCK_TTL_SECS.seconds()).map_err(
+        |err| GitRemoteError::Network {
+            message: format!("failed to initialize cross-process Git sync lock: {err}"),
+        },
+    )?;
+
+    let acquired = lock.acquire().await.map_err(|err| GitRemoteError::Network {
+        message: format!("cross-process Git sync lock error: {err}"),
+    })?;
+    if !acquired {
+        return Ok(None);
+    }
+
+    let renew_lock = lock.clone();
+    let _renew_guard = AbortOnDrop(laravel::task::spawn(async move {
+        let mut ticker = tokio::time::interval(Duration::from_secs(GIT_SYNC_LOCK_RENEW_INTERVAL_SECS));
+        ticker.tick().await; // skip immediate tick
+        loop {
+            ticker.tick().await;
+            if let Err(err) = renew_lock.refresh().await {
+                tracing::warn!(
+                    target: "stoke::git",
+                    error = %err,
+                    "failed to refresh cross-process stoke:git:sync cache lock"
+                );
+                break;
+            }
+        }
+    }));
+
+    let output = f().await;
+    drop(_renew_guard);
+    if let Err(err) = lock.release().await {
+        tracing::warn!(
+            target: "stoke::git",
+            error = %err,
+            "failed to release cross-process stoke:git:sync cache lock"
+        );
+    }
+    Ok(Some(output))
 }
 
 fn map_local_commit_error(err: GitError, active_secrets: &[&str]) -> GitRemoteError {
@@ -2161,7 +2512,9 @@ fn map_local_commit_error(err: GitError, active_secrets: &[&str]) -> GitRemoteEr
     }
 }
 
-async fn resolve_optional_bot_committer(
+/// Resolves an optional bot committer identity when `bot_name`/`bot_email` or `github_app` auth
+/// is configured, shared by queued workers and CLI commands.
+pub async fn resolve_optional_bot_committer(
     git_service: &stoke_git::GitService,
     opts: &GitRemoteOptions,
 ) -> Option<GitAuthor> {
@@ -2192,12 +2545,13 @@ async fn persist_pending_mutations(
     if items.is_empty() {
         return Ok(0);
     }
-    let collection_owned = collection.to_owned();
-    let action_owned = action.to_owned();
-    let slug_owned = slug.to_owned();
+    // Truncate tokens safely well below Postgres `VARCHAR(255)` limits (e.g. long media paths).
+    let collection_owned = clean_token(collection);
+    let action_owned = clean_token(action);
+    let slug_owned = clean_token(slug);
     let author_name = author.name.clone();
     let author_email = author.email.clone();
-    let actor_type_owned = actor_type.to_owned();
+    let actor_type_owned = clean_token(actor_type);
 
     // Wrap non-unique SQL inserts in `db::transaction(...)` per `laravel-rust v0.5+` retry rules.
     db::transaction(async move |_tx| {
@@ -2260,6 +2614,57 @@ async fn delete_claimed_mutations(batch_id: &str) -> laravel::Result<u64> {
     .await
 }
 
+async fn delete_mutation_ids(ids: &[i64]) -> laravel::Result<u64> {
+    if ids.is_empty() {
+        return Ok(0);
+    }
+    let ids_owned = ids.to_vec();
+    db::transaction(async move |_tx| {
+        GitPendingMutation::query()
+            .filter(GitPendingMutation::id.is_in(ids_owned))
+            .delete()
+            .await
+    })
+    .await
+}
+
+async fn delete_unstarted_queued_run(run_id: &str) -> laravel::Result<u64> {
+    let run_id_owned = run_id.to_owned();
+    db::transaction(async move |_tx| {
+        GitSyncRun::query()
+            .filter(GitSyncRun::run_id.eq(run_id_owned))
+            .filter(GitSyncRun::status.eq("queued"))
+            .filter(GitSyncRun::job_id.is_null())
+            .delete()
+            .await
+    })
+    .await
+}
+
+async fn attach_job_id_and_check_still_queued(run_id: &str, job_id: &str) -> laravel::Result<bool> {
+    let run_id_tx = run_id.to_owned();
+    let job_id_tx = job_id.to_owned();
+    db::transaction(async move |_tx| {
+        let Some(mut existing) = GitSyncRun::query()
+            .filter(GitSyncRun::run_id.eq(&run_id_tx))
+            .lock_for_update()
+            .first()
+            .await?
+        else {
+            return Ok::<bool, laravel::Error>(false);
+        };
+        let still_queued = existing.status == "queued";
+        if existing.job_id.is_none() {
+            update!(existing {
+                job_id: Some(job_id_tx),
+            })
+            .await?;
+        }
+        Ok(still_queued)
+    })
+    .await
+}
+
 async fn release_claimed_mutations(batch_id: &str) -> laravel::Result<()> {
     let batch_id_owned = batch_id.to_owned();
     db::transaction(async move |_tx| {
@@ -2289,6 +2694,21 @@ async fn dispatch_auto_sync_job(
     branch: String,
     target_branch: Option<String>,
 ) -> laravel::Result<GitSyncDispatchResult> {
+    // Pre-insert the `queued` row BEFORE dispatching the job so an immediate worker (e.g. when
+    // `delay_secs == 0`) never races `create_sync_run_row` on `run_id UNIQUE` or broadcasts out of order.
+    create_sync_run_row(
+        &run_id,
+        None,
+        GitSyncTrigger::AutoDebounced,
+        mode,
+        "queued",
+        &remote,
+        &branch,
+        target_branch.as_deref(),
+        None,
+    )
+    .await?;
+
     let job = GitSyncJob {
         run_id: run_id.clone(),
         trigger: GitSyncTrigger::AutoDebounced.as_str().to_owned(),
@@ -2297,13 +2717,20 @@ async fn dispatch_auto_sync_job(
     };
 
     let delay_i64 = i64::try_from(delay_secs).unwrap_or(60);
-    let dispatched: Option<JobId> = if delay_i64 > 0 {
-        job.dispatch().delay(delay_i64.seconds()).await?
+    let dispatched: Option<JobId> = match if delay_i64 > 0 {
+        job.dispatch().delay(delay_i64.seconds()).await
     } else {
-        job.dispatch().await?
+        job.dispatch().await
+    } {
+        Ok(dispatched) => dispatched,
+        Err(err) => {
+            let _ = delete_unstarted_queued_run(&run_id).await;
+            return Err(err);
+        }
     };
 
     let Some(job_id) = dispatched else {
+        let _ = delete_unstarted_queued_run(&run_id).await;
         return Ok(GitSyncDispatchResult {
             run_id,
             job_id: None,
@@ -2316,28 +2743,21 @@ async fn dispatch_auto_sync_job(
     };
 
     let job_id_str = job_id.to_string();
-    create_sync_run_row(
-        &run_id,
-        Some(&job_id_str),
-        GitSyncTrigger::AutoDebounced,
-        mode,
-        "queued",
-        &remote,
-        &branch,
-        target_branch.as_deref(),
-        None,
-    )
-    .await?;
-    broadcast_git_sync_updated(
-        &run_id,
-        "queued",
-        mode.as_str(),
-        GitSyncTrigger::AutoDebounced.as_str(),
-        &branch,
-        0,
-        None,
-    )
-    .await;
+    let still_queued = attach_job_id_and_check_still_queued(&run_id, &job_id_str)
+        .await
+        .unwrap_or(true);
+    if still_queued {
+        broadcast_git_sync_updated(
+            &run_id,
+            "queued",
+            mode.as_str(),
+            GitSyncTrigger::AutoDebounced.as_str(),
+            &branch,
+            0,
+            None,
+        )
+        .await;
+    }
 
     Ok(GitSyncDispatchResult {
         run_id,
@@ -2743,5 +3163,30 @@ mod tests {
                 .contains("Co-authored-by: Stoke MCP Agent <mcp@stoke.local>")
         );
         assert!(!burst_plan.message.contains("Co-authored-by: Theo Brennan"));
+
+        // 3. Large multi-author burst caps commit message strictly under 4,096 bytes.
+        let huge_burst: Vec<PendingMutationItem> = (0..120)
+            .map(|i| {
+                fake_mutation(
+                    &format!("content/collections/articles/post-{i}.md"),
+                    "articles",
+                    "update",
+                    &format!("post-{i}"),
+                    &format!("Contributor Number {i:03} With Long Editorial Name"),
+                    &format!("contributor-{i:03}@editorial-publications.example.com"),
+                )
+            })
+            .collect();
+        let capped_plan = build_batch_commit_plan(&cfg, &huge_burst).unwrap();
+        assert!(
+            capped_plan.message.len() <= MAX_BATCH_COMMIT_MESSAGE_BYTES,
+            "commit message exceeded cap: {} bytes",
+            capped_plan.message.len()
+        );
+        assert!(
+            capped_plan.message.contains("more contributor(s)"),
+            "expected overflow summary line in: {}",
+            capped_plan.message
+        );
     }
 }

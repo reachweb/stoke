@@ -575,31 +575,29 @@ export function StudioLayout({
                                     </span>
                                 )}
 
-                                {!collapsed &&
-                                    !item.locked &&
-                                    typeof item.ahead === 'number' &&
-                                    item.ahead > 0 && (
-                                        <span className="ml-auto rounded-sm border border-border bg-subtle px-1.5 font-mono text-[11px] leading-[18px] text-ink-secondary tabular-nums">
-                                            {item.ahead} ahead
-                                        </span>
-                                    )}
+                                {!collapsed && !item.locked && item.gitConflict && (
+                                    <span className="ml-auto rounded-sm border border-danger-border bg-danger-soft px-1.5 font-mono text-[11px] leading-[18px] text-danger">
+                                        conflict
+                                    </span>
+                                )}
 
                                 {!collapsed &&
                                     !item.locked &&
-                                    (!item.ahead || item.ahead === 0) &&
-                                    item.gitConflict && (
-                                        <span className="ml-auto rounded-sm border border-danger-border bg-danger-soft px-1.5 font-mono text-[11px] leading-[18px] text-danger">
-                                            conflict
-                                        </span>
-                                    )}
-
-                                {!collapsed &&
-                                    !item.locked &&
-                                    (!item.ahead || item.ahead === 0) &&
                                     !item.gitConflict &&
                                     item.gitSyncing && (
                                         <span className="ml-auto rounded-sm border border-scheduled/25 bg-scheduled-soft px-1.5 font-mono text-[11px] leading-[18px] text-scheduled">
                                             syncing
+                                        </span>
+                                    )}
+
+                                {!collapsed &&
+                                    !item.locked &&
+                                    !item.gitConflict &&
+                                    !item.gitSyncing &&
+                                    typeof item.ahead === 'number' &&
+                                    item.ahead > 0 && (
+                                        <span className="ml-auto rounded-sm border border-border bg-subtle px-1.5 font-mono text-[11px] leading-[18px] text-ink-secondary tabular-nums">
+                                            {item.ahead} ahead
                                         </span>
                                     )}
 

@@ -12,10 +12,12 @@ use stoke_git::{
 };
 
 use crate::console::load_cli_workspace_state;
+use crate::console::workspace_db::is_same_workspace;
 use crate::models::GitSyncRun;
 use crate::services::git_automation::{
     GitAutomationService, GitSyncMode, GitSyncTrigger, GitWorkerHealth, check_git_worker_health,
-    count_pending_mutations, create_sync_run_row,
+    count_pending_mutations, create_sync_run_row, effective_sync_branches,
+    resolve_optional_bot_committer, sync_status_for_error,
 };
 use crate::state::AppState;
 
@@ -342,15 +344,8 @@ impl GitPushCommand {
         let mode = GitSyncMode::PushOnly;
 
         let run_id = ulid::Ulid::generate().to_string();
-        if using_default_workspace && self.remote.is_none() && self.branch.is_none() {
-            let uses_pr_branch =
-                git_cfg.push_mode == stoke_core::config::GitPushMode::PullRequest;
-            let branch = if uses_pr_branch {
-                git_cfg.pr_branch.clone()
-            } else {
-                git_cfg.branch.clone()
-            };
-            let target = uses_pr_branch.then(|| git_cfg.branch.clone());
+        if using_default_workspace {
+            let (branch, target) = effective_sync_branches(&git_cfg, mode);
             let _ = create_sync_run_row(
                 &run_id,
                 None,
@@ -364,7 +359,7 @@ impl GitPushCommand {
             )
             .await;
             let result = automation
-                .execute_sync_run(
+                .execute_sync_run_with_overrides(
                     &state,
                     &run_id,
                     GitSyncTrigger::Cli,
@@ -373,6 +368,8 @@ impl GitPushCommand {
                     1,
                     false,
                     false,
+                    self.remote.clone(),
+                    self.branch.clone(),
                 )
                 .await;
             let secrets = automation.resolve_secrets(&state.root_dir);
@@ -388,9 +385,16 @@ impl GitPushCommand {
             );
         }
 
-        // Direct push with custom --remote / --branch / --path override.
-        let opts = automation.build_remote_options(&state.root_dir, git_cfg.clone());
-        let secret_vals = opts.secrets.active_redaction_values();
+        // Isolated push against an external `--path <OTHER_DIR>` workspace.
+        let mut opts = automation.build_remote_options(&state.root_dir, git_cfg.clone());
+        opts.committer = resolve_optional_bot_committer(&state.git_service, &opts).await;
+        let secret_vals_owned: Vec<String> = opts
+            .secrets
+            .active_redaction_values()
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        let secret_vals: Vec<&str> = secret_vals_owned.iter().map(String::as_str).collect();
         match state.git_service.sync_and_push(&opts).await {
             Ok(outcome) => {
                 let report = match outcome {
@@ -476,14 +480,15 @@ impl GitPushCommand {
                     } => conflicted_files.clone(),
                     _ => Vec::new(),
                 };
+                let (effective_branch, target_branch) = effective_sync_branches(&git_cfg, mode);
                 let report = GitSyncCliReport {
                     ok: false,
                     run_id,
-                    status: "failed".to_owned(),
+                    status: sync_status_for_error(&err).to_owned(),
                     mode: mode.as_str().to_owned(),
                     remote: git_cfg.remote,
-                    branch: git_cfg.branch,
-                    target_branch: None,
+                    branch: effective_branch,
+                    target_branch,
                     commit_hash: None,
                     committed_files: Vec::new(),
                     commits_pushed: 0,
@@ -515,6 +520,8 @@ async fn run_isolated_cli_sync(
 ) -> laravel::Result<u8> {
     let git_cfg = state.content_store.config().git.clone();
     let mut opts = automation.build_remote_options(&state.root_dir, git_cfg.clone());
+    let committer = resolve_optional_bot_committer(&state.git_service, &opts).await;
+    opts.committer = committer.clone();
     let secret_vals_owned: Vec<String> = opts
         .secrets
         .active_redaction_values()
@@ -522,6 +529,7 @@ async fn run_isolated_cli_sync(
         .map(str::to_owned)
         .collect();
     let secret_vals: Vec<&str> = secret_vals_owned.iter().map(String::as_str).collect();
+    let (effective_branch, target_branch) = effective_sync_branches(&git_cfg, mode);
 
     let mut committed_hash: Option<String> = None;
     let mut committed_files: Vec<String> = Vec::new();
@@ -553,7 +561,7 @@ async fn run_isolated_cli_sync(
                     };
                     match state
                         .git_service
-                        .stage_and_commit_with_committer(chunk, &msg, &author, None)
+                        .stage_and_commit_with_committer(chunk, &msg, &author, committer.as_ref())
                         .await
                     {
                         Ok(res) => {
@@ -569,8 +577,8 @@ async fn run_isolated_cli_sync(
                                 status: "failed".to_owned(),
                                 mode: mode.as_str().to_owned(),
                                 remote: git_cfg.remote,
-                                branch: git_cfg.branch,
-                                target_branch: None,
+                                branch: effective_branch,
+                                target_branch,
                                 commit_hash: committed_hash,
                                 committed_files,
                                 commits_pushed: 0,
@@ -717,20 +725,11 @@ async fn run_isolated_cli_sync(
             let report = GitSyncCliReport {
                 ok: false,
                 run_id: run_id.to_owned(),
-                status: if matches!(
-                    err,
-                    stoke_git::GitRemoteError::RebaseConflict { .. }
-                        | stoke_git::GitRemoteError::NonFastForward { .. }
-                        | stoke_git::GitRemoteError::ProtectedBranch { .. }
-                ) {
-                    "conflict".to_owned()
-                } else {
-                    "failed".to_owned()
-                },
+                status: sync_status_for_error(&err).to_owned(),
                 mode: mode.as_str().to_owned(),
                 remote: git_cfg.remote,
-                branch: git_cfg.branch,
-                target_branch: None,
+                branch: effective_branch,
+                target_branch,
                 commit_hash: committed_hash,
                 committed_files,
                 commits_pushed: 0,
@@ -748,6 +747,11 @@ async fn run_isolated_cli_sync(
 
 async fn resolve_workspace_state(path: Option<&std::path::Path>) -> Result<(AppState, bool), String> {
     if let Some(dir) = path {
+        if is_same_workspace(dir).await
+            && let Ok(state) = laravel::resolve::<AppState>().await
+        {
+            return Ok(((*state).clone(), true));
+        }
         let state = load_cli_workspace_state(dir)?;
         return Ok((state, false));
     }
@@ -822,23 +826,15 @@ fn emit_sync_outcome(
                 } => conflicted_files.clone(),
                 _ => Vec::new(),
             };
+            let (effective_branch, target_branch) = effective_sync_branches(git_cfg, mode);
             let report = GitSyncCliReport {
                 ok: false,
                 run_id: run_id.to_owned(),
-                status: if matches!(
-                    err,
-                    stoke_git::GitRemoteError::RebaseConflict { .. }
-                        | stoke_git::GitRemoteError::NonFastForward { .. }
-                        | stoke_git::GitRemoteError::ProtectedBranch { .. }
-                ) {
-                    "conflict".to_owned()
-                } else {
-                    "failed".to_owned()
-                },
+                status: sync_status_for_error(&err).to_owned(),
                 mode: mode.as_str().to_owned(),
                 remote: git_cfg.remote.clone(),
-                branch: git_cfg.branch.clone(),
-                target_branch: None,
+                branch: effective_branch,
+                target_branch,
                 commit_hash: None,
                 committed_files: Vec::new(),
                 commits_pushed: 0,

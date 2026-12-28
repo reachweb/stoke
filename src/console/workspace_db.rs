@@ -252,22 +252,109 @@ pub(crate) fn parse_dotenv_file(path: &Path) -> HashMap<String, String> {
     let Ok(contents) = std::fs::read_to_string(path) else {
         return map;
     };
-    for raw_line in contents.lines() {
-        let line = raw_line.trim();
-        if line.is_empty() || line.starts_with('#') {
+    parse_dotenv_str(&contents, &mut map);
+    map
+}
+
+fn parse_dotenv_str(contents: &str, map: &mut HashMap<String, String>) {
+    let bytes = contents.as_bytes();
+    let mut pos = 0usize;
+
+    while pos < bytes.len() {
+        // Skip leading whitespace and blank lines.
+        while pos < bytes.len() && matches!(bytes[pos], b' ' | b'\t' | b'\r' | b'\n') {
+            pos += 1;
+        }
+        if pos >= bytes.len() {
+            break;
+        }
+        // Skip comment lines.
+        if bytes[pos] == b'#' {
+            while pos < bytes.len() && bytes[pos] != b'\n' {
+                pos += 1;
+            }
             continue;
         }
-        let line = line.strip_prefix("export ").map(str::trim).unwrap_or(line);
-        let Some((k, v)) = line.split_once('=') else {
+
+        // Read key up to `=` or end of line.
+        let line_start = pos;
+        let mut eq_pos = None;
+        while pos < bytes.len() && bytes[pos] != b'\n' {
+            if bytes[pos] == b'=' && eq_pos.is_none() {
+                eq_pos = Some(pos);
+            }
+            pos += 1;
+        }
+        let Some(eq) = eq_pos else {
             continue;
         };
-        let key = k.trim();
+
+        let raw_key = contents[line_start..eq].trim();
+        let key = raw_key
+            .strip_prefix("export ")
+            .map(str::trim)
+            .unwrap_or(raw_key);
         if key.is_empty() {
             continue;
         }
-        map.insert(key.to_owned(), parse_dotenv_value(v));
+
+        // Scan value starting immediately after `=`; support literal multiline quoted values
+        // (e.g. multiline double-quoted PEM keys) matching `dotenvy`.
+        let mut val_start = eq + 1;
+        while val_start < bytes.len() && matches!(bytes[val_start], b' ' | b'\t') {
+            val_start += 1;
+        }
+
+        if val_start < bytes.len() && matches!(bytes[val_start], b'"' | b'\'') {
+            let quote = bytes[val_start];
+            let mut cursor = val_start + 1;
+            let mut out = String::new();
+            let rest = &contents[cursor..];
+            let mut chars = rest.char_indices();
+            let mut closed_at = None;
+
+            while let Some((rel_idx, ch)) = chars.next() {
+                if quote == b'"' && ch == '\\' {
+                    if let Some((_, escaped)) = chars.next() {
+                        match escaped {
+                            'n' => out.push('\n'),
+                            'r' => out.push('\r'),
+                            't' => out.push('\t'),
+                            '"' => out.push('"'),
+                            '\\' => out.push('\\'),
+                            '$' => out.push('$'),
+                            other => {
+                                out.push('\\');
+                                out.push(other);
+                            }
+                        }
+                    }
+                    continue;
+                }
+                if ch as u32 == u32::from(quote) {
+                    closed_at = Some(cursor + rel_idx + ch.len_utf8());
+                    break;
+                }
+                if ch != '\r' {
+                    out.push(ch);
+                }
+            }
+
+            if let Some(after_quote) = closed_at {
+                cursor = after_quote;
+                while cursor < bytes.len() && bytes[cursor] != b'\n' {
+                    cursor += 1;
+                }
+                pos = cursor;
+            } else {
+                pos = bytes.len();
+            }
+            map.insert(key.to_owned(), out);
+        } else {
+            let raw_val = contents[val_start..pos].trim_end_matches('\r');
+            map.insert(key.to_owned(), parse_dotenv_value(raw_val));
+        }
     }
-    map
 }
 
 pub(crate) fn resolve_workspace_signing_key(dotenv: &HashMap<String, String>) -> Arc<[u8]> {
@@ -321,5 +408,33 @@ mod tests {
         assert_eq!(parse_dotenv_value(r#""a\"b\\c\td\re\$f\x""#), "a\"b\\c\td\re$f\\x");
         assert_eq!(parse_dotenv_value("plain # inline comment"), "plain");
         assert_eq!(parse_dotenv_value("#1B1B1F"), "#1B1B1F");
+    }
+
+    #[test]
+    fn parse_dotenv_file_preserves_multiline_double_quoted_pem_keys() {
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let env_path = dir.path().join(".env");
+        std::fs::write(
+            &env_path,
+            "# Comment\n\
+             STOKE_GIT_GITHUB_APP_PRIVATE_KEY=\"-----BEGIN PRIVATE KEY-----\n\
+             MIIEowIBAAKCAQEAline1\n\
+             MIIEowIBAAKCAQEAline2\n\
+             -----END PRIVATE KEY-----\"\n\
+             export STOKE_GIT_TOKEN=ghp_after_multiline # trailing note\n",
+        )
+        .expect("write .env");
+
+        let parsed = parse_dotenv_file(&env_path);
+        assert_eq!(
+            parsed.get("STOKE_GIT_GITHUB_APP_PRIVATE_KEY").map(String::as_str),
+            Some(
+                "-----BEGIN PRIVATE KEY-----\nMIIEowIBAAKCAQEAline1\nMIIEowIBAAKCAQEAline2\n-----END PRIVATE KEY-----"
+            )
+        );
+        assert_eq!(
+            parsed.get("STOKE_GIT_TOKEN").map(String::as_str),
+            Some("ghp_after_multiline")
+        );
     }
 }

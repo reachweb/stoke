@@ -14,6 +14,9 @@
 #        BROADCAST_CONNECTION=reverb docker compose --profile reverb up -d --build
 #   4. With background queue worker (required for durable webhooks, scheduled publishing, AI & Git sync):
 #        docker compose --profile worker up -d --build
+#      For containerized Git commits/pushes, build with `STOKE_DOCKER_INCLUDE_GIT=true` and layer
+#      `docker-compose.git.yml` so `./.git` is mounted into both `stoke` and `worker`:
+#        STOKE_DOCKER_INCLUDE_GIT=true docker compose -f docker-compose.yml -f docker-compose.git.yml --profile worker up -d --build
 #   5. With PostgreSQL operational database (and Reverb / worker):
 #        DB_CONNECTION=pgsql DATABASE_URL=postgres://stoke:change-me@postgres:5432/stoke \
 #          docker compose --profile postgres --profile reverb --profile worker up -d --build
@@ -70,6 +73,7 @@ services:
       - ./templates:/app/templates
       - ./public/build:/app/public/build:ro
       - stoke_storage:/app/storage
+      # For Git automation inside Docker, layer `docker-compose.git.yml` to mount `./.git:/app/.git`.
     healthcheck:
       test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8000/up"]
       interval: 30s
@@ -142,6 +146,7 @@ services:
       - ./templates:/app/templates
       - ./public/build:/app/public/build:ro
       - stoke_storage:/app/storage
+      # For Git automation inside Docker, layer `docker-compose.git.yml` to mount `./.git:/app/.git`.
 
   postgres:
     image: postgres:16-alpine

@@ -1,0 +1,27 @@
+# =============================================================================
+# Stoke CMS — Optional Docker Compose Overlay for In-Container Git Automation
+# =============================================================================
+# Layer this file on top of `docker-compose.yml` when running Git commits and
+# GitHub pushes from inside Docker (`STOKE_DOCKER_INCLUDE_GIT=true`):
+#
+#   STOKE_DOCKER_INCLUDE_GIT=true docker compose \
+#     -f docker-compose.yml -f docker-compose.git.yml \
+#     --profile worker up -d --build
+#
+# Host ownership note:
+#   The runtime image runs as non-root `stoke` (UID 10001). Ensure `./.git` and
+#   mounted content directories are writable by UID 10001 (or set `user:` in a
+#   local override matching the host repo owner). Stoke automatically passes
+#   `-c safe.directory=/app` on its validated workspace root so Git does not
+#   reject bind-mounted repositories for differing UID ownership.
+
+services:
+  stoke:
+    volumes:
+      - ./.git:/app/.git
+      - ./.gitignore:/app/.gitignore:ro
+
+  worker:
+    volumes:
+      - ./.git:/app/.git
+      - ./.gitignore:/app/.gitignore:ro

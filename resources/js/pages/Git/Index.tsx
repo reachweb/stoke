@@ -369,37 +369,51 @@ export default function GitIndexPage() {
         [changes],
     );
 
+    // Track which `changesSignature` the non-live `initialDiff` prop belongs to so a Reverb
+    // live partial reload (which refreshes `changes` without refreshing `initialDiff`) never
+    // re-poisons `diffCache` or `activeDiff` with a stale diff.
+    const initialDiffMetaRef = React.useRef<{
+        diff: FileDiffDto | null | undefined;
+        signature: string;
+    }>({ diff: initialDiff, signature: changesSignature });
+    if (initialDiff !== initialDiffMetaRef.current.diff) {
+        initialDiffMetaRef.current = { diff: initialDiff, signature: changesSignature };
+    }
+    const freshInitialDiff =
+        initialDiffMetaRef.current.signature === changesSignature ? initialDiff : null;
+
     React.useEffect(() => {
         const nextPaths = changes.map((c) => c.path);
         setSelectedPaths(nextPaths);
         setActivePath((prev) =>
             prev && nextPaths.includes(prev) ? prev : (nextPaths[0] ?? null),
         );
-        setDiffCache(initialDiff ? { [initialDiff.path]: initialDiff } : {});
+        setDiffCache(freshInitialDiff ? { [freshInitialDiff.path]: freshInitialDiff } : {});
         setDiffError(null);
         setCommitSummary((prev) => (prev.trim().length === 0 ? suggestedCommitMessage : prev));
     }, [changesSignature, suggestedCommitMessage]); // eslint-disable-line react-hooks/exhaustive-deps
 
-    // Hydrate cache when deferred `initialDiff` arrives.
+    // Hydrate cache when deferred `initialDiff` arrives for the current changes snapshot.
     React.useEffect(() => {
-        if (initialDiff) {
-            setDiffCache((prev) => ({ ...prev, [initialDiff.path]: initialDiff }));
+        if (freshInitialDiff) {
+            setDiffCache((prev) => ({ ...prev, [freshInitialDiff.path]: freshInitialDiff }));
         }
-    }, [initialDiff]);
+    }, [freshInitialDiff]);
 
     const firstChangePath = changes[0]?.path ?? null;
+    const hasCachedActiveDiff = Boolean(activePath && diffCache[activePath]);
 
     // On-demand diff fetch when selecting any file whose diff is not yet cached.
     React.useEffect(() => {
         if (!summary.isRepo || !activePath) {
             return;
         }
-        if (diffCache[activePath]) {
+        if (hasCachedActiveDiff) {
             setDiffError(null);
             return;
         }
-        // Let Inertia's deferred `initialDiff` hydrate the first file on initial load.
-        if (activePath === firstChangePath && initialDiff === undefined) {
+        // Let Inertia's deferred `initialDiff` hydrate the first file on initial load only.
+        if (activePath === firstChangePath && freshInitialDiff === undefined) {
             return;
         }
 
@@ -437,7 +451,7 @@ export default function GitIndexPage() {
             });
 
         return () => controller.abort();
-    }, [activePath, diffCache, diffUrl, firstChangePath, initialDiff, summary.isRepo]);
+    }, [activePath, diffUrl, firstChangePath, freshInitialDiff, hasCachedActiveDiff, summary.isRepo]);
 
     const groupedChanges = React.useMemo(() => {
         const buckets = new Map<string, { label: string; items: GitChangedFileDto[] }>();
@@ -484,7 +498,7 @@ export default function GitIndexPage() {
 
     const activeDiff: FileDiffDto | null =
         (activePath ? diffCache[activePath] : null) ??
-        (activePath && initialDiff?.path === activePath ? initialDiff : null);
+        (activePath && freshInitialDiff?.path === activePath ? freshInitialDiff : null);
 
     const hasRemote = Boolean(remote);
     const authReady = pushConfig ? pushConfig.authReady : true;
@@ -557,14 +571,16 @@ export default function GitIndexPage() {
         if (!pushUrl || pushing) return;
         setPushing(true);
         try {
-            const mode = isPullRequestMode ? 'pull_request' : 'push_only';
+            // Always send `push_only` (never `pull_request`): in `pull_request` push mode, the
+            // backend still pushes to `pr_branch` and opens/updates the PR without requiring
+            // `git.commit` or unexpectedly committing queued `git_pending_mutations`.
             const resp = await cpFetch(
                 pushUrl,
                 {
                     method: 'POST',
                     credentials: 'same-origin',
                     headers: buildJsonHeaders(),
-                    body: JSON.stringify({ mode }),
+                    body: JSON.stringify({ mode: 'push_only' }),
                 },
                 { cpPrefix },
             );
@@ -591,7 +607,7 @@ export default function GitIndexPage() {
                 setPushing(false);
             }
         }
-    }, [cpPrefix, isPullRequestMode, pushUrl, pushing]);
+    }, [cpPrefix, pushUrl, pushing]);
 
     const handleCommit = React.useCallback(
         async (shouldPush = false) => {
