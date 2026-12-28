@@ -684,6 +684,62 @@ async fn cli_version_and_help_report_stoke_brand_and_version() {
         assert!(!stdout.contains("Laravel for Rust"));
     }
 
+    // Bare `stoke` and top-level `--help`/`-h` must print the branded command list cleanly
+    // outside a configured site (no `.env`, no `APP_KEY`, even with `APP_ENV=production`)
+    // instead of falling into `default_to_serve` and failing closed on missing signing keys.
+    for args in [&[][..], &["--help"][..], &["-h"][..]] {
+        let out = std::process::Command::new(bin)
+            .args(args)
+            .env_remove("APP_ENV")
+            .env_remove("APP_KEY")
+            .env_remove("STOKE_MEDIA_SIGNING_KEY")
+            .current_dir(scratch.path())
+            .output()
+            .expect("run stoke bare/help");
+        assert!(
+            out.status.success(),
+            "stoke {args:?} failed with {:?}: stderr={}",
+            out.status,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let first_line = stdout.lines().next().unwrap_or("");
+        assert_eq!(
+            first_line.trim(),
+            expected_banner,
+            "stoke {args:?} first line must be Stoke version banner, got: {first_line:?}"
+        );
+        assert!(stdout.contains("Usage: stoke [OPTIONS] <COMMAND>"));
+        assert!(stdout.contains("serve"));
+        assert!(stdout.contains("init"));
+        assert!(stdout.contains("migrate"));
+        assert!(!stdout.contains("Laravel for Rust"));
+        assert!(
+            out.stderr.is_empty(),
+            "stoke {args:?} must not emit errors on stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    // Explicit `stoke serve` outside a configured site must remain strictly fail-closed.
+    let serve_out = std::process::Command::new(bin)
+        .arg("serve")
+        .env("APP_ENV", "production")
+        .env_remove("APP_KEY")
+        .env_remove("STOKE_MEDIA_SIGNING_KEY")
+        .current_dir(scratch.path())
+        .output()
+        .expect("run stoke serve without APP_KEY");
+    assert!(
+        !serve_out.status.success(),
+        "stoke serve without APP_KEY in production must still fail closed"
+    );
+    let serve_stderr = String::from_utf8_lossy(&serve_out.stderr);
+    assert!(
+        serve_stderr.contains("STOKE_MEDIA_SIGNING_KEY or APP_KEY must be configured"),
+        "expected fail-closed signing key error on stderr, got: {serve_stderr}"
+    );
+
     let app = build_cli_app(scratch.path());
     for cmd in ["help", "list"] {
         let res = app.command(cmd).await;
