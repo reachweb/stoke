@@ -1319,4 +1319,68 @@ async fn unknown_config_key_reports_clean_error_without_panic_across_cli_command
         String::from_utf8_lossy(&cross_build.stdout),
         String::from_utf8_lossy(&cross_build.stderr)
     );
+
+    // 8. `stoke git:status --path <healthy_dir> --json` ALSO succeeds from `broken_dir` because
+    //    `StokeCoreProvider::boot()` honors `has_explicit_workspace_path_arg`.
+    let cross_git_status = std::process::Command::new(stoke_bin)
+        .args([
+            "git:status",
+            "--json",
+            "--path",
+            healthy_dir.path().to_str().unwrap(),
+        ])
+        .current_dir(broken_dir.path())
+        .output()
+        .expect("run cross-dir stoke git:status");
+    assert!(
+        cross_git_status.status.success(),
+        "stoke git:status --path <healthy> must succeed from broken cwd; stdout={} stderr={}",
+        String::from_utf8_lossy(&cross_git_status.stdout),
+        String::from_utf8_lossy(&cross_git_status.stderr)
+    );
+
+    // 9. `has_explicit_workspace_path_arg` only matches commands that accept workspace `--path`,
+    //    not unrelated Laravel commands like `migrate --path`.
+    assert!(app::console::has_explicit_workspace_path_arg([
+        "stoke",
+        "git:status",
+        "--path",
+        "/tmp/other",
+    ]));
+    assert!(!app::console::has_explicit_workspace_path_arg([
+        "stoke",
+        "migrate",
+        "--path",
+        "database/migrations",
+    ]));
+
+    // 10. Configs using `${ENV_VAR:-default}` inside enum fields must NOT be rejected by raw
+    //     preflight before `.env` loads.
+    let placeholder_dir = TempDir::new().expect("placeholder dir");
+    let init_ph = std::process::Command::new(stoke_bin)
+        .args(["init", "--name", "Placeholders", "--preset", "minimal", "--frontend", "none"])
+        .current_dir(placeholder_dir.path())
+        .output()
+        .expect("init placeholder dir");
+    assert!(init_ph.status.success());
+    let ph_cfg = placeholder_dir.path().join("config/stoke.yaml");
+    let existing = fs::read_to_string(&ph_cfg).unwrap();
+    let updated = existing.replacen(
+        "git:\n",
+        "git:\n  push_mode: \"${TEST_PUSH_MODE:-direct}\"\n  auth:\n    method: \"${TEST_AUTH_METHOD:-none}\"\n",
+        1,
+    );
+    assert_ne!(existing, updated, "expected scaffolded config/stoke.yaml to contain git:");
+    fs::write(&ph_cfg, updated).unwrap();
+    let ph_status = std::process::Command::new(stoke_bin)
+        .args(["git:status", "--json"])
+        .current_dir(placeholder_dir.path())
+        .output()
+        .expect("run git:status on enum placeholder config");
+    assert!(
+        ph_status.status.success(),
+        "valid enum placeholder config must pass preflight; stdout={} stderr={}",
+        String::from_utf8_lossy(&ph_status.stdout),
+        String::from_utf8_lossy(&ph_status.stderr)
+    );
 }
