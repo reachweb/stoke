@@ -530,7 +530,7 @@ impl EphemeralHttpsCredential {
     ) -> Result<Self, GitAuthError> {
         validate_cred_value("username", username)?;
         validate_cred_value("password", password)?;
-        let clean_host = expected_host.trim().to_ascii_lowercase();
+        let clean_host = normalize_git_http_host(expected_host, true);
         let clean_path = normalize_git_http_path(expected_path);
         if clean_host.is_empty() || clean_host.chars().any(|c| c.is_whitespace() || c.is_control())
         {
@@ -704,6 +704,7 @@ pub fn run_credential_helper_cli<R: BufRead, W: Write>(
         }
     }
 
+    let is_https = req_protocol.as_deref() == Some("https");
     let protocol_ok = match req_protocol.as_deref() {
         Some("https") => true,
         #[cfg(test)]
@@ -714,22 +715,22 @@ pub fn run_credential_helper_cli<R: BufRead, W: Write>(
         return Err("refusing credentials for non-https protocol".to_owned());
     }
 
-    if req_host.as_deref() != Some(expected_host.as_str()) {
+    let normalized_expected_host = normalize_git_http_host(&expected_host, is_https);
+    let normalized_req_host = req_host
+        .as_deref()
+        .map(|h| normalize_git_http_host(h, is_https));
+    if normalized_req_host.as_deref() != Some(normalized_expected_host.as_str()) {
         return Err("refusing credentials for unexpected host".to_owned());
     }
 
-    if req_path.as_deref() != Some(expected_path.as_str()) {
+    if !req_path
+        .as_deref()
+        .is_some_and(|p| git_http_path_matches(&expected_path, p))
+    {
         return Err("refusing credentials for unexpected repository path".to_owned());
     }
 
-    let meta = fs::symlink_metadata(&token_file)
-        .map_err(|err| format!("failed to stat token file: {err}"))?;
-    if meta.file_type().is_symlink() || !meta.is_file() {
-        return Err("refusing non-regular or symlinked token file".to_owned());
-    }
-
-    let content = read_capped_secret_file(&token_file, MAX_CRED_FILE_BYTES)
-        .map_err(|err| format!("failed to read token file: {err}"))?;
+    let content = read_capped_private_token_file(&token_file, MAX_CRED_FILE_BYTES)?;
     let mut username: Option<&str> = None;
     let mut password: Option<&str> = None;
     for line in content.lines() {
@@ -759,6 +760,92 @@ pub fn run_credential_helper_cli<R: BufRead, W: Write>(
 pub fn normalize_git_http_path(raw: &str) -> String {
     let trimmed = raw.trim().trim_matches('/');
     trimmed.strip_suffix(".git").unwrap_or(trimmed).to_owned()
+}
+
+/// Normalizes an HTTP(S) host for credential pinning (lowercasing and stripping default `:443`
+/// when `is_https == true` so `github.com:443` matches `github.com`).
+#[must_use]
+pub fn normalize_git_http_host(raw: &str, is_https: bool) -> String {
+    let lower = raw.trim().to_ascii_lowercase();
+    if is_https {
+        lower.strip_suffix(":443").unwrap_or(&lower).to_owned()
+    } else {
+        lower
+    }
+}
+
+/// Checks whether a normalized Git HTTP credential request path belongs strictly to `expected`
+/// (exact repository match or a Git LFS endpoint under `{expected}(.git)?/info/lfs`).
+fn git_http_path_matches(expected: &str, requested: &str) -> bool {
+    if requested == expected {
+        return true;
+    }
+    if requested.contains("..") {
+        return false;
+    }
+    let lfs_suffixes = [
+        format!("{expected}/info/lfs"),
+        format!("{expected}.git/info/lfs"),
+    ];
+    lfs_suffixes
+        .iter()
+        .any(|prefix| requested == prefix || requested.starts_with(&format!("{prefix}/")))
+}
+
+/// Opens the ephemeral credential token file without following symlinks (`O_NOFOLLOW` on Unix),
+/// validates on the open file descriptor that it is a regular private (`0600`) file, and reads
+/// up to `max_bytes`.
+fn read_capped_private_token_file(path: &Path, max_bytes: usize) -> Result<String, String> {
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        opts.custom_flags(libc::O_NOFOLLOW);
+    }
+    #[cfg(not(unix))]
+    {
+        let meta = fs::symlink_metadata(path)
+            .map_err(|err| format!("failed to stat token file: {err}"))?;
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return Err("refusing non-regular or symlinked token file".to_owned());
+        }
+    }
+
+    let file = opts.open(path).map_err(|err| {
+        #[cfg(unix)]
+        if err.raw_os_error() == Some(libc::ELOOP) {
+            return "refusing non-regular or symlinked token file".to_owned();
+        }
+        format!("failed to open token file: {err}")
+    })?;
+    let meta = file
+        .metadata()
+        .map_err(|err| format!("failed to stat token file: {err}"))?;
+    if !meta.is_file() {
+        return Err("refusing non-regular or symlinked token file".to_owned());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mode = meta.permissions().mode() & 0o777;
+        if mode & 0o077 != 0 {
+            return Err(format!(
+                "refusing token file with overly broad permissions ({mode:04o})"
+            ));
+        }
+    }
+
+    let mut buf = Vec::new();
+    file.take((max_bytes + 1) as u64)
+        .read_to_end(&mut buf)
+        .map_err(|err| format!("failed to read token file: {err}"))?;
+    if buf.len() > max_bytes {
+        return Err(format!(
+            "token file exceeds maximum allowed size ({max_bytes} bytes)"
+        ));
+    }
+    String::from_utf8(buf).map_err(|_| "token file is not valid UTF-8".to_owned())
 }
 
 // =============================================================================
@@ -899,7 +986,7 @@ impl EphemeralSshConfig {
             .replace('%', "%%");
         let user_known_hosts_opt = format!("UserKnownHostsFile=\"{escaped_known_hosts}\"");
         format!(
-            "ssh -F /dev/null -i {} -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o GlobalKnownHostsFile=/dev/null -o {} -o BatchMode=yes -o ForwardAgent=no -o ControlMaster=no -o ConnectTimeout=15",
+            "ssh -F /dev/null -i {} -o IdentitiesOnly=yes -o IdentityAgent=none -o StrictHostKeyChecking=yes -o GlobalKnownHostsFile=/dev/null -o {} -o BatchMode=yes -o ForwardAgent=no -o ControlMaster=no -o ConnectTimeout=15",
             posix_shell_quote(&self.key_path.to_string_lossy()),
             posix_shell_quote(&user_known_hosts_opt),
         )
@@ -933,10 +1020,11 @@ pub fn redact_git_output(raw: &str, active_secrets: &[&str]) -> String {
     static URL_USERINFO_RE: OnceLock<Regex> = OnceLock::new();
     static AUTH_HEADER_RE: OnceLock<Regex> = OnceLock::new();
     static PEM_BLOCK_RE: OnceLock<Regex> = OnceLock::new();
+    static UNTERMINATED_PEM_RE: OnceLock<Regex> = OnceLock::new();
 
     let mut out = raw.to_owned();
 
-    // 1. Scrub PEM blocks first before line-level substitutions.
+    // 1. Scrub complete and truncated PEM blocks first before line-level substitutions.
     let pem_re = PEM_BLOCK_RE.get_or_init(|| {
         Regex::new(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----")
             .expect("valid PEM regex")
@@ -946,8 +1034,17 @@ pub fn redact_git_output(raw: &str, active_secrets: &[&str]) -> String {
             .replace_all(&out, "[REDACTED_PRIVATE_KEY]")
             .into_owned();
     }
+    let unterminated_pem_re = UNTERMINATED_PEM_RE.get_or_init(|| {
+        Regex::new(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*")
+            .expect("valid unterminated PEM regex")
+    });
+    if unterminated_pem_re.is_match(&out) {
+        out = unterminated_pem_re
+            .replace_all(&out, "[REDACTED_PRIVATE_KEY]")
+            .into_owned();
+    }
 
-    // 2. Scrub active secrets (raw, percent-encoded, and Base64 variants).
+    // 2. Scrub active secrets (raw, percent-encoded upper/lower, and Base64 variants).
     for &secret in active_secrets {
         let trimmed = secret.trim();
         if trimmed.len() < 4 {
@@ -958,13 +1055,28 @@ pub fn redact_git_output(raw: &str, active_secrets: &[&str]) -> String {
         }
         let pct_encoded: String =
             url::form_urlencoded::byte_serialize(trimmed.as_bytes()).collect();
-        if pct_encoded.len() >= 4 && pct_encoded != trimmed && out.contains(&pct_encoded) {
-            out = out.replace(&pct_encoded, "[REDACTED]");
+        if pct_encoded.len() >= 4 && pct_encoded != trimmed {
+            if out.contains(&pct_encoded) {
+                out = out.replace(&pct_encoded, "[REDACTED]");
+            }
+            let pct_lower = pct_encoded.to_ascii_lowercase();
+            if pct_lower != pct_encoded && pct_lower != trimmed && out.contains(&pct_lower) {
+                out = out.replace(&pct_lower, "[REDACTED]");
+            }
         }
         if pct_encoded.contains('+') {
             let pct_rfc3986 = pct_encoded.replace('+', "%20");
-            if pct_rfc3986 != trimmed && out.contains(&pct_rfc3986) {
-                out = out.replace(&pct_rfc3986, "[REDACTED]");
+            if pct_rfc3986 != trimmed {
+                if out.contains(&pct_rfc3986) {
+                    out = out.replace(&pct_rfc3986, "[REDACTED]");
+                }
+                let pct_rfc3986_lower = pct_rfc3986.to_ascii_lowercase();
+                if pct_rfc3986_lower != pct_rfc3986
+                    && pct_rfc3986_lower != trimmed
+                    && out.contains(&pct_rfc3986_lower)
+                {
+                    out = out.replace(&pct_rfc3986_lower, "[REDACTED]");
+                }
             }
         }
         let b64_secret = BASE64_STD.encode(trimmed.as_bytes());
@@ -984,15 +1096,16 @@ pub fn redact_git_output(raw: &str, active_secrets: &[&str]) -> String {
     });
     out = token_re.replace_all(&out, "[REDACTED_TOKEN]").into_owned();
 
-    // 4. Scrub HTTP/HTTPS/SSH URL embedded userinfo (`https://user:pass@host`, `ssh://user:pass@host`).
+    // 4. Scrub HTTP/HTTPS/SSH URL embedded userinfo (case-insensitive scheme, greedy across `@`
+    //    within the authority segment so passwords containing `@` are never partially leaked).
     let url_re = URL_USERINFO_RE.get_or_init(|| {
-        Regex::new(r"((?:https?|ssh)://)[^/\s@]+@").expect("valid URL userinfo regex")
+        Regex::new(r"(?i)((?:https?|ssh)://)[^/\s]+@").expect("valid URL userinfo regex")
     });
     out = url_re.replace_all(&out, "${1}[REDACTED]@").into_owned();
 
-    // 5. Scrub `Authorization: Bearer/Basic/Token ...` headers.
+    // 5. Scrub `Authorization:` and `Proxy-Authorization:` headers.
     let auth_re = AUTH_HEADER_RE.get_or_init(|| {
-        Regex::new(r"(?i)(authorization:\s*(?:bearer|basic|token)\s+)[^\s\r\n]+")
+        Regex::new(r"(?i)((?:proxy-)?authorization:\s*(?:bearer|basic|token)\s+)[^\s\r\n]+")
             .expect("valid authorization header regex")
     });
     out = auth_re.replace_all(&out, "${1}[REDACTED]").into_owned();
@@ -1296,12 +1409,18 @@ mod tests {
             ]
         };
 
-        // Matching protocol + host + path (with or without `.git` suffix) succeeds.
-        for req_path in ["acme/editorial.git", "acme/editorial", "/acme/editorial.git"] {
-            let input = format!("protocol=https\nhost=GitHub.com\npath={req_path}\n\n");
+        // Matching protocol + host (including explicit `:443`) + path (exact or Git LFS) succeeds.
+        for (req_host, req_path) in [
+            ("GitHub.com", "acme/editorial.git"),
+            ("github.com:443", "acme/editorial"),
+            ("github.com", "/acme/editorial.git"),
+            ("github.com", "acme/editorial.git/info/lfs"),
+            ("github.com", "acme/editorial/info/lfs/objects/batch"),
+        ] {
+            let input = format!("protocol=https\nhost={req_host}\npath={req_path}\n\n");
             let mut out = Vec::new();
             run_credential_helper_cli(&base_args("get"), Cursor::new(input), &mut out)
-                .expect("matching credential request must succeed");
+                .unwrap_or_else(|e| panic!("matching credential request ({req_host}, {req_path}) must succeed: {e}"));
             let text = String::from_utf8(out).unwrap();
             assert_eq!(
                 text,
@@ -1351,6 +1470,7 @@ mod tests {
         assert!(cmd.contains("-F /dev/null"));
         assert!(cmd.contains("-o GlobalKnownHostsFile=/dev/null"));
         assert!(cmd.contains("-o IdentitiesOnly=yes"));
+        assert!(cmd.contains("-o IdentityAgent=none"));
         assert!(cmd.contains("-o StrictHostKeyChecking=yes"));
         assert!(cmd.contains("-o 'UserKnownHostsFile=\""));
         assert!(cmd.contains("-o BatchMode=yes"));
@@ -1398,26 +1518,33 @@ mod tests {
     fn redact_git_output_scrubs_secrets_tokens_userinfo_auth_headers_and_pems() {
         let active = "my_custom+secret/token=42";
         let pct: String = url::form_urlencoded::byte_serialize(active.as_bytes()).collect();
+        let pct_lower = pct.to_ascii_lowercase();
         let b64 = BASE64_STD.encode(format!("x-access-token:{active}").as_bytes());
         let sample = format!(
             "fatal: unable to access 'https://x-access-token:ghs_1234567890abcdefghij123456@github.com/acme/site.git/'\n\
+             HTTPS://user:p@ssword@github.com/acme/site.git\n\
              github_pat_11AAAAAA_0123456789abcdefghijklmnopqrstuvwxyz\n\
              Authorization: Bearer {active}\n\
-             Authorization: Basic {b64}\n\
+             Proxy-Authorization: Basic {b64}\n\
              ssh://user:sshsecret@github.com/acme/site.git\n\
-             encoded={pct}\n\
-             -----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEAsecret\n-----END RSA PRIVATE KEY-----\n"
+             encoded={pct} lower={pct_lower}\n\
+             -----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEAsecret\n-----END RSA PRIVATE KEY-----\n\
+             truncated: -----BEGIN PRIVATE KEY-----\nMIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcw"
         );
 
         let redacted = redact_git_output(&sample, &[active]);
         assert!(!redacted.contains(active), "raw secret leaked: {redacted}");
         assert!(!redacted.contains(&pct), "percent-encoded secret leaked: {redacted}");
+        assert!(!redacted.contains(&pct_lower), "lowercase percent-encoded secret leaked: {redacted}");
         assert!(!redacted.contains(&b64), "base64 basic auth leaked: {redacted}");
+        assert!(!redacted.contains("ssword"), "password with @ leaked: {redacted}");
         assert!(!redacted.contains("ghs_1234567890"), "ghs token leaked: {redacted}");
         assert!(!redacted.contains("github_pat_11AAAAAA"), "PAT leaked: {redacted}");
         assert!(!redacted.contains("sshsecret"), "ssh userinfo leaked: {redacted}");
         assert!(!redacted.contains("MIIEowIBAAKCAQEAsecret"), "PEM leaked: {redacted}");
+        assert!(!redacted.contains("MIIEvQIBADAN"), "truncated PEM leaked: {redacted}");
         assert!(redacted.contains("https://[REDACTED]@github.com/acme/site.git/"));
+        assert!(redacted.contains("HTTPS://[REDACTED]@github.com/acme/site.git"));
         assert!(redacted.contains("ssh://[REDACTED]@github.com/acme/site.git"));
         assert!(redacted.contains("[REDACTED_PRIVATE_KEY]"));
     }

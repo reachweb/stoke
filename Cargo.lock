@@ -6667,6 +6667,7 @@ dependencies = [
  "base64 0.23.1",
  "chrono",
  "gix",
+ "libc",
  "regex",
  "reqwest",
  "rustls",

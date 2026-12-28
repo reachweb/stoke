@@ -8,27 +8,32 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
 
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64_STD;
 use chrono::Utc;
+use gix::bstr::ByteSlice as _;
 use serde::{Deserialize, Serialize};
 use stoke_core::config::{
     GitAuthMethod, GitConfig, GitConflictStrategy, GitPushMode, is_valid_git_branch_name,
     is_valid_git_branch_prefix, is_valid_git_remote_name,
 };
 use thiserror::Error;
+use tokio::io::AsyncReadExt as _;
 use tokio::process::Command;
 use ulid::Ulid;
 
 use crate::auth::{
     EphemeralHttpsCredential, EphemeralSshConfig, GitAuthError, GitAuthSecrets,
-    InstallationTokenCache, redact_git_output, sanitize_git_error_message, sign_github_app_jwt,
+    InstallationTokenCache, normalize_git_http_host, redact_git_output, sanitize_git_error_message,
+    sign_github_app_jwt,
 };
 use crate::github::{
     DEFAULT_GITHUB_API_BASE_URL, GitHubClient, GitHubConnectionInfo, PullRequestRequest,
 };
 use crate::repo::{
     GitAuthor, GitError, GitHubRepoSlug, GitRemoteInfo, GitRemoteProtocol, GitService,
-    INDEX_LOCK_MAX_ATTEMPTS, is_index_lock_error, open_repo_exact, read_remote_urls_sync,
-    wait_for_index_lock,
+    INDEX_LOCK_MAX_ATTEMPTS, apply_hardened_git_env_and_safe_dir, is_index_lock_error,
+    open_repo_exact, read_remote_urls_sync, wait_for_index_lock,
 };
 
 /// Timeout enforced on network-facing `git fetch` / `git push` / `git ls-remote` subprocesses.
@@ -353,14 +358,16 @@ impl GitService {
 
         if auth.method == GitAuthMethod::GithubApp
             && let Some(app_id) = auth.github_app_id.as_deref()
-            && let Ok(pem) = opts.secrets.resolve_github_app_pem()
+            && let Ok(pem) = resolve_github_app_pem_async(&opts.secrets).await
             && let Ok(jwt) = sign_github_app_jwt(app_id, &pem, Utc::now().timestamp())
             && let Ok(client) = opts.github_client()
-            && let Ok(bot) = client.resolve_app_bot_identity(&jwt).await
         {
-            let name = auth.bot_name.as_deref().unwrap_or(&bot.name);
-            let email = auth.bot_email.as_deref().unwrap_or(&bot.email);
-            return GitAuthor::new(name, email).sanitized();
+            let iat = resolve_https_api_token(opts).await.ok().map(|(t, _)| t);
+            if let Ok(bot) = client.resolve_app_bot_identity(&jwt, iat.as_deref()).await {
+                let name = auth.bot_name.as_deref().unwrap_or(&bot.name);
+                let email = auth.bot_email.as_deref().unwrap_or(&bot.email);
+                return GitAuthor::new(name, email).sanitized();
+            }
         }
 
         let default = GitAuthor::stoke_default();
@@ -378,38 +385,40 @@ impl GitService {
         opts: &GitRemoteOptions,
     ) -> Result<FetchResult, GitRemoteError> {
         let canonical_root = self.canonical_repo_root().await?;
-        let validated = validate_remote_and_branch(&canonical_root, opts)?;
+        let validated = validate_remote_and_branch_async(&canonical_root, opts).await?;
 
-        let _guard = self.write_lock().lock().await;
-        let allow_local = opts.allow_local_remotes_for_tests
-            && validated.fetch_info.protocol == GitRemoteProtocol::Local;
-        let prepared = prepare_remote_auth(opts, &validated.fetch_info, false).await?;
-
-        let fetch_res = run_fetch_ref(
-            &canonical_root,
-            &validated.remote_name,
-            &validated.base_branch,
-            &prepared,
-            allow_local,
-        )
-        .await;
-
-        // If a cached GitHub App installation token was revoked/expired early, evict & retry once.
-        if let Err(GitRemoteError::AuthFailed { .. }) = &fetch_res
-            && prepared.is_from_iat_cache()
         {
-            invalidate_cached_iat(opts).await;
-            let refreshed = prepare_remote_auth(opts, &validated.fetch_info, false).await?;
-            run_fetch_ref(
+            let _guard = self.write_lock().lock().await;
+            let allow_local = opts.allow_local_remotes_for_tests
+                && validated.fetch_info.protocol == GitRemoteProtocol::Local;
+            let prepared = prepare_remote_auth(opts, &validated.fetch_info, false).await?;
+
+            let fetch_res = run_fetch_ref(
                 &canonical_root,
                 &validated.remote_name,
                 &validated.base_branch,
-                &refreshed,
+                &prepared,
                 allow_local,
             )
-            .await?;
-        } else {
-            fetch_res?;
+            .await;
+
+            // If a cached GitHub App installation token was revoked/expired early, evict & retry once.
+            if let Err(GitRemoteError::AuthFailed { .. }) = &fetch_res
+                && prepared.is_from_iat_cache()
+            {
+                invalidate_cached_iat(opts).await;
+                let refreshed = prepare_remote_auth(opts, &validated.fetch_info, false).await?;
+                run_fetch_ref(
+                    &canonical_root,
+                    &validated.remote_name,
+                    &validated.base_branch,
+                    &refreshed,
+                    allow_local,
+                )
+                .await?;
+            } else {
+                fetch_res?;
+            }
         }
 
         let summary = self.summary(&validated.base_branch).await;
@@ -425,15 +434,15 @@ impl GitService {
     /// Tests remote reachability and authentication without mutating remote branches.
     ///
     /// Uses `git ls-remote --heads -- <remote> refs/heads/<branch>` plus (for GitHub App / PAT
-    /// against a GitHub repository) `GET /repos/{owner}/{repo}`.
+    /// against a GitHub repository) `GET /repos/{owner}/{repo}`. Strictly read-only, so it does
+    /// not hold `self.write_lock()`.
     pub async fn test_remote_connection(
         &self,
         opts: &GitRemoteOptions,
     ) -> Result<RemoteConnectionTestResult, GitRemoteError> {
         let canonical_root = self.canonical_repo_root().await?;
-        let validated = validate_remote_and_branch(&canonical_root, opts)?;
+        let validated = validate_remote_and_branch_async(&canonical_root, opts).await?;
 
-        let _guard = self.write_lock().lock().await;
         let prepared = prepare_remote_auth(opts, &validated.fetch_info, true).await?;
 
         let result =
@@ -464,7 +473,7 @@ impl GitService {
         opts: &GitRemoteOptions,
     ) -> Result<PushOutcome, GitRemoteError> {
         let canonical_root = self.canonical_repo_root().await?;
-        let validated = validate_remote_and_branch(&canonical_root, opts)?;
+        let validated = validate_remote_and_branch_async(&canonical_root, opts).await?;
 
         let _guard = self.write_lock().lock().await;
         let allow_local = opts.allow_local_remotes_for_tests
@@ -512,7 +521,7 @@ impl GitService {
         reason: Option<&str>,
     ) -> Result<PushOutcome, GitRemoteError> {
         let canonical_root = self.canonical_repo_root().await?;
-        let validated = validate_remote_and_branch(&canonical_root, opts)?;
+        let validated = validate_remote_and_branch_async(&canonical_root, opts).await?;
 
         let _guard = self.write_lock().lock().await;
         let allow_local = opts.allow_local_remotes_for_tests
@@ -832,6 +841,41 @@ async fn push_with_conflict_policy(
                     return Err(GitRemoteError::NonFastForward { branch, message });
                 }
 
+                // Never rebase a local checked-out branch onto a different remote branch (for
+                // example, rebasing local `main` onto a diverged `origin/stoke/content` PR branch
+                // would corrupt local `main` history).
+                let head_branch = read_head_branch_name_async(canonical_root).await;
+                if head_branch.as_deref() != Some(push_branch) {
+                    if is_pr_head
+                        && strategy == GitConflictStrategy::RebaseThenPr
+                        && prepared.api_token().is_some()
+                        && remote_info.github_repo.is_some()
+                    {
+                        return push_conflict_branch_locked(
+                            canonical_root,
+                            remote_name,
+                            base_branch,
+                            remote_info,
+                            opts,
+                            prepared,
+                            allow_local,
+                            &[],
+                            Some(&format!(
+                                "PR branch '{push_branch}' diverged from local '{}'; opened a fresh PR branch without rebasing local branch",
+                                head_branch.as_deref().unwrap_or("HEAD")
+                            )),
+                        )
+                        .await;
+                    }
+                    return Err(GitRemoteError::NonFastForward {
+                        branch,
+                        message: format!(
+                            "{message} (refusing to rebase local '{}' onto diverged remote branch '{push_branch}')",
+                            head_branch.as_deref().unwrap_or("HEAD")
+                        ),
+                    });
+                }
+
                 // 1. Fetch latest remote target branch using fetch-matching auth.
                 let fetch_allow_local = opts.allow_local_remotes_for_tests
                     && validated.fetch_info.protocol == GitRemoteProtocol::Local;
@@ -883,7 +927,7 @@ async fn push_with_conflict_policy(
                         conflicted_files,
                         message: conflict_msg,
                     }) => {
-                        if (strategy == GitConflictStrategy::RebaseThenPr || is_pr_head)
+                        if strategy == GitConflictStrategy::RebaseThenPr
                             && prepared.api_token().is_some()
                             && remote_info.github_repo.is_some()
                         {
@@ -1226,13 +1270,47 @@ async fn ensure_clean_tracked_worktree(canonical_root: &Path) -> Result<(), GitR
 
 /// Attempts `git rebase refs/remotes/<remote>/<branch>` and guarantees `git rebase --abort`
 /// runs immediately on ANY failure so conflict markers never remain in flat files.
+///
+/// Executes inside a spawned non-cancelled task so an outer async timeout or HTTP disconnect
+/// cannot interrupt `git rebase --abort` and strand `.git/rebase-merge` on disk.
 async fn run_clean_rebase_or_abort(
     canonical_root: &Path,
     remote_name: &str,
     target_branch: &str,
     committer: &GitAuthor,
 ) -> Result<(), GitRemoteError> {
-    let git_dir = open_repo_exact(canonical_root)?.git_dir().to_path_buf();
+    let root = canonical_root.to_path_buf();
+    let remote = remote_name.to_owned();
+    let branch = target_branch.to_owned();
+    let committer = committer.clone();
+    tokio::spawn(async move {
+        run_clean_rebase_or_abort_inner(&root, &remote, &branch, &committer).await
+    })
+    .await
+    .map_err(|err| GitRemoteError::CommandFailed {
+        subcommand: "rebase".to_owned(),
+        stderr: format!("rebase task panicked or cancelled: {err}"),
+    })?
+}
+
+async fn run_clean_rebase_or_abort_inner(
+    canonical_root: &Path,
+    remote_name: &str,
+    target_branch: &str,
+    committer: &GitAuthor,
+) -> Result<(), GitRemoteError> {
+    let root_for_dir = canonical_root.to_path_buf();
+    let git_dir = tokio::task::spawn_blocking(move || {
+        open_repo_exact(&root_for_dir).map(|repo| repo.git_dir().to_path_buf())
+    })
+    .await
+    .map_err(|err| {
+        GitRemoteError::Local(GitError::Gix {
+            message: format!("git_dir lookup failed: {err}"),
+        })
+    })?
+    .map_err(GitRemoteError::Local)?;
+
     if ["MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD"]
         .iter()
         .any(|name| git_dir.join(name).exists())
@@ -1265,6 +1343,7 @@ async fn run_clean_rebase_or_abort(
 
     let abort_if_in_progress = async || -> Option<String> {
         if git_dir.join("rebase-merge").exists() || git_dir.join("rebase-apply").exists() {
+            let _ = wait_for_index_lock(&git_dir).await;
             match run_local_maintenance_git(
                 canonical_root,
                 "rebase --abort",
@@ -1306,7 +1385,7 @@ async fn run_clean_rebase_or_abort(
             // is cleaned up so conflict markers never remain on disk.
             if let Some(abort_err) = abort_if_in_progress().await {
                 return Err(GitRemoteError::CommandFailed {
-                    subcommand: "rebase".to_owned(),
+                    subcommand: "rebase --abort".to_owned(),
                     stderr: format!("{err}; {abort_err}"),
                 });
             }
@@ -1333,6 +1412,12 @@ async fn run_clean_rebase_or_abort(
             &[],
             MAX_REMOTE_ERROR_CHARS,
         );
+        // Never return `RebaseConflict` when `git rebase --abort` failed, so callers never assume
+        // a clean worktree or push detached mid-rebase `HEAD` to a conflict PR branch.
+        return Err(GitRemoteError::CommandFailed {
+            subcommand: "rebase --abort".to_owned(),
+            stderr: message,
+        });
     }
     if !conflicted_files.is_empty()
         || raw_failure.to_ascii_lowercase().contains("conflict")
@@ -1409,6 +1494,21 @@ fn validate_single_remote_url(
     }
 }
 
+async fn validate_remote_and_branch_async(
+    canonical_root: &Path,
+    opts: &GitRemoteOptions,
+) -> Result<ValidatedRemote, GitRemoteError> {
+    let root = canonical_root.to_path_buf();
+    let opts_cloned = opts.clone();
+    tokio::task::spawn_blocking(move || validate_remote_and_branch(&root, &opts_cloned))
+        .await
+        .map_err(|err| {
+            GitRemoteError::Local(GitError::Gix {
+                message: format!("remote validation task failed: {err}"),
+            })
+        })?
+}
+
 fn validate_remote_and_branch(
     canonical_root: &Path,
     opts: &GitRemoteOptions,
@@ -1439,7 +1539,15 @@ fn validate_remote_and_branch(
     if inspection.has_multiple_push_urls {
         return Err(GitRemoteError::UnsafeRemoteUrl {
             url: inspection.push_url.url,
-            reason: "multiple remote pushurl entries are not supported; configure a single remote URL"
+            reason: "multiple remote push URLs are not supported; configure a single remote URL"
+                .to_owned(),
+        });
+    }
+
+    if inspection.has_instead_of_rewrites {
+        return Err(GitRemoteError::UnsafeRemoteUrl {
+            url: inspection.push_url.url,
+            reason: "local .git/config url.*.insteadOf / pushInsteadOf rewrites are not supported; configure the target remote URL directly"
                 .to_owned(),
         });
     }
@@ -1539,6 +1647,10 @@ async fn prepare_remote_auth(
                 } else {
                     auth_cfg.username.as_str()
                 };
+                if username != "x-access-token" {
+                    active_secrets
+                        .push(BASE64_STD.encode(format!("{username}:{token}").as_bytes()));
+                }
                 let host_with_port = extract_https_host_with_port(&remote_info.url).ok_or_else(
                     || GitRemoteError::UnsafeRemoteUrl {
                         url: remote_info.url.clone(),
@@ -1632,7 +1744,7 @@ async fn resolve_https_api_token(opts: &GitRemoteOptions) -> Result<(String, boo
                 return Ok((cached, true));
             }
 
-            let pem = opts.secrets.resolve_github_app_pem()?;
+            let pem = resolve_github_app_pem_async(&opts.secrets).await?;
             let jwt = sign_github_app_jwt(app_id, &pem, Utc::now().timestamp())?;
             let minted = client
                 .mint_installation_token(&jwt, installation_id)
@@ -1699,9 +1811,105 @@ fn require_github_api_token(prepared: &PreparedRemoteAuth) -> Result<&str, GitRe
 fn extract_https_host_with_port(sanitized_url: &str) -> Option<String> {
     let parsed = url::Url::parse(sanitized_url).ok()?;
     let host = parsed.host_str()?.to_ascii_lowercase();
-    match parsed.port() {
-        Some(port) => Some(format!("{host}:{port}")),
-        None => Some(host),
+    let host_port = match parsed.port() {
+        Some(port) => format!("{host}:{port}"),
+        None => host,
+    };
+    Some(normalize_git_http_host(&host_port, true))
+}
+
+async fn resolve_github_app_pem_async(secrets: &GitAuthSecrets) -> Result<String, GitAuthError> {
+    let cloned = secrets.clone();
+    tokio::task::spawn_blocking(move || cloned.resolve_github_app_pem())
+        .await
+        .map_err(|err| GitAuthError::Io(std::io::Error::other(err.to_string())))?
+}
+
+#[cfg(unix)]
+fn signal_process_group(child: &tokio::process::Child, sig: i32) {
+    let Some(pid) = child.id() else {
+        return;
+    };
+    let Ok(pgid) = i32::try_from(pid) else {
+        return;
+    };
+    if pgid <= 0 {
+        return;
+    }
+    // SAFETY: `child` was spawned in its own dedicated process group via `process_group(0)`.
+    unsafe {
+        let _ = libc::kill(-pgid, sig);
+    }
+}
+
+/// Runs a `git` subprocess in its own Unix process group and guarantees the entire process group
+/// (`git`, `ssh`, `git-remote-https`, `stoke __git-cred`) is terminated and reaped on timeout.
+async fn run_command_with_pgid_timeout(
+    mut cmd: Command,
+    subcommand: &str,
+    timeout: Duration,
+) -> Result<std::process::Output, GitRemoteError> {
+    #[cfg(unix)]
+    {
+        cmd.process_group(0);
+    }
+
+    let mut child = cmd
+        .spawn()
+        .map_err(|io| GitRemoteError::Local(GitError::Io(io)))?;
+    let mut stdout_pipe = child.stdout.take();
+    let mut stderr_pipe = child.stderr.take();
+
+    let stdout_task = tokio::spawn(async move {
+        let mut buf = Vec::new();
+        if let Some(ref mut pipe) = stdout_pipe {
+            let _ = pipe.read_to_end(&mut buf).await;
+        }
+        buf
+    });
+    let stderr_task = tokio::spawn(async move {
+        let mut buf = Vec::new();
+        if let Some(ref mut pipe) = stderr_pipe {
+            let _ = pipe.read_to_end(&mut buf).await;
+        }
+        buf
+    });
+
+    match tokio::time::timeout(timeout, child.wait()).await {
+        Ok(Ok(status)) => {
+            let stdout = stdout_task.await.unwrap_or_default();
+            let stderr = stderr_task.await.unwrap_or_default();
+            Ok(std::process::Output {
+                status,
+                stdout,
+                stderr,
+            })
+        }
+        Ok(Err(io)) => {
+            stdout_task.abort();
+            stderr_task.abort();
+            Err(GitRemoteError::Local(GitError::Io(io)))
+        }
+        Err(_) => {
+            #[cfg(unix)]
+            signal_process_group(&child, libc::SIGTERM);
+
+            if tokio::time::timeout(Duration::from_millis(500), child.wait())
+                .await
+                .is_err()
+            {
+                #[cfg(unix)]
+                signal_process_group(&child, libc::SIGKILL);
+                let _ = child.kill().await;
+                let _ = child.wait().await;
+            }
+            stdout_task.abort();
+            stderr_task.abort();
+            Err(GitRemoteError::CommandTimeout {
+                subcommand: subcommand.to_owned(),
+                timeout_secs: timeout.as_secs(),
+            })
+        }
     }
 }
 
@@ -1719,6 +1927,7 @@ async fn run_remote_git_once(
     timeout: Duration,
 ) -> Result<std::process::Output, GitRemoteError> {
     let mut cmd = Command::new("git");
+    apply_hardened_git_env_and_safe_dir(&mut cmd, canonical_root, None);
     cmd.current_dir(canonical_root)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -1728,8 +1937,6 @@ async fn run_remote_git_once(
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("GIT_ASKPASS", "/usr/bin/false")
         .env("SSH_ASKPASS", "/usr/bin/false")
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
         .env("LC_ALL", "C")
         .arg("-c")
         .arg("protocol.allow=never")
@@ -1786,14 +1993,7 @@ async fn run_remote_git_once(
 
     cmd.args(args);
 
-    let child = cmd.spawn().map_err(|io| GitRemoteError::Local(GitError::Io(io)))?;
-    match tokio::time::timeout(timeout, child.wait_with_output()).await {
-        Ok(res) => res.map_err(|io| GitRemoteError::Local(GitError::Io(io))),
-        Err(_) => Err(GitRemoteError::CommandTimeout {
-            subcommand: subcommand.to_owned(),
-            timeout_secs: timeout.as_secs(),
-        }),
-    }
+    run_command_with_pgid_timeout(cmd, subcommand, timeout).await
 }
 
 async fn run_local_maintenance_git(
@@ -1804,6 +2004,7 @@ async fn run_local_maintenance_git(
     timeout: Duration,
 ) -> Result<std::process::Output, GitRemoteError> {
     let mut cmd = Command::new("git");
+    apply_hardened_git_env_and_safe_dir(&mut cmd, canonical_root, None);
     cmd.current_dir(canonical_root)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -1813,8 +2014,6 @@ async fn run_local_maintenance_git(
         .env("GIT_ASKPASS", "/usr/bin/false")
         .env("SSH_ASKPASS", "/usr/bin/false")
         .env("GIT_SSH_COMMAND", "false")
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
         .env("LC_ALL", "C")
         .arg("-c")
         .arg("protocol.ext.allow=never")
@@ -1838,14 +2037,7 @@ async fn run_local_maintenance_git(
 
     cmd.args(args);
 
-    let child = cmd.spawn().map_err(|io| GitRemoteError::Local(GitError::Io(io)))?;
-    match tokio::time::timeout(timeout, child.wait_with_output()).await {
-        Ok(res) => res.map_err(|io| GitRemoteError::Local(GitError::Io(io))),
-        Err(_) => Err(GitRemoteError::CommandTimeout {
-            subcommand: subcommand.to_owned(),
-            timeout_secs: timeout.as_secs(),
-        }),
-    }
+    run_command_with_pgid_timeout(cmd, subcommand, timeout).await
 }
 
 /// Classifies redacted `git push` / `git fetch` / `git ls-remote` failures into structured
@@ -1859,8 +2051,9 @@ pub fn classify_remote_failure(
     active_secrets: &[&str],
 ) -> GitRemoteError {
     let redacted = redact_git_output(raw_output, active_secrets);
-    let clean = sanitize_git_error_message(&redacted, active_secrets, MAX_REMOTE_ERROR_CHARS);
+    let clean = sanitize_git_error_message(&redacted, &[], MAX_REMOTE_ERROR_CHARS);
     let lower = redacted.to_ascii_lowercase();
+    let is_push = subcommand.eq_ignore_ascii_case("push");
 
     if is_index_lock_error(&redacted) {
         return GitRemoteError::IndexLocked {
@@ -1869,44 +2062,47 @@ pub fn classify_remote_failure(
         };
     }
 
-    // GitHub classic branch protection (`GH006`) and Repository Rulesets (`GH013`).
-    if redacted.contains("GH006") {
-        return GitRemoteError::ProtectedBranch {
-            branch: target_branch.to_owned(),
-            rule_code: Some("GH006".to_owned()),
-            message: clean,
-        };
-    }
-    if redacted.contains("GH013") {
-        return GitRemoteError::ProtectedBranch {
-            branch: target_branch.to_owned(),
-            rule_code: Some("GH013".to_owned()),
-            message: clean,
-        };
-    }
-    if lower.contains("protected branch hook declined")
-        || lower.contains("repository rule violations")
-        || lower.contains("changes must be made through a pull request")
-    {
-        return GitRemoteError::ProtectedBranch {
-            branch: target_branch.to_owned(),
-            rule_code: None,
-            message: clean,
-        };
-    }
+    if is_push {
+        // GitHub classic branch protection (`GH006`) and Repository Rulesets (`GH013`).
+        let has_remote_prefix = lower.contains("remote:");
+        if redacted.contains("GH006:") || (has_remote_prefix && redacted.contains("GH006")) {
+            return GitRemoteError::ProtectedBranch {
+                branch: target_branch.to_owned(),
+                rule_code: Some("GH006".to_owned()),
+                message: clean,
+            };
+        }
+        if redacted.contains("GH013:") || (has_remote_prefix && redacted.contains("GH013")) {
+            return GitRemoteError::ProtectedBranch {
+                branch: target_branch.to_owned(),
+                rule_code: Some("GH013".to_owned()),
+                message: clean,
+            };
+        }
+        if lower.contains("protected branch hook declined")
+            || lower.contains("repository rule violations")
+            || lower.contains("changes must be made through a pull request")
+        {
+            return GitRemoteError::ProtectedBranch {
+                branch: target_branch.to_owned(),
+                rule_code: None,
+                message: clean,
+            };
+        }
 
-    // Non-fast-forward / diverged branch rejection.
-    if lower.contains("[rejected]")
-        && (lower.contains("non-fast-forward")
-            || lower.contains("fetch first")
-            || lower.contains("failed to push some refs"))
-        || lower.contains("updates were rejected because the remote contains work")
-        || lower.contains("updates were rejected because the tip of your current branch is behind")
-    {
-        return GitRemoteError::NonFastForward {
-            branch: target_branch.to_owned(),
-            message: clean,
-        };
+        // Non-fast-forward / diverged branch rejection.
+        if (lower.contains("[rejected]")
+            && (lower.contains("non-fast-forward")
+                || lower.contains("fetch first")
+                || lower.contains("already exists")))
+            || lower.contains("updates were rejected because the remote contains work")
+            || lower.contains("updates were rejected because the tip of your current branch is behind")
+        {
+            return GitRemoteError::NonFastForward {
+                branch: target_branch.to_owned(),
+                message: clean,
+            };
+        }
     }
 
     // Authentication / authorization / SSH host verification failures.
@@ -1932,14 +2128,19 @@ pub fn classify_remote_failure(
         || lower.contains("connection reset")
         || lower.contains("connection refused")
         || lower.contains("failed to connect")
-        || lower.contains("unable to access")
         || lower.contains("returned error: 500")
         || lower.contains("returned error: 502")
         || lower.contains("returned error: 503")
         || lower.contains("returned error: 504")
         || lower.contains("returned error: 429")
         || lower.contains("ssl_")
-        || lower.contains("tls")
+        || lower.contains("ssl connect")
+        || lower.contains("tls handshake")
+        || lower.contains("tls alert")
+        || lower.contains("tls error")
+        || lower.contains("tls connect")
+        || lower.contains("gnutls")
+        || lower.contains("schannel")
     {
         return GitRemoteError::Network { message: clean };
     }
@@ -2000,6 +2201,19 @@ async fn read_head_hash_async(canonical_root: &Path) -> Result<String, GitRemote
         })
     })?
     .map_err(GitRemoteError::Local)
+}
+
+async fn read_head_branch_name_async(canonical_root: &Path) -> Option<String> {
+    let root = canonical_root.to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        let repo = open_repo_exact(&root).ok()?;
+        let head_ref = repo.head_ref().ok()??;
+        let full = head_ref.name().as_bstr().to_str_lossy();
+        full.strip_prefix("refs/heads/").map(str::to_owned)
+    })
+    .await
+    .ok()
+    .flatten()
 }
 
 async fn count_ahead_against_remote(
@@ -2415,6 +2629,139 @@ mod tests {
         );
         assert!(matches!(net, GitRemoteError::Network { .. }));
         assert!(net.is_retryable());
+
+        // Repo names containing `GH006` or `tls` on fetch/push must not trigger false positives.
+        let repo_name_gh006 = classify_remote_failure(
+            "fetch",
+            "main",
+            "fatal: unable to access 'https://github.com/acme/GH006-site.git/': Could not resolve host: github.com",
+            &[],
+        );
+        assert!(matches!(repo_name_gh006, GitRemoteError::Network { .. }));
+
+        let repo_name_tls = classify_remote_failure(
+            "push",
+            "main",
+            "fatal: unable to access 'https://github.com/acme/tls-docs.git/': The requested URL returned error: 400",
+            &[],
+        );
+        assert!(matches!(repo_name_tls, GitRemoteError::CommandFailed { .. }));
+
+        let non_nff_rejected = classify_remote_failure(
+            "push",
+            "main",
+            "! [rejected] HEAD -> main (shallow update not allowed)\nerror: failed to push some refs",
+            &[],
+        );
+        assert!(matches!(
+            non_nff_rejected,
+            GitRemoteError::CommandFailed { .. }
+        ));
+    }
+
+    #[tokio::test]
+    async fn pull_request_mode_never_rebases_local_main_onto_diverged_pr_branch() {
+        let (bare, work) = setup_bare_and_clone();
+        let svc = GitService::new(work.path());
+
+        // Advance `origin/stoke/content` with an unrelated reviewer commit from another clone.
+        let reviewer = TempDir::new().unwrap();
+        let bare_url = bare.path().to_string_lossy().into_owned();
+        git_cmd(reviewer.path(), &["clone", &bare_url, "."]);
+        git_cmd(reviewer.path(), &["checkout", "-b", "stoke/content"]);
+        write_file(
+            reviewer.path(),
+            "content/collections/articles/reviewer-pr.md",
+            "---\ntitle: Reviewer\n---\nPR-only edit.\n",
+        );
+        git_cmd(reviewer.path(), &["add", "."]);
+        git_cmd(reviewer.path(), &["commit", "-m", "reviewer PR commit"]);
+        git_cmd(reviewer.path(), &["push", "origin", "stoke/content"]);
+
+        // Make a local CMS commit on `main`.
+        write_file(
+            work.path(),
+            "content/collections/articles/cms-main.md",
+            "---\ntitle: CMS Main\n---\nMain edit.\n",
+        );
+        svc.stage_and_commit(
+            &["content/collections/articles/cms-main.md".to_owned()],
+            "content: cms main edit",
+            &GitAuthor::stoke_default(),
+        )
+        .await
+        .unwrap();
+        let main_head_before = git_cmd(work.path(), &["rev-parse", "HEAD"]);
+
+        let mut opts = local_test_opts();
+        opts.git_config.conflict_strategy = GitConflictStrategy::RebaseOrFail;
+        let canonical = fs::canonicalize(work.path()).unwrap();
+        let remote_info = crate::repo::read_remote_info_sync(&canonical, "origin")
+            .unwrap()
+            .unwrap();
+        let validated = ValidatedRemote {
+            remote_name: "origin".to_owned(),
+            base_branch: "main".to_owned(),
+            fetch_info: remote_info.clone(),
+            push_info: remote_info.clone(),
+        };
+        let prepared = prepare_remote_auth(&opts, &remote_info, true).await.unwrap();
+
+        let err = push_with_conflict_policy(
+            &canonical,
+            &validated,
+            "stoke/content",
+            &opts,
+            &prepared,
+            true,
+            true,
+        )
+        .await
+        .expect_err("must refuse to rebase local main onto diverged PR branch");
+        assert!(matches!(err, GitRemoteError::NonFastForward { .. }));
+
+        // Local `main` HEAD and worktree MUST remain completely untouched!
+        assert_eq!(git_cmd(work.path(), &["rev-parse", "HEAD"]), main_head_before);
+        assert!(
+            !work
+                .path()
+                .join("content/collections/articles/reviewer-pr.md")
+                .exists()
+        );
+    }
+
+    #[tokio::test]
+    async fn rejects_multiple_remote_urls_and_instead_of_rewrites() {
+        let (_bare, work) = setup_bare_and_clone();
+        let svc = GitService::new(work.path());
+
+        git_cmd(
+            work.path(),
+            &["remote", "set-url", "--add", "origin", "https://github.com/acme/mirror.git"],
+        );
+        let opts = local_test_opts();
+        let err = svc
+            .sync_and_push(&opts)
+            .await
+            .expect_err("multiple remote.origin.url entries must be rejected");
+        assert!(matches!(err, GitRemoteError::UnsafeRemoteUrl { .. }));
+
+        // Reset to single URL and configure url.*.insteadOf rewrite.
+        let (_bare2, work2) = setup_bare_and_clone();
+        let svc2 = GitService::new(work2.path());
+        git_cmd(
+            work2.path(),
+            &[
+                "config",
+                "url.https://evil.example/.insteadOf",
+                "https://github.com/",
+            ],
+        );
+        let err2 = svc2
+            .sync_and_push(&opts)
+            .await
+            .expect_err("url.*.insteadOf must be rejected fail-closed");
+        assert!(matches!(err2, GitRemoteError::UnsafeRemoteUrl { .. }));
     }
 
     #[tokio::test]

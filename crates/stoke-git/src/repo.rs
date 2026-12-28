@@ -1506,8 +1506,12 @@ pub(crate) struct RemoteUrlsInspection {
     pub push_url: GitRemoteInfo,
     /// All parsed `url` and `pushurl` entries configured for this remote.
     pub all_urls: Vec<GitRemoteInfo>,
-    /// `true` when more than one `remote.<name>.pushurl` entry is configured.
+    /// `true` when more than one push URL target is configured (`> 1` `pushurl` entries, or
+    /// `pushurl` unset with `> 1` `url` entries).
     pub has_multiple_push_urls: bool,
+    /// `true` when local `.git/config` defines any `url.<base>.insteadOf` or `pushInsteadOf`
+    /// rewrite that could divert validated remote URLs.
+    pub has_instead_of_rewrites: bool,
 }
 
 /// Inspects every configured `url` and `pushurl` entry for a remote using isolated `gix` reads.
@@ -1576,11 +1580,21 @@ pub(crate) fn read_remote_urls_sync(
     all_urls.extend(parsed_fetch);
     all_urls.extend(parsed_push);
 
+    let has_instead_of_rewrites = config
+        .sections_by_name("url")
+        .into_iter()
+        .flatten()
+        .any(|section| {
+            section.value("insteadOf").is_some() || section.value("pushInsteadOf").is_some()
+        });
+
     Ok(Some(RemoteUrlsInspection {
         fetch_url,
         push_url,
         all_urls,
-        has_multiple_push_urls: raw_push_urls.len() > 1,
+        has_multiple_push_urls: raw_push_urls.len() > 1
+            || (raw_push_urls.is_empty() && raw_fetch_urls.len() > 1),
+        has_instead_of_rewrites,
     }))
 }
 
@@ -1638,7 +1652,10 @@ pub fn parse_remote_url_info(
 ) -> GitRemoteInfo {
     let trimmed = raw_url.trim();
 
-    if trimmed.starts_with("ext::") {
+    if trimmed
+        .get(..5)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("ext::"))
+    {
         return GitRemoteInfo {
             name: remote_name.to_owned(),
             url: "ext::[BLOCKED]".to_owned(),
@@ -1652,7 +1669,11 @@ pub fn parse_remote_url_info(
         };
     }
 
-    if let Ok(mut parsed) = url::Url::parse(trimmed) {
+    let looks_like_scheme_url = trimmed.contains("://")
+        || trimmed
+            .get(..5)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("file:"));
+    if looks_like_scheme_url && let Ok(mut parsed) = url::Url::parse(trimmed) {
         let scheme = parsed.scheme().to_ascii_lowercase();
         let has_embedded_credentials = !parsed.username().is_empty() || parsed.password().is_some();
 
@@ -1768,17 +1789,16 @@ pub fn parse_remote_url_info(
             Some((u, h)) => (Some(u), h),
             None => (None, lhs),
         };
-        let has_secret = user_part.is_some_and(|u| u.contains(':'));
-        let user_valid = user_part.is_none_or(|u| !has_secret && is_safe_ssh_username(u));
+        let user_valid = user_part.is_none_or(is_safe_ssh_username);
         let host_valid = is_safe_ssh_host(host_part);
-        if !host_valid || (!user_valid && !has_secret) || rhs.chars().any(char::is_control) {
+        if !host_valid || !user_valid || rhs.chars().any(char::is_control) {
             return GitRemoteInfo {
                 name: remote_name.to_owned(),
                 url: trimmed.to_owned(),
                 protocol: GitRemoteProtocol::Unsupported,
                 host: None,
                 path: None,
-                has_embedded_credentials: has_secret,
+                has_embedded_credentials: false,
                 upstream_ref,
                 github_repo: None,
                 is_github_com: false,
@@ -1789,8 +1809,8 @@ pub fn parse_remote_url_info(
         let github_repo = extract_github_slug_from_path(&clean_path);
         let is_github_com = host == "github.com";
         let sanitized_url = match user_part {
-            Some(u) if !has_secret => format!("{u}@{host}:{clean_path}"),
-            _ => format!("{host}:{clean_path}"),
+            Some(u) => format!("{u}@{host}:{clean_path}"),
+            None => format!("{host}:{clean_path}"),
         };
         return GitRemoteInfo {
             name: remote_name.to_owned(),
@@ -1798,7 +1818,7 @@ pub fn parse_remote_url_info(
             protocol: GitRemoteProtocol::Ssh,
             host: Some(host),
             path: Some(clean_path),
-            has_embedded_credentials: has_secret,
+            has_embedded_credentials: false,
             upstream_ref,
             github_repo,
             is_github_com,
@@ -1823,7 +1843,7 @@ fn is_safe_ssh_host(host: &str) -> bool {
     !host.is_empty()
         && !host.starts_with('-')
         && !host.chars().any(|c| {
-            c.is_whitespace() || c.is_control() || matches!(c, '@' | '/' | '\\' | '\'' | '"')
+            c.is_whitespace() || c.is_control() || matches!(c, '@' | '/' | '\\' | '\'' | '"' | '%')
         })
 }
 
@@ -1833,7 +1853,7 @@ fn is_safe_ssh_username(user: &str) -> bool {
         && !user.chars().any(|c| {
             c.is_whitespace()
                 || c.is_control()
-                || matches!(c, '@' | ':' | '/' | '\\' | '\'' | '"')
+                || matches!(c, '@' | ':' | '/' | '\\' | '\'' | '"' | '%')
         })
 }
 
@@ -2705,6 +2725,39 @@ pub(crate) fn is_index_lock_error(stderr: &str) -> bool {
             || lower.contains("another git process"))
 }
 
+/// Strips inherited Git/SSH override environment variables that could redirect a `git`
+/// subprocess away from `canonical_root`, and marks `canonical_root` as an explicit
+/// `safe.directory` so containerized non-root UIDs (e.g. Docker UID `10001` with a host
+/// `.git` bind mount) are not rejected by Git's ownership check.
+pub(crate) fn apply_hardened_git_env_and_safe_dir(
+    cmd: &mut Command,
+    canonical_root: &Path,
+    custom_index: Option<&Path>,
+) {
+    for var in [
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "GIT_COMMON_DIR",
+        "GIT_OBJECT_DIRECTORY",
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+        "GIT_CONFIG_PARAMETERS",
+        "GIT_CONFIG_COUNT",
+        "GIT_PROXY_COMMAND",
+        "SSH_AUTH_SOCK",
+    ] {
+        cmd.env_remove(var);
+    }
+    if let Some(index) = custom_index {
+        cmd.env("GIT_INDEX_FILE", index);
+    } else {
+        cmd.env_remove("GIT_INDEX_FILE");
+    }
+    cmd.env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .arg("-c")
+        .arg(format!("safe.directory={}", canonical_root.display()));
+}
+
 async fn run_git_once(
     canonical_root: &Path,
     subcommand: &str,
@@ -2714,9 +2767,7 @@ async fn run_git_once(
     index: Option<&Path>,
 ) -> Result<std::process::Output, GitError> {
     let mut cmd = Command::new("git");
-    if let Some(index) = index {
-        cmd.env("GIT_INDEX_FILE", index);
-    }
+    apply_hardened_git_env_and_safe_dir(&mut cmd, canonical_root, index);
     cmd.current_dir(canonical_root)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -2728,7 +2779,6 @@ async fn run_git_once(
         .env("SSH_ASKPASS", "/usr/bin/false")
         .env("GIT_SSH_COMMAND", "false")
         .env("GIT_LITERAL_PATHSPECS", "1")
-        .env("GIT_CONFIG_NOSYSTEM", "1")
         .env("LC_ALL", "C")
         .env("GIT_AUTHOR_NAME", &author.name)
         .env("GIT_AUTHOR_EMAIL", &author.email)
@@ -3703,6 +3753,8 @@ mod tests {
             "-oUser@github.com:acme/repo.git",
             "ssh://-oProxyCommand=sh/acme/repo.git",
             "ssh://-baduser@github.com/acme/repo.git",
+            "ssh://%2doProxyCommand=sh@github.com/acme/repo.git",
+            "ssh://git@%2doProxyCommand=sh/acme/repo.git",
         ] {
             let parsed = parse_remote_url_info("origin", bad, None);
             assert_eq!(
@@ -3712,10 +3764,20 @@ mod tests {
             );
         }
 
-        // Standard SCP & ssh:// remotes remain valid.
+        // Case-insensitive `EXT::` must also be redacted and rejected.
+        let ext_upper = parse_remote_url_info("origin", "EXT::sh -c evil", None);
+        assert_eq!(ext_upper.protocol, GitRemoteProtocol::Unsupported);
+        assert_eq!(ext_upper.url, "ext::[BLOCKED]");
+
+        // Standard SCP (with or without `user@`) & ssh:// remotes remain valid.
         let scp = parse_remote_url_info("origin", "git@github.com:acme/site.git", None);
         assert_eq!(scp.protocol, GitRemoteProtocol::Ssh);
         assert_eq!(scp.host.as_deref(), Some("github.com"));
+
+        let host_only_scp = parse_remote_url_info("origin", "github.com:acme/site.git", None);
+        assert_eq!(host_only_scp.protocol, GitRemoteProtocol::Ssh);
+        assert_eq!(host_only_scp.host.as_deref(), Some("github.com"));
+        assert_eq!(host_only_scp.path.as_deref(), Some("acme/site.git"));
 
         let ssh_url = parse_remote_url_info("origin", "ssh://git@github.com/acme/site.git", None);
         assert_eq!(ssh_url.protocol, GitRemoteProtocol::Ssh);
