@@ -20,6 +20,7 @@ repository = "https://github.com/reachweb/stoke"
 [workspace.dependencies]
 ammonia = "4.2"
 arc-swap = "1"
+aws-lc-rs = { version = "1.20", default-features = false, features = ["aws-lc-sys", "alloc", "prebuilt-nasm"] }
 base64 = "0.23"
 blake3 = "1"
 chrono = { version = "0.4", features = ["serde"] }
@@ -202,6 +203,14 @@ path = "tests/integration/multisite.rs"
 [[test]]
 name = "cp_ai_inbox"
 path = "tests/integration/cp_ai_inbox.rs"
+
+[[test]]
+name = "git_automation"
+path = "tests/integration/git_automation.rs"
+
+[[test]]
+name = "cp_git_push"
+path = "tests/integration/cp_git_push.rs"
 
 [[test]]
 name = "security_suite"

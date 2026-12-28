@@ -1995,9 +1995,13 @@ impl AppState {
             .await;
     }
 
-    /// Triggers a best-effort `git.auto_commit` for `paths` when enabled in `config/stoke.yaml`.
+    /// Triggers a best-effort `git.auto_commit` (and queued debounced sync / auto-push when
+    /// enabled in `config/stoke.yaml`) for `paths`.
     ///
-    /// Never fails callers if the workspace is not a Git repo or `git.auto_commit` is `false`.
+    /// Preserves backward-compatible immediate local commits when `git.queue.enabled == false &&
+    /// dispatch_delay_seconds == 0 && !auto_push`, or when called outside a booted Laravel DB
+    /// context (e.g. standalone `stoke mcp` over `stdio`). Never fails callers if the workspace
+    /// is not a Git repo or `git.auto_commit` is `false`.
     pub async fn auto_commit_if_enabled(
         &self,
         paths: &[String],
@@ -2011,6 +2015,44 @@ impl AppState {
         if !git_cfg.enabled || !git_cfg.auto_commit || paths.is_empty() {
             return;
         }
+
+        let use_automation = git_cfg.queue.enabled
+            || git_cfg.queue.dispatch_delay_seconds > 0
+            || git_cfg.auto_push;
+
+        if use_automation
+            && laravel::context::Context::current().is_some()
+            && let Ok(automation) =
+                laravel::resolve::<crate::services::git_automation::GitAutomationService>().await
+        {
+            let actor_type = crate::services::git_automation::infer_actor_type(author);
+            match automation
+                .enqueue_auto_mutation(
+                    self,
+                    &git_cfg,
+                    paths,
+                    collection,
+                    action,
+                    slug,
+                    author,
+                    actor_type,
+                )
+                .await
+            {
+                Ok(_) => {
+                    self.invalidate_git_summary_cache();
+                    return;
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        target: "stoke::git",
+                        error = %err,
+                        "queued git automation unavailable; falling back to local auto_commit"
+                    );
+                }
+            }
+        }
+
         if self
             .git_service
             .auto_commit_paths(&git_cfg, paths, collection, action, slug, author)

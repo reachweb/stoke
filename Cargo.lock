@@ -6663,14 +6663,22 @@ dependencies = [
 name = "stoke-git"
 version = "0.4.0"
 dependencies = [
+ "aws-lc-rs",
+ "base64 0.23.1",
  "chrono",
  "gix",
+ "regex",
+ "reqwest",
+ "rustls",
  "serde",
+ "serde_json",
  "stoke-core",
  "tempfile",
  "thiserror",
  "tokio",
  "tracing",
+ "ulid",
+ "url",
 ]
 
 [[package]]

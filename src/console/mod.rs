@@ -5,6 +5,8 @@ pub mod ai_status;
 pub mod ai_translate;
 pub mod build;
 pub mod dev;
+pub mod git;
+pub mod git_cred;
 pub mod init;
 pub mod mcp;
 pub mod prune;
@@ -23,6 +25,10 @@ pub use ai_status::AiStatusCommand;
 pub use ai_translate::{AiTranslateCliItem, AiTranslateCliReport, AiTranslateCommand};
 pub use build::{BuildCommand, BuildCommandReport, MediaImageRenderer, run_static_build};
 pub use dev::{DevCommand, FrontendPm, FrontendRunner, has_package_dev_script, resolve_frontend_runner};
+pub use git::{
+    GitPushCommand, GitStatusCliReport, GitStatusCommand, GitSyncCliReport, GitSyncCommand,
+};
+pub use git_cred::{GIT_CRED_SUBCOMMAND, is_git_cred_invocation};
 pub use init::InitCommand;
 pub use mcp::{
     McpCommand, build_mcp_server_for_workspace, build_mcp_server_from_state, init_stderr_tracing,
@@ -461,7 +467,10 @@ where
             }
             return false;
         }
-        return matches!(arg, "ai:status" | "stoke:ai:status");
+        return matches!(
+            arg,
+            "ai:status" | "stoke:ai:status" | "git:status" | "stoke:git:status"
+        );
     }
     false
 }
@@ -563,6 +572,12 @@ where
                     | "stoke:ai:translate"
                     | "build"
                     | "stoke:build"
+                    | "git:push"
+                    | "stoke:git:push"
+                    | "git:status"
+                    | "stoke:git:status"
+                    | "git:sync"
+                    | "stoke:git:sync"
                     | "maintenance:prune"
                     | "stoke:maintenance:prune"
                     | "search:reindex"
@@ -704,6 +719,12 @@ mod tests {
         // Read-only diagnostic CLI commands (e.g. `ai:status`) work without APP_KEY while
         // keeping `CACHE_STORE` intact for live database/Redis diagnostics.
         assert!(is_readonly_diagnostic_cli_invocation(["stoke", "ai:status"]));
+        assert!(is_readonly_diagnostic_cli_invocation(["stoke", "git:status"]));
+        assert!(is_readonly_diagnostic_cli_invocation([
+            "stoke",
+            "stoke:git:status",
+            "--json"
+        ]));
         assert!(is_readonly_diagnostic_cli_invocation(["stoke", "ai:status", "--json"]));
         assert!(is_readonly_diagnostic_cli_invocation(["stoke", "stoke:ai:status"]));
         assert!(is_readonly_diagnostic_cli_invocation(["stoke", "-q", "ai:status", "--json"]));
@@ -747,6 +768,9 @@ mod tests {
     #[test]
     fn json_output_cli_invocation_routes_json_commands_to_stderr_tracing_only() {
         assert!(is_json_output_cli_invocation(["stoke", "ai:status", "--json"]));
+        assert!(is_json_output_cli_invocation(["stoke", "git:status", "--json"]));
+        assert!(is_json_output_cli_invocation(["stoke", "git:sync", "--json"]));
+        assert!(is_json_output_cli_invocation(["stoke", "git:push", "--json"]));
         assert!(is_json_output_cli_invocation(["stoke", "-q", "stoke:ai:status", "--json"]));
         assert!(is_json_output_cli_invocation([
             "stoke",

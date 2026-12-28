@@ -1,11 +1,21 @@
-//! Control Panel Git Status, Diff & Safe Commit Handlers (`T5.6`, Paraframe `frame:up1fxjped7`).
+//! Control Panel Git Status, Diff, Safe Commit, Remote Push & Recovery Handlers (`T5.6`, `T9.5`).
+//!
+//! Paraframe frames:
+//! - `frame:up1fxjped7` — `Git: changes` (base status, diff, commit)
+//! - `frame:90bfqweucb` — `Git: push & sync activity`
+//! - `frame:sd4lldpdzn` — `Git: conflict & protected branch`
 //!
 //! Endpoints (mounted inside `cp_routes` under `CpAuthenticate` + RBAC `RequirePermission`):
-//! - `GET  /cp/git` — Git workspace summary + allowlisted changed files, with `initialDiff`
-//!   and recent `commits` loaded via `inertia::defer` for instant navigation
-//! - `GET  /cp/git/diff` — On-demand structured hunk & unified diff for a single allowlisted file
-//! - `POST /cp/git/commit` — Hardened non-interactive commit of selected allowlisted flat files
-//!   attributed to the authenticated editor (`Name <email>`)
+//! - `GET  /cp/git` — Workspace summary, allowlisted changes, remote/push config, conflict state,
+//!   worker health, and live/deferred `initialDiff`, `commits`, and `syncRuns` (`private-cp.git`)
+//! - `GET  /cp/git/diff` — On-demand structured hunk & unified diff for one file
+//! - `POST /cp/git/commit` — Hardened commit of selected allowlisted files (with optional
+//!   `push: true` gated on `GIT_PUSH_PERMISSIONS`)
+//! - `POST /cp/git/push` — Enqueue immediate manual push (or run sync when `QUEUE_CONNECTION=sync`)
+//! - `POST /cp/git/fetch` — Non-interactive `git fetch` refreshing ahead/behind
+//! - `POST /cp/git/conflict/push-branch` — Push `HEAD` to `<prefix>conflict-<ulid>` & open PR
+//! - `POST /cp/git/sync/{run_id}/retry` — Re-dispatch a failed or conflicted sync run
+//! - `POST /cp/git/test-connection` — Secret-free remote reachability & GitHub push check
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -13,31 +23,69 @@ use std::sync::Arc;
 use chrono::Utc;
 use laravel::auth::Authenticated;
 use laravel::container::Inject;
-use laravel::http::header::{CACHE_CONTROL, PRAGMA, HeaderValue};
+use laravel::http::header::{CACHE_CONTROL, HeaderValue, PRAGMA, RETRY_AFTER};
 use laravel::http::{IntoResponse, Redirect, Request, Response, StatusCode};
 use laravel::inertia::{self, Inertia, props};
+use laravel::rate_limit::{self, Limit};
+use laravel::routing::Params;
+use laravel::time::ToSpan;
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use stoke_core::config::{GitAuthMethod, GitConfig};
 use stoke_git::{
-    ChangedFile, CommitRecord, DEFAULT_LOG_LIMIT, FileDiff, GitAuthor, GitError, GitSummary,
+    ChangedFile, CommitRecord, DEFAULT_LOG_LIMIT, FileDiff, GitAuthor, GitError, GitRemoteError,
+    GitRemoteInfo, GitSecretPresence, GitSummary, sanitize_git_error_message,
 };
 
-use crate::compat::inertia::{FieldError, render_cp, to_invalid_input};
+use crate::compat::inertia::{FieldError, live_on_private, render_cp, to_invalid_input};
 use crate::compat::workflow::jiff_to_chrono;
+use crate::events::GitSyncUpdated;
 use crate::http::errors::report_and_public_message;
 use crate::http::handlers::cp::entries::{
-    format_relative_time, json_no_store, load_user_roles, parse_query_map, read_json_payload,
-    record_cp_audit, roles_allow_any, wants_json_api,
+    forbidden_response, format_relative_time, json_no_store, load_user_roles, not_found_response,
+    parse_query_map, read_json_payload, record_cp_audit, roles_allow_any, wants_json_api,
 };
 use crate::http::handlers::cp::shared::initials_for_name;
-use crate::models::{AuditLog, McpToken, User};
+use crate::models::{AuditLog, GitSyncRun, McpToken, User};
+use crate::services::git_automation::{
+    GitAutomationService, GitSyncMode, GitWorkerHealth, check_git_worker_health,
+    count_pending_mutations,
+};
 use crate::state::AppState;
 
-/// Permissions authorizing read access to `/cp/git` and `/cp/git/diff`.
-pub const GIT_VIEW_PERMISSIONS: &[&str] = &["git.view", "git.commit", "git.manage", "settings.manage"];
+/// Permissions authorizing read access to `/cp/git`, `/cp/git/diff`, and `private-cp.git`.
+pub const GIT_VIEW_PERMISSIONS: &[&str] = &[
+    "git.view",
+    "git.commit",
+    "git.push",
+    "git.manage",
+    "settings.manage",
+];
 
 /// Permissions authorizing commits via `POST /cp/git/commit`.
 pub const GIT_COMMIT_PERMISSIONS: &[&str] = &["git.commit", "git.manage", "settings.manage"];
+
+/// Permissions authorizing remote push, fetch, conflict branch push, and sync retries.
+pub const GIT_PUSH_PERMISSIONS: &[&str] = &["git.push", "git.manage", "settings.manage"];
+
+/// Permissions authorizing Git remote/automation settings mutations and connection tests.
+pub const GIT_MANAGE_PERMISSIONS: &[&str] = &["git.manage", "settings.manage"];
+
+/// Maximum recent sync activity rows returned on `/cp/git`.
+const MAX_SYNC_RUN_ROWS: u64 = 25;
+
+/// Maximum sanitized error length returned in CP Git JSON/flash responses.
+const MAX_CP_GIT_ERROR_CHARS: usize = 512;
+
+/// Maximum rate-limited push / recovery / retry requests per `(user, ip_network)` per minute.
+const GIT_PUSH_RATE_LIMIT_RPM: u32 = 10;
+
+/// Maximum rate-limited `git fetch` requests per `(user, ip_network)` per minute.
+const GIT_FETCH_RATE_LIMIT_RPM: u32 = 20;
+
+/// Maximum rate-limited remote connection tests per `(user, ip_network)` per minute.
+const GIT_TEST_CONNECTION_RATE_LIMIT_RPM: u32 = 10;
 
 // =============================================================================
 // Wire DTOs
@@ -60,6 +108,41 @@ pub struct GitSummaryDto {
     pub last_commit_relative: Option<String>,
     pub last_commit_author: Option<String>,
     pub synced_label: String,
+}
+
+/// Strictly non-secret Git automation & remote configuration projected to `/cp/git` and
+/// `/cp/settings/git`. Actual credentials are never serialized; only boolean presence indicators
+/// from `.env` are exposed via `secrets`.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GitPushConfigDto {
+    pub enabled: bool,
+    pub branch: String,
+    pub remote: String,
+    pub auto_commit: bool,
+    pub auto_push: bool,
+    pub track_media: bool,
+    pub commit_template: String,
+    pub batch_commit_template: String,
+    pub queue_enabled: bool,
+    pub dispatch_delay_seconds: u64,
+    pub in_process_fallback: bool,
+    pub push_mode: String,
+    pub pr_branch: String,
+    pub pr_branch_prefix: String,
+    pub pr_draft: bool,
+    pub conflict_strategy: String,
+    pub commit_ci_skip: bool,
+    pub auth_method: String,
+    pub github_app_id: Option<String>,
+    pub github_installation_id: Option<String>,
+    pub github_api_base_url: Option<String>,
+    pub username: String,
+    pub bot_name: Option<String>,
+    pub bot_email: Option<String>,
+    pub ssh_known_hosts_path: Option<String>,
+    pub secrets: GitSecretPresence,
+    pub auth_ready: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -100,6 +183,54 @@ pub struct GitCommitRowDto {
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
+pub struct GitSyncRunRowDto {
+    pub id: i64,
+    pub run_id: String,
+    pub trigger: String,
+    pub mode: String,
+    pub status: String,
+    pub remote: String,
+    pub branch: String,
+    pub target_branch: Option<String>,
+    pub commit_hash: Option<String>,
+    pub short_hash: Option<String>,
+    pub commits_pushed: i32,
+    pub pr_url: Option<String>,
+    pub pr_number: Option<i64>,
+    pub conflicted_files: Vec<String>,
+    pub triggered_by_user_id: Option<i64>,
+    pub triggered_by_name: Option<String>,
+    pub attempts: i32,
+    pub duration_ms: Option<i64>,
+    pub error_code: Option<String>,
+    pub error_message: Option<String>,
+    pub dispatched_at: String,
+    pub dispatched_relative: String,
+    pub completed_at: Option<String>,
+    pub completed_relative: Option<String>,
+    pub can_retry: bool,
+    pub retry_url: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GitActiveConflictDto {
+    pub run_id: String,
+    pub kind: String,
+    pub branch: String,
+    pub remote: String,
+    pub error_code: String,
+    pub message: String,
+    pub conflicted_files: Vec<String>,
+    pub can_open_pr: bool,
+    pub occurred_at: String,
+    pub occurred_relative: String,
+    pub push_branch_url: String,
+    pub retry_url: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct GitCommitterDto {
     pub name: String,
     pub email: String,
@@ -115,6 +246,24 @@ struct CommitPayload {
     message: String,
     #[serde(default)]
     description: Option<String>,
+    #[serde(default)]
+    push: bool,
+}
+
+#[derive(Debug, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct PushPayload {
+    #[serde(default)]
+    mode: Option<String>,
+}
+
+#[derive(Debug, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct ConflictPushBranchPayload {
+    #[serde(default, alias = "run_id")]
+    run_id: Option<String>,
+    #[serde(default)]
+    reason: Option<String>,
 }
 
 // =============================================================================
@@ -141,7 +290,11 @@ fn split_dir_and_filename(path: &str) -> (String, String) {
     }
 }
 
-fn project_summary(summary: &GitSummary, enabled: bool, auto_commit: bool) -> GitSummaryDto {
+pub(crate) fn project_summary(
+    summary: &GitSummary,
+    enabled: bool,
+    auto_commit: bool,
+) -> GitSummaryDto {
     let now = Utc::now();
     GitSummaryDto {
         is_repo: summary.is_repo,
@@ -161,6 +314,216 @@ fn project_summary(summary: &GitSummary, enabled: bool, auto_commit: bool) -> Gi
         last_commit_author: summary.last_commit_author.clone(),
         synced_label: summary.synced_label.clone(),
     }
+}
+
+pub(crate) fn project_push_config(
+    git_cfg: &GitConfig,
+    secrets: GitSecretPresence,
+) -> GitPushConfigDto {
+    let auth_ready = match git_cfg.auth.method {
+        GitAuthMethod::None => false,
+        GitAuthMethod::GithubApp => {
+            secrets.github_app_private_key_configured
+                && git_cfg
+                    .auth
+                    .github_app_id
+                    .as_deref()
+                    .is_some_and(|s| !s.trim().is_empty())
+                && git_cfg
+                    .auth
+                    .github_installation_id
+                    .as_deref()
+                    .is_some_and(|s| !s.trim().is_empty())
+        }
+        GitAuthMethod::Pat => secrets.token_configured,
+        GitAuthMethod::SshDeployKey => secrets.ssh_private_key_configured,
+    };
+
+    GitPushConfigDto {
+        enabled: git_cfg.enabled,
+        branch: git_cfg.branch.clone(),
+        remote: git_cfg.remote.clone(),
+        auto_commit: git_cfg.auto_commit,
+        auto_push: git_cfg.auto_push,
+        track_media: git_cfg.track_media,
+        commit_template: git_cfg.commit_template.clone(),
+        batch_commit_template: git_cfg.batch_commit_template.clone(),
+        queue_enabled: git_cfg.queue.enabled,
+        dispatch_delay_seconds: git_cfg.queue.dispatch_delay_seconds,
+        in_process_fallback: git_cfg.queue.in_process_fallback,
+        push_mode: git_cfg.push_mode.as_str().to_owned(),
+        pr_branch: git_cfg.pr_branch.clone(),
+        pr_branch_prefix: git_cfg.pr_branch_prefix.clone(),
+        pr_draft: git_cfg.pr_draft,
+        conflict_strategy: git_cfg.conflict_strategy.as_str().to_owned(),
+        commit_ci_skip: git_cfg.commit_ci_skip,
+        auth_method: git_cfg.auth.method.as_str().to_owned(),
+        github_app_id: git_cfg.auth.github_app_id.clone(),
+        github_installation_id: git_cfg.auth.github_installation_id.clone(),
+        github_api_base_url: git_cfg.auth.github_api_base_url.clone(),
+        username: git_cfg.auth.username.clone(),
+        bot_name: git_cfg.auth.bot_name.clone(),
+        bot_email: git_cfg.auth.bot_email.clone(),
+        ssh_known_hosts_path: git_cfg.auth.ssh_known_hosts_path.clone(),
+        secrets,
+        auth_ready,
+    }
+}
+
+fn parse_conflicted_files(raw: Option<&str>) -> Vec<String> {
+    raw.and_then(|json_str| serde_json::from_str::<Vec<String>>(json_str).ok())
+        .unwrap_or_default()
+}
+
+async fn load_recent_sync_runs(cp_prefix: &str, can_push: bool) -> Vec<GitSyncRunRowDto> {
+    let Ok(rows) = GitSyncRun::query()
+        .order_by(GitSyncRun::id.desc())
+        .limit(MAX_SYNC_RUN_ROWS)
+        .get()
+        .await
+    else {
+        return Vec::new();
+    };
+
+    if rows.is_empty() {
+        return Vec::new();
+    }
+
+    let user_ids: Vec<i64> = rows
+        .iter()
+        .filter_map(|r| r.triggered_by_user_id)
+        .collect::<HashSet<i64>>()
+        .into_iter()
+        .collect();
+
+    let user_names: HashMap<i64, String> = if user_ids.is_empty() {
+        HashMap::new()
+    } else {
+        User::query()
+            .filter(User::id.is_in(user_ids))
+            .get()
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .map(|u| (u.id, u.name))
+            .collect()
+    };
+
+    let now = Utc::now();
+    rows.into_iter()
+        .map(|row| {
+            let dispatched_dt =
+                jiff_to_chrono(row.dispatched_at).unwrap_or_else(|_| Utc::now());
+            let completed_dt = row.completed_at.and_then(|ts| jiff_to_chrono(ts).ok());
+            let short_hash = row
+                .commit_hash
+                .as_deref()
+                .map(|h| h.chars().take(7).collect::<String>());
+            let can_retry = can_push && matches!(row.status.as_str(), "failed" | "conflict");
+            let retry_url = format!("{cp_prefix}/git/sync/{}/retry", row.run_id);
+            let triggered_by_name = row
+                .triggered_by_user_id
+                .and_then(|uid| user_names.get(&uid).cloned());
+
+            GitSyncRunRowDto {
+                id: row.id,
+                run_id: row.run_id,
+                trigger: row.trigger,
+                mode: row.mode,
+                status: row.status,
+                remote: row.remote,
+                branch: row.branch,
+                target_branch: row.target_branch,
+                commit_hash: row.commit_hash,
+                short_hash,
+                commits_pushed: row.commits_pushed,
+                pr_url: row.pr_url,
+                pr_number: row.pr_number,
+                conflicted_files: parse_conflicted_files(row.conflicted_files.as_deref()),
+                triggered_by_user_id: row.triggered_by_user_id,
+                triggered_by_name,
+                attempts: row.attempts,
+                duration_ms: row.duration_ms,
+                error_code: row.error_code,
+                error_message: row.error_message,
+                dispatched_at: dispatched_dt.to_rfc3339(),
+                dispatched_relative: format_relative_time(dispatched_dt, now),
+                completed_at: completed_dt.map(|dt| dt.to_rfc3339()),
+                completed_relative: completed_dt.map(|dt| format_relative_time(dt, now)),
+                can_retry,
+                retry_url,
+            }
+        })
+        .collect()
+}
+
+async fn load_active_conflict(
+    cp_prefix: &str,
+    remote: Option<&GitRemoteInfo>,
+    git_cfg: &GitConfig,
+) -> Option<GitActiveConflictDto> {
+    let rows = GitSyncRun::query()
+        .order_by(GitSyncRun::id.desc())
+        .limit(10)
+        .get()
+        .await
+        .ok()?;
+
+    // Inspect the latest push-capable sync run so local `commit_only` runs never hide an
+    // unresolved remote conflict or protected-branch rejection.
+    let latest_push = rows.into_iter().find(|r| r.mode != "commit_only")?;
+    if latest_push.status != "conflict" {
+        return None;
+    }
+
+    let error_code = latest_push
+        .error_code
+        .clone()
+        .unwrap_or_else(|| "non_fast_forward".to_owned());
+    let kind = match error_code.as_str() {
+        "protected_branch" => "protected_branch",
+        "rebase_conflict" => "rebase_conflict",
+        _ => "non_fast_forward",
+    }
+    .to_owned();
+    let message = latest_push.error_message.clone().unwrap_or_else(|| {
+        if kind == "protected_branch" {
+            format!(
+                "Branch '{}' is protected and rejected direct pushes.",
+                latest_push.branch
+            )
+        } else {
+            format!(
+                "Push to '{}' could not fast-forward because the remote branch has newer commits.",
+                latest_push.branch
+            )
+        }
+    });
+
+    let can_open_pr = remote.is_some_and(|r| r.github_repo.is_some())
+        && matches!(
+            git_cfg.auth.method,
+            GitAuthMethod::GithubApp | GitAuthMethod::Pat
+        );
+
+    let now = Utc::now();
+    let occurred_dt = jiff_to_chrono(latest_push.completed_at.unwrap_or(latest_push.dispatched_at))
+        .unwrap_or_else(|_| Utc::now());
+
+    Some(GitActiveConflictDto {
+        push_branch_url: format!("{cp_prefix}/git/conflict/push-branch"),
+        retry_url: format!("{cp_prefix}/git/sync/{}/retry", latest_push.run_id),
+        run_id: latest_push.run_id,
+        kind,
+        branch: latest_push.branch,
+        remote: latest_push.remote,
+        error_code,
+        message,
+        conflicted_files: parse_conflicted_files(latest_push.conflicted_files.as_deref()),
+        can_open_pr,
+        occurred_at: occurred_dt.to_rfc3339(),
+        occurred_relative: format_relative_time(occurred_dt, now),
+    })
 }
 
 fn project_commits(records: Vec<CommitRecord>) -> Vec<GitCommitRowDto> {
@@ -333,28 +696,229 @@ fn suggest_commit_message(changes: &[GitChangedFileDto]) -> String {
     format!("{scope}: update {} files", changes.len())
 }
 
+async fn read_optional_json_payload<T: DeserializeOwned + Default>(
+    request: &mut Request,
+) -> laravel::Result<T> {
+    request.load_input().await?;
+    let Some(bytes) = request.content() else {
+        return Ok(T::default());
+    };
+    if bytes.is_empty() || bytes.iter().all(u8::is_ascii_whitespace) {
+        return Ok(T::default());
+    }
+    serde_json::from_slice::<T>(bytes).map_err(|err| {
+        to_invalid_input(
+            &[FieldError::new(
+                "payload",
+                format!("Invalid JSON payload: {err}"),
+            )],
+            None,
+        )
+        .into()
+    })
+}
+
+async fn enforce_git_rate_limit(
+    user_id: i64,
+    request: &Request,
+    action: &str,
+    max_per_minute: u32,
+    cp_prefix: &str,
+    inertia: Option<&Inertia>,
+) -> Result<(), Response> {
+    let network = request.ip_network();
+    let key = format!("cp:git:{action}:{user_id}|{network}");
+    let limit = Limit::per(max_per_minute, 1.minutes());
+
+    match rate_limit::attempt(&key, limit).await {
+        Ok(Ok(_)) => Ok(()),
+        Ok(Err(too_many)) => {
+            let retry_after = too_many.retry_after().as_secs().max(1);
+            let msg = format!("Too many Git {action} requests. Try again in {retry_after}s.");
+            if wants_json_api(request) || inertia.is_none() {
+                let mut resp = json_no_store(
+                    StatusCode::TOO_MANY_REQUESTS,
+                    json!({
+                        "ok": false,
+                        "error": "too_many_requests",
+                        "message": msg,
+                        "retryAfterSeconds": retry_after,
+                    }),
+                );
+                if let Ok(val) = HeaderValue::from_str(&retry_after.to_string()) {
+                    resp.headers_mut().insert(RETRY_AFTER, val);
+                }
+                return Err(resp);
+            }
+            if let Some(inertia) = inertia {
+                inertia.flash("error", msg);
+            }
+            Err(Redirect::to(format!("{cp_prefix}/git"))
+                .status(StatusCode::SEE_OTHER)
+                .into_response())
+        }
+        Err(err) => {
+            tracing::error!(
+                target: "stoke::git::rate_limit",
+                user_id,
+                action,
+                error = %err,
+                "Git rate-limit store error"
+            );
+            Err(json_no_store(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                json!({
+                    "ok": false,
+                    "error": "rate_limit_error",
+                    "message": "Unable to verify Git rate limits.",
+                }),
+            ))
+        }
+    }
+}
+
+fn git_remote_error_status(err: &GitRemoteError) -> StatusCode {
+    match err {
+        GitRemoteError::ProtectedBranch { .. }
+        | GitRemoteError::NonFastForward { .. }
+        | GitRemoteError::RebaseConflict { .. }
+        | GitRemoteError::IndexLocked { .. } => StatusCode::CONFLICT,
+        GitRemoteError::NotARepository { .. }
+        | GitRemoteError::InvalidRemote { .. }
+        | GitRemoteError::RemoteNotConfigured { .. }
+        | GitRemoteError::UnsafeRemoteUrl { .. }
+        | GitRemoteError::InvalidBranch { .. }
+        | GitRemoteError::AuthNotConfigured { .. }
+        | GitRemoteError::AuthFailed { .. }
+        | GitRemoteError::DirtyWorktree { .. } => StatusCode::UNPROCESSABLE_ENTITY,
+        GitRemoteError::Network { .. }
+        | GitRemoteError::GitHubApi { .. }
+        | GitRemoteError::CommandTimeout { .. }
+        | GitRemoteError::CommandFailed { .. }
+        | GitRemoteError::Local(_) => StatusCode::BAD_GATEWAY,
+    }
+}
+
+fn sanitize_remote_error(
+    automation: &GitAutomationService,
+    state: &AppState,
+    err: &GitRemoteError,
+) -> String {
+    match err {
+        GitRemoteError::NotARepository { .. } => {
+            return "Workspace is not a Git repository.".to_owned();
+        }
+        GitRemoteError::IndexLocked { attempts, .. } => {
+            return format!(
+                "Another Git sync or index lock is currently active (after {attempts} attempts); wait a moment and retry."
+            );
+        }
+        GitRemoteError::Local(GitError::Io(_)) => {
+            return "A local Git I/O error occurred.".to_owned();
+        }
+        _ => {}
+    }
+
+    let secrets = automation.resolve_secrets(&state.root_dir);
+    let secret_refs = secrets.active_redaction_values();
+    let mut sanitized =
+        sanitize_git_error_message(&err.to_string(), &secret_refs, MAX_CP_GIT_ERROR_CHARS);
+
+    // Strip absolute workspace paths to prevent server filesystem disclosure.
+    let raw_root = state.root_dir.to_string_lossy();
+    if !raw_root.is_empty() {
+        sanitized = sanitized.replace(raw_root.as_ref(), "<workspace>");
+    }
+    if let Ok(canon) = std::fs::canonicalize(state.root_dir.as_path()) {
+        let canon_str = canon.to_string_lossy();
+        if !canon_str.is_empty() {
+            sanitized = sanitized.replace(canon_str.as_ref(), "<workspace>");
+        }
+    }
+    sanitized
+}
+
+fn remote_error_response(
+    request: &Request,
+    inertia: Option<&Inertia>,
+    cp_prefix: &str,
+    err: &GitRemoteError,
+    safe_message: String,
+) -> Response {
+    let status = git_remote_error_status(err);
+    let code = err.error_code();
+    let conflicted_files: Vec<String> = match err {
+        GitRemoteError::RebaseConflict {
+            conflicted_files, ..
+        } => conflicted_files.clone(),
+        _ => Vec::new(),
+    };
+
+    if wants_json_api(request) || inertia.is_none() {
+        return json_no_store(
+            status,
+            json!({
+                "ok": false,
+                "error": code,
+                "message": safe_message,
+                "conflictedFiles": conflicted_files,
+            }),
+        );
+    }
+
+    if let Some(inertia) = inertia {
+        inertia.flash("error", safe_message);
+    }
+    Redirect::to(format!("{cp_prefix}/git"))
+        .status(StatusCode::SEE_OTHER)
+        .into_response()
+}
+
 // =============================================================================
 // HTTP Handlers
 // =============================================================================
 
-/// `GET /cp/git` — Control Panel Git Status, Diff & Commit Viewer (`frame:up1fxjped7`).
+/// `GET /cp/git` — Control Panel Git Status, Diff, Commit & Remote Sync Viewer
+/// (`frame:up1fxjped7`, `frame:90bfqweucb`, `frame:sd4lldpdzn`).
 ///
-/// Heavy diff (`initialDiff`) and commit history (`commits`) payloads use `inertia::defer`
-/// so initial page navigation stays instantaneous even on large repositories.
+/// Heavy diff (`initialDiff`), commit history (`commits`), and sync activity (`syncRuns`) use
+/// `inertia::defer`, with live Reverb updates bound to `GitSyncUpdated` on `private-cp.git`.
 pub async fn index(
     Authenticated(user): Authenticated<User>,
     state: Inject<AppState>,
+    automation: Inject<GitAutomationService>,
     request: Request,
 ) -> laravel::Result<Response> {
     let config = state.content_store.config();
-    let cp_prefix = config.brand.cp_prefix.trim_end_matches('/');
+    let cp_prefix = config.brand.cp_prefix.trim_end_matches('/').to_owned();
     let git_cfg = config.git.clone();
 
     let roles = load_user_roles(&user).await;
     let can_commit = roles_allow_any(&user, &roles, GIT_COMMIT_PERMISSIONS, None);
+    let can_push = roles_allow_any(&user, &roles, GIT_PUSH_PERMISSIONS, None);
+    let can_manage_git = roles_allow_any(&user, &roles, GIT_MANAGE_PERMISSIONS, None);
 
     let raw_summary = state.git_service.summary(&git_cfg.branch).await;
     let summary = project_summary(&raw_summary, git_cfg.enabled, git_cfg.auto_commit);
+
+    let remote: Option<GitRemoteInfo> = if raw_summary.is_repo {
+        state
+            .git_service
+            .inspect_remote(&git_cfg.remote)
+            .await
+            .ok()
+            .flatten()
+    } else {
+        None
+    };
+    let remotes: Vec<GitRemoteInfo> = if raw_summary.is_repo {
+        state.git_service.list_remotes().await.unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+
+    let secret_presence = automation.resolve_secrets(&state.root_dir).presence();
+    let push_config = project_push_config(&git_cfg, secret_presence);
 
     let (changes, first_path) = if raw_summary.is_repo {
         let raw_files = state.git_service.status().await.unwrap_or_default();
@@ -374,6 +938,11 @@ pub async fn index(
     };
     let commit_url = format!("{cp_prefix}/git/commit");
     let diff_url = format!("{cp_prefix}/git/diff");
+    let push_url = format!("{cp_prefix}/git/push");
+    let fetch_url = format!("{cp_prefix}/git/fetch");
+    let conflict_push_branch_url = format!("{cp_prefix}/git/conflict/push-branch");
+    let test_connection_url = format!("{cp_prefix}/git/test-connection");
+    let git_settings_url = format!("{cp_prefix}/settings/git");
 
     if wants_json_api(&request) {
         let initial_diff: Option<FileDiff> = match first_path.as_deref() {
@@ -390,6 +959,11 @@ pub async fn index(
         } else {
             Vec::new()
         };
+        let sync_runs = load_recent_sync_runs(&cp_prefix, can_push).await;
+        let worker_health = check_git_worker_health().await;
+        let pending_mutations_count = count_pending_mutations().await;
+        let active_conflict =
+            load_active_conflict(&cp_prefix, remote.as_ref(), &git_cfg).await;
 
         return Ok(json_no_store(
             StatusCode::OK,
@@ -401,11 +975,60 @@ pub async fn index(
                 "suggestedCommitMessage": suggested_message,
                 "committer": committer,
                 "canCommit": can_commit,
+                "canPush": can_push,
+                "canManageGit": can_manage_git,
+                "remote": remote,
+                "remotes": remotes,
+                "pushConfig": push_config,
+                "workerHealth": worker_health,
+                "pendingMutationsCount": pending_mutations_count,
+                "activeConflict": active_conflict,
+                "syncRuns": sync_runs,
                 "commitUrl": commit_url,
                 "diffUrl": diff_url,
+                "pushUrl": push_url,
+                "fetchUrl": fetch_url,
+                "conflictPushBranchUrl": conflict_push_branch_url,
+                "testConnectionUrl": test_connection_url,
+                "gitSettingsUrl": git_settings_url,
             }),
         ));
     }
+
+    let summary_live = live_on_private::<GitSyncUpdated>(
+        inertia::lazy(async move || summary),
+        "cp.git",
+    )?;
+
+    let changes_live = live_on_private::<GitSyncUpdated>(
+        inertia::lazy(async move || changes),
+        "cp.git",
+    )?;
+
+    let worker_health_live = live_on_private::<GitSyncUpdated>(
+        inertia::lazy(async move || -> GitWorkerHealth { check_git_worker_health().await }),
+        "cp.git",
+    )?;
+
+    let pending_mutations_live = live_on_private::<GitSyncUpdated>(
+        inertia::lazy(async move || -> usize { count_pending_mutations().await }),
+        "cp.git",
+    )?;
+
+    let cp_prefix_conflict = cp_prefix.clone();
+    let remote_for_conflict = remote.clone();
+    let git_cfg_for_conflict = git_cfg.clone();
+    let active_conflict_live = live_on_private::<GitSyncUpdated>(
+        inertia::lazy(async move || -> Option<GitActiveConflictDto> {
+            load_active_conflict(
+                &cp_prefix_conflict,
+                remote_for_conflict.as_ref(),
+                &git_cfg_for_conflict,
+            )
+            .await
+        }),
+        "cp.git",
+    )?;
 
     let git_for_diff = Arc::clone(&state.git_service);
     let initial_diff_path = first_path;
@@ -416,29 +1039,54 @@ pub async fn index(
 
     let git_for_log = Arc::clone(&state.git_service);
     let is_repo = raw_summary.is_repo;
-    let commits_prop = inertia::defer(async move || -> Vec<GitCommitRowDto> {
-        if !is_repo {
-            return Vec::new();
-        }
-        git_for_log
-            .log(DEFAULT_LOG_LIMIT)
-            .await
-            .map(project_commits)
-            .unwrap_or_default()
-    });
+    let commits_prop = live_on_private::<GitSyncUpdated>(
+        inertia::defer(async move || -> Vec<GitCommitRowDto> {
+            if !is_repo {
+                return Vec::new();
+            }
+            git_for_log
+                .log(DEFAULT_LOG_LIMIT)
+                .await
+                .map(project_commits)
+                .unwrap_or_default()
+        }),
+        "cp.git",
+    )?;
+
+    let cp_prefix_runs = cp_prefix.clone();
+    let sync_runs_prop = live_on_private::<GitSyncUpdated>(
+        inertia::defer(async move || -> Vec<GitSyncRunRowDto> {
+            load_recent_sync_runs(&cp_prefix_runs, can_push).await
+        }),
+        "cp.git",
+    )?;
 
     let mut resp = render_cp(
         "Git/Index",
         props! {
-            summary,
-            changes,
+            summary => summary_live,
+            changes => changes_live,
             initialDiff => initial_diff_prop,
             commits => commits_prop,
             suggestedCommitMessage => suggested_message,
             committer,
             canCommit => can_commit,
+            canPush => can_push,
+            canManageGit => can_manage_git,
+            remote,
+            remotes,
+            pushConfig => push_config,
+            workerHealth => worker_health_live,
+            pendingMutationsCount => pending_mutations_live,
+            activeConflict => active_conflict_live,
+            syncRuns => sync_runs_prop,
             commitUrl => commit_url,
             diffUrl => diff_url,
+            pushUrl => push_url,
+            fetchUrl => fetch_url,
+            conflictPushBranchUrl => conflict_push_branch_url,
+            testConnectionUrl => test_connection_url,
+            gitSettingsUrl => git_settings_url,
         },
     )
     .into_response();
@@ -501,10 +1149,12 @@ pub async fn diff(
 }
 
 /// `POST /cp/git/commit` — Stages and commits selected allowlisted flat files with authenticated
-/// author attribution (`Name <email>`).
+/// author attribution (`Name <email>`). When `push: true` is supplied, additionally requires
+/// `GIT_PUSH_PERMISSIONS` (`git.push`) and triggers an immediate manual push after committing.
 pub async fn commit(
     Authenticated(user): Authenticated<User>,
     state: Inject<AppState>,
+    automation: Inject<GitAutomationService>,
     inertia: Inertia,
     mut request: Request,
 ) -> laravel::Result<Response> {
@@ -512,6 +1162,36 @@ pub async fn commit(
     let cp_prefix_clean = cp_prefix.trim_end_matches('/');
 
     let payload: CommitPayload = read_json_payload(&mut request).await?;
+
+    // Fail closed BEFORE staging/committing if caller requested `push: true` without `git.push`.
+    if payload.push {
+        let roles = load_user_roles(&user).await;
+        if !roles_allow_any(&user, &roles, GIT_PUSH_PERMISSIONS, None) {
+            return Ok(forbidden_response(
+                &user,
+                &request,
+                cp_prefix_clean,
+                "git.push",
+                None,
+                "Git",
+                "push commits to remote",
+                Some("git"),
+            )
+            .await);
+        }
+        if let Err(resp) = enforce_git_rate_limit(
+            user.id,
+            &request,
+            "push",
+            GIT_PUSH_RATE_LIMIT_RPM,
+            cp_prefix_clean,
+            Some(&inertia),
+        )
+        .await
+        {
+            return Ok(resp);
+        }
+    }
 
     let summary_trimmed = payload.message.trim();
     let full_message = match payload
@@ -568,7 +1248,7 @@ pub async fn commit(
             )
             .await;
 
-            let flash_msg = format!(
+            let commit_msg = format!(
                 "Committed {} {} on {} ({}).",
                 result.committed_files.len(),
                 if result.committed_files.len() == 1 {
@@ -580,19 +1260,102 @@ pub async fn commit(
                 result.short_hash
             );
 
-            if wants_json_api(&request) {
-                return Ok(json_no_store(
-                    StatusCode::OK,
-                    json!({
-                        "ok": true,
-                        "commit": result,
-                        "message": flash_msg,
-                    }),
-                ));
+            if !payload.push {
+                if wants_json_api(&request) {
+                    return Ok(json_no_store(
+                        StatusCode::OK,
+                        json!({
+                            "ok": true,
+                            "commit": result,
+                            "message": commit_msg,
+                        }),
+                    ));
+                }
+
+                inertia.flash("success", commit_msg);
+                return Ok(Redirect::to(format!("{cp_prefix_clean}/git")).into_response());
             }
 
-            inertia.flash("success", flash_msg);
-            Ok(Redirect::to(format!("{cp_prefix_clean}/git")).into_response())
+            match automation
+                .dispatch_manual_push(&state, GitSyncMode::PushOnly, Some(user.id))
+                .await
+            {
+                Ok(push_res) => {
+                    record_cp_audit(
+                        &user,
+                        "cp.git.push",
+                        None,
+                        Some(format!(
+                            "Triggered push after commit {} (run_id: {}, status: {})",
+                            result.short_hash, push_res.run_id, push_res.status
+                        )),
+                        None,
+                        Some(result.hash.clone()),
+                    )
+                    .await;
+
+                    let combined_msg = if push_res.queued {
+                        format!("{commit_msg} Push queued.")
+                    } else if push_res.status == "pr_opened" {
+                        format!("{commit_msg} Pull request opened.")
+                    } else {
+                        format!("{commit_msg} Pushed to remote.")
+                    };
+
+                    if wants_json_api(&request) {
+                        return Ok(json_no_store(
+                            StatusCode::OK,
+                            json!({
+                                "ok": true,
+                                "commit": result,
+                                "push": push_res,
+                                "pushed": true,
+                                "message": combined_msg,
+                            }),
+                        ));
+                    }
+
+                    inertia.flash("success", combined_msg);
+                    Ok(Redirect::to(format!("{cp_prefix_clean}/git")).into_response())
+                }
+                Err(push_err) => {
+                    let safe_err = sanitize_remote_error(&automation, &state, &push_err);
+                    record_cp_audit(
+                        &user,
+                        "cp.git.push",
+                        None,
+                        Some(format!(
+                            "Push after commit {} failed ({}): {}",
+                            result.short_hash,
+                            push_err.error_code(),
+                            safe_err
+                        )),
+                        None,
+                        Some(result.hash.clone()),
+                    )
+                    .await;
+
+                    let combined_msg = format!("{commit_msg} Push failed: {safe_err}");
+                    if wants_json_api(&request) {
+                        return Ok(json_no_store(
+                            StatusCode::OK,
+                            json!({
+                                "ok": true,
+                                "commit": result,
+                                "pushed": false,
+                                "pushError": {
+                                    "code": push_err.error_code(),
+                                    "message": safe_err,
+                                },
+                                "message": combined_msg,
+                            }),
+                        ));
+                    }
+
+                    inertia.flash("warning", combined_msg);
+                    Ok(Redirect::to(format!("{cp_prefix_clean}/git")).into_response())
+                }
+            }
         }
         Err(GitError::EmptyPathSelection) => handle_git_error(
             &request,
@@ -657,6 +1420,648 @@ pub async fn commit(
     }
 }
 
+/// `POST /cp/git/push` — Enqueues an immediate manual push (or executes synchronously when
+/// `QUEUE_CONNECTION=sync`). Gated on `GIT_PUSH_PERMISSIONS`.
+pub async fn push(
+    Authenticated(user): Authenticated<User>,
+    state: Inject<AppState>,
+    automation: Inject<GitAutomationService>,
+    inertia: Inertia,
+    mut request: Request,
+) -> laravel::Result<Response> {
+    let config = state.content_store.config();
+    let cp_prefix = config.brand.cp_prefix.trim_end_matches('/').to_owned();
+
+    if let Err(resp) = enforce_git_rate_limit(
+        user.id,
+        &request,
+        "push",
+        GIT_PUSH_RATE_LIMIT_RPM,
+        &cp_prefix,
+        Some(&inertia),
+    )
+    .await
+    {
+        return Ok(resp);
+    }
+
+    let payload: PushPayload = read_optional_json_payload(&mut request).await?;
+    let mode = match payload
+        .mode
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        None | Some("push_only") => GitSyncMode::PushOnly,
+        Some("pull_request") => {
+            let roles = load_user_roles(&user).await;
+            if !roles_allow_any(&user, &roles, GIT_COMMIT_PERMISSIONS, None) {
+                return Ok(forbidden_response(
+                    &user,
+                    &request,
+                    &cp_prefix,
+                    "git.commit",
+                    None,
+                    "Git",
+                    "commit flat-file changes",
+                    Some("git"),
+                )
+                .await);
+            }
+            GitSyncMode::PullRequest
+        }
+        Some("commit_and_push") => {
+            let roles = load_user_roles(&user).await;
+            if !roles_allow_any(&user, &roles, GIT_COMMIT_PERMISSIONS, None) {
+                return Ok(forbidden_response(
+                    &user,
+                    &request,
+                    &cp_prefix,
+                    "git.commit",
+                    None,
+                    "Git",
+                    "commit flat-file changes",
+                    Some("git"),
+                )
+                .await);
+            }
+            GitSyncMode::CommitAndPush
+        }
+        Some(other) => {
+            return handle_git_error(
+                &request,
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "invalid_push_mode",
+                vec![FieldError::new(
+                    "mode",
+                    format!(
+                        "Unsupported push mode '{other}'. Expected 'push_only', 'commit_and_push', or 'pull_request'."
+                    ),
+                )],
+            );
+        }
+    };
+
+    let summary = state.git_service.summary(&config.git.branch).await;
+    if !summary.is_repo {
+        return handle_git_error(
+            &request,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "not_a_repository",
+            vec![FieldError::new("git", "Workspace is not a Git repository.")],
+        );
+    }
+
+    match automation
+        .dispatch_manual_push(&state, mode, Some(user.id))
+        .await
+    {
+        Ok(res) => {
+            record_cp_audit(
+                &user,
+                "cp.git.push",
+                None,
+                Some(format!(
+                    "Manual Git push ({}, mode: {}, run_id: {})",
+                    res.status, res.mode, res.run_id
+                )),
+                None,
+                None,
+            )
+            .await;
+
+            let message = if res.absorbed_by_unique_lock {
+                "A Git push is already queued or in progress.".to_owned()
+            } else if res.queued {
+                "Git push queued in background worker.".to_owned()
+            } else if res.status == "pr_opened" {
+                "Pushed branch and opened/updated Pull Request.".to_owned()
+            } else if res.status == "up_to_date" {
+                "Remote branch is already up to date.".to_owned()
+            } else {
+                "Pushed commits to remote.".to_owned()
+            };
+
+            if wants_json_api(&request) {
+                let status = if res.queued {
+                    StatusCode::ACCEPTED
+                } else {
+                    StatusCode::OK
+                };
+                return Ok(json_no_store(
+                    status,
+                    json!({
+                        "ok": true,
+                        "runId": res.run_id,
+                        "jobId": res.job_id,
+                        "status": res.status,
+                        "mode": res.mode,
+                        "trigger": res.trigger,
+                        "queued": res.queued,
+                        "absorbedByUniqueLock": res.absorbed_by_unique_lock,
+                        "message": message,
+                    }),
+                ));
+            }
+
+            inertia.flash("success", message);
+            Ok(Redirect::to(format!("{cp_prefix}/git")).into_response())
+        }
+        Err(err) => {
+            let safe_msg = sanitize_remote_error(&automation, &state, &err);
+            record_cp_audit(
+                &user,
+                "cp.git.push",
+                None,
+                Some(format!("Manual Git push failed ({}): {}", err.error_code(), safe_msg)),
+                None,
+                None,
+            )
+            .await;
+            Ok(remote_error_response(
+                &request,
+                Some(&inertia),
+                &cp_prefix,
+                &err,
+                safe_msg,
+            ))
+        }
+    }
+}
+
+/// `POST /cp/git/fetch` — Runs non-interactive `git fetch`, invalidates the cached Git summary,
+/// and returns fresh `ahead`/`behind` counts. Gated on `GIT_PUSH_PERMISSIONS`.
+pub async fn fetch(
+    Authenticated(user): Authenticated<User>,
+    state: Inject<AppState>,
+    automation: Inject<GitAutomationService>,
+    inertia: Inertia,
+    request: Request,
+) -> laravel::Result<Response> {
+    let config = state.content_store.config();
+    let cp_prefix = config.brand.cp_prefix.trim_end_matches('/').to_owned();
+
+    if let Err(resp) = enforce_git_rate_limit(
+        user.id,
+        &request,
+        "fetch",
+        GIT_FETCH_RATE_LIMIT_RPM,
+        &cp_prefix,
+        Some(&inertia),
+    )
+    .await
+    {
+        return Ok(resp);
+    }
+
+    match automation.fetch_remote(&state).await {
+        Ok(fetch_result) => {
+            let raw_summary = state.git_service.summary(&config.git.branch).await;
+            let summary = project_summary(&raw_summary, config.git.enabled, config.git.auto_commit);
+
+            record_cp_audit(
+                &user,
+                "cp.git.fetch",
+                None,
+                Some(format!(
+                    "Fetched {}/{} (ahead {}, behind {})",
+                    fetch_result.remote, fetch_result.branch, fetch_result.ahead, fetch_result.behind
+                )),
+                None,
+                None,
+            )
+            .await;
+
+            let message = format!(
+                "Fetched {}/{} ({} ahead, {} behind).",
+                fetch_result.remote, fetch_result.branch, fetch_result.ahead, fetch_result.behind
+            );
+
+            if wants_json_api(&request) {
+                return Ok(json_no_store(
+                    StatusCode::OK,
+                    json!({
+                        "ok": true,
+                        "fetch": fetch_result,
+                        "summary": summary,
+                        "message": message,
+                    }),
+                ));
+            }
+
+            inertia.flash("success", message);
+            Ok(Redirect::to(format!("{cp_prefix}/git")).into_response())
+        }
+        Err(err) => {
+            let safe_msg = sanitize_remote_error(&automation, &state, &err);
+            record_cp_audit(
+                &user,
+                "cp.git.fetch",
+                None,
+                Some(format!("Git fetch failed ({}): {}", err.error_code(), safe_msg)),
+                None,
+                None,
+            )
+            .await;
+            Ok(remote_error_response(
+                &request,
+                Some(&inertia),
+                &cp_prefix,
+                &err,
+                safe_msg,
+            ))
+        }
+    }
+}
+
+/// `POST /cp/git/conflict/push-branch` — Pushes local `HEAD` to a new `<prefix>conflict-<ulid>`
+/// branch and opens a GitHub Pull Request against `git.branch`. Gated on `GIT_PUSH_PERMISSIONS`.
+pub async fn conflict_push_branch(
+    Authenticated(user): Authenticated<User>,
+    state: Inject<AppState>,
+    automation: Inject<GitAutomationService>,
+    inertia: Inertia,
+    mut request: Request,
+) -> laravel::Result<Response> {
+    let config = state.content_store.config();
+    let cp_prefix = config.brand.cp_prefix.trim_end_matches('/').to_owned();
+
+    if let Err(resp) = enforce_git_rate_limit(
+        user.id,
+        &request,
+        "push",
+        GIT_PUSH_RATE_LIMIT_RPM,
+        &cp_prefix,
+        Some(&inertia),
+    )
+    .await
+    {
+        return Ok(resp);
+    }
+
+    let payload: ConflictPushBranchPayload = read_optional_json_payload(&mut request).await?;
+
+    let mut conflicted_files: Vec<String> = Vec::new();
+    if let Some(raw_id) = payload
+        .run_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && s.len() <= 64)
+        && let Ok(Some(run)) = GitSyncRun::query()
+            .filter(GitSyncRun::run_id.eq(raw_id))
+            .first()
+            .await
+    {
+        conflicted_files = parse_conflicted_files(run.conflicted_files.as_deref());
+    }
+
+    if conflicted_files.is_empty()
+        && let Ok(Some(latest_conflict)) = GitSyncRun::query()
+            .filter(GitSyncRun::status.eq("conflict"))
+            .order_by(GitSyncRun::id.desc())
+            .first()
+            .await
+    {
+        conflicted_files = parse_conflicted_files(latest_conflict.conflicted_files.as_deref());
+    }
+
+    let clean_reason: Option<String> = payload
+        .reason
+        .as_deref()
+        .map(|raw| {
+            raw.chars()
+                .filter(|&c| !c.is_control())
+                .collect::<String>()
+                .trim()
+                .chars()
+                .take(500)
+                .collect::<String>()
+        })
+        .filter(|s| !s.is_empty());
+
+    match automation
+        .push_conflict_branch_and_open_pr(
+            &state,
+            &conflicted_files,
+            clean_reason.as_deref(),
+            Some(user.id),
+        )
+        .await
+    {
+        Ok(report) => {
+            record_cp_audit(
+                &user,
+                "cp.git.conflict.push_branch",
+                None,
+                Some(format!(
+                    "Pushed conflict recovery branch '{}' (run_id: {}, pr: {})",
+                    report.branch,
+                    report.run_id,
+                    report.pr_url.as_deref().unwrap_or("none")
+                )),
+                None,
+                report.commit_hash.clone(),
+            )
+            .await;
+
+            let message = match report.pr_number {
+                Some(num) => format!(
+                    "Pushed branch '{}' and opened Pull Request #{num}.",
+                    report.branch
+                ),
+                None => format!("Pushed conflict recovery branch '{}'.", report.branch),
+            };
+
+            if wants_json_api(&request) {
+                return Ok(json_no_store(
+                    StatusCode::OK,
+                    json!({
+                        "ok": true,
+                        "report": report,
+                        "runId": report.run_id,
+                        "branch": report.branch,
+                        "targetBranch": report.target_branch,
+                        "prUrl": report.pr_url,
+                        "prNumber": report.pr_number,
+                        "message": message,
+                    }),
+                ));
+            }
+
+            inertia.flash("success", message);
+            Ok(Redirect::to(format!("{cp_prefix}/git")).into_response())
+        }
+        Err(err) => {
+            let safe_msg = sanitize_remote_error(&automation, &state, &err);
+            record_cp_audit(
+                &user,
+                "cp.git.conflict.push_branch",
+                None,
+                Some(format!(
+                    "Conflict recovery branch push failed ({}): {}",
+                    err.error_code(),
+                    safe_msg
+                )),
+                None,
+                None,
+            )
+            .await;
+            Ok(remote_error_response(
+                &request,
+                Some(&inertia),
+                &cp_prefix,
+                &err,
+                safe_msg,
+            ))
+        }
+    }
+}
+
+/// `POST /cp/git/sync/{run_id}/retry` — Retries a failed or conflicted Git sync run.
+/// Gated on `GIT_PUSH_PERMISSIONS`.
+pub async fn retry_sync(
+    Authenticated(user): Authenticated<User>,
+    Params(run_id): Params<String>,
+    state: Inject<AppState>,
+    automation: Inject<GitAutomationService>,
+    inertia: Inertia,
+    request: Request,
+) -> laravel::Result<Response> {
+    let config = state.content_store.config();
+    let cp_prefix = config.brand.cp_prefix.trim_end_matches('/').to_owned();
+
+    if let Err(resp) = enforce_git_rate_limit(
+        user.id,
+        &request,
+        "push",
+        GIT_PUSH_RATE_LIMIT_RPM,
+        &cp_prefix,
+        Some(&inertia),
+    )
+    .await
+    {
+        return Ok(resp);
+    }
+
+    let clean_run_id = run_id.trim();
+    if clean_run_id.is_empty()
+        || clean_run_id.len() > 64
+        || !clean_run_id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+    {
+        return Ok(not_found_response(&request, "Git sync run not found."));
+    }
+
+    let Some(existing) = GitSyncRun::query()
+        .filter(GitSyncRun::run_id.eq(clean_run_id))
+        .first()
+        .await?
+    else {
+        return Ok(not_found_response(&request, "Git sync run not found."));
+    };
+
+    if !matches!(existing.status.as_str(), "failed" | "conflict") {
+        let msg = format!(
+            "Sync run '{}' has status '{}' and cannot be retried.",
+            existing.run_id, existing.status
+        );
+        if wants_json_api(&request) {
+            return Ok(json_no_store(
+                StatusCode::CONFLICT,
+                json!({
+                    "ok": false,
+                    "error": "run_not_retryable",
+                    "message": msg,
+                }),
+            ));
+        }
+        inertia.flash("error", msg);
+        return Ok(Redirect::to(format!("{cp_prefix}/git"))
+            .status(StatusCode::SEE_OTHER)
+            .into_response());
+    }
+
+    let orig_mode = GitSyncMode::from_str_lossy(&existing.mode);
+    let roles = load_user_roles(&user).await;
+    let can_commit = roles_allow_any(&user, &roles, GIT_COMMIT_PERMISSIONS, None);
+
+    let retry_mode = match orig_mode {
+        GitSyncMode::CommitOnly if !can_commit => {
+            return Ok(forbidden_response(
+                &user,
+                &request,
+                &cp_prefix,
+                "git.commit",
+                None,
+                "Git",
+                "commit flat-file changes",
+                Some("git"),
+            )
+            .await);
+        }
+        GitSyncMode::CommitAndPush | GitSyncMode::PullRequest if !can_commit => {
+            GitSyncMode::PushOnly
+        }
+        other => other,
+    };
+
+    match automation
+        .dispatch_manual_push(&state, retry_mode, Some(user.id))
+        .await
+    {
+        Ok(res) => {
+            record_cp_audit(
+                &user,
+                "cp.git.sync.retry",
+                None,
+                Some(format!(
+                    "Retried Git sync run {} -> {} (status: {})",
+                    existing.run_id, res.run_id, res.status
+                )),
+                None,
+                None,
+            )
+            .await;
+
+            let message = if res.queued {
+                "Retry queued in background worker.".to_owned()
+            } else {
+                format!("Retry finished with status '{}'.", res.status)
+            };
+
+            if wants_json_api(&request) {
+                let status = if res.queued {
+                    StatusCode::ACCEPTED
+                } else {
+                    StatusCode::OK
+                };
+                return Ok(json_no_store(
+                    status,
+                    json!({
+                        "ok": true,
+                        "retriedRunId": existing.run_id,
+                        "runId": res.run_id,
+                        "jobId": res.job_id,
+                        "status": res.status,
+                        "mode": res.mode,
+                        "queued": res.queued,
+                        "absorbedByUniqueLock": res.absorbed_by_unique_lock,
+                        "message": message,
+                    }),
+                ));
+            }
+
+            inertia.flash("success", message);
+            Ok(Redirect::to(format!("{cp_prefix}/git")).into_response())
+        }
+        Err(err) => {
+            let safe_msg = sanitize_remote_error(&automation, &state, &err);
+            record_cp_audit(
+                &user,
+                "cp.git.sync.retry",
+                None,
+                Some(format!(
+                    "Retry for sync run {} failed ({}): {}",
+                    existing.run_id,
+                    err.error_code(),
+                    safe_msg
+                )),
+                None,
+                None,
+            )
+            .await;
+            Ok(remote_error_response(
+                &request,
+                Some(&inertia),
+                &cp_prefix,
+                &err,
+                safe_msg,
+            ))
+        }
+    }
+}
+
+/// `POST /cp/git/test-connection` — Secret-free diagnostic testing Git remote reachability and
+/// GitHub repository push permissions. Gated on `GIT_MANAGE_PERMISSIONS`.
+pub async fn test_connection(
+    Authenticated(user): Authenticated<User>,
+    state: Inject<AppState>,
+    automation: Inject<GitAutomationService>,
+    request: Request,
+) -> laravel::Result<Response> {
+    let cp_prefix = state
+        .content_store
+        .config()
+        .brand
+        .cp_prefix
+        .trim_end_matches('/')
+        .to_owned();
+
+    if let Err(resp) = enforce_git_rate_limit(
+        user.id,
+        &request,
+        "test-connection",
+        GIT_TEST_CONNECTION_RATE_LIMIT_RPM,
+        &cp_prefix,
+        None,
+    )
+    .await
+    {
+        return Ok(resp);
+    }
+
+    match automation.test_remote_connection(&state).await {
+        Ok(result) => {
+            record_cp_audit(
+                &user,
+                "cp.git.test_connection",
+                None,
+                Some(format!(
+                    "Tested Git remote '{}' (ok={}, auth={})",
+                    result.remote, result.ok, result.auth_method
+                )),
+                None,
+                None,
+            )
+            .await;
+
+            Ok(json_no_store(
+                StatusCode::OK,
+                json!({
+                    "ok": result.ok,
+                    "result": result,
+                    "message": result.message,
+                }),
+            ))
+        }
+        Err(err) => {
+            let safe_msg = sanitize_remote_error(&automation, &state, &err);
+            record_cp_audit(
+                &user,
+                "cp.git.test_connection",
+                None,
+                Some(format!(
+                    "Git remote connection test failed ({}): {}",
+                    err.error_code(),
+                    safe_msg
+                )),
+                None,
+                None,
+            )
+            .await;
+
+            Ok(remote_error_response(
+                &request,
+                None,
+                &cp_prefix,
+                &err,
+                safe_msg,
+            ))
+        }
+    }
+}
+
 fn handle_git_error(
     request: &Request,
     status: StatusCode,
@@ -670,7 +2075,7 @@ fn handle_git_error(
         }
         let message = errors
             .first()
-            .map_or_else(|| "Git commit failed.".to_owned(), |e| e.message.clone());
+            .map_or_else(|| "Git operation failed.".to_owned(), |e| e.message.clone());
         return Ok(json_no_store(
             status,
             json!({

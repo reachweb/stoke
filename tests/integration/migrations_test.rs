@@ -49,6 +49,8 @@ async fn all_migrations_execute_cleanly_on_sqlite(_app: Application) -> laravel:
         "agent_conversation_messages",
         "entry_embeddings",
         "ai_proposals",
+        "git_pending_mutations",
+        "git_sync_runs",
     ];
 
     for table in expected_tables {
@@ -134,6 +136,13 @@ async fn all_migrations_execute_cleanly_on_sqlite(_app: Application) -> laravel:
         "agent_conversation_messages_status_index",
         "entry_embeddings_entry_id_site_unique",
         "entry_embeddings_collection_site_status_index",
+        "git_pending_mutations_batch_id_index",
+        "git_pending_mutations_created_at_index",
+        "git_pending_mutations_batch_id_id_index",
+        "git_sync_runs_job_id_index",
+        "git_sync_runs_status_index",
+        "git_sync_runs_created_at_index",
+        "git_sync_runs_triggered_by_user_id_index",
     ] {
         assert!(
             index_names.iter().any(|name| name == expected_index),

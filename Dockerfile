@@ -4,7 +4,7 @@
 # =============================================================================
 # Targets:
 #   - `runtime` (default): minimal debian:bookworm-slim non-root image with
-#     ca-certificates, curl healthcheck (/up), and optional git (INCLUDE_GIT=true).
+#     ca-certificates, curl healthcheck (/up), and optional git + openssh-client (INCLUDE_GIT=true).
 #   - `runtime-distroless`: ultra-lean gcr.io/distroless/cc-debian12:nonroot
 #     image (size-optimized LTO + stripped binary, zero shell/package manager;
 #     use external HTTP /up probes).
@@ -120,7 +120,7 @@ ARG INCLUDE_GIT=false
 RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates curl \
     && if [ "$INCLUDE_GIT" = "true" ]; then \
-         apt-get install -y --no-install-recommends git; \
+         apt-get install -y --no-install-recommends git openssh-client; \
        fi \
     && rm -rf /var/lib/apt/lists/* \
     && groupadd --system --gid 10001 stoke \

@@ -1,6 +1,7 @@
 import * as React from 'react';
 import { Link } from '@inertiajs/react';
 import {
+    GitBranch,
     Globe2,
     Image as ImageIcon,
     KeyRound,
@@ -20,9 +21,10 @@ export type SettingsNavKey =
     | 'ai'
     | 'mcp'
     | 'webhooks'
+    | 'git'
     | 'maintenance';
 
-export type SettingsIndexTabKey = Exclude<SettingsNavKey, 'ai' | 'mcp'>;
+export type SettingsIndexTabKey = Exclude<SettingsNavKey, 'ai' | 'mcp' | 'git'>;
 
 export const SETTINGS_NAV_GROUPS: ReadonlyArray<{
     label: string;
@@ -47,6 +49,7 @@ export const SETTINGS_NAV_GROUPS: ReadonlyArray<{
             { key: 'ai', label: 'AI', icon: AiIcon },
             { key: 'mcp', label: 'MCP tokens', icon: KeyRound },
             { key: 'webhooks', label: 'Webhooks', icon: Webhook },
+            { key: 'git', label: 'Git', icon: GitBranch },
         ],
     },
     {
@@ -60,6 +63,7 @@ export interface SettingsNavRailProps {
     settingsUrl: string;
     aiSettingsUrl: string;
     tokensUrl: string;
+    gitSettingsUrl?: string;
     /** When provided (on `Settings/Index`), Studio/Webhooks/System items switch tabs in-place. */
     onSelectIndexTab?: (tab: SettingsIndexTabKey) => void;
 }
@@ -69,21 +73,26 @@ function hrefForItem(
     settingsUrl: string,
     aiSettingsUrl: string,
     tokensUrl: string,
+    gitSettingsUrl?: string,
 ): string {
     if (key === 'ai') return aiSettingsUrl;
     if (key === 'mcp') return tokensUrl;
+    if (key === 'git') {
+        return gitSettingsUrl || `${settingsUrl.replace(/\/+$/, '')}/git`;
+    }
     return `${settingsUrl}?tab=${key}`;
 }
 
 /**
- * Shared Settings secondary navigation (desktop left rail) eliminating 3× duplication across
- * `Settings/Index`, `Settings/Ai`, and `Settings/Tokens`.
+ * Shared Settings secondary navigation (desktop left rail) eliminating duplication across
+ * `Settings/Index`, `Settings/Ai`, `Settings/Tokens`, and `Settings/Git`.
  */
 export function SettingsDesktopNavRail({
     activeKey,
     settingsUrl,
     aiSettingsUrl,
     tokensUrl,
+    gitSettingsUrl,
     onSelectIndexTab,
 }: SettingsNavRailProps) {
     return (
@@ -103,7 +112,8 @@ export function SettingsDesktopNavRail({
                             const isInPageTab =
                                 Boolean(onSelectIndexTab) &&
                                 item.key !== 'ai' &&
-                                item.key !== 'mcp';
+                                item.key !== 'mcp' &&
+                                item.key !== 'git';
 
                             const className = cn(
                                 'flex w-full items-center gap-2.5 rounded-sm px-2.5 py-1.5 text-left text-[13px] transition-colors cursor-pointer',
@@ -154,6 +164,7 @@ export function SettingsDesktopNavRail({
                                         settingsUrl,
                                         aiSettingsUrl,
                                         tokensUrl,
+                                        gitSettingsUrl,
                                     )}
                                     className={className}
                                 >
@@ -177,6 +188,7 @@ export function SettingsMobileNavBar({
     settingsUrl,
     aiSettingsUrl,
     tokensUrl,
+    gitSettingsUrl,
     onSelectIndexTab,
 }: SettingsNavRailProps) {
     return (
@@ -184,7 +196,10 @@ export function SettingsMobileNavBar({
             {SETTINGS_NAV_GROUPS.flatMap((g) => g.items).map((item) => {
                 const active = activeKey === item.key;
                 const isInPageTab =
-                    Boolean(onSelectIndexTab) && item.key !== 'ai' && item.key !== 'mcp';
+                    Boolean(onSelectIndexTab) &&
+                    item.key !== 'ai' &&
+                    item.key !== 'mcp' &&
+                    item.key !== 'git';
                 const className = cn(
                     'rounded-sm border px-2.5 py-1 text-[12px] font-medium transition-colors',
                     active
@@ -217,7 +232,13 @@ export function SettingsMobileNavBar({
                 return (
                     <Link
                         key={item.key}
-                        href={hrefForItem(item.key, settingsUrl, aiSettingsUrl, tokensUrl)}
+                        href={hrefForItem(
+                            item.key,
+                            settingsUrl,
+                            aiSettingsUrl,
+                            tokensUrl,
+                            gitSettingsUrl,
+                        )}
                         className={className}
                     >
                         {item.label}

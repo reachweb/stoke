@@ -315,11 +315,16 @@ pub fn cp_routes_with_upload_limit(
                         route.put("/blueprints/{*key}", cp_blueprints::update).precognitive();
                     });
 
-                // Git Status, Diff & Safe Commit Viewer (`T5.6`).
+                // Git Status, Diff, Safe Commit, Remote Push & Recovery (`T5.6`, `T9.5`).
                 route
                     .middleware(
                         RequirePermission::new("git.view")
-                            .or_permissions(&["git.commit", "git.manage", "settings.manage"])
+                            .or_permissions(&[
+                                "git.commit",
+                                "git.push",
+                                "git.manage",
+                                "settings.manage",
+                            ])
                             .resource("Git")
                             .permission_label("view Git status and history")
                             .locked_section("git"),
@@ -336,6 +341,29 @@ pub fn cp_routes_with_upload_limit(
                             .resource("Git")
                             .permission_label("commit flat-file changes")
                             .locked_section("git"),
+                    );
+                route
+                    .middleware(
+                        RequirePermission::new("git.push")
+                            .or_permissions(&["git.manage", "settings.manage"])
+                            .resource("Git")
+                            .permission_label("push commits to remote")
+                            .locked_section("git"),
+                    )
+                    .group(|route| {
+                        route.post("/git/push", cp_git::push);
+                        route.post("/git/fetch", cp_git::fetch);
+                        route.post("/git/conflict/push-branch", cp_git::conflict_push_branch);
+                        route.post("/git/sync/{run_id}/retry", cp_git::retry_sync);
+                    });
+                route
+                    .post("/git/test-connection", cp_git::test_connection)
+                    .middleware(
+                        RequirePermission::new("git.manage")
+                            .or_permissions(&["settings.manage"])
+                            .resource("Git")
+                            .permission_label("test Git remote connection")
+                            .locked_section("settings"),
                     );
 
                 // AI / MCP Activity Log, Draft Approval Inbox & Token Manager (`T5.7`).
@@ -389,6 +417,21 @@ pub fn cp_routes_with_upload_limit(
                         route.post("/settings/tokens", cp_ai_inbox::tokens_store).precognitive();
                         route.delete("/settings/tokens/{id}", cp_ai_inbox::tokens_destroy);
                         route.put("/settings/tokens/policy", cp_ai_inbox::tokens_update_policy);
+                    });
+
+                route
+                    .middleware(
+                        RequirePermission::new("git.manage")
+                            .or_permissions(&["settings.manage"])
+                            .resource("Git Settings")
+                            .permission_label("manage Git remote and automation settings")
+                            .locked_section("settings"),
+                    )
+                    .group(|route| {
+                        route.get("/settings/git", cp_settings::git_index);
+                        route
+                            .put("/settings/git", cp_settings::git_update)
+                            .precognitive();
                     });
 
                 // Brand Settings, Validation & Search Maintenance (`T4.11`).

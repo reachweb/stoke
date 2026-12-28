@@ -28,8 +28,10 @@ use crate::compat::ai::{
     read_daily_token_usage_readonly,
 };
 use crate::http::handlers::cp::ai_inbox::AI_INBOX_VIEW_PERMISSIONS;
+use crate::http::handlers::cp::git::GIT_VIEW_PERMISSIONS;
 use crate::http::handlers::cp::taxonomies::can_view_taxonomy;
 use crate::models::{AiProposal, EditorialReview, User};
+use crate::services::git_automation::{LatestGitSyncSnapshot, load_latest_git_sync_snapshot};
 use crate::state::AppState;
 
 /// Session key tracking the currently selected multi-site handle inside the Control Panel.
@@ -147,6 +149,13 @@ pub struct SharedGitSummary {
     pub is_repo: bool,
     pub branch: String,
     pub ahead: usize,
+    pub behind: usize,
+    pub syncing: bool,
+    pub has_conflict: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sync_status: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pr_url: Option<String>,
     pub synced_label: String,
 }
 
@@ -158,6 +167,11 @@ impl SharedGitSummary {
                 is_repo: true,
                 branch: live.branch.clone(),
                 ahead: live.ahead,
+                behind: live.behind,
+                syncing: false,
+                has_conflict: false,
+                sync_status: None,
+                pr_url: None,
                 synced_label: live.synced_label.clone(),
             },
             Some(live) => Self {
@@ -165,6 +179,11 @@ impl SharedGitSummary {
                 is_repo: false,
                 branch: String::new(),
                 ahead: 0,
+                behind: 0,
+                syncing: false,
+                has_conflict: false,
+                sync_status: None,
+                pr_url: None,
                 synced_label: if live.synced_label.trim().is_empty() {
                     "local files".to_owned()
                 } else {
@@ -176,9 +195,30 @@ impl SharedGitSummary {
                 is_repo: false,
                 branch: String::new(),
                 ahead: 0,
+                behind: 0,
+                syncing: false,
+                has_conflict: false,
+                sync_status: None,
+                pr_url: None,
                 synced_label: "local files".to_owned(),
             },
         }
+    }
+
+    fn with_sync_snapshot(mut self, snap: LatestGitSyncSnapshot) -> Self {
+        if !self.is_repo {
+            return self;
+        }
+        self.syncing = snap.syncing;
+        self.has_conflict = snap.has_conflict;
+        self.sync_status = snap.status;
+        self.pr_url = snap.pr_url;
+        if self.syncing {
+            self.synced_label = "syncing…".to_owned();
+        } else if self.has_conflict {
+            self.synced_label = "conflict".to_owned();
+        }
+        self
     }
 }
 
@@ -878,7 +918,13 @@ async fn build_shared_nav(active_site: &str, user: &SharedUser) -> SharedNav {
     };
 
     let live_git = state.git_summary_cached().await;
-    let git = SharedGitSummary::from_live_git(Some(&live_git));
+    let base_git = SharedGitSummary::from_live_git(Some(&live_git));
+    let git = if base_git.is_repo && shared_user_allows_any(user, GIT_VIEW_PERMISSIONS, None) {
+        let snap = load_latest_git_sync_snapshot().await;
+        base_git.with_sync_snapshot(snap)
+    } else {
+        base_git
+    };
 
     let graph = state.content_store.load();
 
@@ -1269,5 +1315,37 @@ mod tests {
         assert_eq!(projected_repo.branch, "main");
         assert_eq!(projected_repo.ahead, 2);
         assert_eq!(projected_repo.synced_label, "2 ahead");
+
+        // Sync snapshot updates syncing/conflict/PR state for real repos only.
+        let syncing = projected_repo.clone().with_sync_snapshot(LatestGitSyncSnapshot {
+            status: Some("running".to_owned()),
+            syncing: true,
+            has_conflict: false,
+            pr_url: None,
+        });
+        assert!(syncing.syncing);
+        assert!(!syncing.has_conflict);
+        assert_eq!(syncing.synced_label, "syncing…");
+
+        let conflicted = projected_repo.clone().with_sync_snapshot(LatestGitSyncSnapshot {
+            status: Some("conflict".to_owned()),
+            syncing: false,
+            has_conflict: true,
+            pr_url: None,
+        });
+        assert!(!conflicted.syncing);
+        assert!(conflicted.has_conflict);
+        assert_eq!(conflicted.synced_label, "conflict");
+
+        let non_repo_with_snap = projected_non_repo.with_sync_snapshot(LatestGitSyncSnapshot {
+            status: Some("conflict".to_owned()),
+            syncing: true,
+            has_conflict: true,
+            pr_url: Some("https://github.com/acme/site/pull/1".to_owned()),
+        });
+        assert!(!non_repo_with_snap.syncing);
+        assert!(!non_repo_with_snap.has_conflict);
+        assert!(non_repo_with_snap.pr_url.is_none());
+        assert_eq!(non_repo_with_snap.synced_label, "local files");
     }
 }

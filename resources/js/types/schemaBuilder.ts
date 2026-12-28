@@ -271,4 +271,5 @@ export interface SettingsIndexPayload {
         reindexUrl: string;
     };
     saveUrl: string;
+    gitSettingsUrl?: string;
 }
