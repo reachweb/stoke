@@ -105,11 +105,13 @@ seo_description: Deterministic YAML and lock-free Rust snapshots in Stoke CMS.
 seo_noindex: false
 ```
 
-## Multi-Site Localization
+## Multi-Site Localization & Bulk AI Workflows
 
 1. Declare multiple entries in `config/stoke.yaml` under `sites:` (exactly one `default: true`; secondary sites may specify `fallback_site: <handle>`).
 2. Store site-specific entries under `content/collections/<col>/<site>/<slug>.md`, globals under `content/globals/<site>/<handle>.yaml`, and navs under `content/trees/navigations/<site>/<handle>.yaml`.
 3. Link translations with `origin_id: <origin_entry_id>`. Any Blueprint field with `localizable: false` (default) automatically inherits from the origin entry; fields with `localizable: true` override per site.
+4. **MCP localization prompt (`mcp:read`):** Run `translate_missing_locales` (`entry_id`, `collection`, `source_site`, `target_sites`, `include_outdated`) to extract strictly `localizable: true` fields, `non_localizable_fields`, `origin_id`, and Blueprint schema URIs before creating `in_review` translations via `upsert_entry`.
+5. **Control Panel bulk actions (`Entries/Index`):** Select rows and open the bulk `AI ▾` menu to queue **Draft missing locales** (multi-site collections; deduplicated `AiTranslateEntryWorkflow` runs) or **Fill SEO metadata** (`AiBulkSeoMetaWorkflow` staged proposals in `/cp/ai-inbox`).
 
 ## MCP Authoring Workflow & Safety Guardrails
 

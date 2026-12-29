@@ -175,6 +175,7 @@ ai:
 | `stoke ai:status [--json]` | Show secret-free AI SDK provider readiness, enabled capabilities, daily token budget usage, and stored `agent_conversations` counts. |
 | `stoke ai:translate <collection> [entry_id] --to <site> [--missing] [--overwrite] [--dry-run] [--path <dir>] [--json]` | Translate `localizable: true` Blueprint fields and body into a target site as Draft / InReview with Blueprint validation and 1 self-healing retry (isolated lock). |
 | `stoke ai:alt-text [--folder <dir>] [--missing] [--apply] [--concurrency <n>] [--path <dir>] [--json]` | Generate accessible alt text and captions for raster assets (dry-run by default; pass `--apply` to write `.meta/*.yaml` sidecars; isolated lock). |
+| `stoke ai:seo-fill [--collection <handle>] [--entry <id>] [--site <handle>] [--missing] [--stage-review \| --apply \| --dry-run] [--limit <n>] [--path <dir>] [--json]` | Generate validated SEO metadata for collection entries (dry-run by default; `--stage-review` stages `ai_proposals` for `/cp/ai-inbox`, `--apply` writes directly while respecting `ai.draft_only_policy`; isolated lock). |
 | `stoke git:status [--path <dir>] [--json]` | Show Git repository status, configured remote (credentials stripped), `.env` secret readiness, pending batch mutations, worker health, and recent `git_sync_runs`. |
 | `stoke git:sync [--commit-only \| --push-only] [--path <dir>] [--json]` | Commit pending allowlisted content changes and push to the configured remote (or open/update a Pull Request in `pull_request` mode) without ever force-pushing. |
 | `stoke git:push [--remote <name>] [--branch <name>] [--path <dir>] [--json]` | Push committed local `HEAD` to the configured remote/branch (strictly push-only, zero force-push, non-destructive `rebase --abort` on conflict). |
@@ -182,14 +183,15 @@ ai:
 | `stoke upgrade [--site-only \| --binary-only] [--version <vX.Y.Z>] [--prerelease] [--dry-run \| --check] [--sync-scaffold] [--no-backup] [--skip-migrations] [--skip-reindex] [--semantic] [--skip-validate] [--strict] [--skip-links] [--path <dir>] [--json]` | Upgrade the `stoke` binary from GitHub Releases (verifying `SHA256SUMS.txt` and `--version` smoke check) and upgrade the site workspace in place (Git dirty warning, SQLite `VACUUM INTO` backup, DB migrations, Agent Skills sync, editable scaffold drift check/sync, CP override & `.env` advisories, FTS5/semantic reindex, and `stoke validate`). |
 | `stoke skills:sync [--check] [--no-overwrite] [--force] [--path <dir>]` | Refresh the 6 Stoke-managed `.agents/skills/stoke-*/SKILL.md` files from the binary after upgrades. |
 
-## Embedded MCP Server (Tools, Resources & Security)
+## Embedded MCP Server (Tools, Resources, Prompts & Security)
 
 Prefer MCP tools over manual file edits so schema validation, atomic writes, graph reloads, and audit logging happen automatically.
 
-### Transports & Fail-Closed Guardrails
+### Transports, Identity & Fail-Closed Guardrails
 
 - **Local `stdio` (`.mcp.json`):** Zero-config command `["mcp"]`. Pass `--read-only` (only `mcp:read`) or `--draft-only` (omits `mcp:publish`) to restrict privileges.
 - **Remote Streamable HTTP (`/mcp`):** Mounted statelessly (bypassing session cookies and CSRF). Enforces `Origin` + `Host` allowlists (DNS-rebinding defense -> `403`), constant-time SHA-256 `Authorization: Bearer stoke_pat_...` verification (`401`), `Mcp-Session-Id` token binding (`403`), and per-token sliding-window rate limits (`429`).
+- **Multi-project server identity:** During MCP `initialize`, `StokeMcpServer` dynamically advertises the workspace's sanitized `brand.name` and configured site URLs in server title, description, and instructions so multi-project clients route calls accurately. `/cp/settings/tokens` emits slugified remote server keys (`stoke-<brand-slug>`) for Claude Code and Cursor HTTP configs while keeping local `stdio` `.mcp.json` as `"stoke"`.
   ```json
   {
     "mcpServers": {
@@ -205,12 +207,13 @@ Prefer MCP tools over manual file edits so schema validation, atomic writes, gra
   ```
 - **Scopes:** `mcp:read`, `mcp:schema`, `mcp:write`, `mcp:publish`. When `draft_only_policy: true` or `mcp:publish` is missing, `upsert_entry` downgrades `published` and `scheduled` writes to `in_review`, returns `policy_downgraded_to_draft: true`, and logs an `editorial_reviews` record; `update_asset_meta` stages an `ai_proposals` (`alt_text`) record without mutating `.meta/*.yaml` until approved in `/cp/ai-inbox`.
 
-### Complete Tool & Resource Index
+### Complete Tool, Resource & Prompt Index (25 Tools, 8 Resources, 4 Prompts)
 
 - **Introspection (`mcp:read`):** `get_site_map`, `list_blueprints`, `get_blueprint_json_schema`, `query_entries`, `search_content`, `semantic_search`, `get_entry`, `query_terms`, `get_term`, `list_assets`.
 - **Authoring & Scaffolding (`mcp:schema` / `mcp:write` / `mcp:publish`):** `create_collection`, `create_taxonomy`, `delete_taxonomy`, `create_blueprint`, `upsert_entry`, `delete_entry`, `upsert_term`, `delete_term`, `upsert_global`, `upsert_navigation`, `update_asset_meta`, `scaffold_template`.
 - **Verification (`mcp:read`):** `validate_project`, `render_route_preview`, `check_broken_links`.
 - **Resources (`mcp:read`):** `stoke://site/map`, `stoke://blueprints/{namespace}/{handle}`, `stoke://blueprints/{namespace}/{handle}/schema.json`, `stoke://content/{collection}/{slug}`, `stoke://templates/{path}`, `stoke://validation/report`, `stoke://assets/missing-alt`, `stoke://assets/{path}/meta`.
+- **Prompts & Autocomplete (`mcp:read`):** `generate_alt_text`, `translate_missing_locales`, `fill_seo_metadata`, `editorial_audit` (grounded workspace snapshots wrapped in `<workspace_data>` delimiters), plus `completion/complete` autocomplete for prompt arguments and `stoke://` resource template variables.
 
 ## Sibling Skills
 
