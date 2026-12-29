@@ -1,12 +1,14 @@
 /**
- * Bulk AI Alt-Text Generation Confirmation Dialog (`R8.1` Wave 6, Paraframe `frame:dcogwqss4l`).
+ * Bulk AI Alt-Text Generation Confirmation Dialog (`R8.1` Wave 6 + `T10.5`, Paraframe `frame:dcogwqss4l`).
  *
- * Centered 480px dialog (`rounded-lg`, dimmed no-blur backdrop) staging alt-text proposals in
- * AI / MCP Inbox without modifying `.meta/*.yaml` sidecars until human approval.
+ * Centered 480px dialog (`rounded-lg`, dimmed no-blur backdrop) dispatching a durable background
+ * workflow staging alt-text proposals in AI / MCP Inbox without modifying `.meta/*.yaml` sidecars
+ * until human approval. In zero-API-key mode (`aiAltTextEnabled={false}`), promotes a site-identified
+ * MCP prompt copy action for local agents.
  */
 
 import * as React from 'react';
-import { router } from '@inertiajs/react';
+import { Link, router } from '@inertiajs/react';
 import { Copy, Info, Loader2 } from 'lucide-react';
 import { AiIcon } from '@/components/icons/AiIcon';
 import { toast } from 'sonner';
@@ -23,6 +25,7 @@ import { Label } from '@/components/ui/label';
 import { NativeSelect } from '@/components/ui/NativeSelect';
 import { copyTextToClipboard } from '@/lib/clipboard';
 import { buildJsonHeaders, cpFetch } from '@/lib/csrf';
+import { buildAltTextMcpPrompt } from '@/lib/mcpPrompts';
 import { cn } from '@/lib/utils';
 import type { SharedSite } from '@/types/inertia';
 import type { AssetItemDto } from '@/types/media';
@@ -37,6 +40,9 @@ export interface GenerateAltTextDialogProps {
     selectedAsset: AssetItemDto | null;
     sites: readonly SharedSite[];
     modelTier?: string;
+    brandName?: string;
+    siteUrl?: string | null;
+    aiAltTextEnabled?: boolean;
     onStaged?: (stagedCount: number, inboxUrl?: string) => void;
 }
 
@@ -49,9 +55,14 @@ export function GenerateAltTextDialog({
     missingAltCount,
     selectedAsset,
     sites,
+    modelTier = 'cheapest',
+    brandName,
+    siteUrl,
+    aiAltTextEnabled = true,
     onStaged,
 }: GenerateAltTextDialogProps) {
     const cleanPrefix = cpPrefix.replace(/\/+$/, '');
+    const resolvedModelTier = modelTier?.trim() || 'cheapest';
     const canTargetSelected = Boolean(selectedAsset && selectedAsset.isRaster);
     const [scope, setScope] = React.useState<'missing' | 'selected'>(() =>
         missingAltCount > 0 ? 'missing' : 'selected',
@@ -100,10 +111,13 @@ export function GenerateAltTextDialog({
     const targetCount = scope === 'selected' ? (canTargetSelected ? 1 : 0) : missingAltCount;
 
     const handleCopyMcpPrompt = async () => {
-        const prompt =
-            scope === 'selected' && selectedAsset
-                ? `Inspect the Stoke asset "${selectedAsset.path}" and write concise accessible alt text in locale "${language}" using update_asset_meta.`
-                : `Find all raster images missing alt text in folder "${folderLabel}" via list_assets, generate concise accessible alt text in locale "${language}", and save each via update_asset_meta.`;
+        const prompt = buildAltTextMcpPrompt({
+            brandName,
+            siteUrl,
+            folder: scope === 'missing' ? folder : undefined,
+            assetPath: scope === 'selected' && selectedAsset ? selectedAsset.path : undefined,
+            language,
+        });
         const copied = await copyTextToClipboard(prompt);
         if (copied) {
             toast.success('Copied MCP prompt to clipboard.');
@@ -113,7 +127,7 @@ export function GenerateAltTextDialog({
     };
 
     const handleStartWorkflow = async () => {
-        if (submitting || targetCount === 0) return;
+        if (!aiAltTextEnabled || submitting || targetCount === 0) return;
         abortRef.current?.abort();
         const controller = new AbortController();
         abortRef.current = controller;
@@ -140,9 +154,13 @@ export function GenerateAltTextDialog({
 
             const body = (await resp.json().catch(() => ({}))) as {
                 ok?: boolean;
+                workflowRunId?: string;
+                alreadyRunning?: boolean;
+                totalCount?: number;
                 stagedCount?: number;
                 failedCount?: number;
                 stoppedReason?: string | null;
+                status?: 'queued' | 'empty' | string;
                 inboxUrl?: string;
                 message?: string;
             };
@@ -150,7 +168,43 @@ export function GenerateAltTextDialog({
                 toast.error(body.message || `Could not start alt-text workflow (${resp.status}).`);
                 return;
             }
-            const count = body.stagedCount ?? 0;
+
+            const resolvedInboxUrl = body.inboxUrl || `${cleanPrefix}/ai-inbox?tab=alt-text`;
+            const action = {
+                label: 'Review in Inbox',
+                onClick: () => router.visit(resolvedInboxUrl),
+            };
+
+            // Durable background workflow response (`202 Accepted` or deduplicated `200 OK`)
+            if (body.status === 'queued' || body.workflowRunId) {
+                const queuedCount = body.totalCount ?? targetCount;
+                onOpenChange(false);
+                if (body.alreadyRunning) {
+                    toast(
+                        body.message ||
+                            `A bulk alt-text batch for ${queuedCount} ${queuedCount === 1 ? 'image' : 'images'} is already running.`,
+                        { action },
+                    );
+                } else {
+                    toast.success(
+                        body.message ||
+                            `Queued alt-text generation for ${queuedCount} ${queuedCount === 1 ? 'image' : 'images'}. Proposals appear live in AI / MCP Inbox.`,
+                        { action },
+                    );
+                }
+                onStaged?.(queuedCount, resolvedInboxUrl);
+                return;
+            }
+
+            if (body.status === 'empty') {
+                onOpenChange(false);
+                toast(body.message || 'No raster images missing alt text were found to stage.');
+                onStaged?.(0, resolvedInboxUrl);
+                return;
+            }
+
+            // Backwards-compatible synchronous staging response fallback
+            const count = body.stagedCount ?? body.totalCount ?? 0;
             const failed = body.failedCount ?? 0;
             if (count === 0 && failed > 0) {
                 toast.error(
@@ -162,31 +216,22 @@ export function GenerateAltTextDialog({
             }
 
             onOpenChange(false);
-            const action = body.inboxUrl
-                ? {
-                      label: 'Review in Inbox',
-                      onClick: () => router.visit(body.inboxUrl!),
-                  }
-                : undefined;
-
             if (failed > 0) {
                 toast.warning(
                     body.message ||
                         `Staged ${count} alt-text ${count === 1 ? 'proposal' : 'proposals'} (${failed} failed).`,
-                    action ? { action } : undefined,
+                    { action },
                 );
             } else if (count === 0) {
-                toast(
-                    body.message || 'No raster images missing alt text were found to stage.',
-                );
+                toast(body.message || 'No raster images missing alt text were found to stage.');
             } else {
                 toast.success(
                     body.message ||
                         `Staged ${count} alt-text ${count === 1 ? 'proposal' : 'proposals'} in AI / MCP Inbox.`,
-                    action ? { action } : undefined,
+                    { action },
                 );
             }
-            onStaged?.(count, body.inboxUrl);
+            onStaged?.(count, resolvedInboxUrl);
         } catch (err) {
             if (err instanceof DOMException && err.name === 'AbortError') return;
             if (mountedRef.current) {
@@ -220,12 +265,30 @@ export function GenerateAltTextDialog({
                         </DialogTitle>
                     </div>
                     <DialogDescription className="text-[13px] leading-relaxed text-ink-secondary">
-                        Scan {targetCount} {targetCount === 1 ? 'image' : 'images'} in{' '}
-                        <code className="font-mono text-[12px] text-ink">{folderLabel}</code> that
-                        don&apos;t have alt text yet. Each image is resized before analysis and
-                        staged in AI / MCP Inbox for your review. Nothing is written to{' '}
-                        <code className="font-mono text-[12px] text-ink">.meta/*.yaml</code> until
-                        you approve.
+                        {scope === 'selected' ? (
+                            <>
+                                Generate alt text for the selected image in{' '}
+                                <code className="font-mono text-[12px] text-ink">
+                                    {folderLabel}
+                                </code>
+                                . The image is resized before analysis and staged in AI / MCP Inbox
+                                for your review. Nothing is written to{' '}
+                                <code className="font-mono text-[12px] text-ink">.meta/*.yaml</code>{' '}
+                                until you approve.
+                            </>
+                        ) : (
+                            <>
+                                Scan {targetCount} {targetCount === 1 ? 'image' : 'images'} in{' '}
+                                <code className="font-mono text-[12px] text-ink">
+                                    {folderLabel}
+                                </code>{' '}
+                                that don&apos;t have alt text yet. Each image is resized before
+                                analysis and staged in AI / MCP Inbox for your review. Nothing is
+                                written to{' '}
+                                <code className="font-mono text-[12px] text-ink">.meta/*.yaml</code>{' '}
+                                until you approve.
+                            </>
+                        )}
                     </DialogDescription>
                 </DialogHeader>
 
@@ -323,55 +386,125 @@ export function GenerateAltTextDialog({
                         </NativeSelect>
                     </div>
 
-                    {/* Neutral Info Strip (`frame:dcogwqss4l`) */}
-                    <div className="flex items-center gap-2 rounded-md border border-border bg-subtle px-3 py-2 text-[12px] text-ink-secondary">
-                        <Info
-                            className="h-3.5 w-3.5 shrink-0 text-ink-muted"
-                            strokeWidth={1.75}
-                            aria-hidden="true"
-                        />
-                        <span>
-                            Tier: <span className="font-mono">cheapest</span> ·
-                            Up to 10 images per batch · Results appear live in AI / MCP Inbox
-                        </span>
-                    </div>
+                    {/* Neutral Info Strip (`frame:dcogwqss4l`) or Calm Zero-Key Guidance */}
+                    {aiAltTextEnabled ? (
+                        <div className="flex items-start gap-2 rounded-md border border-border bg-subtle px-3 py-2 text-[12px] leading-relaxed text-ink-secondary">
+                            <Info
+                                className="mt-0.5 h-3.5 w-3.5 shrink-0 text-ink-muted"
+                                strokeWidth={1.75}
+                                aria-hidden="true"
+                            />
+                            <span>
+                                Tier: <span className="font-mono">{resolvedModelTier}</span> · Up to
+                                50 images per workflow · Runs in background; proposals appear live
+                                in AI / MCP Inbox
+                            </span>
+                        </div>
+                    ) : (
+                        <div
+                            data-testid="alt-text-zero-key-notice"
+                            className="flex items-start gap-2 rounded-md border border-border bg-subtle px-3 py-2.5 text-[12px] leading-relaxed text-ink-secondary"
+                        >
+                            <Info
+                                className="mt-0.5 h-3.5 w-3.5 shrink-0 text-ink-muted"
+                                strokeWidth={1.75}
+                                aria-hidden="true"
+                            />
+                            <span>
+                                Built-in AI isn&apos;t configured on this server. Copy the
+                                site-identified MCP prompt below for your local agent, or configure
+                                a provider in{' '}
+                                <Link
+                                    href={`${cleanPrefix}/settings/ai`}
+                                    className="font-medium text-ink underline decoration-signal-strong underline-offset-2 transition-colors hover:decoration-signal"
+                                >
+                                    Settings → AI
+                                </Link>
+                                .
+                            </span>
+                        </div>
+                    )}
                 </div>
 
-                <DialogFooter className="flex-row items-center justify-between gap-2 pt-2 sm:justify-between">
-                    <button
-                        type="button"
-                        data-testid="copy-mcp-alt-prompt-btn"
-                        onClick={() => void handleCopyMcpPrompt()}
-                        className="inline-flex items-center gap-1.5 text-[12px] font-medium text-ink-secondary underline decoration-border-strong underline-offset-4 transition-colors hover:text-ink cursor-pointer"
-                    >
-                        <Copy className="h-3.5 w-3.5" strokeWidth={1.75} aria-hidden="true" />
-                        <span>Copy MCP prompt instead</span>
-                    </button>
+                <DialogFooter
+                    className={cn(
+                        'flex-row items-center gap-2 pt-2',
+                        aiAltTextEnabled
+                            ? 'justify-between sm:justify-between'
+                            : 'justify-end sm:justify-end',
+                    )}
+                >
+                    {aiAltTextEnabled ? (
+                        <>
+                            <button
+                                type="button"
+                                data-testid="copy-mcp-alt-prompt-btn"
+                                onClick={() => void handleCopyMcpPrompt()}
+                                className="inline-flex items-center gap-1.5 text-[12px] font-medium text-ink-secondary underline decoration-border-strong underline-offset-4 transition-colors hover:text-ink cursor-pointer"
+                            >
+                                <Copy className="h-3.5 w-3.5" strokeWidth={1.75} aria-hidden="true" />
+                                <span>Copy MCP prompt instead</span>
+                            </button>
 
-                    <div className="flex items-center gap-2">
-                        <Button
-                            type="button"
-                            variant="outline"
-                            size="sm"
-                            disabled={submitting}
-                            onClick={() => onOpenChange(false)}
-                        >
-                            Cancel
-                        </Button>
-                        <Button
-                            type="button"
-                            size="sm"
-                            disabled={submitting || targetCount === 0}
-                            data-testid="start-alt-text-workflow-btn"
-                            onClick={() => void handleStartWorkflow()}
-                            className="gap-1.5"
-                        >
-                            {submitting && (
-                                <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
-                            )}
-                            <span>{submitting ? 'Staging…' : 'Start workflow'}</span>
-                        </Button>
-                    </div>
+                            <div className="flex items-center gap-2">
+                                <Button
+                                    type="button"
+                                    variant="outline"
+                                    size="sm"
+                                    disabled={submitting}
+                                    onClick={() => onOpenChange(false)}
+                                >
+                                    Cancel
+                                </Button>
+                                <Button
+                                    type="button"
+                                    size="sm"
+                                    disabled={submitting || targetCount === 0}
+                                    data-testid="start-alt-text-workflow-btn"
+                                    onClick={() => void handleStartWorkflow()}
+                                    className="gap-1.5"
+                                >
+                                    {submitting && (
+                                        <Loader2
+                                            className="h-3.5 w-3.5 animate-spin"
+                                            aria-hidden="true"
+                                        />
+                                    )}
+                                    <span>{submitting ? 'Queuing…' : 'Start workflow'}</span>
+                                </Button>
+                            </div>
+                        </>
+                    ) : (
+                        <>
+                            <Button
+                                type="button"
+                                variant="outline"
+                                size="sm"
+                                onClick={() => onOpenChange(false)}
+                            >
+                                Cancel
+                            </Button>
+                            <Button
+                                type="button"
+                                variant="outline"
+                                size="sm"
+                                disabled
+                                data-testid="start-alt-text-workflow-btn"
+                            >
+                                Start workflow
+                            </Button>
+                            <Button
+                                type="button"
+                                size="sm"
+                                data-testid="copy-mcp-alt-prompt-btn"
+                                onClick={() => void handleCopyMcpPrompt()}
+                                className="gap-1.5"
+                            >
+                                <Copy className="h-3.5 w-3.5" strokeWidth={1.75} aria-hidden="true" />
+                                <span>Copy MCP prompt</span>
+                            </Button>
+                        </>
+                    )}
                 </DialogFooter>
             </DialogContent>
         </Dialog>

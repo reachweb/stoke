@@ -189,7 +189,7 @@ export function BlueprintSectionTabs({
 
                             {active && (
                                 <span
-                                    className="absolute inset-x-2 bottom-0 h-[2px] rounded-full bg-ink"
+                                    className="absolute inset-x-2 bottom-0 h-[2px] rounded-full bg-signal"
                                     aria-hidden="true"
                                 />
                             )}

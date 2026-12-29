@@ -30,13 +30,18 @@ use stoke_core::schema::{CoercionOptions, EntryStatus};
 use stoke_core::store::{ContentGraph, StoreError, UpsertEntryInput};
 
 use crate::ai::ensure_daily_budget_available;
-use crate::compat::ai::{AiCapability, ensure_ai_capability, resolve_live_ai_config};
+use crate::compat::ai::{
+    AiCapability, ensure_ai_alt_text_enabled, ensure_ai_capability, resolve_live_ai_config,
+};
 use crate::compat::inertia::{FieldError, to_invalid_input};
 use crate::compat::workflow::{
     WorkflowController, WorkflowRunStatus, chrono_to_jiff, jiff_to_chrono, review_token,
 };
-use crate::http::handlers::cp::ai_proposals::user_can_view_collection;
-use crate::http::handlers::cp::ai_shared::enforce_ai_rate_limit;
+use crate::http::handlers::cp::ai_inbox::AI_INBOX_VIEW_PERMISSIONS;
+use crate::http::handlers::cp::ai_proposals::{user_can_view_assets, user_can_view_collection};
+use crate::http::handlers::cp::ai_shared::{
+    AI_BULK_RATE_LIMIT_ACTION, bulk_ai_rate_limit_rpm, enforce_ai_rate_limit,
+};
 use crate::http::handlers::cp::entries::{
     broadcast_entry_saved, build_etag_conflict_response, entry_display_title, forbidden_response,
     format_relative_time, json_map_to_field_values, json_no_store, load_user_roles,
@@ -52,9 +57,10 @@ use crate::http::handlers::cp::sites::sync_origin_entry_lineage;
 use crate::models::{EditorialReview, EntrySchedule, Revision, Role, User};
 use crate::state::AppState;
 use crate::workflows::{
-    AI_EDITORIAL_TASK_WORKFLOW_NAME, AI_TASK_ADMIN_PERMISSIONS, EditorialApprovalWorkflow,
-    ReviewDecision, ScheduledPublishWorkflow, apply_review_decision_idempotent,
-    broadcast_review_updated, cancel_active_schedule_for_entry, delete_active_schedule_in_tx,
+    AI_BULK_ALT_TEXT_WORKFLOW_NAME, AI_BULK_SEO_WORKFLOW_NAME, AI_EDITORIAL_TASK_WORKFLOW_NAME,
+    AI_TASK_ADMIN_PERMISSIONS, EditorialApprovalWorkflow, ReviewDecision, ScheduledPublishWorkflow,
+    apply_review_decision_idempotent, broadcast_review_updated, cancel_active_schedule_for_entry,
+    delete_active_schedule_in_tx,
 };
 
 pub(crate) const MAX_NOTE_CHARS: usize = 500;
@@ -2511,6 +2517,8 @@ pub async fn retry_run(
         roles_allow_any(&user, &roles, WORKFLOW_RETRY_GLOBAL_PERMISSIONS, None);
     let is_ai_admin =
         user.is_super_admin || roles_allow_any(&user, &roles, AI_TASK_ADMIN_PERMISSIONS, None);
+    let can_view_ai_inbox =
+        user.is_super_admin || roles_allow_any(&user, &roles, AI_INBOX_VIEW_PERMISSIONS, None);
 
     let trimmed = raw_run_id.trim();
     let parsed_run_id = trimmed.parse::<RunId>().ok();
@@ -2519,93 +2527,176 @@ pub async fn retry_run(
         None => None,
     };
 
-    // Inspect AI workflows first with strict ownership / collection-edit RBAC plus live AI config,
-    // capability, daily token budget, and rate-limit enforcement so `reviews.manage` /
-    // `workflows.manage` can never requeue another user's AI task or bypass AI guardrails.
+    // Inspect AI workflows first with strict live ownership / asset-edit / collection-edit RBAC
+    // plus live AI config, capability, daily token budget, and rate-limit enforcement so
+    // `reviews.manage` / `workflows.manage` or revoked-permission owners can never requeue
+    // unauthorized AI tasks or bypass AI guardrails.
     if let (Some(run_id), Some(run_info)) = (parsed_run_id, run_info_opt.as_ref()) {
         let wf_name = run_info.workflow();
-        if wf_name == AI_EDITORIAL_TASK_WORKFLOW_NAME || wf_name == "stoke.ai_translate" {
-            if wf_name == AI_EDITORIAL_TASK_WORKFLOW_NAME {
-                let owner_id = run_info
-                    .attributes()
-                    .get("owner_user_id")
-                    .and_then(|s| s.parse::<i64>().ok());
-                if owner_id != Some(user.id) && !is_ai_admin {
-                    if !has_global_access {
-                        return Ok(forbidden_response(
-                            &user,
+        if wf_name == AI_EDITORIAL_TASK_WORKFLOW_NAME
+            || wf_name == "stoke.ai_translate"
+            || wf_name == AI_BULK_ALT_TEXT_WORKFLOW_NAME
+            || wf_name == AI_BULK_SEO_WORKFLOW_NAME
+        {
+            let owner_id = run_info
+                .attributes()
+                .get("owner_user_id")
+                .and_then(|s| s.parse::<i64>().ok());
+            let is_owner = owner_id == Some(user.id);
+
+            match wf_name {
+                AI_EDITORIAL_TASK_WORKFLOW_NAME => {
+                    if !is_owner && !is_ai_admin {
+                        if !has_global_access {
+                            return Ok(forbidden_response(
+                                &user,
+                                &request,
+                                &cp_prefix,
+                                "workflows.manage",
+                                None,
+                                "Workflows",
+                                "retry failed workflow runs",
+                                Some("ai-inbox"),
+                            )
+                            .await);
+                        }
+                        return Ok(not_found_response(
                             &request,
-                            &cp_prefix,
-                            "workflows.manage",
-                            None,
-                            "Workflows",
-                            "retry failed workflow runs",
-                            Some("ai-inbox"),
-                        )
-                        .await);
+                            &format!("Workflow run '{run_id}' not found."),
+                        ));
                     }
-                    return Ok(not_found_response(
-                        &request,
-                        &format!("Workflow run '{run_id}' not found."),
-                    ));
                 }
-            } else if !is_ai_admin {
-                let run_id_str = run_id.to_string();
-                let collection = run_info
-                    .attributes()
-                    .get("collection")
-                    .cloned()
-                    .or(resolve_workflow_run_collection(&state, run_info, &run_id_str).await);
-                let Some(collection) = collection.as_deref().filter(|c| !c.is_empty()) else {
-                    if !has_global_access {
+                AI_BULK_ALT_TEXT_WORKFLOW_NAME => {
+                    let can_edit_assets =
+                        roles_allow_any(&user, &roles, &["assets.edit", "assets.manage"], None);
+                    if !is_ai_admin && !can_edit_assets {
+                        if !can_view_ai_inbox || !user_can_view_assets(&user, &roles) {
+                            if !has_global_access {
+                                return Ok(forbidden_response(
+                                    &user,
+                                    &request,
+                                    &cp_prefix,
+                                    "workflows.manage",
+                                    None,
+                                    "Workflows",
+                                    "retry failed workflow runs",
+                                    Some("ai-inbox"),
+                                )
+                                .await);
+                            }
+                            return Ok(not_found_response(
+                                &request,
+                                &format!("Workflow run '{run_id}' not found."),
+                            ));
+                        }
                         return Ok(forbidden_response(
                             &user,
                             &request,
                             &cp_prefix,
-                            "workflows.manage",
+                            "assets.edit",
                             None,
                             "Workflows",
-                            "retry failed workflow runs",
+                            "retry AI bulk alt-text workflow runs",
                             Some("ai-inbox"),
                         )
                         .await);
                     }
-                    return Ok(not_found_response(
-                        &request,
-                        &format!("Workflow run '{run_id}' not found."),
-                    ));
-                };
-                if !user_can_view_collection(&user, &roles, collection) {
-                    if !has_global_access {
-                        return Ok(forbidden_response(
-                            &user,
-                            &request,
-                            &cp_prefix,
-                            "workflows.manage",
-                            None,
-                            "Workflows",
-                            "retry failed workflow runs",
-                            Some("ai-inbox"),
-                        )
-                        .await);
-                    }
-                    return Ok(not_found_response(
-                        &request,
-                        &format!("Workflow run '{run_id}' not found."),
-                    ));
                 }
-                if !roles_allow_permission(&user, &roles, "entries.edit", Some(collection)) {
-                    return Ok(forbidden_response(
-                        &user,
-                        &request,
-                        &cp_prefix,
-                        "entries.edit",
-                        Some(collection),
-                        "Workflows",
-                        "retry AI translation workflow runs",
-                        Some("ai-inbox"),
-                    )
-                    .await);
+                AI_BULK_SEO_WORKFLOW_NAME => {
+                    if !is_ai_admin {
+                        let collection = run_info
+                            .attributes()
+                            .get("collection")
+                            .map(String::as_str)
+                            .filter(|c| !c.is_empty());
+                        let can_edit_col = collection.is_some_and(|col| {
+                            roles_allow_permission(&user, &roles, "entries.edit", Some(col))
+                        });
+                        if !can_edit_col {
+                            let can_see_in_inbox = can_view_ai_inbox
+                                && collection
+                                    .is_some_and(|col| user_can_view_collection(&user, &roles, col));
+                            if !can_see_in_inbox {
+                                if !has_global_access {
+                                    return Ok(forbidden_response(
+                                        &user,
+                                        &request,
+                                        &cp_prefix,
+                                        "workflows.manage",
+                                        None,
+                                        "Workflows",
+                                        "retry failed workflow runs",
+                                        Some("ai-inbox"),
+                                    )
+                                    .await);
+                                }
+                                return Ok(not_found_response(
+                                    &request,
+                                    &format!("Workflow run '{run_id}' not found."),
+                                ));
+                            }
+                            return Ok(forbidden_response(
+                                &user,
+                                &request,
+                                &cp_prefix,
+                                "entries.edit",
+                                collection,
+                                "Workflows",
+                                "retry AI bulk SEO workflow runs",
+                                Some("ai-inbox"),
+                            )
+                            .await);
+                        }
+                    }
+                }
+                _ => {
+                    if !is_ai_admin {
+                        let run_id_str = run_id.to_string();
+                        let collection = run_info
+                            .attributes()
+                            .get("collection")
+                            .cloned()
+                            .or(resolve_workflow_run_collection(&state, run_info, &run_id_str).await);
+                        let col_ref = collection.as_deref().filter(|c| !c.is_empty());
+                        let can_edit_col = col_ref.is_some_and(|col| {
+                            roles_allow_permission(&user, &roles, "entries.edit", Some(col))
+                        });
+                        if !(is_owner && can_edit_col) {
+                            let can_see_in_inbox = can_view_ai_inbox
+                                && col_ref
+                                    .is_some_and(|col| user_can_view_collection(&user, &roles, col));
+                            if !can_see_in_inbox {
+                                if !has_global_access {
+                                    return Ok(forbidden_response(
+                                        &user,
+                                        &request,
+                                        &cp_prefix,
+                                        "workflows.manage",
+                                        None,
+                                        "Workflows",
+                                        "retry failed workflow runs",
+                                        Some("ai-inbox"),
+                                    )
+                                    .await);
+                                }
+                                return Ok(not_found_response(
+                                    &request,
+                                    &format!("Workflow run '{run_id}' not found."),
+                                ));
+                            }
+                            return Ok(forbidden_response(
+                                &user,
+                                &request,
+                                &cp_prefix,
+                                "entries.edit",
+                                col_ref,
+                                "Workflows",
+                                "retry AI translation workflow runs",
+                                Some("ai-inbox"),
+                            )
+                            .await);
+                        }
+                    }
                 }
             }
 
@@ -2615,22 +2706,33 @@ pub async fn retry_run(
                 Ok(ai) => ai,
                 Err(err) => return Ok(err.into_cp_response()),
             };
-            if let Err(err) = ensure_ai_capability(&live_config, &effective_ai, AiCapability::Text)
+            if wf_name == AI_BULK_ALT_TEXT_WORKFLOW_NAME {
+                if let Err(err) = ensure_ai_alt_text_enabled(&live_config, &effective_ai) {
+                    return Ok(err.into_cp_response());
+                }
+            } else if let Err(err) =
+                ensure_ai_capability(&live_config, &effective_ai, AiCapability::Text)
             {
                 return Ok(err.into_cp_response());
             }
             if let Err(err) = ensure_daily_budget_available(&live_config.ai).await {
                 return Ok(err.into_cp_response());
             }
-            let rate_limit_action = if wf_name == AI_EDITORIAL_TASK_WORKFLOW_NAME {
-                "workflows.retry.ai_editorial_task"
-            } else {
-                "workflows.retry.ai_translate"
+            let (rate_limit_action, rpm) = match wf_name {
+                AI_EDITORIAL_TASK_WORKFLOW_NAME => (
+                    "workflows.retry.ai_editorial_task",
+                    live_config.ai.rate_limit_rpm,
+                ),
+                AI_BULK_ALT_TEXT_WORKFLOW_NAME | AI_BULK_SEO_WORKFLOW_NAME => (
+                    AI_BULK_RATE_LIMIT_ACTION,
+                    bulk_ai_rate_limit_rpm(live_config.ai.rate_limit_rpm),
+                ),
+                _ => (
+                    "workflows.retry.ai_translate",
+                    live_config.ai.rate_limit_rpm,
+                ),
             };
-            if let Err(resp) =
-                enforce_ai_rate_limit(user.id, rate_limit_action, live_config.ai.rate_limit_rpm)
-                    .await
-            {
+            if let Err(resp) = enforce_ai_rate_limit(user.id, rate_limit_action, rpm).await {
                 return Ok(resp);
             }
         } else if !has_global_access {
@@ -2642,6 +2744,14 @@ pub async fn retry_run(
                     roles_allow_permission(&user, &roles, "entries.publish", Some(collection))
                 });
             if !authorized_run {
+                // `is_ai_admin` lacking global workflow access receives `404` on missing runs;
+                // return matching `404` on unauthorized non-AI runs to prevent existence oracles.
+                if is_ai_admin {
+                    return Ok(not_found_response(
+                        &request,
+                        &format!("Workflow run '{run_id}' not found."),
+                    ));
+                }
                 return Ok(forbidden_response(
                     &user,
                     &request,

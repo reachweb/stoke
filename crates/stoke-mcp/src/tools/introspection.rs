@@ -158,33 +158,33 @@ impl From<SortDirectionParam> for SortDirection {
 /// Input parameters for `query_entries`.
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
 pub struct QueryEntriesParams {
-    /// Target collection handle (must exist).
+    /// Collection handle.
     pub collection: String,
-    /// Optional site handle filter (defaults to all sites unless specified).
+    /// Site handle filter.
     #[serde(default)]
     pub site: Option<String>,
-    /// Lifecycle status filter (default: `"any"`).
+    /// Status filter (default: `"any"`).
     #[serde(default)]
     pub status: EntryStatusFilterParam,
-    /// Optional full-text search query executed via SQLite FTS5.
+    /// Full-text search query (FTS5).
     #[serde(default)]
     pub search: Option<String>,
-    /// Optional structured field filter clauses (AND-combined).
+    /// Structured field filters (AND-combined).
     #[serde(rename = "where", default)]
     pub where_clauses: Vec<WhereClauseParam>,
-    /// Optional taxonomy term intersection filters (AND-combined).
+    /// Taxonomy term filters (AND-combined).
     #[serde(default)]
     pub taxonomy: Vec<TaxonomyFilterParam>,
-    /// Optional field to sort by (default: `"updated_at"`, or FTS5 relevance when `search` is set and `sort_by` is omitted).
+    /// Sort field (default: `"updated_at"`, or FTS5 relevance with `search`).
     #[serde(default)]
     pub sort_by: Option<String>,
     /// Sort direction (default: `"desc"`).
     #[serde(default)]
     pub sort_dir: Option<SortDirectionParam>,
-    /// Maximum number of entries to return (`1..=100`, default: `25`).
+    /// Max results (`1..=100`, default `25`).
     #[serde(default)]
     pub limit: Option<usize>,
-    /// Zero-based pagination offset (default: `0`).
+    /// Pagination offset (default `0`).
     #[serde(default)]
     pub offset: Option<usize>,
 }
@@ -259,19 +259,19 @@ pub struct SemanticSearchParams {
 /// Input parameters for `get_entry`.
 #[derive(Debug, Default, Clone, Deserialize, JsonSchema)]
 pub struct GetEntryParams {
-    /// Unique entry ID (takes precedence when provided).
+    /// Entry ID (takes precedence).
     #[serde(default)]
     pub id: Option<String>,
-    /// Collection handle (used together with `slug` when `id` is omitted).
+    /// Collection handle (with `slug` when `id` omitted).
     #[serde(default)]
     pub collection: Option<String>,
-    /// Entry slug (used together with `collection` when `id` is omitted).
+    /// Entry slug (with `collection` when `id` omitted).
     #[serde(default)]
     pub slug: Option<String>,
-    /// Optional site handle (defaults to the configured default site when resolving by slug).
+    /// Site handle (default: default site).
     #[serde(default)]
     pub site: Option<String>,
-    /// When `true`, includes hydrated augmented preview data (`body_html`, TOC, resolved relations).
+    /// Include hydrated augmented preview data.
     #[serde(default)]
     pub augmented: bool,
 }
@@ -279,13 +279,13 @@ pub struct GetEntryParams {
 /// Input parameters for `list_assets`.
 #[derive(Debug, Default, Clone, Deserialize, JsonSchema)]
 pub struct ListAssetsParams {
-    /// Storage disk handle (defaults to active media service disk, e.g. `"public"`).
+    /// Storage disk handle.
     #[serde(default)]
     pub disk: Option<String>,
-    /// Optional relative folder prefix under the disk root (e.g. `"heroes"`).
+    /// Relative folder prefix.
     #[serde(default)]
     pub folder: Option<String>,
-    /// Optional case-insensitive substring filter applied to path, alt text, caption, and MIME type.
+    /// Substring filter on path, alt, caption, and MIME.
     #[serde(default)]
     pub query: Option<String>,
     /// Maximum number of assets to return (`1..=200`, default: `50`).

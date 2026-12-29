@@ -20,6 +20,7 @@ use std::io;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use chrono::{DateTime, Duration, NaiveDate, Utc};
+use futures_util::future::join_all;
 use laravel::ai::PendingApproval;
 use laravel::auth::Authenticated;
 use laravel::axum::body::Body;
@@ -74,7 +75,8 @@ use crate::models::{AuditLog, EditorialReview, McpToken, Revision, Role, User};
 use crate::services::mcp_sinks::McpHttpRuntime;
 use crate::state::AppState;
 use crate::workflows::{
-    AI_EDITORIAL_TASK_WORKFLOW_NAME, AI_TASK_ADMIN_PERMISSIONS, ReviewDecision,
+    AI_BULK_ALT_TEXT_WORKFLOW_NAME, AI_BULK_SEO_WORKFLOW_NAME, AI_EDITORIAL_TASK_WORKFLOW_NAME,
+    AI_TASK_ADMIN_PERMISSIONS, BulkAltStepResult, BulkSeoStepResult, ReviewDecision,
     apply_review_decision_idempotent, approval_pause_step_name, broadcast_review_updated,
     delete_active_schedule_in_tx,
 };
@@ -156,6 +158,18 @@ pub struct AiActiveWorkflowDto {
     pub decide_url: Option<String>,
     pub cancel_url: String,
     pub created_relative: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub processed_items: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total_items: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub succeeded_items: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failed_items: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total_tokens: Option<u64>,
 }
 
 /// Staged raster alt-text proposal rendered in AI / MCP Inbox `Alt text` tab (`frame:vwfyyoovh6`).
@@ -168,8 +182,16 @@ pub struct AiAltTextProposalDto {
     pub thumb_url: Option<String>,
     pub dimensions: Option<String>,
     pub backlink_count: usize,
+    pub source: Option<String>,
+    pub has_proposed_alt: bool,
     pub proposed_alt: String,
     pub proposed_caption: Option<String>,
+    pub proposed_credit: Option<String>,
+    pub proposed_focal_point: Option<[f32; 2]>,
+    pub clear_alt: bool,
+    pub clear_caption: bool,
+    pub clear_credit: bool,
+    pub has_non_alt_patch: bool,
     pub model: Option<String>,
     pub total_tokens: Option<u64>,
     pub created_relative: String,
@@ -636,10 +658,54 @@ fn resolve_mcp_endpoint_url(state: &AppState, request: Option<&Request>) -> Stri
     format!("http://127.0.0.1:8000{http_path}")
 }
 
-fn build_client_snippets(endpoint_url: &str, token_placeholder: &str) -> McpClientSnippetsDto {
+/// Derives a deterministic, URL-safe, multi-project MCP server key for remote Streamable HTTP
+/// client configurations (`claude_code`, `cursor`) from `brand_name` (`T10.4`).
+///
+/// - `"Fieldnotes Journal"` -> `"stoke-fieldnotes-journal"`
+/// - `"Stoke"` or blank -> `"stoke"`
+/// - `"Stoke Docs"` -> `"stoke-docs"` (avoids double `"stoke-stoke-..."` prefix)
+#[must_use]
+pub fn mcp_remote_server_key(brand_name: &str) -> String {
+    let mut slug = String::with_capacity(brand_name.len());
+    let mut prev_hyphen = true;
+    for ch in brand_name.chars() {
+        if ch.is_ascii_alphanumeric() {
+            slug.push(ch.to_ascii_lowercase());
+            prev_hyphen = false;
+        } else if !prev_hyphen {
+            slug.push('-');
+            prev_hyphen = true;
+        }
+    }
+    let trimmed = slug.trim_matches('-');
+    if trimmed.is_empty() || trimmed == "stoke" {
+        return "stoke".to_owned();
+    }
+    let prefixed = if trimmed.starts_with("stoke-") {
+        trimmed.to_owned()
+    } else {
+        format!("stoke-{trimmed}")
+    };
+    if prefixed.len() <= 64 {
+        return prefixed;
+    }
+    let clamped = prefixed[..64].trim_end_matches('-');
+    if clamped.is_empty() {
+        "stoke".to_owned()
+    } else {
+        clamped.to_owned()
+    }
+}
+
+fn build_client_snippets(
+    endpoint_url: &str,
+    token_placeholder: &str,
+    brand_name: &str,
+) -> McpClientSnippetsDto {
+    let remote_key = mcp_remote_server_key(brand_name);
     let claude_code = serde_json::to_string_pretty(&json!({
         "mcpServers": {
-            "stoke": {
+            remote_key.as_str(): {
                 "type": "http",
                 "url": endpoint_url,
                 "headers": {
@@ -652,7 +718,7 @@ fn build_client_snippets(endpoint_url: &str, token_placeholder: &str) -> McpClie
 
     let cursor = serde_json::to_string_pretty(&json!({
         "mcpServers": {
-            "stoke": {
+            remote_key.as_str(): {
                 "url": endpoint_url,
                 "headers": {
                     "Authorization": format!("Bearer {token_placeholder}")
@@ -786,8 +852,10 @@ fn extract_collection_from_path(norm_path: &str) -> Option<&str> {
         .filter(|col| !col.is_empty())
 }
 
-fn is_asset_related_log(log: &AuditLog, norm_target: Option<&str>, asset_root: &str) -> bool {
-    if log.action.starts_with("cp.ai.assets.")
+fn is_asset_related_log_by_action(log: &AuditLog) -> bool {
+    if log.action == "mcp.tool.update_asset_meta"
+        || log.action == "mcp.tool.list_assets"
+        || log.action.starts_with("cp.ai.assets.")
         || matches!(
             log.action.as_str(),
             "cp.ai.proposals.alt_approved"
@@ -811,9 +879,14 @@ fn is_asset_related_log(log: &AuditLog, norm_target: Option<&str>, asset_root: &
     {
         return true;
     }
+    false
+}
+
+fn is_asset_related_log_by_path(norm_target: Option<&str>, asset_root: &str) -> bool {
     if let Some(target) = norm_target
         && (target.starts_with("assets/")
             || target.starts_with("storage/app/public/assets/")
+            || target.starts_with("stoke://assets/")
             || (!asset_root.is_empty() && target.starts_with(&format!("{asset_root}/"))))
     {
         return true;
@@ -868,11 +941,19 @@ fn user_can_view_activity_log(
         })
         .filter(|s| !s.is_empty());
 
-    let parsed_json: Option<Value> = log
-        .diff_summary
-        .as_deref()
-        .and_then(|s| serde_json::from_str::<Value>(s).ok())
-        .filter(|v| v.is_object());
+    // Only parse structured JSON metadata from trusted built-in AI rows, NEVER untrusted MCP
+    // `diff_summary` / `commit_message` strings.
+    let is_trusted_builtin_ai = log.actor_type == "ai_sdk"
+        || log.action.starts_with("ai.")
+        || log.action.starts_with("cp.ai.");
+    let parsed_json: Option<Value> = if is_trusted_builtin_ai {
+        log.diff_summary
+            .as_deref()
+            .and_then(|s| serde_json::from_str::<Value>(s).ok())
+            .filter(|v| v.is_object())
+    } else {
+        None
+    };
 
     // 1. Durable AI Studio task & workflow rows: strictly scoped to the viewer's own actor_id.
     let is_task_row = log.action.starts_with("ai.task.")
@@ -908,7 +989,14 @@ fn user_can_view_activity_log(
         return actor_matches_user(log.actor_id.as_deref(), user.id);
     }
 
-    // 3. Collection / entry paths & JSON-encoded collection metadata.
+    // 3. Action-based asset classification MUST run before collection/entry heuristics so
+    //    `mcp.tool.update_asset_meta` and other asset actions always fail closed on
+    //    `can_view_assets`, regardless of target path or commit message contents.
+    if log.action == "mcp.tool.update_asset_meta" || is_asset_related_log_by_action(log) {
+        return can_view_assets;
+    }
+
+    // 4. Collection / entry paths & trusted built-in AI JSON collection metadata.
     if let Some(col) = norm_target.as_deref().and_then(extract_collection_from_path) {
         return user_can_view_collection(user, roles, col);
     }
@@ -933,8 +1021,8 @@ fn user_can_view_activity_log(
         return actor_matches_user(log.actor_id.as_deref(), user.id);
     }
 
-    // 4. Asset actions and asset paths.
-    if is_asset_related_log(log, norm_target.as_deref(), asset_root) {
+    // 5. Asset target paths (e.g., `stoke://assets/...`, `assets/...`, `<asset_root>/...`).
+    if is_asset_related_log_by_path(norm_target.as_deref(), asset_root) {
         return can_view_assets;
     }
 
@@ -1004,6 +1092,17 @@ async fn load_ai_inbox_snapshot(
     user: &User,
     roles: &[Role],
     cp_prefix: &str,
+) -> AiInboxSnapshot {
+    load_ai_inbox_snapshot_with_cells(state, user, roles, cp_prefix, None, None).await
+}
+
+async fn load_ai_inbox_snapshot_with_cells(
+    state: &AppState,
+    user: &User,
+    roles: &[Role],
+    cp_prefix: &str,
+    workflows_cell: Option<&OnceCell<Vec<AiActiveWorkflowDto>>>,
+    proposals_cell: Option<&OnceCell<(Vec<AiAltTextProposalDto>, Vec<AiSeoProposalDto>)>>,
 ) -> AiInboxSnapshot {
     let now = Utc::now();
     let today = now.date_naive();
@@ -1478,11 +1577,14 @@ async fn load_ai_inbox_snapshot(
             "mcp".to_owned()
         };
 
-        let parsed_json: Option<Value> = log
-            .diff_summary
-            .as_deref()
-            .and_then(|s| serde_json::from_str::<Value>(s).ok())
-            .filter(|v| v.is_object());
+        let parsed_json: Option<Value> = if is_builtin_ai {
+            log.diff_summary
+                .as_deref()
+                .and_then(|s| serde_json::from_str::<Value>(s).ok())
+                .filter(|v| v.is_object())
+        } else {
+            None
+        };
 
         let actor_label = if is_builtin_ai {
             parsed_json
@@ -1629,9 +1731,22 @@ async fn load_ai_inbox_snapshot(
         });
     }
 
-    let workflows = load_active_ai_workflows(user, roles, cp_prefix, now).await;
-    let (alt_text_proposals, seo_proposals) =
-        load_pending_ai_proposals(state, &graph, user, roles, cp_prefix, now).await;
+    let workflows = match workflows_cell {
+        Some(cell) => cell
+            .get_or_init(|| async { load_active_ai_workflows(&graph, user, roles, cp_prefix, now).await })
+            .await
+            .clone(),
+        None => load_active_ai_workflows(&graph, user, roles, cp_prefix, now).await,
+    };
+    let (alt_text_proposals, seo_proposals) = match proposals_cell {
+        Some(cell) => cell
+            .get_or_init(|| async {
+                load_pending_ai_proposals(state, &graph, user, roles, cp_prefix, now).await
+            })
+            .await
+            .clone(),
+        None => load_pending_ai_proposals(state, &graph, user, roles, cp_prefix, now).await,
+    };
 
     let active_workflows_count = workflows
         .iter()
@@ -1691,10 +1806,17 @@ fn format_ai_usage_label(model: Option<&str>, total_tokens: Option<u64>) -> Opti
 
 fn humanize_builtin_ai_action(raw: &str, json_summary: Option<&Value>) -> String {
     match raw {
-        "cp.ai.assets.alt_text_bulk" | "ai.alt_text.staged" => "Bulk alt text".to_owned(),
+        "cp.ai.assets.alt_text_bulk"
+        | "ai.alt_text.staged"
+        | "ai.alt_text.bulk"
+        | "ai.alt_text.queued" => "Bulk alt text".to_owned(),
         "cp.ai.assets.alt_text" => "Asset alt text".to_owned(),
-        "cp.ai.entries.translate" => "Draft missing locales".to_owned(),
-        "ai.seo.proposed" => "Fill SEO metadata".to_owned(),
+        "cp.ai.entries.translate" | "cp.ai.entries.translate_bulk" | "ai.translate.queued" => {
+            "Draft missing locales".to_owned()
+        }
+        "ai.seo.proposed" | "ai.seo.bulk" | "ai.seo.queued" | "cp.ai.entries.seo_bulk" => {
+            "Fill SEO metadata".to_owned()
+        }
         "ai.classified" => "Editorial readiness check".to_owned(),
         "ai.transcription.generated" | "cp.ai.assets.transcribe" => {
             "Audio transcription".to_owned()
@@ -1728,10 +1850,26 @@ fn build_builtin_ai_subtitle(
 ) -> String {
     if let Some(obj) = json_summary {
         if let Some(folder) = obj.get("folder").and_then(Value::as_str) {
-            let staged = obj.get("staged").and_then(Value::as_u64).unwrap_or(0);
+            let count = obj
+                .get("staged")
+                .or_else(|| obj.get("total_items"))
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
             return format!(
-                "{folder} · {staged} {}",
-                if staged == 1 { "image" } else { "images" }
+                "{folder} · {count} {}",
+                if count == 1 { "image" } else { "images" }
+            );
+        }
+        if let Some(col) = obj.get("collection").and_then(Value::as_str)
+            && let Some(count) = obj
+                .get("staged")
+                .or_else(|| obj.get("total_items"))
+                .or_else(|| obj.get("queued"))
+                .and_then(Value::as_u64)
+        {
+            return format!(
+                "{col} · {count} {}",
+                if count == 1 { "entry" } else { "entries" }
             );
         }
         if let Some(count) = obj.get("input_count").and_then(Value::as_u64) {
@@ -1763,7 +1901,95 @@ fn build_builtin_ai_subtitle(
         .to_owned()
 }
 
+#[derive(Debug, Default)]
+struct LiveBatchStepProgress {
+    processed: u64,
+    succeeded: u64,
+    failed: u64,
+    total_tokens: u64,
+    model: Option<String>,
+}
+
+async fn load_live_batch_step_progress(
+    run_id: &str,
+    step_prefix: &str,
+    is_alt_batch: bool,
+) -> Option<LiveBatchStepProgress> {
+    #[derive(db::FromRow)]
+    struct StepRow {
+        name: String,
+        status: String,
+        output: Option<String>,
+    }
+
+    let rows: Vec<StepRow> = db::table("workflow_steps")
+        .select(["name", "status", "output"])
+        .filter(db::col("run_id").eq(run_id))
+        .filter(db::col("kind").eq("step"))
+        .order_by("id")
+        .get()
+        .await
+        .ok()?;
+    if rows.is_empty() {
+        return None;
+    }
+
+    let mut progress = LiveBatchStepProgress::default();
+    for row in rows {
+        if !row.name.starts_with(step_prefix) {
+            continue;
+        }
+        if row.status == "failed" {
+            progress.processed += 1;
+            progress.failed += 1;
+            continue;
+        }
+        if row.status != "completed" {
+            continue;
+        }
+        let Some(ref raw) = row.output else {
+            continue;
+        };
+        if is_alt_batch {
+            match serde_json::from_str::<BulkAltStepResult>(raw) {
+                Ok(BulkAltStepResult::Staged { model, tokens, .. }) => {
+                    progress.processed += 1;
+                    progress.succeeded += 1;
+                    progress.total_tokens = progress.total_tokens.saturating_add(tokens);
+                    if !model.trim().is_empty() {
+                        progress.model = Some(model);
+                    }
+                }
+                Ok(BulkAltStepResult::Failed { .. }) => {
+                    progress.processed += 1;
+                    progress.failed += 1;
+                }
+                Ok(BulkAltStepResult::BudgetExhausted) | Err(_) => {}
+            }
+        } else {
+            match serde_json::from_str::<BulkSeoStepResult>(raw) {
+                Ok(BulkSeoStepResult::Staged { model, tokens, .. }) => {
+                    progress.processed += 1;
+                    progress.succeeded += 1;
+                    progress.total_tokens = progress.total_tokens.saturating_add(tokens);
+                    if !model.trim().is_empty() {
+                        progress.model = Some(model);
+                    }
+                }
+                Ok(BulkSeoStepResult::Failed { .. }) => {
+                    progress.processed += 1;
+                    progress.failed += 1;
+                }
+                Ok(BulkSeoStepResult::BudgetExhausted) | Err(_) => {}
+            }
+        }
+    }
+
+    (progress.processed > 0).then_some(progress)
+}
+
 async fn load_active_ai_workflows(
+    graph: &stoke_core::store::ContentGraph,
     user: &User,
     roles: &[Role],
     cp_prefix: &str,
@@ -1771,43 +1997,143 @@ async fn load_active_ai_workflows(
 ) -> Vec<AiActiveWorkflowDto> {
     let is_ai_admin = user.is_super_admin
         || roles_allow_any(user, roles, AI_TASK_ADMIN_PERMISSIONS, None);
+    let can_view_assets = user_can_view_assets(user, roles);
+    let can_edit_assets = roles_allow_any(user, roles, &["assets.edit", "assets.manage"], None);
 
     let owner_attr = user.id.to_string();
-    let make_filter = |wf_name: &str, status: WorkflowRunStatus, limit: usize| {
-        let mut filter = WorkflowRunFilter::new()
-            .workflow(wf_name)
-            .status(status)
-            .limit(limit);
-        if wf_name == AI_EDITORIAL_TASK_WORKFLOW_NAME && !is_ai_admin {
-            filter = filter.attribute("owner_user_id", owner_attr.as_str());
-        }
-        filter
-    };
+    let active_statuses = [
+        WorkflowRunStatus::Waiting,
+        WorkflowRunStatus::Running,
+        WorkflowRunStatus::Pending,
+    ];
+    let terminal_statuses = [
+        WorkflowRunStatus::Completed,
+        WorkflowRunStatus::Failed,
+        WorkflowRunStatus::Cancelled,
+    ];
 
-    // Query active statuses separately from terminal statuses (and scope `stoke.ai_editorial_task`
-    // by `owner_user_id` for non-admins) so bursts of newer completed or other-user runs can never
-    // crowd out an active `Waiting` / `Running` / `Pending` task.
+    let viewable_collections: Vec<&str> = if is_ai_admin {
+        Vec::new()
+    } else {
+        graph
+            .collections
+            .keys()
+            .map(String::as_str)
+            .filter(|col| user_can_view_collection(user, roles, col))
+            .collect()
+    };
+    let all_collections_visible =
+        is_ai_admin || viewable_collections.len() == graph.collections.len();
+
+    let mut active_filters: Vec<WorkflowRunFilter> = Vec::new();
+    let mut recent_filters: Vec<WorkflowRunFilter> = Vec::new();
+
+    // 1. Editorial task runs (scoped by `owner_user_id` for non-admins).
+    for status in active_statuses {
+        let mut f = WorkflowRunFilter::new()
+            .workflow(AI_EDITORIAL_TASK_WORKFLOW_NAME)
+            .status(status)
+            .limit(8);
+        if !is_ai_admin {
+            f = f.attribute("owner_user_id", owner_attr.as_str());
+        }
+        active_filters.push(f);
+    }
+    for status in terminal_statuses {
+        let mut f = WorkflowRunFilter::new()
+            .workflow(AI_EDITORIAL_TASK_WORKFLOW_NAME)
+            .status(status)
+            .limit(8);
+        if !is_ai_admin {
+            f = f.attribute("owner_user_id", owner_attr.as_str());
+        }
+        recent_filters.push(f);
+    }
+
+    // 2. Bulk alt-text runs (only queried when the viewer can see assets).
+    if is_ai_admin || can_view_assets {
+        for status in active_statuses {
+            active_filters.push(
+                WorkflowRunFilter::new()
+                    .workflow(AI_BULK_ALT_TEXT_WORKFLOW_NAME)
+                    .status(status)
+                    .limit(8),
+            );
+        }
+        for status in terminal_statuses {
+            recent_filters.push(
+                WorkflowRunFilter::new()
+                    .workflow(AI_BULK_ALT_TEXT_WORKFLOW_NAME)
+                    .status(status)
+                    .limit(8),
+            );
+        }
+    }
+
+    // 3. Collection-scoped AI workflows (`stoke.ai_translate`, `stoke.ai_bulk_seo`):
+    //    push permitted `collection` attributes into SQL when the user has a narrow collection
+    //    scope (<= 4 collections) or widen the window so unauthorized collections never crowd out
+    //    permitted runs.
+    if is_ai_admin || !viewable_collections.is_empty() {
+        for wf_name in ["stoke.ai_translate", AI_BULK_SEO_WORKFLOW_NAME] {
+            if !all_collections_visible && viewable_collections.len() <= 4 {
+                for &col in &viewable_collections {
+                    for status in active_statuses {
+                        active_filters.push(
+                            WorkflowRunFilter::new()
+                                .workflow(wf_name)
+                                .status(status)
+                                .attribute("collection", col)
+                                .limit(8),
+                        );
+                    }
+                    for status in terminal_statuses {
+                        recent_filters.push(
+                            WorkflowRunFilter::new()
+                                .workflow(wf_name)
+                                .status(status)
+                                .attribute("collection", col)
+                                .limit(8),
+                        );
+                    }
+                }
+            } else {
+                let per_status_limit = if all_collections_visible { 8 } else { 50 };
+                for status in active_statuses {
+                    active_filters.push(
+                        WorkflowRunFilter::new()
+                            .workflow(wf_name)
+                            .status(status)
+                            .limit(per_status_limit),
+                    );
+                }
+                for status in terminal_statuses {
+                    recent_filters.push(
+                        WorkflowRunFilter::new()
+                            .workflow(wf_name)
+                            .status(status)
+                            .limit(per_status_limit),
+                    );
+                }
+            }
+        }
+    }
+
+    // Execute active and recent workflow queries concurrently within the calling task so
+    // `laravel::context::Context` stays active while avoiding 24 sequential round-trips.
+    let (active_batches, recent_batches) = futures_util::future::join(
+        join_all(active_filters.into_iter().map(WorkflowController::list_runs)),
+        join_all(recent_filters.into_iter().map(WorkflowController::list_runs)),
+    )
+    .await;
+
     let mut active_runs = Vec::new();
+    for runs in active_batches.into_iter().flatten() {
+        active_runs.extend(runs);
+    }
     let mut recent_runs = Vec::new();
-    for wf_name in [AI_EDITORIAL_TASK_WORKFLOW_NAME, "stoke.ai_translate"] {
-        for status in [
-            WorkflowRunStatus::Waiting,
-            WorkflowRunStatus::Running,
-            WorkflowRunStatus::Pending,
-        ] {
-            if let Ok(runs) = WorkflowController::list_runs(make_filter(wf_name, status, 8)).await {
-                active_runs.extend(runs);
-            }
-        }
-        for status in [
-            WorkflowRunStatus::Completed,
-            WorkflowRunStatus::Failed,
-            WorkflowRunStatus::Cancelled,
-        ] {
-            if let Ok(runs) = WorkflowController::list_runs(make_filter(wf_name, status, 8)).await {
-                recent_runs.extend(runs);
-            }
-        }
+    for runs in recent_batches.into_iter().flatten() {
+        recent_runs.extend(runs);
     }
 
     active_runs.sort_by_key(|a| std::cmp::Reverse(a.created_at));
@@ -1837,15 +2163,29 @@ async fn load_active_ai_workflows(
             .get("owner_user_id")
             .and_then(|raw| raw.parse::<i64>().ok());
         let is_owner = owner_id == Some(user.id);
-        if run.workflow == AI_EDITORIAL_TASK_WORKFLOW_NAME {
-            if !is_owner && !is_ai_admin {
-                continue;
+        let col_attr = run
+            .attributes
+            .get("collection")
+            .map(String::as_str)
+            .filter(|s| !s.is_empty());
+
+        match run.workflow.as_str() {
+            AI_EDITORIAL_TASK_WORKFLOW_NAME => {
+                if !is_owner && !is_ai_admin {
+                    continue;
+                }
             }
-        } else {
-            let col = run.attributes.get("collection").map(String::as_str);
-            let can_view_col = col.is_some_and(|c| user_can_view_collection(user, roles, c));
-            if !is_owner && !is_ai_admin && !can_view_col {
-                continue;
+            AI_BULK_ALT_TEXT_WORKFLOW_NAME => {
+                if !is_ai_admin && !can_view_assets {
+                    continue;
+                }
+            }
+            _ => {
+                let can_view_col =
+                    col_attr.is_some_and(|c| user_can_view_collection(user, roles, c));
+                if !is_ai_admin && !can_view_col {
+                    continue;
+                }
             }
         }
 
@@ -1870,60 +2210,224 @@ async fn load_active_ai_workflows(
             }
         }
 
-        let (kind, title, subtitle) = if run.workflow == AI_EDITORIAL_TASK_WORKFLOW_NAME {
-            let site = run
-                .attributes
-                .get("site")
-                .map(String::as_str)
-                .unwrap_or("default");
-            let task_label = task_id
-                .as_deref()
-                .map(|id| id.chars().take(10).collect::<String>())
-                .unwrap_or_else(|| run.id.chars().take(10).collect());
-            let sub = if awaiting_approval {
-                format!(
-                    "{} tool {} awaiting approval",
-                    pending_approvals.len(),
-                    if pending_approvals.len() == 1 {
-                        "call"
-                    } else {
-                        "calls"
-                    },
+        let mut processed_items = run
+            .attributes
+            .get("processed_items")
+            .and_then(|raw| raw.parse::<u64>().ok());
+        let total_items = run
+            .attributes
+            .get("total_items")
+            .and_then(|raw| raw.parse::<u64>().ok());
+        let mut succeeded_items = run
+            .attributes
+            .get("succeeded_items")
+            .and_then(|raw| raw.parse::<u64>().ok());
+        let mut failed_items = run
+            .attributes
+            .get("failed_items")
+            .and_then(|raw| raw.parse::<u64>().ok());
+        let mut total_tokens = run
+            .attributes
+            .get("total_tokens")
+            .and_then(|raw| raw.parse::<u64>().ok());
+        let mut model = run
+            .attributes
+            .get("model")
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty());
+
+        if run.status == WorkflowRunStatus::Running
+            && matches!(
+                run.workflow.as_str(),
+                AI_BULK_ALT_TEXT_WORKFLOW_NAME | AI_BULK_SEO_WORKFLOW_NAME
+            )
+        {
+            let is_alt = run.workflow == AI_BULK_ALT_TEXT_WORKFLOW_NAME;
+            let prefix = if is_alt { "alt_item_" } else { "seo_item_" };
+            if let Some(live) = load_live_batch_step_progress(&run.id, prefix, is_alt).await
+                && live.processed > processed_items.unwrap_or(0)
+            {
+                processed_items = Some(live.processed);
+                succeeded_items = Some(live.succeeded);
+                failed_items = Some(live.failed);
+                total_tokens = Some(live.total_tokens);
+                if live.model.is_some() {
+                    model = live.model;
+                }
+            }
+        }
+
+        let (kind, title, subtitle, can_cancel) = match run.workflow.as_str() {
+            AI_EDITORIAL_TASK_WORKFLOW_NAME => {
+                let site = run
+                    .attributes
+                    .get("site")
+                    .map(String::as_str)
+                    .unwrap_or("default");
+                let task_label = task_id
+                    .as_deref()
+                    .map(|id| id.chars().take(10).collect::<String>())
+                    .unwrap_or_else(|| run.id.chars().take(10).collect());
+                let sub = if awaiting_approval {
+                    format!(
+                        "{} tool {} awaiting approval",
+                        pending_approvals.len(),
+                        if pending_approvals.len() == 1 {
+                            "call"
+                        } else {
+                            "calls"
+                        },
+                    )
+                } else {
+                    format!("site: {site}")
+                };
+                (
+                    "editorial_task".to_owned(),
+                    format!("AI Studio task · {task_label}"),
+                    sub,
+                    is_active && (is_owner || is_ai_admin),
                 )
-            } else {
-                format!("site: {site}")
-            };
-            (
-                "editorial_task".to_owned(),
-                format!("AI Studio task · {task_label}"),
-                sub,
-            )
-        } else {
-            let col = run
-                .attributes
-                .get("collection")
-                .map(String::as_str)
-                .unwrap_or("entry");
-            let target = run
-                .attributes
-                .get("target_site")
-                .map(String::as_str)
-                .unwrap_or("locale");
-            let sub = if run.status == WorkflowRunStatus::Completed {
-                "Draft awaiting review".to_owned()
-            } else {
-                format!("{col} -> {}", target.to_ascii_uppercase())
-            };
-            (
-                "translate".to_owned(),
-                format!("Draft missing locales · {col} ({})", target.to_ascii_uppercase()),
-                sub,
-            )
+            }
+            AI_BULK_ALT_TEXT_WORKFLOW_NAME => {
+                let folder = run
+                    .attributes
+                    .get("folder")
+                    .map(String::as_str)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("assets");
+                let processed = processed_items.unwrap_or(0);
+                let total = total_items.unwrap_or(0);
+                let succeeded = succeeded_items.unwrap_or(0);
+                let failed = failed_items.unwrap_or(0);
+                let attr_status = run
+                    .attributes
+                    .get("status")
+                    .map(String::as_str)
+                    .unwrap_or("");
+                let sub = if attr_status == "budget_exhausted" {
+                    format!("{processed}/{total} · daily token budget reached")
+                } else if is_active {
+                    if processed == 0 && total > 0 {
+                        format!(
+                            "{total} {} queued",
+                            if total == 1 { "image" } else { "images" }
+                        )
+                    } else {
+                        format!("{processed}/{total} images processed")
+                    }
+                } else if failed > 0 && succeeded > 0 {
+                    format!("{succeeded} staged · {failed} failed")
+                } else if failed > 0 {
+                    format!("{failed} failed")
+                } else {
+                    format!(
+                        "{succeeded} {} awaiting approval",
+                        if succeeded == 1 {
+                            "proposal"
+                        } else {
+                            "proposals"
+                        }
+                    )
+                };
+                (
+                    "bulk_alt_text".to_owned(),
+                    format!("Bulk alt text · {folder}"),
+                    sub,
+                    is_active && (is_ai_admin || can_edit_assets),
+                )
+            }
+            AI_BULK_SEO_WORKFLOW_NAME => {
+                let col_handle = col_attr.unwrap_or("entries");
+                let col_title = graph
+                    .collections
+                    .get(col_handle)
+                    .map(|c| c.title.as_str())
+                    .unwrap_or(col_handle);
+                let processed = processed_items.unwrap_or(0);
+                let total = total_items.unwrap_or(0);
+                let succeeded = succeeded_items.unwrap_or(0);
+                let failed = failed_items.unwrap_or(0);
+                let attr_status = run
+                    .attributes
+                    .get("status")
+                    .map(String::as_str)
+                    .unwrap_or("");
+                let sub = if attr_status == "budget_exhausted" {
+                    format!("{processed}/{total} · daily token budget reached")
+                } else if is_active {
+                    if processed == 0 && total > 0 {
+                        format!(
+                            "{total} {} queued",
+                            if total == 1 { "entry" } else { "entries" }
+                        )
+                    } else {
+                        format!("{processed}/{total} entries processed")
+                    }
+                } else if failed > 0 && succeeded > 0 {
+                    format!("{succeeded} staged · {failed} failed")
+                } else if failed > 0 {
+                    format!("{failed} failed")
+                } else {
+                    format!(
+                        "{succeeded} {} awaiting approval",
+                        if succeeded == 1 {
+                            "proposal"
+                        } else {
+                            "proposals"
+                        }
+                    )
+                };
+                let can_edit_col = col_attr.is_some_and(|c| {
+                    roles_allow_permission(user, roles, "entries.edit", Some(c))
+                });
+                (
+                    "bulk_seo".to_owned(),
+                    format!("Bulk SEO metadata · {col_title}"),
+                    sub,
+                    is_active && (is_ai_admin || can_edit_col),
+                )
+            }
+            _ => {
+                let col = col_attr.unwrap_or("entry");
+                let target = run
+                    .attributes
+                    .get("target_site")
+                    .map(String::as_str)
+                    .unwrap_or("locale");
+                let sub = if run.status == WorkflowRunStatus::Completed {
+                    "Draft awaiting review".to_owned()
+                } else {
+                    format!("{col} -> {}", target.to_ascii_uppercase())
+                };
+                let can_edit_col = col_attr.is_some_and(|c| {
+                    roles_allow_permission(user, roles, "entries.edit", Some(c))
+                });
+                (
+                    "translate".to_owned(),
+                    format!(
+                        "Draft missing locales · {col} ({})",
+                        target.to_ascii_uppercase()
+                    ),
+                    sub,
+                    is_active && (is_ai_admin || (is_owner && can_edit_col)),
+                )
+            }
         };
 
         let decide_url = task_id
             .as_deref()
             .map(|tid| format!("{cp_prefix}/api/ai/tasks/{tid}/decide"));
+
+        let surfaced_status = if run.status == WorkflowRunStatus::Completed
+            && matches!(
+                run.attributes.get("status").map(String::as_str),
+                Some("failed" | "budget_exhausted")
+            )
+        {
+            "failed"
+        } else {
+            run.status.as_str()
+        };
 
         out.push(AiActiveWorkflowDto {
             run_id: run.id.clone(),
@@ -1932,15 +2436,21 @@ async fn load_active_ai_workflows(
             task_id,
             title,
             subtitle,
-            status: run.status.as_str().to_owned(),
+            status: surfaced_status.to_owned(),
             awaiting_approval,
             pending_approvals,
             can_approve: awaiting_approval && is_owner,
             can_reject: awaiting_approval && (is_owner || is_ai_admin),
-            can_cancel: is_active && (is_owner || is_ai_admin),
+            can_cancel,
             decide_url,
             cancel_url: format!("{cp_prefix}/ai/workflows/{}/cancel", run.id),
             created_relative: format_relative_time(run.created_at, now),
+            processed_items,
+            total_items,
+            succeeded_items,
+            failed_items,
+            model,
+            total_tokens,
         });
 
         if out.len() >= 8 {
@@ -2062,6 +2572,13 @@ pub async fn index(
         ));
     }
 
+    // Keep `workflows` and `proposals` in their own per-request `OnceCell`s so lightweight batch
+    // progress partial reloads (`only: ['workflows', 'altTextProposals', 'seoProposals', ...]`)
+    // never execute full `audit_logs` / `editorial_reviews` / diff queries, while full renders
+    // share the same cached results without duplicate work.
+    let workflows_cell: Arc<OnceCell<Vec<AiActiveWorkflowDto>>> = Arc::new(OnceCell::new());
+    let proposals_cell: Arc<OnceCell<(Vec<AiAltTextProposalDto>, Vec<AiSeoProposalDto>)>> =
+        Arc::new(OnceCell::new());
     let snapshot_cell: Arc<OnceCell<AiInboxSnapshot>> = Arc::new(OnceCell::new());
     let state_arc = Arc::new((*state).clone());
     let user_arc = Arc::new(user);
@@ -2069,6 +2586,8 @@ pub async fn index(
     let cp_prefix_arc = Arc::new(cp_prefix);
 
     let cell_a = Arc::clone(&snapshot_cell);
+    let wf_a = Arc::clone(&workflows_cell);
+    let prop_a = Arc::clone(&proposals_cell);
     let s_a = Arc::clone(&state_arc);
     let u_a = Arc::clone(&user_arc);
     let r_a = Arc::clone(&roles_arc);
@@ -2076,7 +2595,17 @@ pub async fn index(
     let activity_prop = live_on_private_pair::<McpActionLogged, EditorialReviewUpdated>(
         inertia::lazy(async move || -> Vec<McpActivityRowDto> {
             let snap = cell_a
-                .get_or_init(|| async move { load_ai_inbox_snapshot(&s_a, &u_a, &r_a, &p_a).await })
+                .get_or_init(|| async move {
+                    load_ai_inbox_snapshot_with_cells(
+                        &s_a,
+                        &u_a,
+                        &r_a,
+                        &p_a,
+                        Some(&wf_a),
+                        Some(&prop_a),
+                    )
+                    .await
+                })
                 .await;
             snap.activity.clone()
         }),
@@ -2085,6 +2614,8 @@ pub async fn index(
     )?;
 
     let cell_r = Arc::clone(&snapshot_cell);
+    let wf_r = Arc::clone(&workflows_cell);
+    let prop_r = Arc::clone(&proposals_cell);
     let s_r = Arc::clone(&state_arc);
     let u_r = Arc::clone(&user_arc);
     let r_r = Arc::clone(&roles_arc);
@@ -2092,7 +2623,17 @@ pub async fn index(
     let reviews_prop = live_on_private_pair::<McpActionLogged, EditorialReviewUpdated>(
         inertia::lazy(async move || -> Vec<AiReviewItemDto> {
             let snap = cell_r
-                .get_or_init(|| async move { load_ai_inbox_snapshot(&s_r, &u_r, &r_r, &p_r).await })
+                .get_or_init(|| async move {
+                    load_ai_inbox_snapshot_with_cells(
+                        &s_r,
+                        &u_r,
+                        &r_r,
+                        &p_r,
+                        Some(&wf_r),
+                        Some(&prop_r),
+                    )
+                    .await
+                })
                 .await;
             snap.reviews.clone()
         }),
@@ -2100,59 +2641,69 @@ pub async fn index(
         Some(500),
     )?;
 
-    let cell_w = Arc::clone(&snapshot_cell);
+    let wf_w = Arc::clone(&workflows_cell);
     let s_w = Arc::clone(&state_arc);
     let u_w = Arc::clone(&user_arc);
     let r_w = Arc::clone(&roles_arc);
     let p_w = Arc::clone(&cp_prefix_arc);
     let workflows_prop = live_on_private_pair::<McpActionLogged, EditorialReviewUpdated>(
         inertia::lazy(async move || -> Vec<AiActiveWorkflowDto> {
-            let snap = cell_w
-                .get_or_init(|| async move { load_ai_inbox_snapshot(&s_w, &u_w, &r_w, &p_w).await })
-                .await;
-            snap.workflows.clone()
+            wf_w.get_or_init(|| async move {
+                let graph = s_w.content_store.load();
+                load_active_ai_workflows(&graph, &u_w, &r_w, &p_w, Utc::now()).await
+            })
+            .await
+            .clone()
         }),
         "cp.ai.inbox",
         Some(500),
     )?;
 
-    let cell_alt = Arc::clone(&snapshot_cell);
+    let prop_alt = Arc::clone(&proposals_cell);
     let s_alt = Arc::clone(&state_arc);
     let u_alt = Arc::clone(&user_arc);
     let r_alt = Arc::clone(&roles_arc);
     let p_alt = Arc::clone(&cp_prefix_arc);
     let alt_proposals_prop = live_on_private_pair::<McpActionLogged, EditorialReviewUpdated>(
         inertia::lazy(async move || -> Vec<AiAltTextProposalDto> {
-            let snap = cell_alt
+            prop_alt
                 .get_or_init(|| async move {
-                    load_ai_inbox_snapshot(&s_alt, &u_alt, &r_alt, &p_alt).await
+                    let graph = s_alt.content_store.load();
+                    load_pending_ai_proposals(&s_alt, &graph, &u_alt, &r_alt, &p_alt, Utc::now())
+                        .await
                 })
-                .await;
-            snap.alt_text_proposals.clone()
+                .await
+                .0
+                .clone()
         }),
         "cp.ai.inbox",
         Some(500),
     )?;
 
-    let cell_seo = Arc::clone(&snapshot_cell);
+    let prop_seo = Arc::clone(&proposals_cell);
     let s_seo = Arc::clone(&state_arc);
     let u_seo = Arc::clone(&user_arc);
     let r_seo = Arc::clone(&roles_arc);
     let p_seo = Arc::clone(&cp_prefix_arc);
     let seo_proposals_prop = live_on_private_pair::<McpActionLogged, EditorialReviewUpdated>(
         inertia::lazy(async move || -> Vec<AiSeoProposalDto> {
-            let snap = cell_seo
+            prop_seo
                 .get_or_init(|| async move {
-                    load_ai_inbox_snapshot(&s_seo, &u_seo, &r_seo, &p_seo).await
+                    let graph = s_seo.content_store.load();
+                    load_pending_ai_proposals(&s_seo, &graph, &u_seo, &r_seo, &p_seo, Utc::now())
+                        .await
                 })
-                .await;
-            snap.seo_proposals.clone()
+                .await
+                .1
+                .clone()
         }),
         "cp.ai.inbox",
         Some(500),
     )?;
 
     let cell_s = Arc::clone(&snapshot_cell);
+    let wf_s = Arc::clone(&workflows_cell);
+    let prop_s = Arc::clone(&proposals_cell);
     let s_s = Arc::clone(&state_arc);
     let u_s = Arc::clone(&user_arc);
     let r_s = Arc::clone(&roles_arc);
@@ -2160,7 +2711,17 @@ pub async fn index(
     let summary_prop = live_on_private_pair::<McpActionLogged, EditorialReviewUpdated>(
         inertia::lazy(async move || -> AiInboxSummaryDto {
             let snap = cell_s
-                .get_or_init(|| async move { load_ai_inbox_snapshot(&s_s, &u_s, &r_s, &p_s).await })
+                .get_or_init(|| async move {
+                    load_ai_inbox_snapshot_with_cells(
+                        &s_s,
+                        &u_s,
+                        &r_s,
+                        &p_s,
+                        Some(&wf_s),
+                        Some(&prop_s),
+                    )
+                    .await
+                })
                 .await;
             snap.summary.clone()
         }),
@@ -3083,7 +3644,7 @@ pub async fn tokens_index(
     let mcp_endpoint_url = resolve_mcp_endpoint_url(&state, Some(&request));
     let mcp_http_path = config.mcp.http_path.clone();
     let default_rate_limit_rpm = config.mcp.rate_limit_rpm;
-    let snippets = build_client_snippets(&mcp_endpoint_url, "<YOUR_STOKE_PAT>");
+    let snippets = build_client_snippets(&mcp_endpoint_url, "<YOUR_STOKE_PAT>", &config.brand.name);
     let create_url = format!("{cp_prefix}/settings/tokens");
     let policy_url = format!("{cp_prefix}/settings/tokens/policy");
     let settings_url = format!("{cp_prefix}/settings");
@@ -3194,7 +3755,7 @@ pub async fn tokens_store(
 
     let record = project_token_row(&created, now, &cp_prefix);
     let endpoint_url = resolve_mcp_endpoint_url(&state, Some(&request));
-    let snippets = build_client_snippets(&endpoint_url, &generated.plaintext);
+    let snippets = build_client_snippets(&endpoint_url, &generated.plaintext, &config.brand.name);
 
     Ok(json_no_store_strict(
         StatusCode::CREATED,
@@ -3348,4 +3909,36 @@ pub async fn tokens_update_policy(
             "message": msg,
         }),
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{build_client_snippets, mcp_remote_server_key};
+
+    #[test]
+    fn mcp_remote_server_key_slugifies_and_avoids_double_prefix() {
+        assert_eq!(
+            mcp_remote_server_key("Fieldnotes Journal"),
+            "stoke-fieldnotes-journal"
+        );
+        assert_eq!(mcp_remote_server_key("Stoke"), "stoke");
+        assert_eq!(mcp_remote_server_key("  STOKE  "), "stoke");
+        assert_eq!(mcp_remote_server_key(""), "stoke");
+        assert_eq!(mcp_remote_server_key("!!!"), "stoke");
+        assert_eq!(mcp_remote_server_key("Stoke Docs"), "stoke-docs");
+        assert_eq!(mcp_remote_server_key("Stoke -- CMS"), "stoke-cms");
+        assert_eq!(mcp_remote_server_key("My_Site 2026!"), "stoke-my-site-2026");
+
+        let snippets =
+            build_client_snippets("https://fieldnotes.dev/mcp", "<PAT>", "Fieldnotes Journal");
+        let claude: serde_json::Value =
+            serde_json::from_str(&snippets.claude_code).expect("claude snippet JSON");
+        let cursor: serde_json::Value =
+            serde_json::from_str(&snippets.cursor).expect("cursor snippet JSON");
+        let stdio: serde_json::Value =
+            serde_json::from_str(&snippets.stdio).expect("stdio snippet JSON");
+        assert!(claude["mcpServers"]["stoke-fieldnotes-journal"].is_object());
+        assert!(cursor["mcpServers"]["stoke-fieldnotes-journal"].is_object());
+        assert!(stdio["mcpServers"]["stoke"].is_object());
+    }
 }

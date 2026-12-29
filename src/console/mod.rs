@@ -1,6 +1,7 @@
-//! Stoke CLI console commands (`stoke init`, `stoke dev`, `stoke validate`, `stoke build`, `stoke upgrade`, `stoke mcp`, `stoke ai:status`, `stoke ai:translate`, `stoke ai:alt-text`, `stoke skills:sync`, `stoke search:reindex`, `stoke maintenance:prune`, `stoke token:create`, `stoke token:revoke`, `stoke user:create`, `stoke user:role`).
+//! Stoke CLI console commands (`stoke init`, `stoke dev`, `stoke validate`, `stoke build`, `stoke upgrade`, `stoke mcp`, `stoke ai:status`, `stoke ai:translate`, `stoke ai:alt-text`, `stoke ai:seo-fill`, `stoke skills:sync`, `stoke search:reindex`, `stoke maintenance:prune`, `stoke token:create`, `stoke token:revoke`, `stoke user:create`, `stoke user:role`).
 
 pub mod ai_alt_text;
+pub mod ai_seo_fill;
 pub mod ai_status;
 pub mod ai_translate;
 pub mod build;
@@ -22,6 +23,7 @@ pub mod validate;
 pub(crate) mod workspace_db;
 
 pub use ai_alt_text::{AiAltTextCliItem, AiAltTextCliReport, AiAltTextCommand};
+pub use ai_seo_fill::{AiSeoFillCliItem, AiSeoFillCliReport, AiSeoFillCommand};
 pub use ai_status::AiStatusCommand;
 pub use ai_translate::{AiTranslateCliItem, AiTranslateCliReport, AiTranslateCommand};
 pub use build::{BuildCommand, BuildCommandReport, MediaImageRenderer, run_static_build};
@@ -465,6 +467,8 @@ where
                     | "stoke:ai:translate"
                     | "ai:alt-text"
                     | "stoke:ai:alt-text"
+                    | "ai:seo-fill"
+                    | "stoke:ai:seo-fill"
             )
         )
 }
@@ -649,6 +653,8 @@ where
             Some(
                 "ai:alt-text"
                     | "stoke:ai:alt-text"
+                    | "ai:seo-fill"
+                    | "stoke:ai:seo-fill"
                     | "ai:status"
                     | "stoke:ai:status"
                     | "ai:translate"
@@ -870,6 +876,12 @@ mod tests {
             "stoke",
             "ai:alt-text",
             "--missing",
+            "--json"
+        ]));
+        assert!(is_json_output_cli_invocation([
+            "stoke",
+            "ai:seo-fill",
+            "--dry-run",
             "--json"
         ]));
         assert!(is_json_output_cli_invocation([

@@ -7,6 +7,7 @@ pub mod element;
 pub mod field_value;
 pub mod fieldset;
 pub mod json_schema;
+pub mod seo;
 
 pub use blueprint::{
     Blueprint, BlueprintError, BlueprintFieldEntry, BlueprintRegistry, BlueprintSection,
@@ -24,4 +25,9 @@ pub use field_value::{
 pub use fieldset::Fieldset;
 pub use json_schema::{
     GraphSchemaHints, compile_blueprint_to_json_schema, generate_example_frontmatter_yaml,
+};
+pub use seo::{
+    EntrySeoSchema, GROUP_SEO_DESC_KEYS, GROUP_SEO_IMAGE_KEYS, GROUP_SEO_TITLE_KEYS,
+    SeoFieldLocation, SeoFieldSlot, TOP_SEO_DESC_KEYS, TOP_SEO_IMAGE_KEYS, TOP_SEO_TITLE_KEYS,
+    expand_group_field_defs, resolve_entry_seo_schema,
 };

@@ -111,14 +111,22 @@ pub fn cp_routes_with_upload_limit(
                     .post("/api/taxonomies/{handle}/terms", cp_taxonomies::store_term)
                     .precognitive();
 
-                // Built-in AI Editorial & Multimodal Media Actions (`R8.1` Wave 3).
+                // Built-in AI Editorial & Multimodal Media Actions (`R8.1` Wave 3, `T10.3`, `T10.4`).
                 route.post(
                     "/api/ai/entries/{collection}/{id}/seo",
                     cp_ai_actions::entry_seo,
                 );
                 route.post(
+                    "/api/ai/entries/{collection}/seo/bulk",
+                    cp_ai_actions::entry_seo_bulk,
+                );
+                route.post(
                     "/api/ai/entries/{collection}/{id}/translate/{target_site}",
                     cp_ai_actions::entry_translate,
+                );
+                route.post(
+                    "/api/ai/entries/{collection}/translate/bulk",
+                    cp_ai_actions::entry_translate_bulk,
                 );
                 route.post(
                     "/api/ai/entries/{collection}/{id}/classify",

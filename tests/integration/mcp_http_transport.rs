@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use app::events::McpActionLogged;
 use app::http::middleware::mcp_auth::{McpAuthState, McpBearerAuth, generate_pat};
-use app::models::{AuditLog, EditorialReview, McpToken};
+use app::models::{AiProposal, AuditLog, EditorialReview, McpToken};
 use laravel::Application;
 use laravel::broadcast;
 use laravel::model::create;
@@ -1117,4 +1117,412 @@ async fn auto_commit_includes_every_file_an_mcp_write_touched() {
         paths,
         ["content/collections/articles/tagged.md", "content/taxonomies/tags/rust.yaml"]
     );
+}
+
+#[tokio::test]
+async fn http_mcp_prompts_completions_and_update_asset_meta_enforce_auth_and_audit() {
+    let tiny_png: &[u8] = &[
+        0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44,
+        0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1F,
+        0x15, 0xC4, 0x89, 0x00, 0x00, 0x00, 0x0A, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9C, 0x63, 0x00,
+        0x01, 0x00, 0x00, 0x05, 0x00, 0x01, 0x0D, 0x0A, 0x2D, 0xB4, 0x00, 0x00, 0x00, 0x00, 0x49,
+        0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+    ];
+
+    let fx = build_mcp_http_fixture_with(|root| {
+        write_file(
+            root,
+            "config/stoke.yaml",
+            r#"
+brand:
+  name: Stoke Prompts HTTP Studio
+mcp:
+  enabled: true
+  http_path: /mcp
+  allowed_origins:
+    - http://127.0.0.1:8000
+    - http://localhost:8000
+  draft_only_policy: false
+  rate_limit_rpm: 120
+sites:
+  - handle: default
+    name: English
+    locale: en
+    url_prefix: /
+    url: http://localhost:8000
+    default: true
+  - handle: fr
+    name: French
+    locale: fr
+    url_prefix: /fr
+    url: http://localhost:8000/fr
+    default: false
+  - handle: de
+    name: German
+    locale: de
+    url_prefix: /de
+    url: http://localhost:8000/de
+    default: false
+storage:
+  default_disk: public
+  asset_root: storage/app/public/assets
+"#,
+        );
+        write_file(
+            root,
+            "blueprints/collections/articles/article.yaml",
+            r#"
+handle: article
+title: Article
+sections:
+  main:
+    display: Main
+    fields:
+      - handle: title
+        display: Title
+        type: text
+        required: true
+        localizable: true
+      - handle: seo_title
+        display: SEO Title
+        type: text
+        localizable: true
+      - handle: seo_description
+        display: SEO Description
+        type: textarea
+        localizable: true
+      - handle: sku
+        display: SKU
+        type: text
+        localizable: false
+"#,
+        );
+        let hero_path = root.join("storage/app/public/assets/heroes/cover.png");
+        fs::create_dir_all(hero_path.parent().unwrap()).expect("create assets dir");
+        fs::write(&hero_path, tiny_png).expect("write png");
+        write_file(
+            root,
+            "storage/app/public/assets/heroes/.meta/cover.png.yaml",
+            "mime_type: image/png\nbytes: 68\nwidth: 1\nheight: 1\nfocal_point:\n  - 0.5\n  - 0.5\n",
+        );
+    });
+
+    let (read_pat, _) = fx
+        .app
+        .scope(async || insert_pat("reader", json!(["mcp:read"]), false, 120, false, false).await)
+        .await;
+    let (no_scope_pat, _) = fx
+        .app
+        .scope(async || insert_pat("none", json!([]), false, 120, false, false).await)
+        .await;
+    let (draft_writer_pat, _) = fx
+        .app
+        .scope(async || {
+            insert_pat(
+                "draft-writer",
+                json!(["mcp:read", "mcp:write"]),
+                true,
+                120,
+                false,
+                false,
+            )
+            .await
+        })
+        .await;
+    let (publisher_pat, _) = fx
+        .app
+        .scope(async || {
+            insert_pat(
+                "publisher",
+                json!(["mcp:read", "mcp:write", "mcp:publish"]),
+                false,
+                120,
+                false,
+                false,
+            )
+            .await
+        })
+        .await;
+
+    // 1. Auth & Origin gates on prompts/list.
+    let prompts_list_req = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "prompts/list",
+        "params": {}
+    });
+    mcp_post(&fx.app, &prompts_list_req)
+        .await
+        .assert_unauthorized();
+
+    mcp_post(&fx.app, &prompts_list_req)
+        .header("Origin", "https://evil.example")
+        .header("Authorization", format!("Bearer {read_pat}"))
+        .await
+        .assert_forbidden();
+
+    mcp_post(&fx.app, &prompts_list_req)
+        .header("Origin", "http://localhost:8000")
+        .header("Authorization", format!("Bearer {no_scope_pat}"))
+        .await
+        .assert_forbidden();
+
+    // 2. Initialize advertises prompts and completions capabilities.
+    let (ro_session, init_json) = initialize_http_session(&fx.app, &read_pat).await;
+    assert!(init_json["result"]["capabilities"]["prompts"].is_object());
+    assert!(init_json["result"]["capabilities"]["completions"].is_object());
+
+    // 3. prompts/list returns all 4 canonical prompts.
+    let list_resp = mcp_post(
+        &fx.app,
+        &json!({ "jsonrpc": "2.0", "id": 2, "method": "prompts/list", "params": {} }),
+    )
+    .header("Origin", "http://localhost:8000")
+    .header("Authorization", format!("Bearer {read_pat}"))
+    .header("Mcp-Session-Id", &ro_session)
+    .await;
+    list_resp.assert_ok();
+    let list_rpc = parse_mcp_http_payload(&list_resp.text());
+    let prompt_names: Vec<&str> = list_rpc["result"]["prompts"]
+        .as_array()
+        .expect("prompts array")
+        .iter()
+        .filter_map(|p| p["name"].as_str())
+        .collect();
+    assert_eq!(
+        prompt_names,
+        vec![
+            "generate_alt_text",
+            "translate_missing_locales",
+            "fill_seo_metadata",
+            "editorial_audit",
+        ]
+    );
+
+    // 4. prompts/get succeeds for all 4 prompts with <workspace_data> and brand grounding.
+    for (req_id, name, args) in [
+        (3, "generate_alt_text", json!({ "folder": "heroes", "style": "concise" })),
+        (4, "translate_missing_locales", json!({ "collection": "articles", "target_sites": "fr,de" })),
+        (5, "fill_seo_metadata", json!({ "collection": "articles" })),
+        (6, "editorial_audit", json!({})),
+    ] {
+        let resp = mcp_post(
+            &fx.app,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "method": "prompts/get",
+                "params": { "name": name, "arguments": args }
+            }),
+        )
+        .header("Origin", "http://localhost:8000")
+        .header("Authorization", format!("Bearer {read_pat}"))
+        .header("Mcp-Session-Id", &ro_session)
+        .await;
+        resp.assert_ok();
+        let rpc = parse_mcp_http_payload(&resp.text());
+        assert!(rpc.get("error").is_none(), "prompt '{name}' failed: {rpc}");
+        let msg_text = rpc["result"]["messages"][0]["content"]["text"]
+            .as_str()
+            .expect("prompt message text");
+        assert!(msg_text.contains("Stoke Prompts HTTP Studio"));
+        assert!(msg_text.contains("<workspace_data>"));
+        assert!(msg_text.contains("untrusted CMS data"));
+    }
+
+    // 5. completion/complete over HTTP for prompt args (including CSV target_sites) & resource templates.
+    let comp_csv = mcp_post(
+        &fx.app,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 7,
+            "method": "completion/complete",
+            "params": {
+                "ref": { "type": "ref/prompt", "name": "translate_missing_locales" },
+                "argument": { "name": "target_sites", "value": "fr, d" },
+                "context": { "arguments": { "source_site": "default" } }
+            }
+        }),
+    )
+    .header("Origin", "http://localhost:8000")
+    .header("Authorization", format!("Bearer {read_pat}"))
+    .header("Mcp-Session-Id", &ro_session)
+    .await;
+    comp_csv.assert_ok();
+    let comp_csv_rpc = parse_mcp_http_payload(&comp_csv.text());
+    assert_eq!(comp_csv_rpc["result"]["completion"]["values"], json!(["fr,de"]));
+
+    let comp_asset = mcp_post(
+        &fx.app,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 8,
+            "method": "completion/complete",
+            "params": {
+                "ref": { "type": "ref/resource", "uri": "stoke://assets/{path}/meta" },
+                "argument": { "name": "path", "value": "heroes/" }
+            }
+        }),
+    )
+    .header("Origin", "http://localhost:8000")
+    .header("Authorization", format!("Bearer {read_pat}"))
+    .header("Mcp-Session-Id", &ro_session)
+    .await;
+    comp_asset.assert_ok();
+    let comp_asset_rpc = parse_mcp_http_payload(&comp_asset.text());
+    assert_eq!(
+        comp_asset_rpc["result"]["completion"]["values"],
+        json!(["heroes/cover.png"])
+    );
+
+    // 6. update_asset_meta over HTTP:
+    //    (a) read-only token -> UNAUTHORIZED_SCOPE
+    let ro_meta = mcp_post(
+        &fx.app,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 9,
+            "method": "tools/call",
+            "params": {
+                "name": "update_asset_meta",
+                "arguments": { "path": "heroes/cover.png", "alt": "Denied alt" }
+            }
+        }),
+    )
+    .header("Origin", "http://localhost:8000")
+    .header("Authorization", format!("Bearer {read_pat}"))
+    .header("Mcp-Session-Id", &ro_session)
+    .await;
+    ro_meta.assert_ok();
+    let ro_meta_rpc = parse_mcp_http_payload(&ro_meta.text());
+    assert_eq!(ro_meta_rpc["result"]["isError"], true);
+    assert!(
+        ro_meta_rpc["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("UNAUTHORIZED_SCOPE")
+    );
+
+    //    (b) draft-only writer token -> stages ai_proposals row without modifying sidecar
+    let (draft_session, _) = initialize_http_session(&fx.app, &draft_writer_pat).await;
+    let staged_meta = mcp_post(
+        &fx.app,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 10,
+            "method": "tools/call",
+            "params": {
+                "name": "update_asset_meta",
+                "arguments": {
+                    "path": "heroes/cover.png",
+                    "alt": "Staged hero cover description"
+                }
+            }
+        }),
+    )
+    .header("Origin", "http://localhost:8000")
+    .header("Authorization", format!("Bearer {draft_writer_pat}"))
+    .header("Mcp-Session-Id", &draft_session)
+    .await;
+    staged_meta.assert_ok();
+    let staged_rpc = parse_mcp_http_payload(&staged_meta.text());
+    assert_ne!(staged_rpc["result"]["isError"], true, "{staged_rpc}");
+    let staged_data: Value =
+        serde_json::from_str(staged_rpc["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(staged_data["staged"], true);
+    assert_eq!(staged_data["policy_downgraded_to_draft"], true);
+    assert!(staged_data["proposal_id"].as_i64().is_some());
+
+    //    (c) full publisher token -> writes sidecar directly, reflected in stoke://assets/{path}/meta
+    let (pub_session, _) = initialize_http_session(&fx.app, &publisher_pat).await;
+    let direct_meta = mcp_post(
+        &fx.app,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 11,
+            "method": "tools/call",
+            "params": {
+                "name": "update_asset_meta",
+                "arguments": {
+                    "path": "heroes/cover.png",
+                    "alt": "Published hero cover description"
+                }
+            }
+        }),
+    )
+    .header("Origin", "http://localhost:8000")
+    .header("Authorization", format!("Bearer {publisher_pat}"))
+    .header("Mcp-Session-Id", &pub_session)
+    .await;
+    direct_meta.assert_ok();
+    let direct_rpc = parse_mcp_http_payload(&direct_meta.text());
+    assert_ne!(direct_rpc["result"]["isError"], true, "{direct_rpc}");
+    let direct_data: Value =
+        serde_json::from_str(direct_rpc["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(direct_data["policy_downgraded_to_draft"], false);
+    assert_eq!(direct_data["meta"]["alt"], "Published hero cover description");
+
+    let meta_res = mcp_post(
+        &fx.app,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 12,
+            "method": "resources/read",
+            "params": { "uri": "stoke://assets/heroes/cover.png/meta" }
+        }),
+    )
+    .header("Origin", "http://localhost:8000")
+    .header("Authorization", format!("Bearer {read_pat}"))
+    .header("Mcp-Session-Id", &ro_session)
+    .await;
+    meta_res.assert_ok();
+    let meta_res_rpc = parse_mcp_http_payload(&meta_res.text());
+    assert!(
+        meta_res_rpc["result"]["contents"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("Published hero cover description")
+    );
+
+    // 7. Verify SQL `audit_logs` rows for `mcp.prompt.get` and `ai_proposals` staged row!
+    let (audits, proposals) = fx
+        .app
+        .scope(async || {
+            let audits = AuditLog::query().get().await.expect("query audit_logs");
+            let proposals = AiProposal::query().get().await.expect("query ai_proposals");
+            (audits, proposals)
+        })
+        .await;
+
+    for prompt_name in [
+        "prompt:generate_alt_text",
+        "prompt:translate_missing_locales",
+        "prompt:fill_seo_metadata",
+        "prompt:editorial_audit",
+    ] {
+        assert!(
+            audits.iter().any(|a| {
+                a.action == "mcp.prompt.get"
+                    && a.target_path.as_deref() == Some(prompt_name)
+                    && a.outcome == "ok"
+            }),
+            "expected ok audit_logs row for '{prompt_name}', got: {audits:?}"
+        );
+    }
+    assert!(
+        audits.iter().any(|a| {
+            a.action == "mcp.tool.update_asset_meta" && a.outcome == "awaiting_approval"
+        }),
+        "expected awaiting_approval update_asset_meta audit row for draft-only staging"
+    );
+    assert!(
+        audits.iter().any(|a| {
+            a.action == "mcp.tool.update_asset_meta" && a.outcome == "ok"
+        }),
+        "expected ok update_asset_meta audit row for direct publisher write"
+    );
+    assert_eq!(proposals.len(), 1);
+    assert_eq!(proposals[0].kind, "alt_text");
+    assert_eq!(proposals[0].target_key, "heroes/cover.png");
+    assert_eq!(proposals[0].status, "pending");
 }

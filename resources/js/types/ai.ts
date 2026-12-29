@@ -177,7 +177,7 @@ export interface GenerateImageResponse {
 export interface AiActiveWorkflowDto {
     runId: string;
     workflow: string;
-    kind: 'editorial_task' | 'translate' | string;
+    kind: 'editorial_task' | 'translate' | 'bulk_alt_text' | 'bulk_seo' | string;
     taskId?: string | null;
     title: string;
     subtitle: string;
@@ -190,6 +190,12 @@ export interface AiActiveWorkflowDto {
     decideUrl?: string | null;
     cancelUrl: string;
     createdRelative: string;
+    processedItems?: number | null;
+    totalItems?: number | null;
+    succeededItems?: number | null;
+    failedItems?: number | null;
+    model?: string | null;
+    totalTokens?: number | null;
 }
 
 export interface AiAltTextProposalDto {
@@ -199,8 +205,16 @@ export interface AiAltTextProposalDto {
     thumbUrl?: string | null;
     dimensions?: string | null;
     backlinkCount: number;
+    source?: 'mcp' | 'builtin_ai' | string | null;
+    hasProposedAlt?: boolean;
     proposedAlt: string;
     proposedCaption?: string | null;
+    proposedCredit?: string | null;
+    proposedFocalPoint?: [number, number] | null;
+    clearAlt?: boolean;
+    clearCaption?: boolean;
+    clearCredit?: boolean;
+    hasNonAltPatch?: boolean;
     model?: string | null;
     totalTokens?: number | null;
     createdRelative: string;

@@ -2,14 +2,15 @@
 //! `FieldType::Group` fieldset import expansion.
 
 use std::collections::{BTreeSet, HashMap};
+use std::ops::ControlFlow;
 use std::path::{Component, Path};
 use std::sync::Arc;
 
 use indexmap::IndexMap;
 use serde_json::Value;
 use stoke_core::schema::{
-    AesopNode, Blueprint, BlueprintFieldEntry, FieldDefinition, FieldType, FieldValue,
-    MAX_NESTING_DEPTH, ResolvedField,
+    AesopNode, Blueprint, FieldDefinition, FieldType, FieldValue, MAX_NESTING_DEPTH,
+    ResolvedField, expand_group_field_defs,
 };
 use stoke_core::store::ContentGraph;
 
@@ -29,61 +30,104 @@ pub fn find_asset_backlinks(
         return Vec::new();
     };
 
-    let mut scanner = BacklinkScanner {
-        graph,
-        target_disk: disk_name,
-        target_path: &target_path,
-        resolved_cache: HashMap::new(),
-    };
+    let mut walker = BacklinkWalker::new(graph, disk_name);
     let mut refs = BTreeSet::new();
 
-    // 1. Entries
-    for (entry_id, entry) in &graph.entries_by_id {
-        let Some(bp) = graph.blueprint_for_entry(entry) else {
-            continue;
-        };
-        if let Some(resolved) = scanner.resolve_blueprint_cached(bp)
-            && scanner.resolved_fields_reference_asset(&resolved, &entry.data, 0)
-        {
-            refs.insert(entry_id.clone());
+    walker.scan_graph(|ref_id, walker, resolved, data| {
+        let matched = walker
+            .walk_resolved_fields(resolved, data, 0, &mut |norm_path| {
+                if norm_path == target_path {
+                    ControlFlow::Break(())
+                } else {
+                    ControlFlow::Continue(())
+                }
+            })
+            .is_break();
+        if matched {
+            refs.insert(ref_id.to_owned());
         }
-    }
-
-    // 2. Taxonomy terms
-    for (term_id, term) in &graph.terms_by_id {
-        let Some(bp) = graph.blueprint_for_term(term) else {
-            continue;
-        };
-        if let Some(resolved) = scanner.resolve_blueprint_cached(bp)
-            && scanner.resolved_fields_reference_asset(&resolved, &term.data, 0)
-        {
-            refs.insert(term_id.clone());
-        }
-    }
-
-    // 3. Global sets
-    for ((site, handle), global) in &graph.globals {
-        let Some(bp) = graph.blueprint_for_global(global) else {
-            continue;
-        };
-        if let Some(resolved) = scanner.resolve_blueprint_cached(bp)
-            && scanner.resolved_fields_reference_asset(&resolved, &global.data, 0)
-        {
-            refs.insert(format!("global:{site}:{handle}"));
-        }
-    }
+    });
 
     refs.into_iter().collect()
 }
 
-struct BacklinkScanner<'a> {
+/// Scans `graph` ONCE in `O(E + T + G)` time and builds a map from every referenced normalized
+/// asset path on `disk_name` to its deterministically sorted referencing entry/term/global IDs.
+#[must_use]
+pub fn find_all_asset_backlinks(
+    graph: &ContentGraph,
+    disk_name: &str,
+) -> HashMap<String, Vec<String>> {
+    let mut walker = BacklinkWalker::new(graph, disk_name);
+    let mut refs_by_path: HashMap<String, BTreeSet<String>> = HashMap::new();
+
+    walker.scan_graph(|ref_id, walker, resolved, data| {
+        let _ = walker.walk_resolved_fields(resolved, data, 0, &mut |norm_path| {
+            refs_by_path
+                .entry(norm_path)
+                .or_default()
+                .insert(ref_id.to_owned());
+            ControlFlow::Continue(())
+        });
+    });
+
+    refs_by_path
+        .into_iter()
+        .map(|(path, refs)| (path, refs.into_iter().collect()))
+        .collect()
+}
+
+struct BacklinkWalker<'a> {
     graph: &'a ContentGraph,
     target_disk: &'a str,
-    target_path: &'a str,
     resolved_cache: HashMap<String, Option<Arc<Vec<ResolvedField>>>>,
 }
 
-impl<'a> BacklinkScanner<'a> {
+impl<'a> BacklinkWalker<'a> {
+    fn new(graph: &'a ContentGraph, target_disk: &'a str) -> Self {
+        Self {
+            graph,
+            target_disk,
+            resolved_cache: HashMap::new(),
+        }
+    }
+
+    fn scan_graph<F>(&mut self, mut visit_doc: F)
+    where
+        F: FnMut(&str, &mut Self, &[ResolvedField], &IndexMap<String, FieldValue>),
+    {
+        // 1. Entries
+        for (entry_id, entry) in &self.graph.entries_by_id {
+            let Some(bp) = self.graph.blueprint_for_entry(entry) else {
+                continue;
+            };
+            if let Some(resolved) = self.resolve_blueprint_cached(bp) {
+                visit_doc(entry_id, self, &resolved, &entry.data);
+            }
+        }
+
+        // 2. Taxonomy terms
+        for (term_id, term) in &self.graph.terms_by_id {
+            let Some(bp) = self.graph.blueprint_for_term(term) else {
+                continue;
+            };
+            if let Some(resolved) = self.resolve_blueprint_cached(bp) {
+                visit_doc(term_id, self, &resolved, &term.data);
+            }
+        }
+
+        // 3. Global sets
+        for ((site, handle), global) in &self.graph.globals {
+            let Some(bp) = self.graph.blueprint_for_global(global) else {
+                continue;
+            };
+            if let Some(resolved) = self.resolve_blueprint_cached(bp) {
+                let ref_id = format!("global:{site}:{handle}");
+                visit_doc(&ref_id, self, &resolved, &global.data);
+            }
+        }
+    }
+
     fn resolve_blueprint_cached(&mut self, bp: &Blueprint) -> Option<Arc<Vec<ResolvedField>>> {
         let key = bp.key();
         if let Some(cached) = self.resolved_cache.get(&key) {
@@ -102,42 +146,56 @@ impl<'a> BacklinkScanner<'a> {
         self.resolve_blueprint_cached(bp)
     }
 
-    fn resolved_fields_reference_asset(
+    fn walk_resolved_fields<F>(
         &mut self,
         fields: &[ResolvedField],
         data: &IndexMap<String, FieldValue>,
         depth: usize,
-    ) -> bool {
+        on_asset: &mut F,
+    ) -> ControlFlow<()>
+    where
+        F: FnMut(String) -> ControlFlow<()>,
+    {
         if depth > MAX_NESTING_DEPTH {
-            return false;
+            return ControlFlow::Continue(());
         }
-        fields
-            .iter()
-            .any(|rf| self.field_def_references_asset(&rf.field, data, depth))
+        for rf in fields {
+            self.walk_field_def(&rf.field, data, depth, on_asset)?;
+        }
+        ControlFlow::Continue(())
     }
 
-    fn field_defs_reference_asset(
+    fn walk_field_defs<F>(
         &mut self,
         fields: &[FieldDefinition],
         data: &IndexMap<String, FieldValue>,
         depth: usize,
-    ) -> bool {
+        on_asset: &mut F,
+    ) -> ControlFlow<()>
+    where
+        F: FnMut(String) -> ControlFlow<()>,
+    {
         if depth > MAX_NESTING_DEPTH {
-            return false;
+            return ControlFlow::Continue(());
         }
-        fields
-            .iter()
-            .any(|field| self.field_def_references_asset(field, data, depth))
+        for field in fields {
+            self.walk_field_def(field, data, depth, on_asset)?;
+        }
+        ControlFlow::Continue(())
     }
 
-    fn field_def_references_asset(
+    fn walk_field_def<F>(
         &mut self,
         field: &FieldDefinition,
         data: &IndexMap<String, FieldValue>,
         depth: usize,
-    ) -> bool {
+        on_asset: &mut F,
+    ) -> ControlFlow<()>
+    where
+        F: FnMut(String) -> ControlFlow<()>,
+    {
         let Some(val) = data.get(&field.handle) else {
-            return false;
+            return ControlFlow::Continue(());
         };
 
         match field.field_type {
@@ -148,33 +206,33 @@ impl<'a> BacklinkScanner<'a> {
                     .and_then(Value::as_str)
                     .unwrap_or(&self.graph.config.storage.default_disk);
                 if field_disk != self.target_disk {
-                    return false;
+                    return ControlFlow::Continue(());
                 }
-                value_matches_asset_path(val, self.target_path)
+                walk_asset_paths_in_value(val, on_asset)
             }
             FieldType::Group => {
                 if let FieldValue::Map(child_map) = val
-                    && let Some(child_defs) = extract_group_field_defs(self.graph, field)
+                    && let Some(child_defs) =
+                        expand_group_field_defs(field, &self.graph.fieldsets)
                 {
-                    return self.field_defs_reference_asset(&child_defs, child_map, depth + 1);
+                    return self.walk_field_defs(&child_defs, child_map, depth + 1, on_asset);
                 }
-                false
+                ControlFlow::Continue(())
             }
             FieldType::Replicator => {
                 if let FieldValue::Replicator(blocks) = val {
                     for block in blocks {
-                        if let Some(resolved) = self.resolve_block_cached(&block.block_type)
-                            && self.resolved_fields_reference_asset(
+                        if let Some(resolved) = self.resolve_block_cached(&block.block_type) {
+                            self.walk_resolved_fields(
                                 &resolved,
                                 &block.values,
                                 depth + 1,
-                            )
-                        {
-                            return true;
+                                on_asset,
+                            )?;
                         }
                     }
                 }
-                false
+                ControlFlow::Continue(())
             }
             FieldType::Aesop => {
                 if let FieldValue::Aesop(nodes) = val {
@@ -183,91 +241,40 @@ impl<'a> BacklinkScanner<'a> {
                             block_type, values, ..
                         } = node
                             && let Some(resolved) = self.resolve_block_cached(block_type)
-                            && self.resolved_fields_reference_asset(&resolved, values, depth + 1)
                         {
-                            return true;
+                            self.walk_resolved_fields(&resolved, values, depth + 1, on_asset)?;
                         }
                     }
                 }
-                false
+                ControlFlow::Continue(())
             }
-            _ => false,
+            _ => ControlFlow::Continue(()),
         }
     }
 }
 
-fn value_matches_asset_path(val: &FieldValue, target_path: &str) -> bool {
+fn walk_asset_paths_in_value<F>(val: &FieldValue, on_asset: &mut F) -> ControlFlow<()>
+where
+    F: FnMut(String) -> ControlFlow<()>,
+{
     match val {
-        FieldValue::String(raw) => normalize_ref_path(raw).is_some_and(|norm| norm == target_path),
-        FieldValue::List(items) => items.iter().any(|item| match item {
-            FieldValue::String(raw) => {
-                normalize_ref_path(raw).is_some_and(|norm| norm == target_path)
-            }
-            _ => false,
-        }),
-        _ => false,
-    }
-}
-
-/// Extracts child [`FieldDefinition`]s from a `FieldType::Group`, expanding nested
-/// `BlueprintFieldEntry::Import` fieldset references with prefix composition and cycle guards.
-fn extract_group_field_defs(
-    graph: &ContentGraph,
-    field: &FieldDefinition,
-) -> Option<Vec<FieldDefinition>> {
-    let raw = field.config.get("fields")?;
-    let entries = serde_json::from_value::<Vec<BlueprintFieldEntry>>(raw.clone()).ok()?;
-    let mut out = Vec::new();
-    let mut visiting = Vec::new();
-    expand_field_entries(graph, &entries, "", 0, &mut visiting, &mut out);
-    Some(out)
-}
-
-fn expand_field_entries(
-    graph: &ContentGraph,
-    entries: &[BlueprintFieldEntry],
-    active_prefix: &str,
-    depth: usize,
-    visiting: &mut Vec<String>,
-    out: &mut Vec<FieldDefinition>,
-) {
-    if depth > MAX_NESTING_DEPTH {
-        return;
-    }
-
-    for entry in entries {
-        match entry {
-            BlueprintFieldEntry::Inline(def) => {
-                let mut cloned = def.clone();
-                if !active_prefix.is_empty() {
-                    cloned.handle = format!("{active_prefix}{}", cloned.handle);
-                }
-                out.push(cloned);
-            }
-            BlueprintFieldEntry::Import { import, prefix } => {
-                if visiting.iter().any(|h| h == import) {
-                    continue;
-                }
-                let Some(fieldset) = graph.fieldsets.get(import) else {
-                    continue;
-                };
-                let next_prefix = match prefix.as_deref().filter(|p| !p.is_empty()) {
-                    Some(seg) => format!("{active_prefix}{seg}"),
-                    None => active_prefix.to_owned(),
-                };
-                visiting.push(import.clone());
-                expand_field_entries(
-                    graph,
-                    &fieldset.fields,
-                    &next_prefix,
-                    depth + 1,
-                    visiting,
-                    out,
-                );
-                visiting.pop();
+        FieldValue::String(raw) => {
+            if let Some(norm) = normalize_ref_path(raw) {
+                on_asset(norm)?;
             }
         }
+        FieldValue::List(items) => {
+            for item in items {
+                if let FieldValue::String(raw) = item
+                    && let Some(norm) = normalize_ref_path(raw)
+                {
+                    on_asset(norm)?;
+                }
+            }
+        }
+        _ => {}
     }
+    ControlFlow::Continue(())
 }
 
 fn normalize_ref_path(raw: &str) -> Option<String> {

@@ -22,7 +22,7 @@ Stoke follows the **"Quiet Studio" (Ink and Coral)** visual system: cool Graphit
 3. **Layer 3 — Component / Tailwind v4 (`@theme inline`):** Maps semantic tokens to Tailwind utilities (`bg-surface`, `text-ink`, `border-border`, `bg-accent` for buttons, `bg-signal` / `text-signal-strong` / `text-on-signal` for state, `bg-danger-fill` / `text-on-danger` for filled destructive buttons).
 4. **White-label brand override:** Custom `config/stoke.yaml` `brand.accent_hex` (anything other than default `#1B1B1F`) injects via `<style id="stoke-brand-accent" nonce="{{ csp_nonce() }}">` in `resources/views/app.html` and overrides both `accent` and `signal` tokens (`--signal`, `--signal-strong`, `--fg-on-signal`, `--border-accent-soft`, `--bg-row-selected`) while leaving `--logo-body` and `--logo-ember` untouched.
 
-**Token rule:** Never hardcode hex/RGB colors inside `resources/js/` React components. Always reference semantic Tailwind classes backed by Layer 2/3 tokens. Never use coral for buttons, small text, badges, neutral notices, or focus outlines.
+**Token rule:** Never hardcode hex/RGB colors inside `resources/js/` React components. Always reference semantic Tailwind classes backed by Layer 2/3 tokens. Use coral (`bg-signal`) strictly for selected, active, or on states—including the 2px active tab underline on `BlueprintForm` section tabs and `/cp/ai-inbox` tabs—never for buttons, small text, badges, neutral notices, or focus outlines.
 
 ## Mandatory `src/compat/` Adapters (`laravel-rust v0.7.0`)
 
@@ -60,11 +60,13 @@ Authorize private and presence channels in `src/routes/channels.rs` checking aut
 - Mutating CP forms (`/cp/setup`, `/cp/settings`, `/cp/settings/ai`, `/cp/settings/git`, `/cp/settings/tokens`, `/cp/assets/folders`, `/cp/blueprints`, `/cp/api/taxonomies/{handle}/terms`, `/cp/collections/{handle}` store/update) support Laravel Precognition (`.precognitive()`), executing validation inside `FromRequest` extractors with zero disk/DB/broadcast side effects.
 - Frontend fetch helpers (`resources/js/lib/csrf.ts` `cpFetch`, `resources/js/lib/precognition.ts`) handle `403` + `X-CSRF-Error: token-mismatch` via single-flight `GET {cpPrefix}/csrf` refresh and graceful retry without clearing unsaved editor state.
 
-## Durable Editorial Workflows
+## Durable Editorial & Bulk AI Workflows
 
 - Persist editorial approval state (`in_review`, `approved`, `rejected`, `notes`, `author_id`) in the SQL `editorial_reviews` table (never in flat-file frontmatter).
 - Use `src/compat/workflow.rs` (`chrono_to_jiff`) whenever passing scheduled `published_at` timestamps into `#[workflow]` `run.sleep_until(...)` or `#[model]` columns.
-- Keep workflow steps idempotent: approval endpoints update `editorial_reviews` in SQL and resume or advance workflow runs through `WorkflowController`; failed runs can be retried via `POST /cp/workflows/{run_id}/retry` (`WorkflowController::retry`).
+- Keep workflow steps idempotent: approval endpoints update `editorial_reviews` in SQL and resume or advance workflow runs through `WorkflowController`; failed runs can be retried via `POST /cp/workflows/{run_id}/retry` (`WorkflowController::retry`), and active AI workflows support cooperative cancellation via `POST /cp/ai/workflows/{run_id}/cancel`.
+- **Durable bulk AI batches (`queue = "ai"`):** `AiBulkAltTextWorkflow` (`stoke.ai_bulk_alt_text`, up to 50 raster assets) and `AiBulkSeoMetaWorkflow` (`stoke.ai_bulk_seo`, up to 50 entries) run per-item memoized steps with daily budget checks and stage proposals into `ai_proposals` without mutating live files. Collection bulk `AI ▾` actions in `Entries/Index` hit `POST /cp/api/ai/entries/{collection}/seo/bulk` and `POST /cp/api/ai/entries/{collection}/translate/bulk` (up to 25 selected entries / 50 queued `AiTranslateEntryWorkflow` runs).
+- **Live progress & zero-key MCP UX:** `/cp/ai-inbox` renders an **`Active workflows`** progress strip tracking `stoke.ai_editorial_task`, `stoke.ai_translate`, `stoke.ai_bulk_alt_text`, and `stoke.ai_bulk_seo` with per-item counters refreshed via Reverb `McpActionLogged`. When built-in AI keys are unconfigured (or alongside built-in AI), `resources/js/lib/mcpPrompts.ts` supplies site-prefixed `"Copy MCP prompt"` triggers across Assets (`GenerateAltTextDialog`), `LocalizationPanel`, and Entry Editor SEO tab, while `/cp/settings/tokens` emits slugified multi-project remote keys (`stoke-<brand-slug>`) in HTTP client snippets.
 
 ## Custom CP Fieldtype & Form Binding Pattern
 

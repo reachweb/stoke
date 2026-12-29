@@ -32,7 +32,7 @@ bytes: 184320
 
 - `focal_point`: `[x, y]` normalized in `0.0..=1.0` (default `[0.5, 0.5]`); controls focal-aware crops for `fit: cover`.
 - `mime_type`: Canonical key written by `stoke-media` (legacy `mime` alias accepted on read).
-- Discover available assets, dimensions, alt text, focal points, and preset names with the `list_assets` MCP tool.
+- Discover available assets, dimensions, alt text, focal points, and preset names with `list_assets`, inspect missing alt text via `stoke://assets/missing-alt` or a single sidecar via `stoke://assets/{path}/meta`, and update sidecars safely with `update_asset_meta` (`expected_etag` optimistic locking; stages `ai_proposals` for `/cp/ai-inbox` under `draft_only_policy` or without `mcp:publish`).
 
 ## Responsive Image Transforms (`/img/*`)
 
@@ -94,6 +94,12 @@ Optional `content/globals/seo.yaml` keys recognized automatically: `default_og_i
 | `/sitemap.xml` | Lists all published, non-future, indexable entries with `lastmod` and `xhtml:link` multi-site alternates. Excludes drafts, `seo_noindex`, and external canonicals. |
 | `/robots.txt` | Emits crawler rules and canonical `Sitemap:` URL for the active host. |
 | `/rss/{collection}.xml` | RSS 2.0 feed for dated collections (up to 50 recent published, non-`seo_noindex` entries, safe CDATA escaping). |
+
+## AI & MCP Bulk Alt-Text & SEO Workflows
+
+- **MCP Prompts (`mcp:read`):** Use `generate_alt_text` (`folder`, `limit`, `locale`, `style`) to pull raster images missing alt text with dimensions, ETags, and backlinks for `update_asset_meta`, or `fill_seo_metadata` (`collection`, `entry_id`, `site`, `limit`, `overwrite`) to inspect missing SEO fields (supporting both top-level `seo_*` and nested `seo` group Blueprint handles) for ETag-safe `upsert_entry` updates.
+- **Durable CP Batch Workflows (`queue = "ai"`):** `AiBulkAltTextWorkflow` (`stoke.ai_bulk_alt_text`, up to 50 raster assets) and `AiBulkSeoMetaWorkflow` (`stoke.ai_bulk_seo`, up to 50 entries) run per-item memoized steps and stage proposals in `/cp/ai-inbox` without mutating live `.meta/*.yaml` or published entries until approved.
+- **Headless CLI:** Run `stoke ai:alt-text [--folder <dir>] [--missing] [--apply]` for raster sidecars and `stoke ai:seo-fill [--collection <handle>] [--entry <id>] [--site <handle>] [--missing] [--stage-review | --apply | --dry-run] [--limit <n>]` for collection entries (dry-run by default).
 
 ## Verification Workflow
 

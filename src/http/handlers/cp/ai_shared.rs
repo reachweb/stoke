@@ -9,6 +9,17 @@ use serde_json::Value;
 use crate::compat::ai::check_ai_user_rate_limit;
 use crate::http::errors::cp_json_error;
 
+/// Shared per-user rate-limit bucket for bulk AI workflow dispatches and retries (`entry_seo_bulk`,
+/// `entry_translate_bulk`, `asset_alt_text_bulk`, and bulk workflow retries in `retry_run`).
+pub(crate) const AI_BULK_RATE_LIMIT_ACTION: &str = "ai.bulk";
+
+/// Scales workspace `ai.rate_limit_rpm` down strictly by the 50-item bulk batch ceiling so
+/// bulk dispatches cannot amplify the configured per-user RPM budget.
+#[must_use]
+pub(crate) fn bulk_ai_rate_limit_rpm(base_rpm: u32) -> u32 {
+    (base_rpm / 50).max(1)
+}
+
 /// Builds a private, non-cacheable JSON response with `nosniff` protection for CP AI endpoints.
 pub(crate) fn ai_json_response(status: StatusCode, payload: Value) -> Response {
     Response::new((status, Json(payload)))

@@ -20,7 +20,8 @@ Update counts and statuses as tasks are completed. Pick the first unchecked task
 | **Phase 5** | Split-Screen Live Preview (Reverb), Durable Workflows, Git & Polish | `1R + 8T` | 9 | `9 / 9` | `Complete` |
 | **Phase 6** | End-to-End Agent Benchmark, Security Hardening & Production Readiness | `1R + 5T` | 6 | `6 / 6` | `Complete` |
 | **v0.2** | Visual Click-to-Edit Overlays in Split-Screen Live Preview | `1T` | 1 | `1 / 1` | `Complete` |
-| **Total** | **All Phases + v0.2** | **`9R + 58T`** | **67** | **`67 / 67`** | **`Complete`** |
+| **Phase 10** | MCP Prompts, `update_asset_meta` & Durable Bulk AI Workflows | `1R + 6T` | 7 | `7 / 7` | `Complete` |
+| **Total** | **All Phases + v0.2 + Phase 10** | **`10R + 64T`** | **74** | **`74 / 74`** | **`Complete`** |
 
 ---
 
@@ -1877,3 +1878,79 @@ Every task below is scoped for a single focused coding-agent or engineer session
     3. Replace the legacy `FocalPointEditor` slideout with the focused `FocalPointDialog` (whole uncropped image canvas, `computeFocalCropRect`-accurate previews for site presets and common shapes, minimal `PUT /cp/assets/meta` payload) and add `CropImageDialog` (site presets, common sizes, lockable custom size, never-enlarge warnings, keyboard/touch/mouse crop controls, and mobile full-screen layouts).
     4. Move image details into the shared `AssetDetailsPanel` (Assets sidebar and 480px `AssetField` details slideout without Delete), add always-visible `Focal point` and `Crop` actions across Assets, Media Picker (with Credit editing), and `AssetField`, and verify stacked modal/slideout Escape and focus-return behavior.
   - **Verification:** `cargo test -p stoke-media`, `cargo test --test cp_assets`, `npm run typecheck && npm run test:coverage && npm run build`, `cargo build --bin stoke && npm run test:e2e`, plus the full workspace clippy/test gate and light/dark visual parity check against all 8 Paraframe frames.
+
+---
+
+### Phase 10: MCP Prompts, `update_asset_meta` & Durable Bulk AI Workflows (7 Tasks: 1 Research + 6 Build)
+
+> **Paraframe Design-First Gate:** Applies to Phase 10 Control Panel UI updates (`T10.3`–`T10.6`). Pinned frames on board **`Stoke`** (`01ma4hp9c1xcnp1pqp8j3hbcac`): `frame:dcogwqss4l` (Assets: generate alt text modal), `frame:gwlp7turlq` (Entry Editor: SEO AI assistant), `frame:vwfyyoovh6` (AI / MCP Inbox: alt text tab & workflows strip), `frame:tkjr7j60pm` (AI / MCP Inbox: SEO metadata tab).
+
+- [x] **R10.1 — [Research] MCP Prompts, `update_asset_meta` & Durable Bulk AI Workflows Spec**
+  - **Depends on:** T3.5, T5.7, V2.5
+  - **Files:** `docs/research/R10.1_mcp_prompts_and_durable_ai_batches_spec.md`
+  - **Steps:**
+    1. Audit `rmcp v3.15.0` `prompts/list`, `prompts/get`, `completion/complete`, and `ServerCapabilities` (`enable_prompts`, `enable_completions`) signatures, dynamic multi-project `ServerHandler::get_info` identity, and protocol compatibility across `stdio` and Streamable HTTP `/mcp`.
+    2. Specify the pure-Rust `AssetMetaReviewSink` boundary, `update_asset_meta` fail-closed draft-only staging into `ai_proposals`, atomic `MediaService::update_meta_with_etag` optimistic concurrency, and new asset `stoke://` resources (`stoke://assets/missing-alt`, `stoke://assets/{path}/meta`).
+    3. Define the 4 curated parameterized MCP prompts (`generate_alt_text`, `translate_missing_locales`, `fill_seo_metadata`, `editorial_audit`), prompt-injection delimiters (`<workspace_data>`), 48 KiB UTF-8 payload budgets, and argument completion rules.
+    4. Specify the Wave 2 durable bulk AI workflows (`AiBulkAltTextWorkflow`, `AiBulkSeoMetaWorkflow`, bulk multi-site translation dispatch), per-item checkpointing, cooperative cancellation, and zero-key multi-project CP UX.
+  - **Verification:** `docs/research/R10.1_mcp_prompts_and_durable_ai_batches_spec.md` is verified against compiled crate sources and unblocks `T10.1`–`T10.6`.
+
+- [x] **T10.1 — Add `update_asset_meta` MCP Tool, `AssetMetaReviewSink`, Atomic Sidecar ETags & Asset `stoke://` Resources**
+  - **Depends on:** R10.1, T2.5, T3.3, T3.5
+  - **Files:** `crates/stoke-media/src/{disk,metadata,backlinks,lib}.rs`, `crates/stoke-mcp/src/{auth,server,resources}.rs`, `crates/stoke-mcp/src/tools/authoring.rs`, `src/services/mcp_sinks.rs`, `src/console/mcp.rs`, `src/http/handlers/cp/{ai_inbox,ai_proposals}.rs`, `resources/js/types/ai.ts`, `resources/js/pages/AiInbox/Index.tsx`, `tests/integration/{mcp_http_transport,cp_ai_inbox}.rs`
+  - **Paraframe Frames:** `frame:vwfyyoovh6` (AI / MCP Inbox: alt text tab)
+  - **Steps:**
+    1. Add `MediaError::EtagMismatch` and atomic `MediaService::update_meta_with_etag` under `write_lock` (with zero-byte no-op preservation) plus single-pass `find_all_asset_backlinks`.
+    2. Register the 25th MCP tool `update_asset_meta` (`mcp:write` + `mcp:publish` / draft-only staging via `AssetMetaReviewSink` / fail-closed when unconfigured) and wire `SqlAssetMetaReviewSink` into HTTP and CLI MCP servers.
+    3. Add static resource `stoke://assets/missing-alt` (with sidecar `etag` and backlinks) and resource template `stoke://assets/{path}/meta` with strict path sanitization.
+    4. Extend AI / MCP Inbox alt-text proposals to surface MCP metadata badges (`caption`, `credit`, `focalPoint`, `clear*`), support empty-alt approvals for non-alt/clear patches, skip non-alt patches safely during one-click `Approve all`, and enforce fail-closed RBAC on `mcp.tool.update_asset_meta` activity rows.
+  - **Verification:** `cargo test -p stoke-media -p stoke-mcp`, `cargo test --test mcp_http_transport --test cp_ai_inbox`, and `npm run typecheck && npm test` pass with zero warnings.
+
+- [x] **T10.2 — Implement Curated Parameterized MCP Prompts, Argument Completions & Dynamic Multi-Project Identity**
+  - **Depends on:** R10.1, T10.1
+  - **Files:** `crates/stoke-mcp/src/{prompts,server,lib}.rs`, `crates/stoke-core/src/scaffold/skills.rs`, `.agents/skills/*/SKILL.md`, `docs/MCP_GUIDE.md`, `tests/integration/{mcp_http_transport,skills_consistency}.rs`
+  - **Steps:**
+    1. Enable `prompts` and `completions` capabilities on `StokeMcpServer` and populate dynamic sanitized multi-project identity (`brand.name`, `format_site_display_url` stripping credentials/query/fragment and joining `url_prefix`) in `ServerHandler::get_info` and prompt headers.
+    2. Implement all 4 parameterized MCP prompts (`generate_alt_text`, `translate_missing_locales`, `fill_seo_metadata`, `editorial_audit`) with `mcp:read` enforcement, `mcp.prompt.get` auditing, strict BCP-47 `locale` validation, `<workspace_data>` prompt-injection boundaries with `<`/`>` escaping, 48 KiB UTF-8 byte budgeting, O(N) lineage/backlink indexing on `spawn_blocking`, cached validation reports, and localized SEO detection.
+    3. Implement sidecar-free `completion/complete` for prompt arguments (`collection`, `site`, `source_site`, `target_sites` CSV, `folder`, `entry_id`, `locale`, `style`, booleans) and `stoke://` resource templates.
+    4. Document all 25 tools, 8 resources, and 4 prompts across `docs/MCP_GUIDE.md` and `.agents/skills/`.
+  - **Verification:** `cargo test -p stoke-mcp`, `cargo test --test mcp_http_transport --test skills_consistency` pass cleanly with zero warnings.
+
+- [x] **T10.3 — Implement Durable `AiBulkAltTextWorkflow` & Lift Bulk Alt-Text Ceiling to 50**
+  - **Depends on:** R10.1, T10.1
+  - **Files:** `src/workflows/ai_bulk_alt_text.rs`, `src/workflows/mod.rs`, `src/http/handlers/cp/{ai_actions,ai_inbox,ai_proposals,workflows}.rs`, `resources/js/components/media/GenerateAltTextDialog.tsx`, `resources/js/pages/AiInbox/Index.tsx`, `tests/integration/cp_ai_actions.rs`
+  - **Paraframe Frames:** `frame:dcogwqss4l` (Assets: generate alt text modal), `frame:vwfyyoovh6` (AI / MCP Inbox: alt text tab & workflows strip)
+  - **Steps:**
+    1. Build `AiBulkAltTextWorkflow` (`stoke.ai_bulk_alt_text`, `queue = "ai"`) with per-item memoized steps (`item_{idx}`), daily token budget checks, failure isolation, live progress attributes, and Reverb `McpActionLogged` notifications.
+    2. Migrate `POST /cp/api/ai/assets/alt-text/bulk` to dispatch durable workflow runs (up to 50 raster assets) with cooperative cancel/retry support and RBAC-scoped progress cards in `/cp/ai-inbox`.
+    3. Update `GenerateAltTextDialog.tsx` to show the 50-asset durable batch flow and link directly to the live progress strip in `/cp/ai-inbox`.
+  - **Verification:** `cargo test --test cp_ai_actions --test cp_ai_inbox` verifies 50-item batch dispatch, failure isolation, budget stop, cancellation, and live approval in `/cp/ai-inbox`.
+
+- [x] **T10.4 — Implement Durable `AiBulkSeoMetaWorkflow` & Bulk SEO Generation Endpoint**
+  - **Depends on:** R10.1, T10.3
+  - **Files:** `src/workflows/ai_bulk_seo.rs`, `src/workflows/mod.rs`, `src/http/handlers/cp/{ai_actions,ai_inbox,ai_proposals,workflows}.rs`, `src/routes/web.rs`, `resources/js/pages/Entries/Index.tsx`, `resources/js/pages/AiInbox/Index.tsx`, `tests/integration/cp_ai_actions.rs`
+  - **Paraframe Frames:** `frame:gwlp7turlq` (Entry Editor: SEO AI assistant), `frame:tkjr7j60pm` (AI / MCP Inbox: SEO metadata tab)
+  - **Steps:**
+    1. Build `AiBulkSeoMetaWorkflow` (`stoke.ai_bulk_seo`, `queue = "ai"`) staging per-entry `seo_metadata` proposals (`MAX_BULK_SEO_BATCH = 50`) without mutating live published entries until human approval.
+    2. Add `POST /cp/api/ai/entries/{collection}/seo/bulk` guarded by `entries.edit:{collection}`, AI text capability, daily token budget, and per-user rate limit.
+    3. Wire bulk SEO action into `Entries/Index.tsx` bulk bar and live workflow progress strip in `AiInbox/Index.tsx`.
+  - **Verification:** `cargo test --test cp_ai_actions --test cp_ai_inbox` proves RBAC fail-closed behavior, staged proposals for published entries, and live progress/approval.
+
+- [x] **T10.5 — Add Bulk Multi-Site Translation Dispatch Endpoint & Entries Index Integration**
+  - **Depends on:** R10.1, T5.8, T10.4
+  - **Files:** `src/http/handlers/cp/ai_actions.rs`, `src/routes/web.rs`, `resources/js/pages/Entries/Index.tsx`, `resources/js/components/studio/LocalizationPanel.tsx`, `tests/integration/cp_ai_actions.rs`
+  - **Paraframe Frames:** `frame:vwfyyoovh6` (AI / MCP Inbox: active workflows strip)
+  - **Steps:**
+    1. Add `POST /cp/api/ai/entries/{collection}/translate/bulk` accepting up to 25 selected `entryIds`, resolving missing collection-allowed target sites, dispatching deduplicated `AiTranslateEntryWorkflow` runs (capped at 50 dispatches), and returning `202 Accepted`.
+    2. Surface bulk translate action in `Entries/Index.tsx` for multi-site collections when AI translation is enabled.
+  - **Verification:** `cargo test --test cp_ai_actions` confirms RBAC enforcement, deduplication, cap enforcement, and queued `in_review` translations.
+
+- [x] **T10.6 — Multi-Project MCP Identity Snippets, Zero-Key Copy-Prompt UX & Phase 10 Verification Gate**
+  - **Depends on:** T10.2, T10.3, T10.4, T10.5
+  - **Files:** `src/http/handlers/cp/ai_inbox.rs`, `resources/js/components/media/GenerateAltTextDialog.tsx`, `resources/js/components/studio/LocalizationPanel.tsx`, `resources/js/pages/Entries/Edit.tsx`, `resources/js/pages/Settings/Tokens.tsx`, `tests/integration/cp_ai_inbox.rs`
+  - **Paraframe Frames:** `frame:dcogwqss4l`, `frame:gwlp7turlq`, `frame:vwfyyoovh6`, `frame:tkjr7j60pm`
+  - **Steps:**
+    1. Slugify remote HTTP MCP server keys (`stoke-<brand-slug>`) in `build_client_snippets` while keeping local `stdio` `.mcp.json` as `"stoke"`.
+    2. Add zero-key copyable MCP prompt fallbacks prefixed with `brand.name` and active site URL across Assets (`GenerateAltTextDialog`), `LocalizationPanel`, and Entry Editor SEO tab.
+    3. Run full Rust + Frontend + Playwright verification gate and light/dark parity checks.
+  - **Verification:** `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`, `npm run typecheck && npm run test:coverage && npm run build`, and `cargo build --bin stoke && npm run test:e2e` pass cleanly.

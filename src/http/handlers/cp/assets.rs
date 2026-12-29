@@ -1644,6 +1644,11 @@ fn map_media_error_to_http(
             ),
             "asset_referenced",
         )),
+        MediaError::EtagMismatch { .. } => Ok((
+            StatusCode::CONFLICT,
+            "Asset metadata was modified concurrently; please refresh and retry.".to_owned(),
+            "etag_mismatch",
+        )),
         MediaError::SidecarSerialize(reason) => Ok((
             StatusCode::UNPROCESSABLE_ENTITY,
             format!("Asset sidecar metadata exceeds safe storage limits: {reason}"),

@@ -1,6 +1,6 @@
-//! MCP `stoke://` Resource catalog, template declarations, and safe read handlers (`T3.5`).
+//! MCP `stoke://` Resource catalog, template declarations, and safe read handlers (`T3.5`, `T10.1`).
 //!
-//! Serves all 6 canonical Stoke MCP resources with `mcp:read` enforcement and `SafePath`
+//! Serves all 8 canonical Stoke MCP resources with `mcp:read` enforcement and `SafePath`
 //! sandboxing:
 //!
 //! 1. `stoke://site/map` (`application/json`)
@@ -9,6 +9,8 @@
 //! 4. `stoke://content/{collection}/{slug}` (`text/markdown` or `application/yaml`)
 //! 5. `stoke://templates/{path}` (`text/html`)
 //! 6. `stoke://validation/report` (`application/json`)
+//! 7. `stoke://assets/missing-alt` (`application/json`)
+//! 8. `stoke://assets/{path}/meta` (`application/yaml`)
 
 use std::fs::File;
 use std::io::Read as _;
@@ -17,9 +19,15 @@ use std::sync::Arc;
 
 use rmcp::ErrorData;
 use rmcp::model::{ReadResourceResult, Resource, ResourceContents, ResourceTemplate};
+use serde_json::{Value, json};
 use stoke_core::codec::frontmatter_serializer_options;
 use stoke_core::fs::SafePath;
-use stoke_core::schema::compile_blueprint_to_json_schema;
+use stoke_core::schema::{FieldValue, compile_blueprint_to_json_schema};
+use stoke_core::store::ContentGraph;
+use stoke_media::{
+    AssetMeta, MediaError, asset_meta_etag, find_all_asset_backlinks, normalize_asset_rel_path,
+    serialize_sidecar_yaml,
+};
 use stoke_templates::validate_template_name;
 
 use crate::server::StokeMcpServer;
@@ -31,6 +39,9 @@ use crate::tools::{
 
 /// Maximum bytes read from disk for a single MCP resource (4 MiB).
 const MAX_RESOURCE_BYTES: usize = 4 * 1024 * 1024;
+
+/// Maximum number of missing-alt raster assets returned in `stoke://assets/missing-alt`.
+const MAX_MISSING_ALT_ITEMS: usize = 200;
 
 /// Static `stoke://` resources advertised by `resources/list`.
 #[must_use]
@@ -46,6 +57,12 @@ pub fn static_resources() -> Vec<Resource> {
             .with_title("Project Validation Report")
             .with_description(
                 "Latest cached Stoke CMS project validation report across blueprints, content, references, templates, and links.",
+            )
+            .with_mime_type("application/json"),
+        Resource::new("stoke://assets/missing-alt", "assets-missing-alt")
+            .with_title("Assets Missing Alt Text")
+            .with_description(
+                "Raster image assets missing sidecar alt text (up to 200), with dimensions and content backlinks.",
             )
             .with_mime_type("application/json"),
     ]
@@ -76,6 +93,12 @@ pub fn resource_templates() -> Vec<ResourceTemplate> {
             .with_title("MiniJinja Template Source")
             .with_description("MiniJinja template source file under templates/.")
             .with_mime_type("text/html"),
+        ResourceTemplate::new("stoke://assets/{path}/meta", "asset-meta")
+            .with_title("Asset Sidecar Metadata")
+            .with_description(
+                "Canonical YAML 1.2 sidecar metadata (.meta/*.yaml) for an asset on the active media disk.",
+            )
+            .with_mime_type("application/yaml"),
     ]
 }
 
@@ -107,6 +130,20 @@ pub async fn read_resource(
         return Ok(ReadResourceResult::new(vec![
             ResourceContents::text(text, trimmed).with_mime_type("application/json"),
         ]));
+    }
+
+    if trimmed == "stoke://assets/missing-alt" {
+        return read_assets_missing_alt_resource(server, trimmed).await;
+    }
+
+    if let Some(asset_rest) = trimmed.strip_prefix("stoke://assets/") {
+        if let Some(raw_path) = asset_rest.strip_suffix("/meta") {
+            return read_asset_meta_resource(server, trimmed, raw_path).await;
+        }
+        return Err(ErrorData::resource_not_found(
+            format!("Unknown Stoke resource URI '{trimmed}'."),
+            None,
+        ));
     }
 
     if let Some(bp_rest) = trimmed.strip_prefix("stoke://blueprints/") {
@@ -323,6 +360,314 @@ async fn read_template_resource(
     ]))
 }
 
+pub(crate) fn is_raster_image_mime(mime: &str) -> bool {
+    matches!(
+        mime.trim().to_ascii_lowercase().as_str(),
+        "image/jpeg" | "image/png" | "image/webp" | "image/gif" | "image/avif"
+    )
+}
+
+pub(crate) fn resolve_raster_mime(path: &str, meta: Option<&AssetMeta>) -> Option<String> {
+    if let Some(m) = meta {
+        return is_raster_image_mime(&m.mime).then(|| m.mime.clone());
+    }
+    let ext = Path::new(path)
+        .extension()
+        .and_then(|e| e.to_str())?
+        .to_ascii_lowercase();
+    let inferred = match ext.as_str() {
+        "jpg" | "jpeg" => "image/jpeg",
+        "png" => "image/png",
+        "webp" => "image/webp",
+        "gif" => "image/gif",
+        "avif" => "image/avif",
+        _ => return None,
+    };
+    Some(inferred.to_owned())
+}
+
+const MAX_BACKLINK_TITLE_CHARS: usize = 160;
+
+fn clamp_backlink_title(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let mut chars = trimmed.chars();
+    let mut out = String::new();
+    for _ in 0..MAX_BACKLINK_TITLE_CHARS {
+        match chars.next() {
+            Some(ch) => out.push(ch),
+            None => return out,
+        }
+    }
+    if chars.next().is_some() {
+        out.push('…');
+    }
+    out
+}
+
+pub(crate) fn format_asset_backlink_refs_json(
+    graph: &ContentGraph,
+    ref_ids: &[String],
+) -> Vec<Value> {
+    ref_ids
+        .iter()
+        .map(|ref_id| {
+            if let Some(entry) = graph.entries_by_id.get(ref_id) {
+                let title = match graph.resolve_entry_field(entry, "title") {
+                    FieldValue::String(s) if !s.trim().is_empty() => s,
+                    _ => entry.slug.clone(),
+                };
+                json!({
+                    "kind": "entry",
+                    "id": entry.id,
+                    "collection": entry.collection,
+                    "title": clamp_backlink_title(&title),
+                })
+            } else if let Some(term) = graph.terms_by_id.get(ref_id) {
+                let title = if !term.title.trim().is_empty() {
+                    term.title.clone()
+                } else {
+                    term.slug.clone()
+                };
+                json!({
+                    "kind": "term",
+                    "id": term.id,
+                    "taxonomy": term.taxonomy,
+                    "title": clamp_backlink_title(&title),
+                })
+            } else if let Some(rest) = ref_id.strip_prefix("global:") {
+                let title = rest
+                    .split_once(':')
+                    .and_then(|(site, handle)| {
+                        graph
+                            .globals
+                            .get(&(site.to_owned(), handle.to_owned()))
+                            .and_then(|g| g.title.clone())
+                            .filter(|s| !s.trim().is_empty())
+                            .or_else(|| Some(handle.to_owned()))
+                    })
+                    .unwrap_or_else(|| rest.to_owned());
+                json!({
+                    "kind": "global",
+                    "id": ref_id,
+                    "title": clamp_backlink_title(&title),
+                })
+            } else {
+                json!({
+                    "kind": "unknown",
+                    "id": ref_id,
+                    "title": clamp_backlink_title(ref_id),
+                })
+            }
+        })
+        .collect()
+}
+
+async fn read_assets_missing_alt_resource(
+    server: &StokeMcpServer,
+    full_uri: &str,
+) -> Result<ReadResourceResult, ErrorData> {
+    let mut all_assets = server
+        .media_service()
+        .list_folder("", true)
+        .await
+        .map_err(|err| {
+            tracing::warn!(
+                target: "stoke::mcp::resources",
+                error = %err,
+                "failed to list media assets for stoke://assets/missing-alt"
+            );
+            ErrorData::internal_error("Failed to list media assets.", None)
+        })?;
+    all_assets.sort_by(|a, b| a.path.cmp(&b.path));
+
+    struct MissingAltItem {
+        path: String,
+        mime_type: String,
+        width: Option<u32>,
+        height: Option<u32>,
+        etag: Option<String>,
+    }
+
+    let missing: Vec<MissingAltItem> = all_assets
+        .into_iter()
+        .filter_map(|item| {
+            let has_alt = item
+                .meta
+                .as_ref()
+                .and_then(|m| m.alt.as_deref())
+                .is_some_and(|a| !a.trim().is_empty());
+            if has_alt {
+                return None;
+            }
+            let mime_type = resolve_raster_mime(&item.path, item.meta.as_ref())?;
+            let (width, height) = item
+                .meta
+                .as_ref()
+                .map_or((None, None), |m| (m.width, m.height));
+            let etag = item.meta.as_ref().and_then(asset_meta_etag);
+            Some(MissingAltItem {
+                path: item.path,
+                mime_type,
+                width,
+                height,
+                etag,
+            })
+        })
+        .collect();
+
+    let total_missing = missing.len();
+    let truncated = total_missing > MAX_MISSING_ALT_ITEMS;
+    let capped: Vec<MissingAltItem> = missing.into_iter().take(MAX_MISSING_ALT_ITEMS).collect();
+
+    let graph = server.content_store().load();
+    let disk_name = server.media_service().disk_name().to_owned();
+
+    let items = tokio::task::spawn_blocking(move || {
+        let all_backlinks = (!capped.is_empty())
+            .then(|| find_all_asset_backlinks(&graph, &disk_name));
+        capped
+            .into_iter()
+            .map(|entry| {
+                let (folder, filename) = match entry.path.rsplit_once('/') {
+                    Some((dir, file)) => (dir.to_owned(), file.to_owned()),
+                    None => (String::new(), entry.path.clone()),
+                };
+                let backlinks = all_backlinks
+                    .as_ref()
+                    .and_then(|map| map.get(&entry.path))
+                    .map(|refs| format_asset_backlink_refs_json(&graph, refs))
+                    .unwrap_or_default();
+
+                json!({
+                    "path": entry.path,
+                    "filename": filename,
+                    "folder": folder,
+                    "mime_type": entry.mime_type,
+                    "width": entry.width,
+                    "height": entry.height,
+                    "etag": entry.etag,
+                    "backlinks": backlinks,
+                })
+            })
+            .collect::<Vec<Value>>()
+    })
+    .await
+    .map_err(|err| {
+        ErrorData::internal_error(format!("Missing-alt scan task panicked: {err}"), None)
+    })?;
+
+    let payload = json!({
+        "total_missing": total_missing,
+        "truncated": truncated,
+        "items": items,
+    });
+    let text = serde_json::to_string(&payload).map_err(|err| {
+        ErrorData::internal_error(format!("JSON serialization failed: {err}"), None)
+    })?;
+
+    Ok(ReadResourceResult::new(vec![
+        ResourceContents::text(text, full_uri).with_mime_type("application/json"),
+    ]))
+}
+
+async fn read_asset_meta_resource(
+    server: &StokeMcpServer,
+    full_uri: &str,
+    raw_path: &str,
+) -> Result<ReadResourceResult, ErrorData> {
+    let norm_path = normalize_asset_rel_path(raw_path).map_err(|err| {
+        tracing::warn!(
+            target: "stoke::mcp::resources",
+            uri = %full_uri,
+            error = %err,
+            "blocked unsafe asset resource URI"
+        );
+        ErrorData::invalid_params(
+            "Unsafe asset resource path: must be a clean relative path without traversal or reserved '.meta' segments.",
+            None,
+        )
+    })?;
+
+    let exists = server
+        .media_service()
+        .disk()
+        .exists(&norm_path)
+        .await
+        .map_err(|err| match err {
+            MediaError::InvalidPath(msg) => {
+                tracing::warn!(
+                    target: "stoke::mcp::resources",
+                    uri = %full_uri,
+                    path = %norm_path,
+                    error = %msg,
+                    "blocked unsafe asset resource path during exists check"
+                );
+                ErrorData::invalid_params("Unsafe asset resource path.", None)
+            }
+            other => {
+                tracing::warn!(
+                    target: "stoke::mcp::resources",
+                    path = %norm_path,
+                    error = %other,
+                    "failed to inspect asset existence for resource read"
+                );
+                ErrorData::internal_error("Failed to inspect asset metadata.", None)
+            }
+        })?;
+    if !exists {
+        return Err(ErrorData::resource_not_found(
+            format!("Asset '{norm_path}' not found."),
+            None,
+        ));
+    }
+
+    let meta = server
+        .media_service()
+        .get_meta(&norm_path)
+        .await
+        .map_err(|err| match err {
+            MediaError::InvalidPath(msg) => {
+                tracing::warn!(
+                    target: "stoke::mcp::resources",
+                    uri = %full_uri,
+                    path = %norm_path,
+                    error = %msg,
+                    "blocked unsafe asset resource path during get_meta"
+                );
+                ErrorData::invalid_params("Unsafe asset resource path.", None)
+            }
+            other => {
+                tracing::warn!(
+                    target: "stoke::mcp::resources",
+                    path = %norm_path,
+                    error = %other,
+                    "failed to read asset metadata for resource"
+                );
+                ErrorData::internal_error("Failed to read asset metadata.", None)
+            }
+        })?
+        .ok_or_else(|| {
+            ErrorData::resource_not_found(
+                format!("Metadata sidecar for asset '{norm_path}' not found."),
+                None,
+            )
+        })?;
+
+    let yaml = serialize_sidecar_yaml(&meta).map_err(|err| {
+        tracing::warn!(
+            target: "stoke::mcp::resources",
+            path = %norm_path,
+            error = %err,
+            "failed to serialize asset metadata for resource"
+        );
+        ErrorData::internal_error("Failed to serialize asset metadata.", None)
+    })?;
+
+    Ok(ReadResourceResult::new(vec![
+        ResourceContents::text(yaml, full_uri).with_mime_type("application/yaml"),
+    ]))
+}
+
 fn reject_unsafe_uri_path(segment_path: &str, full_uri: &str) -> Result<(), ErrorData> {
     if segment_path.is_empty()
         || segment_path.starts_with('/')
@@ -354,7 +699,13 @@ async fn read_capped_safe_utf8(root: &Path, rel_path: &str) -> Result<Option<Str
 
 fn read_capped_safe_utf8_sync(root: &Path, rel_path: &str) -> Result<Option<String>, ErrorData> {
     let safe = SafePath::resolve(root, rel_path).map_err(|err| {
-        ErrorData::invalid_params(format!("Unsafe resource path '{rel_path}': {err}"), None)
+        tracing::warn!(
+            target: "stoke::mcp::resources",
+            rel_path = %rel_path,
+            error = %err,
+            "blocked unsafe resource file path"
+        );
+        ErrorData::invalid_params("Unsafe resource path.", None)
     })?;
     let file = match File::open(safe.as_path()) {
         Ok(f) => f,
@@ -575,5 +926,201 @@ mod tests {
         let locked_server = fx.server.clone().with_default_caller(zero_scope);
         let denied = read_resource_via_mcp(locked_server, "stoke://site/map").await;
         assert!(denied.get("error").is_some());
+    }
+
+    #[tokio::test]
+    async fn asset_resources_list_missing_alt_and_read_sidecar_yaml_safely() {
+        let fx = build_rich_fixture(McpPolicy::default()).await;
+
+        // Valid 1x1 transparent PNG
+        let png_bytes: Vec<u8> = vec![
+            0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48,
+            0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00,
+            0x00, 0x1F, 0x15, 0xC4, 0x89, 0x00, 0x00, 0x00, 0x0A, 0x49, 0x44, 0x41, 0x54, 0x78,
+            0x9C, 0x63, 0x00, 0x01, 0x00, 0x00, 0x05, 0x00, 0x01, 0x0D, 0x0A, 0x2D, 0xB4, 0x00,
+            0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+        ];
+        // Upload two raster images without alt text and one PDF (non-raster, must be ignored).
+        fx.server
+            .media_service()
+            .upload("gallery/no-alt.png", png_bytes.clone(), Some("image/png"))
+            .await
+            .expect("upload missing-alt png");
+        fx.server
+            .media_service()
+            .upload("root-photo.png", png_bytes, Some("image/png"))
+            .await
+            .expect("upload root missing-alt png");
+        fx.server
+            .media_service()
+            .upload(
+                "docs/handbook.pdf",
+                b"%PDF-1.7\n1 0 obj\n<<>>\nendobj\n%%EOF\n".to_vec(),
+                Some("application/pdf"),
+            )
+            .await
+            .expect("upload pdf");
+
+        // Add an asset field to the `page` blueprint and reference `gallery/no-alt.png` from an entry
+        // so `stoke://assets/missing-alt` proves backlink resolution end-to-end.
+        let mut page_bp = (*fx
+            .server
+            .content_store()
+            .load()
+            .blueprints
+            .get("collections/pages/page")
+            .expect("page blueprint")
+            .clone())
+        .clone();
+        page_bp
+            .sections
+            .get_mut("main")
+            .expect("main section")
+            .fields
+            .push(stoke_core::schema::BlueprintFieldEntry::Inline(
+                stoke_core::schema::FieldDefinition {
+                    handle: "hero_image".to_owned(),
+                    display: "Hero Image".to_owned(),
+                    field_type: stoke_core::schema::FieldType::Asset,
+                    instructions: None,
+                    required: false,
+                    localizable: false,
+                    width: 100,
+                    default: None,
+                    validate: Vec::new(),
+                    show_when: None,
+                    hide_when: None,
+                    config: indexmap::IndexMap::new(),
+                },
+            ));
+        fx.server
+            .content_store()
+            .save_blueprint(page_bp, None)
+            .await
+            .expect("save updated page blueprint");
+        let about = fx
+            .server
+            .content_store()
+            .load()
+            .entry("page_about")
+            .expect("about entry")
+            .clone();
+        let mut next_data = about.data.clone();
+        next_data.insert(
+            "hero_image".to_owned(),
+            stoke_core::schema::FieldValue::String("gallery/no-alt.png".to_owned()),
+        );
+        fx.server
+            .content_store()
+            .upsert_entry(stoke_core::store::UpsertEntryInput {
+                id: Some(about.id.clone()),
+                collection: about.collection.clone(),
+                blueprint: Some(about.blueprint.clone()),
+                site: Some(about.site.clone()),
+                origin_id: about.origin_id.clone(),
+                slug: about.slug.clone(),
+                status: about.status,
+                published_at: about.published_at,
+                updated_at: None,
+                updated_by: None,
+                data: next_data,
+                body_markdown: about.body_markdown.clone(),
+                expected_etag: None,
+                coercion_options: stoke_core::schema::CoercionOptions::default(),
+            })
+            .await
+            .expect("attach hero_image to about page");
+
+        // 1. stoke://assets/missing-alt returns only raster images missing alt, sorted by path.
+        let missing_resp =
+            read_resource_via_mcp(fx.server.clone(), "stoke://assets/missing-alt").await;
+        let missing_item = &missing_resp["result"]["contents"][0];
+        assert_eq!(missing_item["mimeType"], "application/json");
+        let missing_json: Value =
+            serde_json::from_str(missing_item["text"].as_str().unwrap()).unwrap();
+        assert_eq!(missing_json["total_missing"], 2);
+        assert_eq!(missing_json["truncated"], false);
+        let items = missing_json["items"].as_array().unwrap();
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0]["path"], "gallery/no-alt.png");
+        assert_eq!(items[0]["filename"], "no-alt.png");
+        assert_eq!(items[0]["folder"], "gallery");
+        assert_eq!(items[0]["mime_type"], "image/png");
+        assert_eq!(items[0]["width"], 1);
+        assert_eq!(items[0]["height"], 1);
+        let expected_no_alt_etag = stoke_media::asset_meta_etag(
+            &fx.server
+                .media_service()
+                .get_meta("gallery/no-alt.png")
+                .await
+                .unwrap()
+                .unwrap(),
+        );
+        assert_eq!(
+            items[0]["etag"].as_str(),
+            expected_no_alt_etag.as_deref(),
+            "missing-alt resource item must include accurate sidecar etag"
+        );
+        assert_eq!(
+            items[0]["backlinks"],
+            json!([{
+                "kind": "entry",
+                "id": "page_about",
+                "collection": "pages",
+                "title": "About Stoke",
+            }])
+        );
+        assert_eq!(items[1]["path"], "root-photo.png");
+        assert_eq!(items[1]["filename"], "root-photo.png");
+        assert_eq!(items[1]["folder"], "");
+        assert_eq!(items[1]["backlinks"], json!([]));
+
+        // 2. stoke://assets/{path}/meta returns canonical YAML for existing asset.
+        let meta_resp = read_resource_via_mcp(
+            fx.server.clone(),
+            "stoke://assets/heroes/banner.png/meta",
+        )
+        .await;
+        let meta_item = &meta_resp["result"]["contents"][0];
+        assert_eq!(meta_item["mimeType"], "application/yaml");
+        let yaml_text = meta_item["text"].as_str().unwrap();
+        assert!(yaml_text.contains("alt: Studio hero banner"));
+        assert!(yaml_text.contains("mime_type: image/png"));
+
+        // 3. Missing asset returns RESOURCE_NOT_FOUND (-32002).
+        let not_found_resp = read_resource_via_mcp(
+            fx.server.clone(),
+            "stoke://assets/heroes/missing.png/meta",
+        )
+        .await;
+        assert_eq!(not_found_resp["error"]["code"], -32002);
+
+        // 4. Traversal and .meta paths return INVALID_PARAMS (-32602).
+        for bad_uri in [
+            "stoke://assets/../secret.png/meta",
+            "stoke://assets/heroes/.meta/banner.png.yaml/meta",
+            "stoke://assets//meta",
+        ] {
+            let bad_resp = read_resource_via_mcp(fx.server.clone(), bad_uri).await;
+            assert_eq!(
+                bad_resp["error"]["code"], -32602,
+                "expected INVALID_PARAMS for '{bad_uri}', got: {bad_resp}"
+            );
+        }
+
+        // 5. Caller lacking `mcp:read` is blocked from asset resources.
+        let locked_server = fx
+            .server
+            .clone()
+            .with_default_caller(McpCallerContext::unauthenticated_http());
+        let denied_missing =
+            read_resource_via_mcp(locked_server.clone(), "stoke://assets/missing-alt").await;
+        assert!(denied_missing.get("error").is_some());
+        let denied_meta = read_resource_via_mcp(
+            locked_server,
+            "stoke://assets/heroes/banner.png/meta",
+        )
+        .await;
+        assert!(denied_meta.get("error").is_some());
     }
 }

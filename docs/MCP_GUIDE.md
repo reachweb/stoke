@@ -50,10 +50,10 @@ stoke token:create \
 
 | Scope | Grants |
 | :--- | :--- |
-| `mcp:read` | All 8 introspection tools (including `search_content` and `semantic_search`), `query_terms`, `get_term`, all 3 verification tools, and all 6 `stoke://` resources |
+| `mcp:read` | All 10 introspection tools (including `search_content`, `semantic_search`, `query_terms`, `get_term`, `list_assets`), all 3 verification tools, all 8 `stoke://` resources, all 4 MCP prompts (`prompts/list`, `prompts/get`), and `completion/complete` |
 | `mcp:schema` | `create_collection`, `create_taxonomy`, `delete_taxonomy`, `create_blueprint`, `scaffold_template` |
-| `mcp:write` | `upsert_entry`, `delete_entry`, `upsert_term`, `delete_term`, `upsert_global`, `upsert_navigation` |
-| `mcp:publish` | Publishing entries directly to `status: published`, changing or deleting published and scheduled entries, and changes that are live at once: globals, navigations, terms, and deleting a taxonomy |
+| `mcp:write` | `upsert_entry`, `delete_entry`, `upsert_term`, `delete_term`, `upsert_global`, `upsert_navigation`, `update_asset_meta` |
+| `mcp:publish` | Publishing entries directly to `status: published`, changing or deleting published and scheduled entries, direct `.meta/*.yaml` writes via `update_asset_meta`, and changes that are live at once: globals, navigations, terms, and deleting a taxonomy |
 
 Wildcard `mcp:*` or `*` can be granted for trusted automation tokens.
 
@@ -63,12 +63,13 @@ Turn on draft-only mode globally (`mcp.draft_only_policy: true` in `config/stoke
 
 - `upsert_entry` calls with `status: "published"` or `"scheduled"` downgrade to `in_review`, return `"policy_downgraded_to_draft": true`, and create an `editorial_reviews` record.
 - `upsert_entry` and `delete_entry` refuse to touch an entry that is published or scheduled, or one that a published or scheduled translation inherits from (`DRAFT_POLICY_ENFORCED`). A schedule publishes whatever the entry holds at that time, so an edit would go live without approval. The same applies to any token without `mcp:publish`.
+- `update_asset_meta` stages an `ai_proposals` (`alt_text`) proposal without modifying `.meta/*.yaml` on disk, returning `"staged": true, "policy_downgraded_to_draft": true` (and failing closed with `DRAFT_POLICY_ENFORCED` when no operational review sink is configured).
 - `upsert_global`, `upsert_navigation`, `upsert_term`, `delete_term` and `delete_taxonomy` require `mcp:publish` because they change the live site right away.
-- Editors review agent drafts in `/cp/ai-inbox` (marked with Stoke's AI Violet badge), read field-level diffs, and choose **Approve & Publish**, **Open in Editor**, or **Reject & Discard**.
+- Editors review agent drafts and staged asset/SEO proposals in `/cp/ai-inbox` (marked with Stoke's AI Violet badge), read field-level diffs, and choose **Approve & Publish**, **Open in Editor**, or **Reject & Discard**.
 
 ## 4. Tool and resource catalog
 
-### 24 MCP tools
+### 25 MCP tools
 
 Every tool declares all 4 MCP `ToolAnnotations` booleans (`readOnlyHint`, `destructiveHint`, `idempotentHint`, `openWorldHint`).
 
@@ -88,6 +89,7 @@ Every tool declares all 4 MCP `ToolAnnotations` booleans (`readOnlyHint`, `destr
 | `delete_entry` | `mcp:write` (+ `mcp:publish` if live) | `F / T / F / F` | Delete an entry with `backlinks` guard (`BROKEN_REFERENCE` unless `force: true`) |
 | `upsert_global` | `mcp:write` + `mcp:publish` | `F / F / T / F` | Validate and update a global set (`content/globals/*.yaml`) |
 | `upsert_navigation` | `mcp:write` + `mcp:publish` | `F / F / T / F` | Validate entry references and URLs and update a navigation tree |
+| `update_asset_meta` | `mcp:write` (+ `mcp:publish` for direct write) | `F / F / T / F` | Update asset `.meta/*.yaml` (`alt`, `caption`, `credit`, `focal_point`) with `expected_etag` locking and draft-only staging into `ai_proposals` |
 | `query_terms` | `mcp:read` | `T / F / T / F` | List and search a taxonomy's terms on one site, with the number of entries using each |
 | `get_term` | `mcp:read` | `T / F / T / F` | Read a term's raw data, public URI, BLAKE3 `etag`, and `backlinks` (IDs of entries using it) |
 | `create_taxonomy` | `mcp:schema` | `F / F / T / F` | Create or update `taxonomy.yaml` and link collections, adding a `terms` field to their Blueprints when needed. When updating, omitted fields keep their value |
@@ -99,10 +101,12 @@ Every tool declares all 4 MCP `ToolAnnotations` booleans (`readOnlyHint`, `destr
 | `render_route_preview` | `mcp:read` | `T / F / T / F` | Render a route URI in memory (including drafts) and return HTML, `<title>`, meta description, and microsecond timing |
 | `check_broken_links` | `mcp:read` | `T / F / T / F` | Render all published routes with `html5ever` and report `broken_links`, `broken_images`, and `missing_alt_images` |
 
-### 6 `stoke://` resources (`mcp:read`)
+### 8 `stoke://` resources (`mcp:read`)
 
 - `stoke://site/map`: Live JSON site topology
 - `stoke://validation/report`: Cached project validation report
+- `stoke://assets/missing-alt`: Raster image assets missing sidecar `alt` text (up to 200), with dimensions, sidecar `etag`, and content backlinks (`application/json`)
+- `stoke://assets/{path}/meta`: Canonical YAML 1.2 sidecar metadata (`.meta/*.yaml`) for a single asset (`application/yaml`)
 - `stoke://blueprints/{namespace}/{handle}`: Raw Blueprint / Fieldset / Block YAML
 - `stoke://blueprints/{namespace}/{handle}/schema.json`: Compiled Draft 2020-12 JSON Schema
 - `stoke://content/{collection}/{slug}`: Raw Markdown + YAML frontmatter source
@@ -133,7 +137,27 @@ Domain and policy errors return `CallToolResult::error` (`isError: true`) with s
 
 Error codes: `UNAUTHORIZED_SCOPE`, `NOT_FOUND`, `PATH_TRAVERSAL_BLOCKED`, `BLUEPRINT_VALIDATION_FAILED`, `CONFLICT_ETAG_MISMATCH`, `TEMPLATE_COMPILE_ERROR`, `BROKEN_REFERENCE`, `DRAFT_POLICY_ENFORCED`, `AI_NOT_CONFIGURED`, `INTERNAL_ERROR`.
 
-## 5. Client configurations
+## 5. MCP Prompts & Argument Completion
+
+`StokeMcpServer` advertises both `prompts` (`prompts/list`, `prompts/get`) and `completions` (`completion/complete`) over `stdio` and Streamable HTTP `/mcp`. All prompts require `mcp:read`, write `mcp.prompt.get` audit entries, wrap untrusted CMS data inside `<workspace_data>...</workspace_data>` boundaries with an explicit prompt-injection guard, and enforce a strict 48 KiB JSON payload budget.
+
+### 4 parameterized prompts (`mcp:read`)
+
+| Prompt | Arguments (all optional) | Grounded Payload & Target Tool |
+| :--- | :--- | :--- |
+| `generate_alt_text` | `folder`, `limit` (default `20`, max `50`), `locale`, `style` (`concise` \| `descriptive` \| `editorial`) | Lists raster images missing sidecar `alt` text with dimensions, sidecar ETags, and content backlinks; guides updates via `update_asset_meta`. |
+| `translate_missing_locales` | `entry_id`, `collection`, `source_site`, `target_sites` (CSV), `include_outdated` (`"true"` \| `"false"`) | Identifies entries missing collection-allowed site localizations and packs `origin_id`, strictly `localizable: true` fields, `non_localizable_fields`, and Blueprint schema URIs for `in_review` `upsert_entry` calls. |
+| `fill_seo_metadata` | `collection`, `entry_id`, `site`, `limit` (default `15`, max `50`), `overwrite` (`"true"` \| `"false"`) | Scans entries missing SEO title or meta description, detects top-level vs. nested `seo` group Blueprint handles, includes `brand.name` and current `etag`, and guides ETag-safe `upsert_entry` updates. |
+| `editorial_audit` | `collection`, `site` | Combines cached `ProjectValidator` diagnostics with missing alt-text, localization, and SEO counts/samples into a prioritized editorial remediation plan naming exact Stoke MCP tools. |
+
+### Argument & resource autocomplete (`completion/complete`)
+
+MCP clients that support completion receive live prefix-filtered suggestions (capped at 100 values per response):
+
+- **Prompt arguments:** `collection` (configured collections), `site` / `source_site` / `target_sites` (comma-separated site handles), `folder` (existing asset folders), `entry_id` (optionally scoped by `collection` context), `locale` (configured site BCP-47 locales), `style` (`concise`, `descriptive`, `editorial`), and boolean flags (`overwrite`, `include_outdated`).
+- **Resource template variables:** `stoke://content/{collection}/{slug}` (`collection`, `slug`), `stoke://assets/{path}/meta` (`path`), `stoke://blueprints/{namespace}/{handle}` and `.../schema.json` (`namespace`, `handle`), and `stoke://templates/{path}` (`path`).
+
+## 6. Client configurations
 
 ### Claude Code (`.mcp.json`)
 
@@ -190,7 +214,32 @@ Error codes: `UNAUTHORIZED_SCOPE`, `NOT_FOUND`, `PATH_TRAVERSAL_BLOCKED`, `BLUEP
 }
 ```
 
-## 6. Zero-to-Site agent benchmark
+### Connecting multiple Stoke projects
+
+When one MCP client connects to several Stoke sites at once, assign a distinct key per project under `mcpServers`:
+
+```json
+{
+  "mcpServers": {
+    "stoke-fieldnotes-journal": {
+      "type": "http",
+      "url": "https://fieldnotes.example.com/mcp",
+      "headers": {
+        "Authorization": "Bearer ${FIELDNOTES_MCP_TOKEN}"
+      }
+    },
+    "stoke-acme-docs": {
+      "command": "stoke",
+      "args": ["mcp", "--path", "/srv/sites/acme-docs"]
+    }
+  }
+}
+```
+
+- **Dynamic `initialize` identity:** `StokeMcpServer::get_info()` reads `config/stoke.yaml` at handshake time and advertises each workspace's sanitized `brand.name` and configured site URLs in `title` (`Stoke CMS — Fieldnotes Journal`), `description`, and `instructions` so agents always know which site each server controls.
+- **Auto-generated slugified token keys:** In the Control Panel at `/cp/settings/tokens`, Claude Code and Cursor remote HTTP snippets automatically derive a unique slugified server key (`stoke-<brand-slug>`, e.g. `"stoke-fieldnotes-journal"`, falling back to `"stoke"`), while keeping local `stdio` `.mcp.json` as `"stoke"`. Copyable MCP prompts in the Control Panel also prefix `brand.name` and the active site URL.
+
+## 7. Zero-to-Site agent benchmark
 
 Stoke ships both a CI replay test and a live-agent prompt fixture for testing coding agents end-to-end over MCP:
 
