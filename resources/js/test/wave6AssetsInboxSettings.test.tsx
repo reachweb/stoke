@@ -1110,6 +1110,93 @@ describe('AiInbox/Index.tsx Wave 6 tabs, workflows, and source filter', () => {
         expect(itemActionButton).toHaveAttribute('type', 'button');
         expect(itemActionButton).toHaveAttribute('aria-pressed', 'false');
     });
+
+    it('renders MCP non-alt metadata badges, allows empty-alt clear/credit approvals omitting alt, and skips non-alt rows in Approve all', async () => {
+        const base = makeWave6InboxPayload();
+        const mcpPayload: AiInboxPayload = {
+            ...base,
+            altTextProposals: [
+                ...base.altTextProposals!,
+                {
+                    id: 12,
+                    path: 'heroes/editorial.png',
+                    filename: 'editorial.png',
+                    thumbUrl: '/img/thumb/heroes/editorial.png',
+                    dimensions: '1200 × 800',
+                    backlinkCount: 1,
+                    source: 'mcp',
+                    proposedAlt: '',
+                    proposedCaption: 'Studio desk view',
+                    proposedCredit: 'Photo by Samira',
+                    proposedFocalPoint: [0.25, 0.75],
+                    clearAlt: true,
+                    clearCaption: false,
+                    clearCredit: false,
+                    hasNonAltPatch: true,
+                    model: null,
+                    totalTokens: null,
+                    createdRelative: '1m ago',
+                    canDecide: true,
+                    approveUrl: '/cp/ai/proposals/12/approve',
+                    rejectUrl: '/cp/ai/proposals/12/reject',
+                },
+            ],
+        };
+        mockPageProps = { ...baseSharedProps(true), ...mcpPayload };
+        const fetchMock = vi.fn().mockImplementation(async (url: string) => {
+            if (url.endsWith('/ai/proposals/approve-all')) {
+                return new Response(
+                    JSON.stringify({
+                        ok: true,
+                        approvedCount: 1,
+                        failedCount: 0,
+                        skippedCount: 1,
+                        message:
+                            'Approved 1 alt-text proposal (1 skipped for individual review).',
+                    }),
+                    { status: 200, headers: { 'Content-Type': 'application/json' } },
+                );
+            }
+            return new Response(JSON.stringify({ ok: true, message: 'Applied.' }), {
+                status: 200,
+                headers: { 'Content-Type': 'application/json' },
+            });
+        });
+        vi.stubGlobal('fetch', fetchMock);
+
+        renderWithTooltip(<AiInboxPage />);
+
+        // MCP proposal renders metadata change summary badges and allows approving with empty alt input
+        const changes = screen.getByTestId('alt-proposal-changes-12');
+        expect(changes).toHaveTextContent('Clears alt text');
+        expect(changes).toHaveTextContent('Caption: Studio desk view');
+        expect(changes).toHaveTextContent('Credit: Photo by Samira');
+        expect(changes).toHaveTextContent('Focal point: 25%, 75%');
+
+        const approveMcpBtn = screen.getByTestId('approve-alt-12');
+        expect(approveMcpBtn).toBeEnabled();
+        fireEvent.click(approveMcpBtn);
+        await waitFor(() => {
+            expect(fetchMock).toHaveBeenCalledWith(
+                '/cp/ai/proposals/12/approve',
+                expect.objectContaining({ method: 'POST' }),
+            );
+        });
+        const mcpApproveCall = fetchMock.mock.calls.find(([u]) =>
+            String(u).endsWith('/ai/proposals/12/approve'),
+        );
+        expect(JSON.parse(String(mcpApproveCall?.[1]?.body ?? '{}'))).toEqual({});
+
+        // Approve all button reflects only eligible alt-only count (1, not 2) and warns about skipped items
+        const approveAllBtn = screen.getByTestId('btn-approve-all-alt');
+        expect(approveAllBtn).toHaveTextContent('Approve all (1)');
+        fireEvent.click(approveAllBtn);
+        await waitFor(() => {
+            expect(mocks.toastWarning).toHaveBeenCalledWith(
+                'Approved 1 alt-text proposal (1 skipped for individual review).',
+            );
+        });
+    });
 });
 
 // ===========================================================================

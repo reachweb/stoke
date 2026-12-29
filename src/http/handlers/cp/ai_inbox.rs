@@ -168,8 +168,15 @@ pub struct AiAltTextProposalDto {
     pub thumb_url: Option<String>,
     pub dimensions: Option<String>,
     pub backlink_count: usize,
+    pub source: Option<String>,
     pub proposed_alt: String,
     pub proposed_caption: Option<String>,
+    pub proposed_credit: Option<String>,
+    pub proposed_focal_point: Option<[f32; 2]>,
+    pub clear_alt: bool,
+    pub clear_caption: bool,
+    pub clear_credit: bool,
+    pub has_non_alt_patch: bool,
     pub model: Option<String>,
     pub total_tokens: Option<u64>,
     pub created_relative: String,
@@ -786,8 +793,10 @@ fn extract_collection_from_path(norm_path: &str) -> Option<&str> {
         .filter(|col| !col.is_empty())
 }
 
-fn is_asset_related_log(log: &AuditLog, norm_target: Option<&str>, asset_root: &str) -> bool {
-    if log.action.starts_with("cp.ai.assets.")
+fn is_asset_related_log_by_action(log: &AuditLog) -> bool {
+    if log.action == "mcp.tool.update_asset_meta"
+        || log.action == "mcp.tool.list_assets"
+        || log.action.starts_with("cp.ai.assets.")
         || matches!(
             log.action.as_str(),
             "cp.ai.proposals.alt_approved"
@@ -811,9 +820,14 @@ fn is_asset_related_log(log: &AuditLog, norm_target: Option<&str>, asset_root: &
     {
         return true;
     }
+    false
+}
+
+fn is_asset_related_log_by_path(norm_target: Option<&str>, asset_root: &str) -> bool {
     if let Some(target) = norm_target
         && (target.starts_with("assets/")
             || target.starts_with("storage/app/public/assets/")
+            || target.starts_with("stoke://assets/")
             || (!asset_root.is_empty() && target.starts_with(&format!("{asset_root}/"))))
     {
         return true;
@@ -868,11 +882,19 @@ fn user_can_view_activity_log(
         })
         .filter(|s| !s.is_empty());
 
-    let parsed_json: Option<Value> = log
-        .diff_summary
-        .as_deref()
-        .and_then(|s| serde_json::from_str::<Value>(s).ok())
-        .filter(|v| v.is_object());
+    // Only parse structured JSON metadata from trusted built-in AI rows, NEVER untrusted MCP
+    // `diff_summary` / `commit_message` strings.
+    let is_trusted_builtin_ai = log.actor_type == "ai_sdk"
+        || log.action.starts_with("ai.")
+        || log.action.starts_with("cp.ai.");
+    let parsed_json: Option<Value> = if is_trusted_builtin_ai {
+        log.diff_summary
+            .as_deref()
+            .and_then(|s| serde_json::from_str::<Value>(s).ok())
+            .filter(|v| v.is_object())
+    } else {
+        None
+    };
 
     // 1. Durable AI Studio task & workflow rows: strictly scoped to the viewer's own actor_id.
     let is_task_row = log.action.starts_with("ai.task.")
@@ -908,7 +930,14 @@ fn user_can_view_activity_log(
         return actor_matches_user(log.actor_id.as_deref(), user.id);
     }
 
-    // 3. Collection / entry paths & JSON-encoded collection metadata.
+    // 3. Action-based asset classification MUST run before collection/entry heuristics so
+    //    `mcp.tool.update_asset_meta` and other asset actions always fail closed on
+    //    `can_view_assets`, regardless of target path or commit message contents.
+    if log.action == "mcp.tool.update_asset_meta" || is_asset_related_log_by_action(log) {
+        return can_view_assets;
+    }
+
+    // 4. Collection / entry paths & trusted built-in AI JSON collection metadata.
     if let Some(col) = norm_target.as_deref().and_then(extract_collection_from_path) {
         return user_can_view_collection(user, roles, col);
     }
@@ -933,8 +962,8 @@ fn user_can_view_activity_log(
         return actor_matches_user(log.actor_id.as_deref(), user.id);
     }
 
-    // 4. Asset actions and asset paths.
-    if is_asset_related_log(log, norm_target.as_deref(), asset_root) {
+    // 5. Asset target paths (e.g., `stoke://assets/...`, `assets/...`, `<asset_root>/...`).
+    if is_asset_related_log_by_path(norm_target.as_deref(), asset_root) {
         return can_view_assets;
     }
 
@@ -1478,11 +1507,14 @@ async fn load_ai_inbox_snapshot(
             "mcp".to_owned()
         };
 
-        let parsed_json: Option<Value> = log
-            .diff_summary
-            .as_deref()
-            .and_then(|s| serde_json::from_str::<Value>(s).ok())
-            .filter(|v| v.is_object());
+        let parsed_json: Option<Value> = if is_builtin_ai {
+            log.diff_summary
+                .as_deref()
+                .and_then(|s| serde_json::from_str::<Value>(s).ok())
+                .filter(|v| v.is_object())
+        } else {
+            None
+        };
 
         let actor_label = if is_builtin_ai {
             parsed_json

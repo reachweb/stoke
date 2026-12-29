@@ -7,6 +7,7 @@
 pub mod audit;
 pub mod auth;
 pub mod error;
+pub mod prompts;
 pub mod resources;
 pub mod server;
 pub mod tools;
@@ -17,9 +18,10 @@ pub use audit::{
 };
 
 pub use auth::{
-    BoxFuture, EditorialReviewReceipt, EditorialReviewRequest, EditorialReviewSink,
-    McpAuditRecord, McpAuditSink, McpCallerContext, McpPolicy, McpScope, McpTransport,
-    NoopAuditSink, NoopEditorialReviewSink, ParseMcpScopeError,
+    AssetMetaReviewReceipt, AssetMetaReviewRequest, AssetMetaReviewSink, BoxFuture,
+    EditorialReviewReceipt, EditorialReviewRequest, EditorialReviewSink, McpAuditRecord,
+    McpAuditSink, McpCallerContext, McpPolicy, McpScope, McpTransport, NoopAuditSink,
+    NoopEditorialReviewSink, ParseMcpScopeError,
 };
 pub use error::{
     AI_NOT_CONFIGURED, BLUEPRINT_VALIDATION_FAILED, BROKEN_REFERENCE, CONFLICT_ETAG_MISMATCH,

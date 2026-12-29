@@ -1,6 +1,6 @@
 //! Dual-transport (`stdio` + Streamable HTTP) Stoke CMS MCP server (`rmcp v3.15.0`).
 //!
-//! Registers all 24 canonical Stoke MCP tools with explicit 4-flag [`rmcp::model::ToolAnnotations`],
+//! Registers all 25 canonical Stoke MCP tools with explicit 4-flag [`rmcp::model::ToolAnnotations`],
 //! advertises static & templated `stoke://` resources, resolves per-request caller identity across
 //! both transports as a pure-Rust crate, and exposes ergonomic transport runners.
 
@@ -12,8 +12,10 @@ use std::time::Instant;
 use rmcp::handler::server::common::reject_cursor;
 use rmcp::handler::server::router::tool::ToolRouter;
 use rmcp::model::{
-    Implementation, ListResourceTemplatesResult, ListResourcesResult, PaginatedRequestParams,
-    ReadResourceRequestParams, ReadResourceResponse, ServerCapabilities, ServerConfig,
+    CompleteRequestParams, CompleteResult, GetPromptRequestParams, GetPromptResponse,
+    Implementation, ListPromptsResult, ListResourceTemplatesResult, ListResourcesResult,
+    PaginatedRequestParams, ReadResourceRequestParams, ReadResourceResponse, Reference,
+    ServerCapabilities, ServerConfig,
 };
 use rmcp::service::{RequestContext, ServerInitializeError};
 use rmcp::transport::IntoTransport;
@@ -29,11 +31,11 @@ use stoke_media::MediaService;
 use stoke_templates::TemplateEngine;
 
 use crate::auth::{
-    EditorialReviewSink, McpAuditRecord, McpAuditSink, McpCallerContext, McpPolicy, McpScope,
-    NoopAuditSink, NoopEditorialReviewSink,
+    AssetMetaReviewSink, EditorialReviewSink, McpAuditRecord, McpAuditSink, McpCallerContext,
+    McpPolicy, McpScope, NoopAuditSink, NoopEditorialReviewSink,
 };
 use crate::error::McpErrorEnvelope;
-use crate::resources;
+use crate::{prompts, resources};
 
 /// Cached `validate_project(scope = "all")` report keyed by `(graph_generation, template_epoch)`.
 #[derive(Debug, Clone)]
@@ -59,6 +61,7 @@ pub struct StokeMcpServer {
     default_caller: McpCallerContext,
     pub(crate) audit_sink: Arc<dyn McpAuditSink>,
     review_sink: Arc<dyn EditorialReviewSink>,
+    asset_meta_review_sink: Option<Arc<dyn AssetMetaReviewSink>>,
     template_epoch: Arc<AtomicU64>,
     validation_cache: Arc<RwLock<Option<CachedValidationReport>>>,
     tool_router: ToolRouter<Self>,
@@ -80,7 +83,8 @@ impl fmt::Debug for StokeMcpServer {
 /// - MCP reads a schema without `$schema` as Draft 2020-12.
 /// - Root `description` duplicates `Tool.description`, and `title` on root/sub-schemas only
 ///   exposes internal Rust parameter struct/enum names.
-/// - Optional parameters are absent from `required`, so `"default": null` adds no information.
+/// - Optional parameters are absent from `required`, so zero-value defaults (`null`, `false`,
+///   `[]`, `{}`) add no information (non-trivial defaults like page limits stay intact).
 /// - `schemars` emits Rust-specific numeric `format` hints (`uint`, `int64`, `double`, …) that are
 ///   not JSON Schema Draft 2020-12 formats, and `"additionalProperties": true` which is already
 ///   the JSON Schema default.
@@ -262,7 +266,12 @@ fn slim_input_schema(schema: &mut serde_json::Map<String, Value>) {
 
     fn strip_noise(map: &mut serde_json::Map<String, Value>) {
         map.remove("title");
-        if map.get("default") == Some(&Value::Null) {
+        if matches!(
+            map.get("default"),
+            Some(Value::Null | Value::Bool(false))
+        ) || matches!(map.get("default"), Some(Value::Array(a)) if a.is_empty())
+            || matches!(map.get("default"), Some(Value::Object(o)) if o.is_empty())
+        {
             map.remove("default");
         }
         if map.get("additionalProperties") == Some(&Value::Bool(true)) {
@@ -369,6 +378,7 @@ impl StokeMcpServer {
             default_caller,
             audit_sink: Arc::new(NoopAuditSink),
             review_sink: Arc::new(NoopEditorialReviewSink),
+            asset_meta_review_sink: None,
             template_epoch: Arc::new(AtomicU64::new(0)),
             validation_cache: Arc::new(RwLock::new(None)),
             tool_router,
@@ -393,6 +403,13 @@ impl StokeMcpServer {
     #[must_use]
     pub fn with_review_sink(mut self, sink: Arc<dyn EditorialReviewSink>) -> Self {
         self.review_sink = sink;
+        self
+    }
+
+    /// Installs an [`AssetMetaReviewSink`] for staging draft-only `update_asset_meta` mutations.
+    #[must_use]
+    pub fn with_asset_meta_review_sink(mut self, sink: Arc<dyn AssetMetaReviewSink>) -> Self {
+        self.asset_meta_review_sink = Some(sink);
         self
     }
 
@@ -467,6 +484,12 @@ impl StokeMcpServer {
     #[must_use]
     pub const fn review_sink(&self) -> &Arc<dyn EditorialReviewSink> {
         &self.review_sink
+    }
+
+    /// Returns a reference to the optional [`AssetMetaReviewSink`].
+    #[must_use]
+    pub fn asset_meta_review_sink(&self) -> Option<&Arc<dyn AssetMetaReviewSink>> {
+        self.asset_meta_review_sink.as_ref()
     }
 
     /// Returns a reference to the compiled [`ToolRouter`].
@@ -549,11 +572,11 @@ impl StokeMcpServer {
         }
     }
 
-    /// Enforces `mcp:read` for MCP resource discovery and read operations.
-    fn require_resource_read(&self, context: &RequestContext<RoleServer>) -> Result<(), ErrorData> {
+    /// Enforces `mcp:read` for MCP resource, prompt, and completion operations.
+    fn require_read_scope(&self, context: &RequestContext<RoleServer>) -> Result<(), ErrorData> {
         if let Err(err) = self
             .resolve_caller(context)
-            .require_scope(&self.policy, McpScope::Read)
+            .require_scope(&self.policy(), McpScope::Read)
         {
             let message = err.body().message.clone();
             let data = serde_json::to_value(McpErrorEnvelope {
@@ -604,26 +627,258 @@ impl StokeMcpServer {
     }
 }
 
+/// Strips control characters and newlines, collapses whitespace runs, and clamps character length
+/// so user-configured `config/stoke.yaml` values are always safe in MCP `initialize` metadata
+/// and prompt headers.
+pub(crate) fn sanitize_identity_text(raw: &str, max_chars: usize) -> String {
+    let cleaned: String = raw
+        .chars()
+        .filter_map(|ch| {
+            if matches!(ch, '\n' | '\r' | '\t') {
+                Some(' ')
+            } else if ch.is_control() {
+                None
+            } else {
+                Some(ch)
+            }
+        })
+        .collect();
+    let mut out = String::new();
+    let mut char_count = 0usize;
+    for word in cleaned.split_whitespace() {
+        if !out.is_empty() {
+            if char_count + 1 >= max_chars {
+                break;
+            }
+            out.push(' ');
+            char_count += 1;
+        }
+        for ch in word.chars() {
+            if char_count >= max_chars {
+                break;
+            }
+            out.push(ch);
+            char_count += 1;
+        }
+        if char_count >= max_chars {
+            break;
+        }
+    }
+    out.trim_end().to_owned()
+}
+
+/// Formats a site's display URL safely for MCP `initialize` metadata and prompt headers.
+///
+/// Parses with [`url::Url::parse`], strips credentials (`username`/`password`), query strings,
+/// and fragments, joins normalized `site.url_prefix` when `!= "/"` without duplicating an
+/// already-present prefix (e.g. `/fr/fr`), and sanitizes control characters and length.
+pub(crate) fn format_site_display_url(
+    site: &stoke_core::config::SiteConfig,
+    max_chars: usize,
+) -> String {
+    let raw = site.url.trim();
+    if raw.is_empty() {
+        return String::new();
+    }
+
+    let normalized = if let Ok(mut parsed) = url::Url::parse(raw) {
+        let _ = parsed.set_username("");
+        let _ = parsed.set_password(None);
+        parsed.set_query(None);
+        parsed.set_fragment(None);
+
+        let clean_prefix = site.url_prefix.trim().trim_matches('/');
+        if !clean_prefix.is_empty() {
+            let prefix = format!("/{clean_prefix}");
+            let cur_path = parsed.path().trim_end_matches('/');
+            let next_path = if cur_path.is_empty() {
+                prefix
+            } else if cur_path == prefix
+                || cur_path.starts_with(&format!("{prefix}/"))
+                || cur_path.ends_with(&prefix)
+            {
+                cur_path.to_owned()
+            } else {
+                format!("{cur_path}{prefix}")
+            };
+            parsed.set_path(&next_path);
+        }
+
+        parsed.as_str().trim_end_matches('/').to_owned()
+    } else {
+        // Fallback for non-URL / control-char strings: strip fragment, query, and userinfo.
+        let without_frag = raw.split('#').next().unwrap_or(raw);
+        let without_query = without_frag.split('?').next().unwrap_or(without_frag);
+        if let Some((scheme, rest)) = without_query.split_once("://") {
+            let authority_end = rest.find('/').unwrap_or(rest.len());
+            let (authority, path_part) = rest.split_at(authority_end);
+            let clean_auth = authority
+                .rsplit_once('@')
+                .map_or(authority, |(_, host)| host);
+            format!("{scheme}://{clean_auth}{path_part}")
+        } else {
+            without_query.to_owned()
+        }
+    };
+
+    sanitize_identity_text(&normalized, max_chars)
+}
+
+/// Builds sanitized `(title, description, instructions)` strings from live [`StokeConfig`].
+fn build_server_identity(cfg: &stoke_core::config::StokeConfig) -> (String, String, String) {
+    const MAX_BRAND_CHARS: usize = 80;
+    const MAX_SITE_URL_CHARS: usize = 128;
+    const MAX_SITE_HANDLE_CHARS: usize = 48;
+    const MAX_DISPLAY_SITES: usize = 6;
+
+    let brand = sanitize_identity_text(&cfg.brand.name, MAX_BRAND_CHARS);
+    let has_custom_brand = !brand.is_empty() && !brand.eq_ignore_ascii_case("stoke");
+
+    let default_site_url = cfg
+        .default_site()
+        .or_else(|| cfg.sites.first())
+        .map(|site| format_site_display_url(site, MAX_SITE_URL_CHARS))
+        .filter(|url| !url.is_empty());
+
+    let mut ordered_sites = Vec::with_capacity(cfg.sites.len());
+    if let Some(default_site) = cfg.default_site() {
+        ordered_sites.push(default_site);
+    }
+    for site in &cfg.sites {
+        if !ordered_sites
+            .iter()
+            .any(|existing| existing.handle == site.handle)
+        {
+            ordered_sites.push(site);
+        }
+    }
+
+    let mut site_urls: Vec<String> = Vec::new();
+    let mut site_descriptors: Vec<String> = Vec::new();
+    for site in ordered_sites.iter().take(MAX_DISPLAY_SITES) {
+        let handle = sanitize_identity_text(&site.handle, MAX_SITE_HANDLE_CHARS);
+        let url = format_site_display_url(site, MAX_SITE_URL_CHARS);
+        if !url.is_empty() && !site_urls.iter().any(|u| u == &url) {
+            site_urls.push(url.clone());
+        }
+        match (handle.is_empty(), url.is_empty()) {
+            (false, false) => site_descriptors.push(format!("{handle}: {url}")),
+            (false, true) => site_descriptors.push(handle),
+            (true, false) => site_descriptors.push(url),
+            (true, true) => {}
+        }
+    }
+    if ordered_sites.len() > MAX_DISPLAY_SITES {
+        let extra = ordered_sites.len() - MAX_DISPLAY_SITES;
+        site_descriptors.push(format!("+{extra} more"));
+        if !site_urls.is_empty() {
+            site_urls.push(format!("+{extra} more"));
+        }
+    }
+
+    let title = if has_custom_brand {
+        format!("Stoke CMS — {brand}")
+    } else if let Some(ref url) = default_site_url {
+        format!("Stoke CMS ({url})")
+    } else {
+        "Stoke CMS MCP Server".to_owned()
+    };
+
+    let brand_label = if brand.is_empty() {
+        "Stoke"
+    } else {
+        brand.as_str()
+    };
+
+    let description = if site_descriptors.is_empty() {
+        format!("Embedded flat-file & Blueprint-driven CMS MCP server for {brand_label}.")
+    } else {
+        format!(
+            "Embedded flat-file & Blueprint-driven CMS MCP server for {brand_label} ({}).",
+            site_descriptors.join(", ")
+        )
+    };
+
+    let workspace_prefix = if site_urls.is_empty() {
+        format!("Workspace: {brand_label}. ")
+    } else {
+        format!("Workspace: {brand_label} ({}). ", site_urls.join(", "))
+    };
+    let instructions = format!(
+        "{workspace_prefix}Prefer Stoke MCP tools for mutations, stoke:// resources for context, \
+         and prompts/list for guided workflows. Call get_site_map first, \
+         get_blueprint_json_schema before authoring, then validate_project and render_route_preview."
+    );
+
+    (title, description, instructions)
+}
+
+/// Builds a concise sanitized workspace grounding header (`"Workspace: <brand> (<site_urls>)."`),
+/// plus the sanitized brand display label, for MCP prompt instructions.
+pub(crate) fn workspace_grounding(cfg: &stoke_core::config::StokeConfig) -> (String, String) {
+    const MAX_BRAND_CHARS: usize = 80;
+    const MAX_SITE_URL_CHARS: usize = 128;
+    const MAX_DISPLAY_SITES: usize = 6;
+
+    let brand = sanitize_identity_text(&cfg.brand.name, MAX_BRAND_CHARS);
+    let brand_label = if brand.is_empty() {
+        "Stoke".to_owned()
+    } else {
+        brand
+    };
+
+    let mut ordered_sites = Vec::with_capacity(cfg.sites.len());
+    if let Some(default_site) = cfg.default_site() {
+        ordered_sites.push(default_site);
+    }
+    for site in &cfg.sites {
+        if !ordered_sites
+            .iter()
+            .any(|existing| existing.handle == site.handle)
+        {
+            ordered_sites.push(site);
+        }
+    }
+
+    let mut site_urls: Vec<String> = Vec::new();
+    for site in ordered_sites.iter().take(MAX_DISPLAY_SITES) {
+        let url = format_site_display_url(site, MAX_SITE_URL_CHARS);
+        if !url.is_empty() && !site_urls.iter().any(|u| u == &url) {
+            site_urls.push(url);
+        }
+    }
+    if ordered_sites.len() > MAX_DISPLAY_SITES && !site_urls.is_empty() {
+        site_urls.push(format!("+{} more", ordered_sites.len() - MAX_DISPLAY_SITES));
+    }
+
+    let header = if site_urls.is_empty() {
+        format!("Workspace: {brand_label}.")
+    } else {
+        format!("Workspace: {brand_label} ({}).", site_urls.join(", "))
+    };
+    (brand_label, header)
+}
+
 #[tool_handler(router = self.tool_router)]
 impl ServerHandler for StokeMcpServer {
     fn get_info(&self) -> ServerConfig {
+        let cfg = self.content_store.config();
+        let (title, description, instructions) = build_server_identity(&cfg);
+
         ServerConfig::new(
             ServerCapabilities::builder()
                 .enable_tools()
                 .enable_resources()
+                .enable_prompts()
+                .enable_completions()
                 .build(),
         )
         .with_server_info(
             Implementation::new("stoke", crate::VERSION)
-                .with_title("Stoke CMS MCP Server")
-                .with_description("Embedded flat-file & Blueprint-driven CMS MCP server"),
+                .with_title(title)
+                .with_description(description),
         )
-        .with_instructions(
-            "Prefer Stoke MCP tools for schema/content mutations. \
-             Call get_site_map first, fetch Blueprint JSON Schemas via \
-             get_blueprint_json_schema before authoring, and finish with \
-             validate_project and render_route_preview.",
-        )
+        .with_instructions(instructions)
     }
 
     async fn list_resources(
@@ -631,7 +886,7 @@ impl ServerHandler for StokeMcpServer {
         request: Option<PaginatedRequestParams>,
         context: RequestContext<RoleServer>,
     ) -> Result<ListResourcesResult, ErrorData> {
-        self.require_resource_read(&context)?;
+        self.require_read_scope(&context)?;
         reject_cursor(request.as_ref())?;
         Ok(ListResourcesResult::with_all_items(
             resources::static_resources(),
@@ -643,7 +898,7 @@ impl ServerHandler for StokeMcpServer {
         request: Option<PaginatedRequestParams>,
         context: RequestContext<RoleServer>,
     ) -> Result<ListResourceTemplatesResult, ErrorData> {
-        self.require_resource_read(&context)?;
+        self.require_read_scope(&context)?;
         reject_cursor(request.as_ref())?;
         Ok(ListResourceTemplatesResult::with_all_items(
             resources::resource_templates(),
@@ -657,7 +912,7 @@ impl ServerHandler for StokeMcpServer {
     ) -> Result<ReadResourceResponse, ErrorData> {
         let start = Instant::now();
         let caller = self.resolve_caller(&context).clone();
-        if let Err(err) = self.require_resource_read(&context) {
+        if let Err(err) = self.require_read_scope(&context) {
             let mut rec = McpAuditRecord::for_caller(&caller, "mcp.resource.read", "denied");
             rec.target_path = Some(request.uri.clone());
             rec.diff_summary = Some(err.message.to_string());
@@ -689,6 +944,86 @@ impl ServerHandler for StokeMcpServer {
                 Err(err)
             }
         }
+    }
+
+    async fn list_prompts(
+        &self,
+        request: Option<PaginatedRequestParams>,
+        context: RequestContext<RoleServer>,
+    ) -> Result<ListPromptsResult, ErrorData> {
+        self.require_read_scope(&context)?;
+        reject_cursor(request.as_ref())?;
+        Ok(ListPromptsResult::with_all_items(prompts::list_prompts()))
+    }
+
+    async fn get_prompt(
+        &self,
+        request: GetPromptRequestParams,
+        context: RequestContext<RoleServer>,
+    ) -> Result<GetPromptResponse, ErrorData> {
+        let start = Instant::now();
+        let caller = self.resolve_caller(&context).clone();
+        let target = format!("prompt:{}", request.name);
+
+        if let Err(err) = self.require_read_scope(&context) {
+            let mut rec = McpAuditRecord::for_caller(&caller, "mcp.prompt.get", "denied");
+            rec.target_path = Some(target);
+            rec.diff_summary = Some(err.message.to_string());
+            rec.duration_ms = i64::try_from(start.elapsed().as_millis()).ok();
+            if let Err(audit_err) = self.audit_sink.record(rec).await {
+                tracing::warn!(target: "stoke::mcp::audit", error = %audit_err, "failed to persist MCP prompt audit record");
+            }
+            return Err(err);
+        }
+
+        match prompts::get_prompt(self, &request).await {
+            Ok(result) => {
+                let mut rec = McpAuditRecord::for_caller(&caller, "mcp.prompt.get", "ok");
+                rec.target_path = Some(target);
+                rec.duration_ms = i64::try_from(start.elapsed().as_millis()).ok();
+                if let Err(audit_err) = self.audit_sink.record(rec).await {
+                    tracing::warn!(target: "stoke::mcp::audit", error = %audit_err, "failed to persist MCP prompt audit record");
+                }
+                Ok(result.into())
+            }
+            Err(err) => {
+                let mut rec = McpAuditRecord::for_caller(&caller, "mcp.prompt.get", "error");
+                rec.target_path = Some(target);
+                rec.diff_summary = Some(err.message.to_string());
+                rec.duration_ms = i64::try_from(start.elapsed().as_millis()).ok();
+                if let Err(audit_err) = self.audit_sink.record(rec).await {
+                    tracing::warn!(target: "stoke::mcp::audit", error = %audit_err, "failed to persist MCP prompt audit record");
+                }
+                Err(err)
+            }
+        }
+    }
+
+    async fn complete(
+        &self,
+        request: CompleteRequestParams,
+        context: RequestContext<RoleServer>,
+    ) -> Result<CompleteResult, ErrorData> {
+        let start = Instant::now();
+        let caller = self.resolve_caller(&context).clone();
+        if let Err(err) = self.require_read_scope(&context) {
+            let target = match &request.r#ref {
+                Reference::Prompt(p) => format!("prompt:{}:{}", p.name, request.argument.name),
+                Reference::Resource(r) => format!("resource:{}:{}", r.uri, request.argument.name),
+                _ => format!("completion:{}", request.argument.name),
+            };
+            let mut rec =
+                McpAuditRecord::for_caller(&caller, "mcp.completion.complete", "denied");
+            rec.target_path = Some(target);
+            rec.diff_summary = Some(err.message.to_string());
+            rec.duration_ms = i64::try_from(start.elapsed().as_millis()).ok();
+            if let Err(audit_err) = self.audit_sink.record(rec).await {
+                tracing::warn!(target: "stoke::mcp::audit", error = %audit_err, "failed to persist MCP completion audit record");
+            }
+            return Err(err);
+        }
+
+        prompts::complete_argument(self, &request).await
     }
 }
 
@@ -862,6 +1197,8 @@ mod tests {
         assert_eq!(init_resp["result"]["serverInfo"]["version"], crate::VERSION);
         assert!(init_resp["result"]["capabilities"]["tools"].is_object());
         assert!(init_resp["result"]["capabilities"]["resources"].is_object());
+        assert!(init_resp["result"]["capabilities"]["prompts"].is_object());
+        assert!(init_resp["result"]["capabilities"]["completions"].is_object());
 
         send_jsonrpc(
             &mut client_write,
@@ -880,15 +1217,15 @@ mod tests {
         let tools = list_resp["result"]["tools"]
             .as_array()
             .expect("tools array");
-        assert_eq!(tools.len(), 24, "expected exactly 24 canonical Stoke tools");
+        assert_eq!(tools.len(), 25, "expected exactly 25 canonical Stoke tools");
 
         let tools_by_name: HashMap<&str, &Value> = tools
             .iter()
             .map(|tool| (tool["name"].as_str().expect("tool name"), tool))
             .collect();
 
-        // Exact R3.1 §3 + R8.1 Wave 4 matrix: (name, readOnlyHint, destructiveHint, idempotentHint, openWorldHint)
-        let expected_matrix: [(&str, bool, bool, bool, bool); 24] = [
+        // Exact R3.1 §3 + R8.1 Wave 4 + R10.1 matrix: (name, readOnlyHint, destructiveHint, idempotentHint, openWorldHint)
+        let expected_matrix: [(&str, bool, bool, bool, bool); 25] = [
             ("get_site_map", true, false, true, false),
             ("list_blueprints", true, false, true, false),
             ("get_blueprint_json_schema", true, false, true, false),
@@ -903,6 +1240,7 @@ mod tests {
             ("delete_entry", false, true, false, false),
             ("upsert_global", false, false, true, false),
             ("upsert_navigation", false, false, true, false),
+            ("update_asset_meta", false, false, true, false),
             ("query_terms", true, false, true, false),
             ("get_term", true, false, true, false),
             ("create_taxonomy", false, false, true, false),
@@ -998,12 +1336,19 @@ mod tests {
         let resources = res_resp["result"]["resources"]
             .as_array()
             .expect("resources array");
-        assert_eq!(resources.len(), 2);
+        assert_eq!(resources.len(), 3);
         let uris: Vec<&str> = resources
             .iter()
             .map(|r| r["uri"].as_str().expect("uri"))
             .collect();
-        assert_eq!(uris, vec!["stoke://site/map", "stoke://validation/report"]);
+        assert_eq!(
+            uris,
+            vec![
+                "stoke://site/map",
+                "stoke://validation/report",
+                "stoke://assets/missing-alt",
+            ]
+        );
 
         send_jsonrpc(
             &mut client_write,
@@ -1020,7 +1365,7 @@ mod tests {
         let templates = tpl_resp["result"]["resourceTemplates"]
             .as_array()
             .expect("resourceTemplates array");
-        assert_eq!(templates.len(), 4);
+        assert_eq!(templates.len(), 5);
         let tpl_uris: Vec<&str> = templates
             .iter()
             .map(|t| t["uriTemplate"].as_str().expect("uriTemplate"))
@@ -1032,6 +1377,7 @@ mod tests {
                 "stoke://blueprints/{namespace}/{handle}/schema.json",
                 "stoke://content/{collection}/{slug}",
                 "stoke://templates/{path}",
+                "stoke://assets/{path}/meta",
             ]
         );
 
@@ -1196,11 +1542,33 @@ mod tests {
                 .code(),
             UNAUTHORIZED_SCOPE
         );
-        // Resource listing must also reject unauthenticated HTTP callers.
+        // Resource, prompt, and completion handlers must also reject unauthenticated HTTP callers.
         assert!(server.list_resources(None, unauth_ctx.clone()).await.is_err());
         assert!(
             server
-                .list_resource_templates(None, unauth_ctx)
+                .list_resource_templates(None, unauth_ctx.clone())
+                .await
+                .is_err()
+        );
+        assert!(server.list_prompts(None, unauth_ctx.clone()).await.is_err());
+        assert!(
+            server
+                .get_prompt(
+                    GetPromptRequestParams::new(crate::prompts::PROMPT_EDITORIAL_AUDIT),
+                    unauth_ctx.clone(),
+                )
+                .await
+                .is_err()
+        );
+        assert!(
+            server
+                .complete(
+                    CompleteRequestParams::new(
+                        Reference::for_prompt(crate::prompts::PROMPT_GENERATE_ALT_TEXT),
+                        rmcp::model::ArgumentInfo::new("style", "c"),
+                    ),
+                    unauth_ctx,
+                )
                 .await
                 .is_err()
         );
@@ -1213,7 +1581,7 @@ mod tests {
     #[tokio::test]
     async fn streamable_http_service_builder_and_accessors_work() {
         let (_dir, server) = build_test_server(McpPolicy::default()).await;
-        assert_eq!(server.tool_router().list_all().len(), 24);
+        assert_eq!(server.tool_router().list_all().len(), 25);
         assert!(!server.policy().read_only);
         assert!(!server.policy().draft_only_policy);
         let _ = server.content_store();
@@ -1223,6 +1591,7 @@ mod tests {
         let _ = server.semantic_search_index();
         let _ = server.audit_sink();
         let _ = server.review_sink();
+        assert!(server.asset_meta_review_sink().is_none());
 
         let _http_service = server.into_streamable_http_service(
             StreamableHttpServerConfig::default()
@@ -1279,5 +1648,388 @@ mod tests {
             nav_tool.input_schema.contains_key("$defs"),
             "upsert_navigation must retain its recursive navigation node $defs"
         );
+    }
+
+    async fn build_test_server_with_config(config: StokeConfig) -> (TempDir, StokeMcpServer) {
+        let dir = TempDir::new().expect("create temp workspace");
+        let templates_dir = dir.path().join("templates");
+        let assets_dir = dir.path().join("assets");
+        std::fs::create_dir_all(&templates_dir).expect("create templates dir");
+        std::fs::create_dir_all(&assets_dir).expect("create assets dir");
+
+        let store = Arc::new(
+            ContentStore::open(dir.path(), config)
+                .await
+                .expect("open content store"),
+        );
+        let templates = Arc::new(TemplateEngine::new(&templates_dir).expect("open template engine"));
+        let disk = Arc::new(LocalMediaDisk::new(&assets_dir));
+        let media = Arc::new(MediaService::new("public", disk, MediaConfig::default()));
+        let search: Arc<dyn SearchIndex> = Arc::new(NoopSearchIndex);
+
+        let server = StokeMcpServer::new(store, templates, media, search, McpPolicy::default());
+        (dir, server)
+    }
+
+    #[tokio::test]
+    async fn dynamic_get_info_reflects_brand_urls_and_sanitizes_control_chars() {
+        // 1. Default brand ("Stoke") falls back to default site URL in title.
+        let default_cfg = StokeConfig::default();
+        let default_url = default_cfg.sites[0].url.clone();
+        let (_dir1, default_server) = build_test_server_with_config(default_cfg).await;
+        let default_info = default_server.get_info();
+        assert_eq!(default_info.server_info.name, "stoke");
+        assert_eq!(
+            default_info.server_info.title.as_deref(),
+            Some(format!("Stoke CMS ({default_url})").as_str())
+        );
+        let default_desc = default_info.server_info.description.as_deref().unwrap();
+        assert!(default_desc.contains("Stoke"));
+        assert!(default_desc.contains(&default_url));
+        let default_instr = default_info.instructions.as_deref().unwrap();
+        assert!(
+            default_instr.starts_with(&format!("Workspace: Stoke ({default_url}). ")),
+            "unexpected instructions: {default_instr}"
+        );
+
+        // 2. Custom brand name with multiple sites uses "Stoke CMS — <brand>", joins url_prefix
+        //    without duplicating `/fr/fr`, and strips credentials/query/fragment.
+        let mut custom_cfg = StokeConfig::default();
+        custom_cfg.brand.name = "Fieldnotes Journal".to_owned();
+        custom_cfg.sites[0].url = "https://editor:secret@fieldnotes.dev/?token=abc#top".to_owned();
+        let mut fr_site = custom_cfg.sites[0].clone();
+        fr_site.handle = "fr".to_owned();
+        fr_site.name = "French".to_owned();
+        fr_site.locale = "fr".to_owned();
+        fr_site.url_prefix = "/fr".to_owned();
+        fr_site.url = "https://fieldnotes.dev".to_owned();
+        fr_site.default = false;
+        custom_cfg.sites.push(fr_site);
+
+        let (_dir2, custom_server) = build_test_server_with_config(custom_cfg).await;
+        let custom_info = custom_server.get_info();
+        assert_eq!(custom_info.server_info.name, "stoke");
+        assert_eq!(
+            custom_info.server_info.title.as_deref(),
+            Some("Stoke CMS — Fieldnotes Journal")
+        );
+        let custom_desc = custom_info.server_info.description.as_deref().unwrap();
+        assert!(custom_desc.contains("Fieldnotes Journal"));
+        assert!(custom_desc.contains("default: https://fieldnotes.dev"));
+        assert!(custom_desc.contains("fr: https://fieldnotes.dev/fr"));
+        assert!(!custom_desc.contains("secret"));
+        assert!(!custom_desc.contains("token=abc"));
+        let custom_instr = custom_info.instructions.as_deref().unwrap();
+        assert!(
+            custom_instr.starts_with(
+                "Workspace: Fieldnotes Journal (https://fieldnotes.dev, https://fieldnotes.dev/fr). "
+            ),
+            "unexpected instructions: {custom_instr}"
+        );
+
+        // 2b. format_site_display_url strips userinfo/query/fragment and avoids `/fr/fr` duplication.
+        let mut dup_prefix_site = StokeConfig::default().sites[0].clone();
+        dup_prefix_site.url = "https://admin:hunter2@fieldnotes.dev/fr/?utm=1#hero".to_owned();
+        dup_prefix_site.url_prefix = "/fr".to_owned();
+        assert_eq!(
+            format_site_display_url(&dup_prefix_site, 128),
+            "https://fieldnotes.dev/fr"
+        );
+        let mut shared_host_site = StokeConfig::default().sites[0].clone();
+        shared_host_site.url = "https://user:pass@fieldnotes.dev".to_owned();
+        shared_host_site.url_prefix = "/de/".to_owned();
+        assert_eq!(
+            format_site_display_url(&shared_host_site, 128),
+            "https://fieldnotes.dev/de"
+        );
+
+        // 3. Control characters, newlines, and excessive lengths are sanitized & clamped.
+        let mut dirty_cfg = StokeConfig::default();
+        dirty_cfg.brand.name = format!("  Acme\n\r\tStudio\x00\x07  {}", "x".repeat(120));
+        dirty_cfg.sites[0].url = "https://acme.example\r\n\x1b/live".to_owned();
+        let (dirty_title, dirty_desc, dirty_instr) = build_server_identity(&dirty_cfg);
+
+        for text in [&dirty_title, &dirty_desc, &dirty_instr] {
+            assert!(
+                !text.chars().any(char::is_control),
+                "control chars must be stripped from identity field: {text:?}"
+            );
+        }
+        assert!(dirty_title.starts_with("Stoke CMS — Acme Studio "));
+        assert!(dirty_title.chars().count() <= "Stoke CMS — ".chars().count() + 80);
+
+        // 4. Empty brand (or "Stoke") with empty site URL falls back to "Stoke CMS MCP Server".
+        let mut empty_cfg = StokeConfig::default();
+        empty_cfg.brand.name = "   \n\t  ".to_owned();
+        empty_cfg.sites[0].url = "  ".to_owned();
+        let (empty_title, _, _) = build_server_identity(&empty_cfg);
+        assert_eq!(empty_title, "Stoke CMS MCP Server");
+
+        let mut default_brand_no_url = StokeConfig::default();
+        default_brand_no_url.brand.name = "stoke".to_owned();
+        default_brand_no_url.sites[0].url = String::new();
+        let (fallback_title, _, _) = build_server_identity(&default_brand_no_url);
+        assert_eq!(fallback_title, "Stoke CMS MCP Server");
+    }
+
+    #[tokio::test]
+    async fn duplex_stdio_prompts_list_get_complete_and_audit_emit_zero_stray_bytes() {
+        let fx = crate::tools::test_support::build_rich_fixture(McpPolicy::default()).await;
+        let audit_sink = Arc::clone(&fx.audit_sink);
+        let server = fx.server.clone();
+
+        let (client_io, server_io) = tokio::io::duplex(256 * 1024);
+        let server_task = tokio::spawn(async move {
+            server
+                .serve_transport(server_io)
+                .await
+                .expect("serve duplex transport");
+        });
+
+        let (client_read, mut client_write) = tokio::io::split(client_io);
+        let mut reader = BufReader::new(client_read);
+        let mut captured_raw = Vec::new();
+
+        // 1. Initialize advertises prompts & completions capabilities.
+        let init_resp = handshake(&mut client_write, &mut reader, &mut captured_raw).await;
+        assert!(init_resp["result"]["capabilities"]["prompts"].is_object());
+        assert!(init_resp["result"]["capabilities"]["completions"].is_object());
+        assert!(
+            init_resp["result"]["instructions"]
+                .as_str()
+                .unwrap()
+                .contains("prompts/list")
+        );
+
+        // 2. prompts/list returns all 4 canonical prompts.
+        send_jsonrpc(
+            &mut client_write,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "prompts/list",
+                "params": {}
+            }),
+        )
+        .await;
+        let list_resp = read_strict_jsonrpc_line(&mut reader, &mut captured_raw).await;
+        assert_eq!(list_resp["id"], 2);
+        let prompts = list_resp["result"]["prompts"].as_array().expect("prompts array");
+        assert_eq!(prompts.len(), 4);
+        let prompt_names: Vec<&str> = prompts
+            .iter()
+            .map(|p| p["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            prompt_names,
+            vec![
+                "generate_alt_text",
+                "translate_missing_locales",
+                "fill_seo_metadata",
+                "editorial_audit",
+            ]
+        );
+
+        // 3. prompts/list rejects unknown cursor.
+        send_jsonrpc(
+            &mut client_write,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "prompts/list",
+                "params": { "cursor": "invalid-cursor" }
+            }),
+        )
+        .await;
+        let bad_cursor = read_strict_jsonrpc_line(&mut reader, &mut captured_raw).await;
+        assert_eq!(bad_cursor["id"], 3);
+        assert!(bad_cursor.get("error").is_some());
+
+        // 4. prompts/get succeeds and records mcp.prompt.get audit event.
+        send_jsonrpc(
+            &mut client_write,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "prompts/get",
+                "params": {
+                    "name": "fill_seo_metadata",
+                    "arguments": { "collection": "articles" }
+                }
+            }),
+        )
+        .await;
+        let get_resp = read_strict_jsonrpc_line(&mut reader, &mut captured_raw).await;
+        assert_eq!(get_resp["id"], 4);
+        assert!(get_resp.get("error").is_none());
+        let prompt_text = get_resp["result"]["messages"][0]["content"]["text"]
+            .as_str()
+            .expect("prompt message text");
+        assert!(prompt_text.contains("<workspace_data>"));
+        assert!(prompt_text.contains("Stoke Test Studio"));
+
+        // 5. prompts/get with unknown name returns INVALID_PARAMS (-32602) and audits error.
+        send_jsonrpc(
+            &mut client_write,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 5,
+                "method": "prompts/get",
+                "params": { "name": "nonexistent_prompt" }
+            }),
+        )
+        .await;
+        let err_resp = read_strict_jsonrpc_line(&mut reader, &mut captured_raw).await;
+        assert_eq!(err_resp["id"], 5);
+        assert_eq!(err_resp["error"]["code"], -32602);
+
+        // 6. completion/complete for prompt argument and resource template.
+        send_jsonrpc(
+            &mut client_write,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 6,
+                "method": "completion/complete",
+                "params": {
+                    "ref": { "type": "ref/prompt", "name": "fill_seo_metadata" },
+                    "argument": { "name": "collection", "value": "art" }
+                }
+            }),
+        )
+        .await;
+        let comp_prompt_resp = read_strict_jsonrpc_line(&mut reader, &mut captured_raw).await;
+        assert_eq!(comp_prompt_resp["id"], 6);
+        assert_eq!(
+            comp_prompt_resp["result"]["completion"]["values"],
+            json!(["articles"])
+        );
+
+        send_jsonrpc(
+            &mut client_write,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 7,
+                "method": "completion/complete",
+                "params": {
+                    "ref": { "type": "ref/resource", "uri": "stoke://assets/{path}/meta" },
+                    "argument": { "name": "path", "value": "heroes/" }
+                }
+            }),
+        )
+        .await;
+        let comp_res_resp = read_strict_jsonrpc_line(&mut reader, &mut captured_raw).await;
+        assert_eq!(comp_res_resp["id"], 7);
+        assert_eq!(
+            comp_res_resp["result"]["completion"]["values"],
+            json!(["heroes/banner.png"])
+        );
+
+        // Verify zero stray non-JSON bytes across all 7 stdout response frames.
+        let full_output = std::str::from_utf8(&captured_raw).expect("valid utf-8 stdout");
+        let lines: Vec<&str> = full_output.lines().collect();
+        assert_eq!(lines.len(), 7);
+        for line in lines {
+            let parsed: Value = serde_json::from_str(line).expect("strict json line");
+            assert_eq!(parsed["jsonrpc"], "2.0");
+        }
+
+        drop(client_write);
+        drop(reader);
+        server_task.await.expect("clean server shutdown");
+
+        let audits = audit_sink.snapshot();
+        assert!(
+            audits.iter().any(|a| {
+                a.action == "mcp.prompt.get"
+                    && a.target_path.as_deref() == Some("prompt:fill_seo_metadata")
+                    && a.outcome == "ok"
+                    && a.duration_ms.is_some()
+            }),
+            "expected ok mcp.prompt.get audit record, got: {audits:?}"
+        );
+        assert!(
+            audits.iter().any(|a| {
+                a.action == "mcp.prompt.get"
+                    && a.target_path.as_deref() == Some("prompt:nonexistent_prompt")
+                    && a.outcome == "error"
+            }),
+            "expected error mcp.prompt.get audit record, got: {audits:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn unauthenticated_http_prompts_and_completion_emit_denied_audit_records() {
+        let fx = crate::tools::test_support::build_rich_fixture(McpPolicy::default()).await;
+        let server = fx.server.clone();
+        let audit_sink = Arc::clone(&fx.audit_sink);
+
+        let (client_io, server_io) = tokio::io::duplex(8192);
+        let server_clone = server.clone();
+        let handle = tokio::spawn(async move {
+            let running = ServiceExt::serve(server_clone, server_io)
+                .await
+                .expect("serve");
+            let peer = running.peer().clone();
+            (running, peer)
+        });
+
+        let (client_read, mut client_write) = tokio::io::split(client_io);
+        let mut reader = BufReader::new(client_read);
+        let mut captured_raw = Vec::new();
+        let _ = handshake(&mut client_write, &mut reader, &mut captured_raw).await;
+        let (running, peer) = handle.await.expect("join init");
+
+        let unauth_req = http::Request::builder()
+            .method("POST")
+            .uri("/mcp")
+            .body(())
+            .expect("http req");
+        let (unauth_parts, ()) = unauth_req.into_parts();
+        let mut unauth_ctx = RequestContext::new(rmcp::model::NumberOrString::Number(9), peer);
+        unauth_ctx.extensions.insert(unauth_parts);
+
+        assert!(
+            server
+                .get_prompt(
+                    GetPromptRequestParams::new("generate_alt_text"),
+                    unauth_ctx.clone(),
+                )
+                .await
+                .is_err()
+        );
+        assert!(
+            server
+                .complete(
+                    CompleteRequestParams::new(
+                        Reference::for_prompt("generate_alt_text"),
+                        rmcp::model::ArgumentInfo::new("style", ""),
+                    ),
+                    unauth_ctx,
+                )
+                .await
+                .is_err()
+        );
+
+        let audits = audit_sink.snapshot();
+        assert!(
+            audits.iter().any(|a| {
+                a.action == "mcp.prompt.get"
+                    && a.target_path.as_deref() == Some("prompt:generate_alt_text")
+                    && a.outcome == "denied"
+            }),
+            "expected denied mcp.prompt.get audit record, got: {audits:?}"
+        );
+        assert!(
+            audits.iter().any(|a| {
+                a.action == "mcp.completion.complete"
+                    && a.target_path.as_deref() == Some("prompt:generate_alt_text:style")
+                    && a.outcome == "denied"
+            }),
+            "expected denied mcp.completion.complete audit record, got: {audits:?}"
+        );
+
+        drop(client_write);
+        drop(reader);
+        let _ = running.waiting().await;
     }
 }

@@ -449,6 +449,59 @@ impl EditorialReviewSink for NoopEditorialReviewSink {
     }
 }
 
+/// Request DTO for staging an asset metadata mutation when draft-only policy applies (`T10.1`).
+///
+/// Mirrors the `ai_proposals` (`kind = "alt_text"`) host schema while keeping `stoke-mcp`
+/// completely free of web-framework and SQL dependencies.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AssetMetaReviewRequest {
+    /// Normalized asset-relative POSIX path (e.g., `"heroes/banner.png"`).
+    pub path: String,
+    /// Optional replacement alt text.
+    pub alt: Option<String>,
+    /// Optional replacement editorial caption.
+    pub caption: Option<String>,
+    /// Optional replacement photographer / attribution credit.
+    pub credit: Option<String>,
+    /// Optional replacement normalized focal point `[x, y]` in `0.0..=1.0`.
+    pub focal_point: Option<[f32; 2]>,
+    /// Whether to explicitly clear `alt`.
+    pub clear_alt: bool,
+    /// Whether to explicitly clear `caption`.
+    pub clear_caption: bool,
+    /// Whether to explicitly clear `credit`.
+    pub clear_credit: bool,
+    /// Optional BLAKE3 sidecar ETag verified at staging time for conflict detection on approval.
+    pub expected_etag: Option<String>,
+    /// Stable caller identifier (e.g., `"local_stdio"` or `"mcp_token:4"`).
+    pub actor_id: String,
+    /// Actor category (typically `"mcp_agent"`).
+    pub actor_type: String,
+    /// Optional owning `users.id` associated with the PAT (`None` on `stdio`).
+    pub user_id: Option<i64>,
+    /// Optional human-readable notes or commit summary.
+    pub notes: Option<String>,
+}
+
+/// Receipt returned by [`AssetMetaReviewSink::stage_asset_meta`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AssetMetaReviewReceipt {
+    /// Persisted `ai_proposals.id`, or `None` for in-memory / mock sinks.
+    pub proposal_id: Option<i64>,
+    /// Resulting proposal lifecycle status (typically `"pending"`).
+    pub status: String,
+}
+
+/// Object-safe pure-Rust async sink for staging asset metadata mutations (`update_asset_meta`)
+/// into human approval workflows when draft-only policy is active or `mcp:publish` is missing.
+pub trait AssetMetaReviewSink: Send + Sync {
+    /// Stages an asset metadata update for approval without mutating `.meta/*.yaml` on disk.
+    fn stage_asset_meta<'a>(
+        &'a self,
+        request: AssetMetaReviewRequest,
+    ) -> BoxFuture<'a, Result<AssetMetaReviewReceipt, String>>;
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

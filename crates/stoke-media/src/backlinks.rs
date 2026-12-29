@@ -76,6 +76,205 @@ pub fn find_asset_backlinks(
     refs.into_iter().collect()
 }
 
+/// Scans `graph` ONCE in `O(E + T + G)` time and builds a map from every referenced normalized
+/// asset path on `disk_name` to its deterministically sorted referencing entry/term/global IDs.
+#[must_use]
+pub fn find_all_asset_backlinks(
+    graph: &ContentGraph,
+    disk_name: &str,
+) -> HashMap<String, Vec<String>> {
+    let mut collector = AllBacklinksCollector {
+        graph,
+        target_disk: disk_name,
+        resolved_cache: HashMap::new(),
+        refs_by_path: HashMap::new(),
+    };
+
+    // 1. Entries
+    for (entry_id, entry) in &graph.entries_by_id {
+        let Some(bp) = graph.blueprint_for_entry(entry) else {
+            continue;
+        };
+        if let Some(resolved) = collector.resolve_blueprint_cached(bp) {
+            collector.collect_from_resolved_fields(&resolved, &entry.data, entry_id, 0);
+        }
+    }
+
+    // 2. Taxonomy terms
+    for (term_id, term) in &graph.terms_by_id {
+        let Some(bp) = graph.blueprint_for_term(term) else {
+            continue;
+        };
+        if let Some(resolved) = collector.resolve_blueprint_cached(bp) {
+            collector.collect_from_resolved_fields(&resolved, &term.data, term_id, 0);
+        }
+    }
+
+    // 3. Global sets
+    for ((site, handle), global) in &graph.globals {
+        let Some(bp) = graph.blueprint_for_global(global) else {
+            continue;
+        };
+        if let Some(resolved) = collector.resolve_blueprint_cached(bp) {
+            let ref_id = format!("global:{site}:{handle}");
+            collector.collect_from_resolved_fields(&resolved, &global.data, &ref_id, 0);
+        }
+    }
+
+    collector
+        .refs_by_path
+        .into_iter()
+        .map(|(path, refs)| (path, refs.into_iter().collect()))
+        .collect()
+}
+
+struct AllBacklinksCollector<'a> {
+    graph: &'a ContentGraph,
+    target_disk: &'a str,
+    resolved_cache: HashMap<String, Option<Arc<Vec<ResolvedField>>>>,
+    refs_by_path: HashMap<String, BTreeSet<String>>,
+}
+
+impl<'a> AllBacklinksCollector<'a> {
+    fn resolve_blueprint_cached(&mut self, bp: &Blueprint) -> Option<Arc<Vec<ResolvedField>>> {
+        let key = bp.key();
+        if let Some(cached) = self.resolved_cache.get(&key) {
+            return cached.clone();
+        }
+        let resolved = bp
+            .resolve_fields(&self.graph.fieldsets, &self.graph.blocks)
+            .ok()
+            .map(Arc::new);
+        self.resolved_cache.insert(key, resolved.clone());
+        resolved
+    }
+
+    fn resolve_block_cached(&mut self, block_type: &str) -> Option<Arc<Vec<ResolvedField>>> {
+        let bp = self.graph.blocks.get(block_type)?;
+        self.resolve_blueprint_cached(bp)
+    }
+
+    fn collect_from_resolved_fields(
+        &mut self,
+        fields: &[ResolvedField],
+        data: &IndexMap<String, FieldValue>,
+        ref_id: &str,
+        depth: usize,
+    ) {
+        if depth > MAX_NESTING_DEPTH {
+            return;
+        }
+        for rf in fields {
+            self.collect_from_field_def(&rf.field, data, ref_id, depth);
+        }
+    }
+
+    fn collect_from_field_defs(
+        &mut self,
+        fields: &[FieldDefinition],
+        data: &IndexMap<String, FieldValue>,
+        ref_id: &str,
+        depth: usize,
+    ) {
+        if depth > MAX_NESTING_DEPTH {
+            return;
+        }
+        for field in fields {
+            self.collect_from_field_def(field, data, ref_id, depth);
+        }
+    }
+
+    fn collect_from_field_def(
+        &mut self,
+        field: &FieldDefinition,
+        data: &IndexMap<String, FieldValue>,
+        ref_id: &str,
+        depth: usize,
+    ) {
+        let Some(val) = data.get(&field.handle) else {
+            return;
+        };
+
+        match field.field_type {
+            FieldType::Asset => {
+                let field_disk = field
+                    .config
+                    .get("disk")
+                    .and_then(Value::as_str)
+                    .unwrap_or(&self.graph.config.storage.default_disk);
+                if field_disk != self.target_disk {
+                    return;
+                }
+                collect_asset_paths_from_value(val, ref_id, &mut self.refs_by_path);
+            }
+            FieldType::Group => {
+                if let FieldValue::Map(child_map) = val
+                    && let Some(child_defs) = extract_group_field_defs(self.graph, field)
+                {
+                    self.collect_from_field_defs(&child_defs, child_map, ref_id, depth + 1);
+                }
+            }
+            FieldType::Replicator => {
+                if let FieldValue::Replicator(blocks) = val {
+                    for block in blocks {
+                        if let Some(resolved) = self.resolve_block_cached(&block.block_type) {
+                            self.collect_from_resolved_fields(
+                                &resolved,
+                                &block.values,
+                                ref_id,
+                                depth + 1,
+                            );
+                        }
+                    }
+                }
+            }
+            FieldType::Aesop => {
+                if let FieldValue::Aesop(nodes) = val {
+                    for node in nodes {
+                        if let AesopNode::Set {
+                            block_type, values, ..
+                        } = node
+                            && let Some(resolved) = self.resolve_block_cached(block_type)
+                        {
+                            self.collect_from_resolved_fields(
+                                &resolved,
+                                values,
+                                ref_id,
+                                depth + 1,
+                            );
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn collect_asset_paths_from_value(
+    val: &FieldValue,
+    ref_id: &str,
+    out: &mut HashMap<String, BTreeSet<String>>,
+) {
+    match val {
+        FieldValue::String(raw) => {
+            if let Some(norm) = normalize_ref_path(raw) {
+                out.entry(norm).or_default().insert(ref_id.to_owned());
+            }
+        }
+        FieldValue::List(items) => {
+            for item in items {
+                if let FieldValue::String(raw) = item
+                    && let Some(norm) = normalize_ref_path(raw)
+                {
+                    out.entry(norm).or_default().insert(ref_id.to_owned());
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
 struct BacklinkScanner<'a> {
     graph: &'a ContentGraph,
     target_disk: &'a str,

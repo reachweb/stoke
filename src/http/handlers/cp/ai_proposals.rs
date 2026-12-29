@@ -20,7 +20,9 @@ use serde_json::{Value, json};
 use stoke_core::models::Entry;
 use stoke_core::schema::{CoercionOptions, EntryStatus, FieldValue};
 use stoke_core::store::{ContentGraph, StoreError, UpsertEntryInput};
-use stoke_media::{AssetMetaUpdate, MediaError, normalize_asset_rel_path, preset_url};
+use stoke_media::{
+    AssetMetaUpdate, MediaError, normalize_asset_rel_path, preset_url, validate_focal_point,
+};
 
 use crate::compat::workflow::{WorkflowController, chrono_to_jiff, jiff_to_chrono};
 use crate::events::McpActionLogged;
@@ -290,19 +292,307 @@ async fn rollback_claimed_proposal(proposal_id: i64) {
     }
 }
 
+struct ValidatedAltTextProposal {
+    norm_path: String,
+    alt: Option<Option<String>>,
+    caption: Option<Option<String>>,
+    credit: Option<Option<String>>,
+    focal_point: Option<[f32; 2]>,
+    expected_etag: Option<String>,
+}
+
+fn validate_optional_meta_field(
+    raw: &str,
+    error_code: &'static str,
+    label: &'static str,
+) -> Result<Option<String>, Response> {
+    if raw.contains('\0') {
+        return Err(json_no_store_strict(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            json!({
+                "ok": false,
+                "error": error_code,
+                "message": format!("{label} must not contain NUL characters."),
+            }),
+        ));
+    }
+    let trimmed = raw.trim();
+    if trimmed.chars().count() > 2_000 {
+        return Err(json_no_store_strict(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            json!({
+                "ok": false,
+                "error": error_code,
+                "message": format!("{label} must be at most 2,000 characters."),
+            }),
+        ));
+    }
+    Ok((!trimmed.is_empty()).then(|| trimmed.to_owned()))
+}
+
+fn map_alt_text_media_error(err: MediaError, norm_path: &str, proposal_id: i64) -> Response {
+    match err {
+        MediaError::AssetNotFound(_) => json_no_store_strict(
+            StatusCode::NOT_FOUND,
+            json!({
+                "ok": false,
+                "error": "asset_not_found",
+                "message": "Asset not found.",
+            }),
+        ),
+        MediaError::InvalidPath(_) => json_no_store_strict(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            json!({
+                "ok": false,
+                "error": "invalid_path",
+                "message": "Invalid asset path.",
+            }),
+        ),
+        MediaError::SidecarParse(_) => json_no_store_strict(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            json!({
+                "ok": false,
+                "error": "meta_update_failed",
+                "message": "Asset sidecar metadata could not be parsed.",
+            }),
+        ),
+        MediaError::SidecarSerialize(_) => json_no_store_strict(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            json!({
+                "ok": false,
+                "error": "meta_update_failed",
+                "message": "Asset sidecar metadata could not be serialized.",
+            }),
+        ),
+        MediaError::InvalidFocalPoint { .. } => json_no_store_strict(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            json!({
+                "ok": false,
+                "error": "invalid_focal_point",
+                "message": "Invalid asset focal point coordinates.",
+            }),
+        ),
+        MediaError::EtagMismatch { .. } => json_no_store_strict(
+            StatusCode::CONFLICT,
+            json!({
+                "ok": false,
+                "error": "etag_mismatch",
+                "message": "Asset metadata was modified on disk since this proposal was staged; please review and retry.",
+            }),
+        ),
+        other => {
+            tracing::error!(
+                target: "stoke::ai_proposals",
+                proposal_id,
+                asset_path = %norm_path,
+                error = %other,
+                "failed to update asset metadata for approved AI alt-text proposal"
+            );
+            json_no_store_strict(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                json!({
+                    "ok": false,
+                    "error": "meta_update_failed",
+                    "message": "Failed to update asset metadata.",
+                }),
+            )
+        }
+    }
+}
+
+fn extract_valid_focal_point_opt(payload: &Value) -> Option<[f32; 2]> {
+    let val = payload
+        .get("focalPoint")
+        .or_else(|| payload.get("focal_point"))
+        .filter(|v| !v.is_null())?;
+    let arr = val.as_array().filter(|arr| arr.len() == 2)?;
+    let (x, y) = (arr[0].as_f64()?, arr[1].as_f64()?);
+    if !x.is_finite() || !y.is_finite() {
+        return None;
+    }
+    #[allow(clippy::cast_possible_truncation)]
+    let fp = [x as f32, y as f32];
+    validate_focal_point(fp).ok()?;
+    Some(fp)
+}
+
+fn proposal_has_non_alt_patch(payload: &Value) -> bool {
+    let has_caption = payload
+        .get("caption")
+        .and_then(Value::as_str)
+        .is_some_and(|s| !s.trim().is_empty());
+    let has_credit = payload
+        .get("credit")
+        .and_then(Value::as_str)
+        .is_some_and(|s| !s.trim().is_empty());
+    let has_focal_point = payload
+        .get("focalPoint")
+        .or_else(|| payload.get("focal_point"))
+        .is_some_and(|v| !v.is_null());
+    let clear_alt = payload
+        .get("clearAlt")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let clear_caption = payload
+        .get("clearCaption")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let clear_credit = payload
+        .get("clearCredit")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    has_caption
+        || has_credit
+        || has_focal_point
+        || clear_alt
+        || clear_caption
+        || clear_credit
+}
+
 fn prevalidate_alt_text_input(
     proposal: &AiProposal,
     override_alt: Option<String>,
     override_caption: Option<String>,
-) -> Result<(String, String, Option<String>), Response> {
+) -> Result<ValidatedAltTextProposal, Response> {
     let payload: Value =
         serde_json::from_str(&proposal.payload_json).unwrap_or_else(|_| json!({}));
-    let alt = override_alt
-        .or_else(|| payload.get("alt").and_then(Value::as_str).map(str::to_owned))
-        .unwrap_or_default()
-        .trim()
-        .to_owned();
-    if alt.is_empty() || alt.chars().count() > 2_000 {
+
+    let clear_alt = payload
+        .get("clearAlt")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let clear_caption = payload
+        .get("clearCaption")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let clear_credit = payload
+        .get("clearCredit")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+
+    let caption = if let Some(raw_override) = override_caption {
+        match validate_optional_meta_field(&raw_override, "invalid_caption", "Caption")? {
+            Some(val) => Some(Some(val)),
+            None if clear_caption => Some(None),
+            None => None,
+        }
+    } else if clear_caption {
+        Some(None)
+    } else if let Some(raw) = payload.get("caption").and_then(Value::as_str) {
+        validate_optional_meta_field(raw, "invalid_caption", "Caption")?.map(Some)
+    } else {
+        None
+    };
+
+    let credit = if clear_credit {
+        Some(None)
+    } else if let Some(raw) = payload.get("credit").and_then(Value::as_str) {
+        validate_optional_meta_field(raw, "invalid_credit", "Credit")?.map(Some)
+    } else {
+        None
+    };
+
+    let focal_point = match payload
+        .get("focalPoint")
+        .or_else(|| payload.get("focal_point"))
+    {
+        Some(val) if !val.is_null() => {
+            let coords = val
+                .as_array()
+                .filter(|arr| arr.len() == 2)
+                .and_then(|arr| Some((arr[0].as_f64()?, arr[1].as_f64()?)));
+            let Some((x, y)) = coords else {
+                return Err(json_no_store_strict(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    json!({
+                        "ok": false,
+                        "error": "invalid_focal_point",
+                        "message": "Invalid asset focal point coordinates.",
+                    }),
+                ));
+            };
+            if !x.is_finite() || !y.is_finite() {
+                return Err(json_no_store_strict(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    json!({
+                        "ok": false,
+                        "error": "invalid_focal_point",
+                        "message": "Invalid asset focal point coordinates.",
+                    }),
+                ));
+            }
+            #[allow(clippy::cast_possible_truncation)]
+            let fp = [x as f32, y as f32];
+            if validate_focal_point(fp).is_err() {
+                return Err(json_no_store_strict(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    json!({
+                        "ok": false,
+                        "error": "invalid_focal_point",
+                        "message": "Invalid asset focal point coordinates.",
+                    }),
+                ));
+            }
+            Some(fp)
+        }
+        _ => None,
+    };
+
+    let has_other_patch = caption.is_some() || credit.is_some() || focal_point.is_some();
+    let payload_has_alt = payload
+        .get("alt")
+        .and_then(Value::as_str)
+        .is_some_and(|s| !s.trim().is_empty());
+
+    let alt = if let Some(raw_override) = override_alt {
+        if raw_override.contains('\0') {
+            return Err(json_no_store_strict(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                json!({
+                    "ok": false,
+                    "error": "invalid_alt",
+                    "message": "Alt text must not contain NUL characters.",
+                }),
+            ));
+        }
+        let trimmed = raw_override.trim();
+        if trimmed.chars().count() > 2_000 {
+            return Err(json_no_store_strict(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                json!({
+                    "ok": false,
+                    "error": "invalid_alt",
+                    "message": "Alt text must be between 1 and 2,000 characters.",
+                }),
+            ));
+        }
+        if trimmed.is_empty() {
+            if clear_alt {
+                Some(None)
+            } else if !payload_has_alt && has_other_patch {
+                None
+            } else {
+                return Err(json_no_store_strict(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    json!({
+                        "ok": false,
+                        "error": "invalid_alt",
+                        "message": "Alt text must be between 1 and 2,000 characters.",
+                    }),
+                ));
+            }
+        } else {
+            Some(Some(trimmed.to_owned()))
+        }
+    } else if clear_alt {
+        Some(None)
+    } else if let Some(raw) = payload.get("alt").and_then(Value::as_str) {
+        validate_optional_meta_field(raw, "invalid_alt", "Alt text")?.map(Some)
+    } else {
+        None
+    };
+
+    if alt.is_none() && !has_other_patch {
         return Err(json_no_store_strict(
             StatusCode::UNPROCESSABLE_ENTITY,
             json!({
@@ -312,15 +602,14 @@ fn prevalidate_alt_text_input(
             }),
         ));
     }
-    let caption = override_caption
-        .or_else(|| {
-            payload
-                .get("caption")
-                .and_then(Value::as_str)
-                .map(str::to_owned)
-        })
-        .map(|s| s.trim().to_owned())
-        .filter(|s| !s.is_empty());
+
+    let expected_etag = payload
+        .get("expectedEtag")
+        .or_else(|| payload.get("expected_etag"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
 
     let norm_path = normalize_asset_rel_path(&proposal.target_key).map_err(|err| {
         json_no_store_strict(
@@ -333,99 +622,48 @@ fn prevalidate_alt_text_input(
         )
     })?;
 
-    Ok((norm_path, alt, caption))
+    Ok(ValidatedAltTextProposal {
+        norm_path,
+        alt,
+        caption,
+        credit,
+        focal_point,
+        expected_etag,
+    })
 }
 
 async fn apply_validated_alt_text(
     state: &AppState,
     user: &User,
     proposal_id: i64,
-    norm_path: &str,
-    alt: &str,
-    caption: Option<String>,
+    validated: ValidatedAltTextProposal,
     auto_commit: bool,
 ) -> Result<Vec<String>, Response> {
-    let mut patch = AssetMetaUpdate::new().with_alt(Some(alt.to_owned()));
-    if let Some(cap) = caption {
-        patch = patch.with_caption(Some(cap));
-    }
+    let mut patch = AssetMetaUpdate::new();
+    patch.alt = validated.alt;
+    patch.caption = validated.caption;
+    patch.credit = validated.credit;
+    patch.focal_point = validated.focal_point;
 
+    let norm_path = validated.norm_path;
     let updated_meta = state
         .media_service
-        .update_meta(norm_path, patch)
+        .update_meta_with_etag(&norm_path, patch, validated.expected_etag.as_deref())
         .await
-        .map_err(|err| match err {
-            MediaError::AssetNotFound(_) => json_no_store_strict(
-                StatusCode::NOT_FOUND,
-                json!({
-                    "ok": false,
-                    "error": "asset_not_found",
-                    "message": "Asset not found.",
-                }),
-            ),
-            MediaError::InvalidPath(_) => json_no_store_strict(
-                StatusCode::UNPROCESSABLE_ENTITY,
-                json!({
-                    "ok": false,
-                    "error": "invalid_path",
-                    "message": "Invalid asset path.",
-                }),
-            ),
-            MediaError::SidecarParse(_) => json_no_store_strict(
-                StatusCode::UNPROCESSABLE_ENTITY,
-                json!({
-                    "ok": false,
-                    "error": "meta_update_failed",
-                    "message": "Asset sidecar metadata could not be parsed.",
-                }),
-            ),
-            MediaError::SidecarSerialize(_) => json_no_store_strict(
-                StatusCode::UNPROCESSABLE_ENTITY,
-                json!({
-                    "ok": false,
-                    "error": "meta_update_failed",
-                    "message": "Asset sidecar metadata could not be serialized.",
-                }),
-            ),
-            MediaError::InvalidFocalPoint { .. } => json_no_store_strict(
-                StatusCode::UNPROCESSABLE_ENTITY,
-                json!({
-                    "ok": false,
-                    "error": "invalid_focal_point",
-                    "message": "Invalid asset focal point coordinates.",
-                }),
-            ),
-            other => {
-                tracing::error!(
-                    target: "stoke::ai_proposals",
-                    proposal_id,
-                    asset_path = %norm_path,
-                    error = %other,
-                    "failed to update asset metadata for approved AI alt-text proposal"
-                );
-                json_no_store_strict(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    json!({
-                        "ok": false,
-                        "error": "meta_update_failed",
-                        "message": "Failed to update asset metadata.",
-                    }),
-                )
-            }
-        })?;
-    state.invalidate_media_metadata_cache(Some(norm_path));
+        .map_err(|err| map_alt_text_media_error(err, &norm_path, proposal_id))?;
+    state.invalidate_media_metadata_cache(Some(&norm_path));
 
     record_cp_audit(
         user,
         "cp.ai.proposals.alt_approved",
-        Some(norm_path.to_owned()),
+        Some(norm_path.clone()),
         Some(format!("Approved AI alt-text proposal #{proposal_id}")),
         None,
         updated_meta.content_hash,
     )
     .await;
 
-    let git_paths = state.media_git_paths(&[norm_path]).await;
+    let git_paths = state.media_git_paths(&[norm_path.as_str()]).await;
 
     if auto_commit && !git_paths.is_empty() {
         state
@@ -433,7 +671,7 @@ async fn apply_validated_alt_text(
                 &git_paths,
                 "assets",
                 "update",
-                norm_path,
+                &norm_path,
                 &stoke_git::GitAuthor::new(&user.name, &user.email),
             )
             .await;
@@ -474,8 +712,15 @@ pub(crate) async fn load_pending_ai_proposals(
             row: AiProposal,
             norm_path: String,
             meta: Option<stoke_media::AssetMeta>,
+            source: Option<String>,
             proposed_alt: String,
             proposed_caption: Option<String>,
+            proposed_credit: Option<String>,
+            proposed_focal_point: Option<[f32; 2]>,
+            clear_alt: bool,
+            clear_caption: bool,
+            clear_credit: bool,
+            has_non_alt_patch: bool,
             model: Option<String>,
             total_tokens: Option<u64>,
             created_relative: String,
@@ -489,13 +734,47 @@ pub(crate) async fn load_pending_ai_proposals(
                 };
                 let payload: Value =
                     serde_json::from_str(&row.payload_json).unwrap_or_else(|_| json!({}));
-                let proposed_alt = payload
+                let source = payload
+                    .get("source")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+                    .or_else(|| Some("builtin_ai".to_owned()));
+                let proposed_alt_opt = payload
                     .get("alt")
                     .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .trim()
-                    .to_owned();
-                if proposed_alt.is_empty() {
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned);
+                let proposed_caption = payload
+                    .get("caption")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned);
+                let proposed_credit = payload
+                    .get("credit")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned);
+                let proposed_focal_point = extract_valid_focal_point_opt(&payload);
+                let clear_alt = payload
+                    .get("clearAlt")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let clear_caption = payload
+                    .get("clearCaption")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let clear_credit = payload
+                    .get("clearCredit")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let has_non_alt_patch = proposal_has_non_alt_patch(&payload);
+
+                if proposed_alt_opt.is_none() && !has_non_alt_patch {
                     return None;
                 }
                 if !media_service
@@ -507,12 +786,14 @@ pub(crate) async fn load_pending_ai_proposals(
                     return None;
                 }
                 let meta = media_service.get_meta(&norm_path).await.ok().flatten();
-                let proposed_caption = payload
-                    .get("caption")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_owned);
+                let proposed_alt = match proposed_alt_opt {
+                    Some(alt) => alt,
+                    None if clear_alt => String::new(),
+                    None => meta
+                        .as_ref()
+                        .and_then(|m| m.alt.clone())
+                        .unwrap_or_default(),
+                };
                 let model = payload
                     .get("model")
                     .and_then(Value::as_str)
@@ -527,8 +808,15 @@ pub(crate) async fn load_pending_ai_proposals(
                     row,
                     norm_path,
                     meta,
+                    source,
                     proposed_alt,
                     proposed_caption,
+                    proposed_credit,
+                    proposed_focal_point,
+                    clear_alt,
+                    clear_caption,
+                    clear_credit,
+                    has_non_alt_patch,
                     model,
                     total_tokens,
                     created_relative,
@@ -588,8 +876,15 @@ pub(crate) async fn load_pending_ai_proposals(
                 thumb_url,
                 dimensions,
                 backlink_count,
+                source: item.source,
                 proposed_alt: item.proposed_alt,
                 proposed_caption: item.proposed_caption,
+                proposed_credit: item.proposed_credit,
+                proposed_focal_point: item.proposed_focal_point,
+                clear_alt: item.clear_alt,
+                clear_caption: item.clear_caption,
+                clear_credit: item.clear_credit,
+                has_non_alt_patch: item.has_non_alt_patch,
                 model: item.model,
                 total_tokens: item.total_tokens,
                 created_relative: item.created_relative,
@@ -863,24 +1158,23 @@ pub async fn approve_proposal(
     // Pre-validate BOTH `alt_text` and `seo_metadata` inputs and target existence BEFORE claiming
     // the SQL row so bad input or missing files never transition the row to `approved`.
     let prevalidated_alt = if proposal.kind == "alt_text" {
-        let (norm_path, alt, caption) =
-            match prevalidate_alt_text_input(&proposal, body.alt, body.caption) {
-                Ok(v) => v,
-                Err(resp) => return Ok(resp),
-            };
+        let validated = match prevalidate_alt_text_input(&proposal, body.alt, body.caption) {
+            Ok(v) => v,
+            Err(resp) => return Ok(resp),
+        };
         if !state
             .media_service
             .disk()
-            .exists(&norm_path)
+            .exists(&validated.norm_path)
             .await
             .unwrap_or(false)
         {
             return Ok(not_found_response(
                 &request,
-                &format!("Asset '{norm_path}' no longer exists on disk."),
+                &format!("Asset '{}' no longer exists on disk.", validated.norm_path),
             ));
         }
-        Some((norm_path, alt, caption))
+        Some(validated)
     } else {
         None
     };
@@ -984,18 +1278,9 @@ pub async fn approve_proposal(
 
     let message = match proposal.kind.as_str() {
         "alt_text" => {
-            let (norm_path, alt, caption) = prevalidated_alt.expect("prevalidated alt_text");
-            match apply_validated_alt_text(
-                &state,
-                &user,
-                proposal_id,
-                &norm_path,
-                &alt,
-                caption,
-                true,
-            )
-            .await
-            {
+            let validated = prevalidated_alt.expect("prevalidated alt_text");
+            let norm_path = validated.norm_path.clone();
+            match apply_validated_alt_text(&state, &user, proposal_id, validated, true).await {
                 Ok(_) => format!("Saved approved alt text to .meta/{norm_path}.yaml."),
                 Err(resp) => {
                     rollback_claimed_proposal(proposal_id).await;
@@ -1362,22 +1647,30 @@ pub async fn approve_all_proposals(
 
     let mut approved_count: usize = 0;
     let mut failed_count: usize = 0;
+    let mut skipped_count: usize = 0;
     let mut git_paths: Vec<String> = Vec::new();
     let mut seen_git_paths: HashSet<String> = HashSet::new();
     let now_ts = chrono_to_jiff(Utc::now()).unwrap_or_else(|_| laravel::now().timestamp());
 
     for prop in pending {
         let prop_id = prop.id;
+        let payload_val: Value =
+            serde_json::from_str(&prop.payload_json).unwrap_or_else(|_| json!({}));
+        // Never silently apply non-alt mutations (`caption`, `credit`, `focalPoint`, `clear*`)
+        // in one-click "Approve all"; skip them for individual human review.
+        if proposal_has_non_alt_patch(&payload_val) {
+            skipped_count += 1;
+            continue;
+        }
         let override_alt = payload.overrides.get(&prop_id.to_string()).cloned();
-        let Ok((norm_path, alt, caption)) = prevalidate_alt_text_input(&prop, override_alt, None)
-        else {
+        let Ok(validated) = prevalidate_alt_text_input(&prop, override_alt, None) else {
             failed_count += 1;
             continue;
         };
         if !state
             .media_service
             .disk()
-            .exists(&norm_path)
+            .exists(&validated.norm_path)
             .await
             .unwrap_or(false)
         {
@@ -1397,9 +1690,7 @@ pub async fn approve_all_proposals(
         if claimed == 0 {
             continue;
         }
-        match apply_validated_alt_text(&state, &user, prop_id, &norm_path, &alt, caption, false)
-            .await
-        {
+        match apply_validated_alt_text(&state, &user, prop_id, validated, false).await {
             Ok(batch_paths) => {
                 approved_count += 1;
                 for gp in batch_paths {
@@ -1456,14 +1747,29 @@ pub async fn approve_all_proposals(
         .await;
     }
 
-    let message = match (approved_count, failed_count) {
-        (0, f) if f > 0 => format!("Could not approve {f} alt-text proposal(s)."),
-        (a, 0) => format!(
+    let message = match (approved_count, failed_count, skipped_count) {
+        (0, 0, s) if s > 0 => format!(
+            "Skipped {s} {} with additional metadata changes — review individually.",
+            if s == 1 { "proposal" } else { "proposals" }
+        ),
+        (0, f, 0) if f > 0 => format!("Could not approve {f} alt-text proposal(s)."),
+        (0, f, s) if f > 0 => format!(
+            "Could not approve {f} alt-text proposal(s) ({s} skipped for individual review)."
+        ),
+        (a, 0, 0) => format!(
             "Approved {a} alt-text {}.",
             if a == 1 { "proposal" } else { "proposals" }
         ),
-        (a, f) => format!(
+        (a, 0, s) => format!(
+            "Approved {a} alt-text {} ({s} skipped for individual review).",
+            if a == 1 { "proposal" } else { "proposals" }
+        ),
+        (a, f, 0) => format!(
             "Approved {a} alt-text {} ({f} failed).",
+            if a == 1 { "proposal" } else { "proposals" }
+        ),
+        (a, f, s) => format!(
+            "Approved {a} alt-text {} ({f} failed, {s} skipped for individual review).",
             if a == 1 { "proposal" } else { "proposals" }
         ),
     };
@@ -1474,6 +1780,7 @@ pub async fn approve_all_proposals(
             "ok": true,
             "approvedCount": approved_count,
             "failedCount": failed_count,
+            "skippedCount": skipped_count,
             "remainingCount": remaining_count,
             "message": message,
         }),

@@ -8,9 +8,10 @@ use std::time::Duration;
 use laravel::model::{create, update};
 use stoke_core::search::SearchIndex;
 use stoke_mcp::{
-    BoxFuture, CompositeAuditSink, EditorialReviewReceipt, EditorialReviewRequest,
-    EditorialReviewSink, LocalSessionManager, McpAuditRecord, McpAuditSink, McpEventHook,
-    McpInboxEvent, McpPolicy, StokeMcpServer, StreamableHttpServerConfig, StreamableHttpService,
+    AssetMetaReviewReceipt, AssetMetaReviewRequest, AssetMetaReviewSink, BoxFuture,
+    CompositeAuditSink, EditorialReviewReceipt, EditorialReviewRequest, EditorialReviewSink,
+    LocalSessionManager, McpAuditRecord, McpAuditSink, McpEventHook, McpInboxEvent, McpPolicy,
+    StokeMcpServer, StreamableHttpServerConfig, StreamableHttpService,
 };
 use tokio::sync::OnceCell;
 
@@ -18,7 +19,7 @@ use crate::compat::workflow::chrono_to_jiff;
 use crate::events::{EditorialReviewUpdated, EntrySaved, McpActionLogged};
 use crate::http::handlers::cp::entries::{broadcast_entry_saved, entry_display_title};
 use crate::http::middleware::mcp_auth::McpAuthState;
-use crate::models::{AuditLog, EditorialReview, McpToken, Revision};
+use crate::models::{AiProposal, AuditLog, EditorialReview, McpToken, Revision};
 use crate::state::AppState;
 
 /// Names what a commit is about: the file's stem, or the folder for `collection.yaml` and
@@ -234,6 +235,14 @@ impl McpEventHook for ReverbMcpEventHook {
                     .await
                     .map_err(|err| format!("failed to dispatch McpActionLogged event: {err}"))?;
 
+                // Keep remote/local sidecar metadata caches fresh after MCP asset metadata edits.
+                if outcome_ok
+                    && tool_name == "update_asset_meta"
+                    && let Ok(state) = laravel::resolve::<AppState>().await
+                {
+                    state.invalidate_media_metadata_cache(None);
+                }
+
                 // Mirror successful MCP entry mutations onto `private-cp.collection.{handle}`
                 // so open `Entries/Index` live tables refresh immediately alongside human saves.
                 // `delete_term` reports each entry it took the term out of under the entry's path.
@@ -436,6 +445,140 @@ impl EditorialReviewSink for SqlEditorialReviewSink {
     }
 }
 
+/// SQL-backed [`AssetMetaReviewSink`] staging draft-only MCP `update_asset_meta` mutations
+/// into `ai_proposals` (`kind = "alt_text"`) for human approval in `/cp/ai-inbox` (`T10.1`).
+#[derive(Clone)]
+pub struct SqlAssetMetaReviewSink {
+    ctx: laravel::context::Context,
+    connection: Option<String>,
+}
+
+impl std::fmt::Debug for SqlAssetMetaReviewSink {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SqlAssetMetaReviewSink")
+            .field("connection", &self.connection)
+            .finish_non_exhaustive()
+    }
+}
+
+impl SqlAssetMetaReviewSink {
+    /// Creates a new [`SqlAssetMetaReviewSink`] bound to `ctx` using the default database connection.
+    #[must_use]
+    pub const fn new(ctx: laravel::context::Context) -> Self {
+        Self {
+            ctx,
+            connection: None,
+        }
+    }
+
+    /// Scopes all database writes for this sink to a specific named connection registered on
+    /// `laravel::db::manager()` (used when `stoke mcp --path <DIR>` targets another workspace).
+    #[must_use]
+    pub fn with_connection(mut self, connection: impl Into<String>) -> Self {
+        self.connection = Some(connection.into());
+        self
+    }
+}
+
+impl AssetMetaReviewSink for SqlAssetMetaReviewSink {
+    fn stage_asset_meta<'a>(
+        &'a self,
+        request: AssetMetaReviewRequest,
+    ) -> BoxFuture<'a, Result<AssetMetaReviewReceipt, String>> {
+        let ctx = self.ctx.clone();
+        let connection = self.connection.clone();
+        Box::pin(async move {
+            ctx.scope(async move {
+                let run = async move {
+                    let now_ts = chrono_to_jiff(chrono::Utc::now())
+                        .unwrap_or_else(|_| laravel::now().timestamp());
+                    let target_key = request.path.clone();
+                    let path_for_event = request.path.clone();
+                    let actor_type_for_event = request.actor_type.clone();
+                    let actor_id_for_event = request.actor_id.clone();
+
+                    let payload_val = serde_json::json!({
+                        "source": "mcp",
+                        "actorId": request.actor_id,
+                        "alt": request.alt,
+                        "caption": request.caption,
+                        "credit": request.credit,
+                        "focalPoint": request.focal_point,
+                        "clearAlt": request.clear_alt,
+                        "clearCaption": request.clear_caption,
+                        "clearCredit": request.clear_credit,
+                        "expectedEtag": request.expected_etag,
+                        "notes": request.notes,
+                    });
+                    let payload_str = serde_json::to_string(&payload_val).map_err(|err| {
+                        format!("failed to serialize asset metadata proposal payload: {err}")
+                    })?;
+                    let requested_by_user_id = request.user_id;
+
+                    let row = laravel::db::transaction(async move |_tx| {
+                        laravel::db::table("ai_proposals")
+                            .filter(laravel::db::col("kind").eq("alt_text"))
+                            .filter(laravel::db::col("status").eq("pending"))
+                            .filter(laravel::db::col("target_key").eq(target_key.as_str()))
+                            .update(laravel::db::values! {
+                                status: "rejected",
+                                decided_at: now_ts,
+                                updated_at: now_ts,
+                            })
+                            .await?;
+
+                        create!(AiProposal {
+                            kind: "alt_text",
+                            status: "pending",
+                            target_key: target_key,
+                            collection: None::<String>,
+                            site: None::<String>,
+                            payload_json: payload_str,
+                            requested_by_user_id: requested_by_user_id,
+                            decided_by_user_id: None::<i64>,
+                            decided_at: None::<laravel::time::Timestamp>,
+                        })
+                        .await
+                    })
+                    .await
+                    .map_err(|err| format!("failed to persist ai_proposals row: {err}"))?;
+
+                    let event = McpActionLogged {
+                        actor_type: actor_type_for_event,
+                        actor_id: Some(actor_id_for_event),
+                        transport: None,
+                        action: "mcp.tool.update_asset_meta".to_owned(),
+                        target_path: Some(path_for_event),
+                        outcome: "awaiting_approval".to_owned(),
+                        duration_ms: None,
+                        created_at: chrono::Utc::now().to_rfc3339(),
+                    };
+                    if let Err(err) = laravel::event::dispatch(event).await {
+                        tracing::warn!(
+                            target: "stoke::broadcast",
+                            proposal_id = row.id,
+                            error = %err,
+                            "failed to broadcast McpActionLogged event for staged asset metadata proposal (continuing)"
+                        );
+                    }
+
+                    Ok(AssetMetaReviewReceipt {
+                        proposal_id: Some(row.id),
+                        status: row.status,
+                    })
+                };
+
+                if let Some(conn_name) = connection {
+                    laravel::db::manager().using_connection(&conn_name, run).await
+                } else {
+                    run.await
+                }
+            })
+            .await
+        })
+    }
+}
+
 /// Builds a Streamable HTTP [`StokeMcpServer`] optionally linked to a live atomic
 /// `draft_only_policy` flag from [`McpAuthState`].
 pub async fn build_http_mcp_server_with_policy_flag(
@@ -464,6 +607,8 @@ pub async fn build_http_mcp_server_with_policy_flag(
         Arc::new(ReverbMcpEventHook::new(ctx.clone())),
     ));
     let review_sink: Arc<dyn EditorialReviewSink> = Arc::new(SqlEditorialReviewSink::new(ctx.clone()));
+    let asset_meta_review_sink: Arc<dyn AssetMetaReviewSink> =
+        Arc::new(SqlAssetMetaReviewSink::new(ctx.clone()));
     let semantic_search = state.semantic_search_with_context(ctx);
 
     let mut server = StokeMcpServer::new(
@@ -475,7 +620,8 @@ pub async fn build_http_mcp_server_with_policy_flag(
     )
     .with_semantic_search(semantic_search)
     .with_audit_sink(audit_sink)
-    .with_review_sink(review_sink);
+    .with_review_sink(review_sink)
+    .with_asset_meta_review_sink(asset_meta_review_sink);
 
     if let Some(flag) = draft_only_flag {
         server = server.with_dynamic_draft_policy(flag);

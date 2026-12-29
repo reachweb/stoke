@@ -24,13 +24,13 @@ use tokio::sync::Mutex;
 use tracing::warn;
 
 use crate::metadata::{
-    AssetMeta, AssetMetaUpdate, DEFAULT_FOCAL_POINT, MAX_SIDECAR_BYTES, is_reserved_temp_name,
-    is_sidecar_path, normalize_asset_rel_path, parse_sidecar_yaml, serialize_sidecar_yaml,
-    sidecar_path_for, validate_focal_point,
+    AssetMeta, AssetMetaUpdate, DEFAULT_FOCAL_POINT, MAX_SIDECAR_BYTES, asset_meta_etag,
+    is_reserved_temp_name, is_sidecar_path, normalize_asset_rel_path, parse_sidecar_yaml,
+    serialize_sidecar_yaml, sidecar_path_for, validate_focal_point,
 };
 use crate::sniff::{guess_content_type, is_raster_image_mime, normalize_declared_mime};
 
-pub use crate::backlinks::find_asset_backlinks;
+pub use crate::backlinks::{find_all_asset_backlinks, find_asset_backlinks};
 pub use crate::sniff::{mime_matches_allowlist, sniff_mime_type};
 pub use crate::svg::{SvgUploadPolicy, sanitize_svg_bytes};
 
@@ -136,6 +136,17 @@ pub enum MediaError {
         path: String,
         /// Deterministically sorted referencing entry/term/global identifiers.
         referencing_entries: Vec<String>,
+    },
+
+    /// Asset metadata sidecar ETag did not match the caller's expected value.
+    #[error("asset metadata ETag mismatch for `{path}`: expected `{expected}`, actual `{actual}`")]
+    EtagMismatch {
+        /// Normalized relative path of the asset.
+        path: String,
+        /// ETag expected by the caller.
+        expected: String,
+        /// Actual current sidecar ETag (or `"<none>"` if no sidecar exists).
+        actual: String,
     },
 
     /// Underlying storage backend error.
@@ -1251,7 +1262,24 @@ impl MediaService {
         path: &str,
         update: AssetMetaUpdate,
     ) -> Result<AssetMeta, MediaError> {
-        let normalized = normalize_asset_rel_path(path)?;
+        self.update_meta_with_etag(path, update, None).await
+    }
+
+    /// Updates editable metadata fields on an existing asset atomically under `write_lock`,
+    /// enforcing optimistic concurrency against `expected_etag` when provided.
+    ///
+    /// If `expected_etag` is `Some(expected)`, verifies `asset_meta_etag` of the existing sidecar
+    /// inside `self.write_lock` and returns [`MediaError::EtagMismatch`] on mismatch without
+    /// modifying disk state. When an existing sidecar is present and `update` leaves all editable
+    /// fields unchanged, returns the existing sidecar without rewriting disk (preserving exact
+    /// ETag and producing a zero-byte Git diff).
+    pub async fn update_meta_with_etag(
+        &self,
+        rel_path: &str,
+        update: AssetMetaUpdate,
+        expected_etag: Option<&str>,
+    ) -> Result<AssetMeta, MediaError> {
+        let normalized = normalize_asset_rel_path(rel_path)?;
         if let Some(focal) = update.focal_point {
             validate_focal_point(focal)?;
         }
@@ -1262,8 +1290,29 @@ impl MediaService {
             return Err(MediaError::AssetNotFound(normalized));
         }
 
-        let mut meta = match self.get_meta(&normalized).await? {
-            Some(existing) => existing,
+        let existing_opt = self.get_meta(&normalized).await?;
+
+        if let Some(expected) = expected_etag {
+            let actual = existing_opt.as_ref().and_then(asset_meta_etag);
+            if actual.as_deref() != Some(expected) {
+                return Err(MediaError::EtagMismatch {
+                    path: normalized,
+                    expected: expected.to_owned(),
+                    actual: actual.unwrap_or_else(|| "<none>".to_owned()),
+                });
+            }
+        }
+
+        let mut meta = match existing_opt {
+            Some(existing) => {
+                if update.is_noop_for(&existing) {
+                    // Still validate custom values before returning on no-op patches.
+                    let mut check = existing.clone();
+                    check.apply_update(update)?;
+                    return Ok(existing);
+                }
+                existing
+            }
             None => self.reconstruct_intrinsic_meta(&normalized).await?,
         };
 
@@ -2880,6 +2929,110 @@ sections:
         assert_eq!(
             sniff_mime_type(&padded_after_tracks_webm, "padded-after.webm").unwrap(),
             "video/webm"
+        );
+    }
+
+    #[tokio::test]
+    async fn update_meta_with_etag_enforces_optimistic_concurrency_under_write_lock() {
+        let dir = TempDir::new().unwrap();
+        let svc = test_service(&dir);
+
+        let uploaded = svc
+            .upload("heroes/etag-test.png", make_png(120, 80), Some("image/png"))
+            .await
+            .unwrap();
+        let initial_meta = uploaded.meta.expect("initial sidecar");
+        let initial_etag = asset_meta_etag(&initial_meta).expect("initial etag");
+
+        // 1. Wrong expected_etag fails with MediaError::EtagMismatch without touching disk.
+        let mismatch = svc
+            .update_meta_with_etag(
+                "heroes/etag-test.png",
+                AssetMetaUpdate::new().with_alt(Some("Should not apply")),
+                Some("0000000000000000"),
+            )
+            .await
+            .unwrap_err();
+        match mismatch {
+            MediaError::EtagMismatch {
+                path,
+                expected,
+                actual,
+            } => {
+                assert_eq!(path, "heroes/etag-test.png");
+                assert_eq!(expected, "0000000000000000");
+                assert_eq!(actual, initial_etag);
+            }
+            other => panic!("expected EtagMismatch, got {other:?}"),
+        }
+        let still_initial = svc.get_meta("heroes/etag-test.png").await.unwrap().unwrap();
+        assert_eq!(still_initial.alt, None);
+
+        // 2. Matching expected_etag updates sidecar atomically and rotates ETag.
+        let updated = svc
+            .update_meta_with_etag(
+                "heroes/etag-test.png",
+                AssetMetaUpdate::new().with_alt(Some("Atomic alt update")),
+                Some(&initial_etag),
+            )
+            .await
+            .unwrap();
+        assert_eq!(updated.alt.as_deref(), Some("Atomic alt update"));
+        let new_etag = asset_meta_etag(&updated).expect("new etag");
+        assert_ne!(new_etag, initial_etag);
+
+        // 3. Reusing the old ETag fails even on a no-op patch (check runs before no-op short-circuit).
+        let stale_noop = svc
+            .update_meta_with_etag(
+                "heroes/etag-test.png",
+                AssetMetaUpdate::new().with_alt(Some("Atomic alt update")),
+                Some(&initial_etag),
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(stale_noop, MediaError::EtagMismatch { .. }));
+
+        // 4. Matching new ETag with identical values preserves exact ETag (zero-byte diff).
+        let unchanged = svc
+            .update_meta_with_etag(
+                "heroes/etag-test.png",
+                AssetMetaUpdate::new().with_alt(Some("Atomic alt update")),
+                Some(&new_etag),
+            )
+            .await
+            .unwrap();
+        assert_eq!(asset_meta_etag(&unchanged).as_deref(), Some(new_etag.as_str()));
+
+        // 5. Missing sidecar fails with EtagMismatch (actual = "<none>") when expected_etag is Some.
+        svc.disk()
+            .put("heroes/no-sidecar.png", make_png(32, 32))
+            .await
+            .unwrap();
+        let no_sidecar_err = svc
+            .update_meta_with_etag(
+                "heroes/no-sidecar.png",
+                AssetMetaUpdate::new().with_alt(Some("Alt")),
+                Some("some-etag"),
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            no_sidecar_err,
+            MediaError::EtagMismatch { ref actual, .. } if actual == "<none>"
+        ));
+    }
+
+    #[tokio::test]
+    async fn find_all_asset_backlinks_matches_single_asset_finder_in_one_pass() {
+        let (_project, graph) = build_graph_with_asset_refs("heroes/cover.png").await;
+        let all = find_all_asset_backlinks(&graph, "public");
+        assert_eq!(
+            all.get("heroes/cover.png").cloned().unwrap_or_default(),
+            find_asset_backlinks(&graph, "public", "heroes/cover.png")
+        );
+        assert_eq!(
+            all.get("heroes/other.png").cloned().unwrap_or_default(),
+            vec!["entry-other".to_owned()]
         );
     }
 }

@@ -32,7 +32,7 @@ bytes: 184320
 
 - `focal_point`: `[x, y]` normalized in `0.0..=1.0` (default `[0.5, 0.5]`); controls focal-aware crops for `fit: cover`.
 - `mime_type`: Canonical key written by `stoke-media` (legacy `mime` alias accepted on read).
-- Discover available assets, dimensions, alt text, focal points, and preset names with the `list_assets` MCP tool.
+- Discover available assets, dimensions, alt text, focal points, and preset names with the `list_assets` MCP tool, inspect missing alt text via `stoke://assets/missing-alt` or a single sidecar via `stoke://assets/{path}/meta`, and update sidecars safely with `update_asset_meta`.
 
 ## Responsive Image Transforms (`/img/*`)
 

@@ -246,6 +246,11 @@ fn map_media_error_to_cp_response(err: &MediaError) -> Response {
         MediaError::AssetReferenced { .. } => {
             cp_json_error(StatusCode::CONFLICT, "asset_referenced", err.to_string())
         }
+        MediaError::EtagMismatch { .. } => cp_json_error(
+            StatusCode::CONFLICT,
+            "etag_mismatch",
+            "Asset metadata was modified concurrently; please refresh and retry.".to_owned(),
+        ),
         MediaError::SidecarSerialize(_) | MediaError::Storage(_) | MediaError::Io(_) => {
             tracing::error!(target: "stoke::ai::media", error = %err, "AI media storage error");
             cp_json_error(

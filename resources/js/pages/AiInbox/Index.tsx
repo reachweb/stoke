@@ -171,6 +171,18 @@ function resolveRowSource(row: McpActivityRowDto): 'mcp' | 'builtin_ai' {
     return 'mcp';
 }
 
+function proposalHasNonAltChanges(proposal: AiAltTextProposalDto): boolean {
+    return Boolean(
+        proposal.hasNonAltPatch ||
+            proposal.clearAlt ||
+            proposal.clearCaption ||
+            proposal.clearCredit ||
+            (proposal.proposedCaption && proposal.proposedCaption.trim().length > 0) ||
+            (proposal.proposedCredit && proposal.proposedCredit.trim().length > 0) ||
+            proposal.proposedFocalPoint,
+    );
+}
+
 function getInitialTab(
     pendingReviewsCount: number,
     altProposalsCount: number,
@@ -657,10 +669,17 @@ export default function AiInboxPage() {
 
     const handleApproveAltProposal = async (proposal: AiAltTextProposalDto) => {
         if (anyAltActionBusy || !proposal.canDecide) return;
-        const alt = (altDrafts[proposal.id] ?? proposal.proposedAlt).trim();
-        if (!alt) {
+        const rawDraft = altDrafts[proposal.id] ?? proposal.proposedAlt;
+        const alt = rawDraft.trim();
+        const hasNonAlt = proposalHasNonAltChanges(proposal);
+        if (!alt && !proposal.clearAlt && !hasNonAlt) {
             toast.error('Alt text cannot be empty.');
             return;
+        }
+        const isEdited = alt !== proposal.proposedAlt.trim();
+        const payload: Record<string, unknown> = {};
+        if (alt || isEdited) {
+            payload.alt = alt;
         }
         setBusyProposalId(proposal.id);
         try {
@@ -670,7 +689,7 @@ export default function AiInboxPage() {
                     method: 'POST',
                     credentials: 'same-origin',
                     headers: buildJsonHeaders(),
-                    body: JSON.stringify({ alt }),
+                    body: JSON.stringify(payload),
                 },
                 { cpPrefix },
             );
@@ -684,7 +703,7 @@ export default function AiInboxPage() {
                 toast.error(body.message || `Could not approve alt text (${resp.status}).`);
                 return;
             }
-            toast.success(body.message || `Saved alt text for "${proposal.filename}".`);
+            toast.success(body.message || `Saved metadata for "${proposal.filename}".`);
             router.reload({ only: LIVE_RELOAD_PROPS });
         } catch {
             if (mountedRef.current) {
@@ -734,12 +753,25 @@ export default function AiInboxPage() {
         }
     };
 
+    const bulkEligibleAltProposals = React.useMemo(
+        () => altTextProposals.filter((p) => !proposalHasNonAltChanges(p)),
+        [altTextProposals],
+    );
+
     const handleApproveAllAlt = async () => {
         if (anyAltActionBusy || altTextProposals.length === 0) return;
 
-        // Forward any inline user edits in `altDrafts` so bulk approval never clobbers them.
+        if (bulkEligibleAltProposals.length === 0) {
+            toast.warning(
+                'All pending proposals include additional metadata changes and must be reviewed individually.',
+            );
+            return;
+        }
+
+        // Forward any inline user edits in `altDrafts` for alt-only proposals so bulk approval
+        // never clobbers edits or silently commits non-alt metadata mutations.
         const overrides: Record<string, string> = {};
-        for (const p of altTextProposals) {
+        for (const p of bulkEligibleAltProposals) {
             const draft = (altDrafts[p.id] ?? p.proposedAlt).trim();
             if (!draft) {
                 toast.error(`Alt text for "${p.filename}" cannot be empty.`);
@@ -767,6 +799,7 @@ export default function AiInboxPage() {
                 ok?: boolean;
                 approvedCount?: number;
                 failedCount?: number;
+                skippedCount?: number;
                 message?: string;
             };
             if (!mountedRef.current) return;
@@ -776,14 +809,17 @@ export default function AiInboxPage() {
             }
             const approved = body.approvedCount ?? 0;
             const failed = body.failedCount ?? 0;
+            const skipped = body.skippedCount ?? 0;
             if (approved === 0 && failed > 0) {
                 toast.error(
                     body.message || `Could not approve ${failed} alt-text proposal(s).`,
                 );
-            } else if (failed > 0) {
+            } else if (failed > 0 || skipped > 0) {
                 toast.warning(
                     body.message ||
-                        `Approved ${approved} alt-text proposal(s), but ${failed} failed.`,
+                        (skipped > 0
+                            ? `Approved ${approved} alt-text proposal(s); ${skipped} require individual review.`
+                            : `Approved ${approved} alt-text proposal(s), but ${failed} failed.`),
                 );
             } else {
                 toast.success(body.message || 'Approved all alt-text proposals.');
@@ -2188,7 +2224,7 @@ export default function AiInboxPage() {
                                             </code>{' '}
                                             files untouched until approved
                                         </p>
-                                        {altTextProposals.some((p) => p.canDecide) && (
+                                        {bulkEligibleAltProposals.some((p) => p.canDecide) && (
                                             <Button
                                                 type="button"
                                                 size="sm"
@@ -2203,7 +2239,7 @@ export default function AiInboxPage() {
                                                     <Check className="h-3.5 w-3.5" strokeWidth={2} />
                                                 )}
                                                 <span>
-                                                    Approve all ({altTextProposals.length})
+                                                    Approve all ({bulkEligibleAltProposals.length})
                                                 </span>
                                             </Button>
                                         )}
@@ -2214,6 +2250,11 @@ export default function AiInboxPage() {
                                             const draftVal =
                                                 altDrafts[proposal.id] ?? proposal.proposedAlt;
                                             const busy = busyProposalId === proposal.id;
+                                            const hasNonAlt = proposalHasNonAltChanges(proposal);
+                                            const canApproveEmptyAlt = Boolean(
+                                                proposal.clearAlt || hasNonAlt,
+                                            );
+                                            const isMcp = proposal.source === 'mcp';
                                             return (
                                                 <div
                                                     key={proposal.id}
@@ -2241,13 +2282,32 @@ export default function AiInboxPage() {
                                                             <code className="truncate font-mono text-[13px] font-semibold text-ink">
                                                                 {proposal.filename}
                                                             </code>
-                                                            <span className="inline-flex items-center gap-1 rounded-xs border border-ai-border bg-ai-soft px-1.5 py-0.5 text-[10.5px] font-medium text-ai">
-                                                                <AiIcon
-                                                                    className="h-2.5 w-2.5"
-                                                                    strokeWidth={1.75}
-                                                                    aria-hidden="true"
-                                                                />
-                                                                <span>AI proposal</span>
+                                                            <span
+                                                                className={cn(
+                                                                    'inline-flex items-center gap-1 rounded-xs border px-1.5 py-0.5 text-[10.5px] font-medium',
+                                                                    isMcp
+                                                                        ? 'border-border bg-subtle text-ink-secondary'
+                                                                        : 'border-ai-border bg-ai-soft text-ai',
+                                                                )}
+                                                            >
+                                                                {isMcp ? (
+                                                                    <Terminal
+                                                                        className="h-2.5 w-2.5"
+                                                                        strokeWidth={1.75}
+                                                                        aria-hidden="true"
+                                                                    />
+                                                                ) : (
+                                                                    <AiIcon
+                                                                        className="h-2.5 w-2.5"
+                                                                        strokeWidth={1.75}
+                                                                        aria-hidden="true"
+                                                                    />
+                                                                )}
+                                                                <span>
+                                                                    {isMcp
+                                                                        ? 'MCP proposal'
+                                                                        : 'AI proposal'}
+                                                                </span>
                                                             </span>
                                                             {proposal.dimensions && (
                                                                 <span className="font-mono text-[11px] text-ink-muted tabular-nums">
@@ -2266,6 +2326,13 @@ export default function AiInboxPage() {
                                                             aria-label={`Proposed alt text for ${proposal.filename}`}
                                                             data-testid={`alt-proposal-input-${proposal.id}`}
                                                             value={draftVal}
+                                                            placeholder={
+                                                                proposal.clearAlt
+                                                                    ? 'Alt text will be cleared on approval (or enter replacement)'
+                                                                    : hasNonAlt
+                                                                      ? 'Leave blank to keep existing alt text'
+                                                                      : undefined
+                                                            }
                                                             disabled={
                                                                 !proposal.canDecide ||
                                                                 anyAltActionBusy
@@ -2278,6 +2345,58 @@ export default function AiInboxPage() {
                                                             }
                                                             className="h-9 text-[13px]"
                                                         />
+
+                                                        {hasNonAlt && (
+                                                            <div
+                                                                data-testid={`alt-proposal-changes-${proposal.id}`}
+                                                                className="flex flex-wrap items-center gap-1.5 text-[11.5px]"
+                                                            >
+                                                                {proposal.clearAlt && (
+                                                                    <span className="inline-flex items-center rounded-xs border border-danger-border bg-danger-soft px-1.5 py-0.5 font-medium text-danger">
+                                                                        Clears alt text
+                                                                    </span>
+                                                                )}
+                                                                {proposal.proposedCaption && (
+                                                                    <span className="inline-flex max-w-full items-center truncate rounded-xs border border-border bg-subtle px-1.5 py-0.5 text-ink-secondary">
+                                                                        Caption:{' '}
+                                                                        {proposal.proposedCaption}
+                                                                    </span>
+                                                                )}
+                                                                {proposal.clearCaption && (
+                                                                    <span className="inline-flex items-center rounded-xs border border-danger-border bg-danger-soft px-1.5 py-0.5 font-medium text-danger">
+                                                                        Clears caption
+                                                                    </span>
+                                                                )}
+                                                                {proposal.proposedCredit && (
+                                                                    <span className="inline-flex max-w-full items-center truncate rounded-xs border border-border bg-subtle px-1.5 py-0.5 text-ink-secondary">
+                                                                        Credit:{' '}
+                                                                        {proposal.proposedCredit}
+                                                                    </span>
+                                                                )}
+                                                                {proposal.clearCredit && (
+                                                                    <span className="inline-flex items-center rounded-xs border border-danger-border bg-danger-soft px-1.5 py-0.5 font-medium text-danger">
+                                                                        Clears credit
+                                                                    </span>
+                                                                )}
+                                                                {proposal.proposedFocalPoint && (
+                                                                    <span className="inline-flex items-center rounded-xs border border-border bg-subtle px-1.5 py-0.5 font-mono text-ink-secondary tabular-nums">
+                                                                        Focal point:{' '}
+                                                                        {Math.round(
+                                                                            proposal
+                                                                                .proposedFocalPoint[0] *
+                                                                                100,
+                                                                        )}
+                                                                        %,{' '}
+                                                                        {Math.round(
+                                                                            proposal
+                                                                                .proposedFocalPoint[1] *
+                                                                                100,
+                                                                        )}
+                                                                        %
+                                                                    </span>
+                                                                )}
+                                                            </div>
+                                                        )}
                                                     </div>
 
                                                     {/* Approve / Reject Controls */}
@@ -2288,7 +2407,8 @@ export default function AiInboxPage() {
                                                             disabled={
                                                                 !proposal.canDecide ||
                                                                 anyAltActionBusy ||
-                                                                !draftVal.trim()
+                                                                (!draftVal.trim() &&
+                                                                    !canApproveEmptyAlt)
                                                             }
                                                             data-testid={`approve-alt-${proposal.id}`}
                                                             onClick={() =>

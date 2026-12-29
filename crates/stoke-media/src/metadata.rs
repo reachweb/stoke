@@ -190,6 +190,32 @@ impl AssetMetaUpdate {
         self
     }
 
+    /// Returns `true` if applying this patch to `meta` would leave all editable fields unchanged.
+    #[must_use]
+    pub fn is_noop_for(&self, meta: &AssetMeta) -> bool {
+        if !self.alt.as_ref().is_none_or(|v| &meta.alt == v)
+            || !self.caption.as_ref().is_none_or(|v| &meta.caption == v)
+            || !self.credit.as_ref().is_none_or(|v| &meta.credit == v)
+            || !self.focal_point.is_none_or(|fp| meta.focal_point == fp)
+        {
+            return false;
+        }
+        if self.custom.is_none()
+            && self.custom_removals.is_empty()
+            && self.custom_updates.is_empty()
+        {
+            return true;
+        }
+        let mut next_custom = self.custom.clone().unwrap_or_else(|| meta.custom.clone());
+        for key in &self.custom_removals {
+            next_custom.shift_remove(key);
+        }
+        for (key, value) in &self.custom_updates {
+            next_custom.insert(key.clone(), value.clone());
+        }
+        next_custom == meta.custom
+    }
+
     /// Validates and applies this patch to `meta`, updating `updated_at`.
     ///
     /// Validation runs before any field is mutated so invalid patches leave `meta` untouched.
@@ -503,6 +529,19 @@ pub fn serialize_sidecar_yaml(meta: &AssetMeta) -> Result<String, MediaError> {
     Ok(rendered)
 }
 
+/// Computes a deterministic BLAKE3 hex ETag for an [`AssetMeta`] sidecar.
+///
+/// Hashes the canonical YAML 1.2 sidecar representation so any metadata mutation (`alt`,
+/// `caption`, `credit`, `focal_point`, `custom`, `updated_at`) changes the ETag deterministically,
+/// falling back to `meta.content_hash` only if serialization fails.
+#[must_use]
+pub fn asset_meta_etag(meta: &AssetMeta) -> Option<String> {
+    match serialize_sidecar_yaml(meta) {
+        Ok(yaml) => Some(blake3::hash(yaml.as_bytes()).to_hex().to_string()),
+        Err(_) => meta.content_hash.clone(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -800,5 +839,18 @@ bytes: 10
         assert!(normalize_asset_rel_path(".STOKE-TMP-123.png").is_err());
         assert!(normalize_asset_rel_path("home/.TMP.upload").is_err());
         assert!(normalize_asset_rel_path(".LARAVEL-STORAGE-abc").is_err());
+    }
+
+    #[test]
+    fn asset_meta_etag_is_deterministic_and_changes_on_metadata_edit() {
+        let mut meta = sample_meta();
+        let etag_a = asset_meta_etag(&meta).expect("computed etag");
+        let etag_b = asset_meta_etag(&meta).expect("computed etag");
+        assert_eq!(etag_a, etag_b);
+        assert_eq!(etag_a.len(), 64);
+
+        meta.alt = Some("Updated alt text".to_owned());
+        let etag_c = asset_meta_etag(&meta).expect("updated etag");
+        assert_ne!(etag_a, etag_c);
     }
 }

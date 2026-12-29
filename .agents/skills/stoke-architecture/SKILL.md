@@ -203,14 +203,14 @@ Prefer MCP tools over manual file edits so schema validation, atomic writes, gra
     }
   }
   ```
-- **Scopes:** `mcp:read`, `mcp:schema`, `mcp:write`, `mcp:publish`. When `draft_only_policy: true` or `mcp:publish` is missing, `upsert_entry` downgrades `published` and `scheduled` writes to `in_review`, returns `policy_downgraded_to_draft: true`, and logs an `editorial_reviews` record.
+- **Scopes:** `mcp:read`, `mcp:schema`, `mcp:write`, `mcp:publish`. When `draft_only_policy: true` or `mcp:publish` is missing, `upsert_entry` downgrades `published` and `scheduled` writes to `in_review`, returns `policy_downgraded_to_draft: true`, and logs an `editorial_reviews` record; `update_asset_meta` stages an `ai_proposals` (`alt_text`) record without mutating `.meta/*.yaml` until approved in `/cp/ai-inbox`.
 
 ### Complete Tool & Resource Index
 
 - **Introspection (`mcp:read`):** `get_site_map`, `list_blueprints`, `get_blueprint_json_schema`, `query_entries`, `search_content`, `semantic_search`, `get_entry`, `query_terms`, `get_term`, `list_assets`.
-- **Authoring & Scaffolding (`mcp:schema` / `mcp:write` / `mcp:publish`):** `create_collection`, `create_taxonomy`, `delete_taxonomy`, `create_blueprint`, `upsert_entry`, `delete_entry`, `upsert_term`, `delete_term`, `upsert_global`, `upsert_navigation`, `scaffold_template`.
+- **Authoring & Scaffolding (`mcp:schema` / `mcp:write` / `mcp:publish`):** `create_collection`, `create_taxonomy`, `delete_taxonomy`, `create_blueprint`, `upsert_entry`, `delete_entry`, `upsert_term`, `delete_term`, `upsert_global`, `upsert_navigation`, `update_asset_meta`, `scaffold_template`.
 - **Verification (`mcp:read`):** `validate_project`, `render_route_preview`, `check_broken_links`.
-- **Resources (`mcp:read`):** `stoke://site/map`, `stoke://blueprints/{namespace}/{handle}`, `stoke://blueprints/{namespace}/{handle}/schema.json`, `stoke://content/{collection}/{slug}`, `stoke://templates/{path}`, `stoke://validation/report`.
+- **Resources (`mcp:read`):** `stoke://site/map`, `stoke://blueprints/{namespace}/{handle}`, `stoke://blueprints/{namespace}/{handle}/schema.json`, `stoke://content/{collection}/{slug}`, `stoke://templates/{path}`, `stoke://validation/report`, `stoke://assets/missing-alt`, `stoke://assets/{path}/meta`.
 
 ## Sibling Skills
 

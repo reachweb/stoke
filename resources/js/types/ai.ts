@@ -199,8 +199,15 @@ export interface AiAltTextProposalDto {
     thumbUrl?: string | null;
     dimensions?: string | null;
     backlinkCount: number;
+    source?: 'mcp' | 'builtin_ai' | string | null;
     proposedAlt: string;
     proposedCaption?: string | null;
+    proposedCredit?: string | null;
+    proposedFocalPoint?: [number, number] | null;
+    clearAlt?: boolean;
+    clearCaption?: boolean;
+    clearCredit?: boolean;
+    hasNonAltPatch?: boolean;
     model?: string | null;
     totalTokens?: number | null;
     createdRelative: string;

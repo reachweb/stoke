@@ -16,7 +16,8 @@ use laravel::console::{Console, clap};
 use stoke_core::search::{SearchIndex, SemanticSearchIndex, SqliteFts5Search};
 use stoke_core::store::ContentWatcher;
 use stoke_mcp::{
-    CompositeAuditSink, EditorialReviewSink, McpAuditSink, McpPolicy, StokeMcpServer,
+    AssetMetaReviewSink, CompositeAuditSink, EditorialReviewSink, McpAuditSink, McpPolicy,
+    StokeMcpServer,
 };
 use tracing_subscriber::EnvFilter;
 
@@ -25,7 +26,9 @@ use crate::console::workspace_db::{
     is_same_workspace, parse_dotenv_file, probe_workspace_sql_connection,
     resolve_workspace_asset_url, resolve_workspace_signing_key,
 };
-use crate::services::mcp_sinks::{ReverbMcpEventHook, SqlAuditSink, SqlEditorialReviewSink};
+use crate::services::mcp_sinks::{
+    ReverbMcpEventHook, SqlAssetMetaReviewSink, SqlAuditSink, SqlEditorialReviewSink,
+};
 use crate::services::semantic_search::LaravelSemanticSearch;
 use crate::state::{AppState, AppStateOptions};
 
@@ -254,6 +257,13 @@ pub async fn build_mcp_server_from_state(
         } else {
             None
         };
+        let proposals_idx = if want_ops {
+            let idx = table_sets.len();
+            table_sets.push(&["ai_proposals"]);
+            Some(idx)
+        } else {
+            None
+        };
 
         if !table_sets.is_empty() {
             if let Some((connection_opt, probes)) =
@@ -280,7 +290,7 @@ pub async fn build_mcp_server_from_state(
                     }
                     let audit_sink: Arc<dyn McpAuditSink> = Arc::new(CompositeAuditSink::new(
                         Arc::new(sql_audit),
-                        Arc::new(ReverbMcpEventHook::new(ctx)),
+                        Arc::new(ReverbMcpEventHook::new(ctx.clone())),
                     ));
                     let review_sink: Arc<dyn EditorialReviewSink> = Arc::new(sql_review);
                     server = server
@@ -292,6 +302,15 @@ pub async fn build_mcp_server_from_state(
                         root = %state.root().display(),
                         "draft-only stdio session has no migrated operational database; downgraded drafts will not appear in /cp/ai-inbox until `stoke migrate --force` is run"
                     );
+                }
+
+                if proposals_idx.is_some_and(|i| probes[i]) {
+                    let mut sql_asset_meta = SqlAssetMetaReviewSink::new(ctx);
+                    if let Some(ref conn_name) = connection_opt {
+                        sql_asset_meta = sql_asset_meta.with_connection(conn_name.clone());
+                    }
+                    let asset_meta_sink: Arc<dyn AssetMetaReviewSink> = Arc::new(sql_asset_meta);
+                    server = server.with_asset_meta_review_sink(asset_meta_sink);
                 }
             } else if want_ops && policy.draft_only_policy {
                 tracing::warn!(
@@ -513,7 +532,7 @@ mod tests {
         line.clear();
         reader.read_line(&mut line).await.unwrap();
         let list_resp: serde_json::Value = serde_json::from_str(line.trim()).unwrap();
-        assert_eq!(list_resp["result"]["tools"].as_array().unwrap().len(), 24);
+        assert_eq!(list_resp["result"]["tools"].as_array().unwrap().len(), 25);
 
         drop(client_write);
         drop(reader);

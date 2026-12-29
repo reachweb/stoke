@@ -3766,3 +3766,493 @@ Pre-existing body that must never be deleted on reject.
         })
         .await
 }
+
+#[laravel::test]
+async fn mcp_update_asset_meta_stages_in_ai_inbox_enforces_etag_and_applies_full_patch()
+-> laravel::Result<()> {
+    let dir = build_workspace(true);
+    let app = build_app(dir.path());
+
+    app.scope(async || {
+        let admin = create_super_admin().await?;
+        let broadcasts = broadcast::fake();
+
+        let state = laravel::resolve::<app::state::AppState>().await?;
+        let img = image::RgbaImage::from_pixel(4, 4, image::Rgba([20, 40, 80, 255]));
+        let mut png_bytes = std::io::Cursor::new(Vec::new());
+        img.write_to(&mut png_bytes, image::ImageFormat::Png)
+            .expect("encode png");
+        let uploaded = state
+            .media_service
+            .upload(
+                "heroes/editorial.png",
+                png_bytes.into_inner(),
+                Some("image/png"),
+            )
+            .await
+            .expect("upload png");
+        let seeded_meta = state
+            .media_service
+            .update_meta(
+                &uploaded.path,
+                stoke_media::AssetMetaUpdate::new()
+                    .with_caption(Some("Temporary caption to clear")),
+            )
+            .await
+            .expect("seed caption");
+        let seeded_etag = stoke_media::asset_meta_etag(&seeded_meta).expect("seeded etag");
+
+        // Mint an MCP PAT with full scopes (site-wide draft_only_policy=true still stages writes).
+        let create_resp = app
+            .post("/cp/settings/tokens")
+            .acting_as(&admin)
+            .header("accept", "application/json")
+            .json(json!({
+                "name": "media-bot",
+                "scopes": ["mcp:read", "mcp:write", "mcp:publish"],
+                "draftOnly": false,
+                "expiresInDays": 30,
+                "rateLimitRpm": 120
+            }))
+            .await;
+        create_resp.assert_created();
+        let plaintext = create_resp.json()["token"]
+            .as_str()
+            .expect("pat")
+            .to_owned();
+
+        let session_id = initialize_mcp_session(&app, &plaintext).await;
+
+        // 1. First MCP update_asset_meta stages proposal #1 without touching `.meta/*.yaml`.
+        let staged1 = call_mcp_tool(
+            &app,
+            &plaintext,
+            &session_id,
+            2,
+            "update_asset_meta",
+            json!({
+                "path": "heroes/editorial.png",
+                "alt": "First staged alt",
+                "expected_etag": seeded_etag
+            }),
+        )
+        .await;
+        assert_eq!(staged1["staged"], true);
+        assert_eq!(staged1["policy_downgraded_to_draft"], true);
+        assert_eq!(staged1["status"], "pending");
+        let proposal1_id = staged1["proposal_id"].as_i64().expect("proposal1 id");
+
+        // 2. Second MCP update_asset_meta for same asset supersedes proposal #1 and stages #2
+        //    with alt, credit, focal_point, and clear_caption.
+        let staged2 = call_mcp_tool(
+            &app,
+            &plaintext,
+            &session_id,
+            3,
+            "update_asset_meta",
+            json!({
+                "path": "heroes/editorial.png",
+                "alt": "Editorial studio hero",
+                "credit": "Photo by Samira",
+                "focal_point": [0.25, 0.75],
+                "clear_caption": true,
+                "expected_etag": seeded_etag,
+                "commit_message": "Stage accessible alt and credit"
+            }),
+        )
+        .await;
+        assert_eq!(staged2["staged"], true);
+        assert_eq!(staged2["policy_downgraded_to_draft"], true);
+        let proposal2_id = staged2["proposal_id"].as_i64().expect("proposal2 id");
+        assert_ne!(proposal1_id, proposal2_id);
+
+        assert_eq!(
+            app::models::AiProposal::find_or_fail(proposal1_id)
+                .await?
+                .status,
+            "rejected",
+            "newer MCP staging must supersede previous pending proposal"
+        );
+
+        // Disk sidecar must still be untouched prior to CP approval.
+        let before_approve = state
+            .media_service
+            .get_meta(&uploaded.path)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(before_approve.alt, None);
+        assert_eq!(
+            before_approve.caption.as_deref(),
+            Some("Temporary caption to clear")
+        );
+
+        broadcasts.assert_broadcasted::<McpActionLogged>();
+
+        // 3. Staged proposal appears in GET /cp/ai-inbox.
+        let inbox = app
+            .get("/cp/ai-inbox")
+            .acting_as(&admin)
+            .header("accept", "application/json")
+            .await;
+        inbox.assert_ok();
+        let inbox_json: Value = inbox.json();
+        assert_eq!(inbox_json["summary"]["altTextProposalsCount"], 1);
+        assert_eq!(inbox_json["altTextProposals"][0]["id"], proposal2_id);
+        assert_eq!(
+            inbox_json["altTextProposals"][0]["proposedAlt"],
+            "Editorial studio hero"
+        );
+
+        // 4. Approve via POST /cp/ai/proposals/{id}/approve applies alt, credit, focal_point, and clears caption.
+        let approve_resp = app
+            .post(format!("/cp/ai/proposals/{proposal2_id}/approve"))
+            .acting_as(&admin)
+            .header("accept", "application/json")
+            .json(json!({}))
+            .await;
+        approve_resp.assert_ok();
+
+        let after_approve = state
+            .media_service
+            .get_meta(&uploaded.path)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(after_approve.alt.as_deref(), Some("Editorial studio hero"));
+        assert_eq!(after_approve.credit.as_deref(), Some("Photo by Samira"));
+        assert_eq!(after_approve.focal_point, [0.25, 0.75]);
+        assert_eq!(after_approve.caption, None);
+
+        // 5. Credit/focalPoint-only staged proposal appears in AI Inbox and fails with 409 Conflict
+        //    if sidecar ETag drifts before approval!
+        let current_etag = stoke_media::asset_meta_etag(&after_approve).expect("current etag");
+        let staged3 = call_mcp_tool(
+            &app,
+            &plaintext,
+            &session_id,
+            4,
+            "update_asset_meta",
+            json!({
+                "path": "heroes/editorial.png",
+                "credit": "Photo by Archive",
+                "focal_point": [0.5, 0.25],
+                "expected_etag": current_etag
+            }),
+        )
+        .await;
+        let proposal3_id = staged3["proposal_id"].as_i64().expect("proposal3 id");
+
+        let inbox_credit_only = app
+            .get("/cp/ai-inbox")
+            .acting_as(&admin)
+            .header("accept", "application/json")
+            .await;
+        inbox_credit_only.assert_ok();
+        assert_eq!(
+            inbox_credit_only.json()["altTextProposals"][0]["id"],
+            proposal3_id
+        );
+
+        // Simulate concurrent disk sidecar drift before human approves proposal #3.
+        state
+            .media_service
+            .update_meta(
+                &uploaded.path,
+                stoke_media::AssetMetaUpdate::new().with_caption(Some("Concurrent human edit")),
+            )
+            .await
+            .expect("concurrent sidecar edit");
+
+        let conflict_resp = app
+            .post(format!("/cp/ai/proposals/{proposal3_id}/approve"))
+            .acting_as(&admin)
+            .header("accept", "application/json")
+            .json(json!({}))
+            .await;
+        assert_eq!(conflict_resp.status().as_u16(), 409);
+        assert_eq!(conflict_resp.json()["error"], "etag_mismatch");
+        assert_eq!(
+            app::models::AiProposal::find_or_fail(proposal3_id)
+                .await?
+                .status,
+            "pending",
+            "409 conflict must leave proposal pending"
+        );
+
+        Ok(())
+    })
+    .await
+}
+
+#[laravel::test]
+async fn wave1_security_and_correctness_regressions_activity_rbac_and_safe_proposal_approvals()
+-> laravel::Result<()> {
+    use app::models::{AiProposal, AuditLog};
+
+    let dir = build_workspace(true);
+    let app = build_app(dir.path());
+
+    app.scope(async || {
+        let admin = create_super_admin().await?;
+        let state = laravel::resolve::<app::state::AppState>().await?;
+
+        let img = image::RgbaImage::from_pixel(4, 4, image::Rgba([90, 120, 150, 255]));
+        let mut png_buf = std::io::Cursor::new(Vec::new());
+        img.write_to(&mut png_buf, image::ImageFormat::Png)
+            .expect("encode png");
+        let png_bytes = png_buf.into_inner();
+
+        let alt_only_asset = state
+            .media_service
+            .upload("heroes/alt-only.png", png_bytes.clone(), Some("image/png"))
+            .await
+            .expect("upload alt-only");
+        let credit_only_asset = state
+            .media_service
+            .upload("heroes/credit-only.png", png_bytes.clone(), Some("image/png"))
+            .await
+            .expect("upload credit-only");
+        let clear_alt_asset = state
+            .media_service
+            .upload("heroes/clear-alt.png", png_bytes, Some("image/png"))
+            .await
+            .expect("upload clear-alt");
+
+        state
+            .media_service
+            .update_meta(
+                &credit_only_asset.path,
+                stoke_media::AssetMetaUpdate::new().with_alt(Some("Keep existing alt")),
+            )
+            .await
+            .expect("seed existing alt on credit-only asset");
+        state
+            .media_service
+            .update_meta(
+                &clear_alt_asset.path,
+                stoke_media::AssetMetaUpdate::new().with_alt(Some("Old alt to remove")),
+            )
+            .await
+            .expect("seed alt to clear");
+
+        // 1. RBAC Regression: user with `ai.view` + `entries.view:articles` (NO `assets.view`)
+        //    MUST NOT see an `mcp.tool.update_asset_meta` activity row even if its `diff_summary`
+        //    contains forged JSON `{"collection":"articles"}` or its `target_path` resembles a
+        //    collection path!
+        let _forged_mcp_asset_log = create!(AuditLog {
+            actor_type: "mcp_agent",
+            actor_id: Some("mcp_token:99".to_owned()),
+            transport: Some("streamable_http".to_owned()),
+            action: "mcp.tool.update_asset_meta",
+            target_path: Some("content/collections/articles/fake-asset.png".to_owned()),
+            diff_summary: Some(json!({ "collection": "articles" }).to_string()),
+            outcome: "ok",
+        })
+        .await?;
+        let _forged_mcp_entry_log = create!(AuditLog {
+            actor_type: "mcp_agent",
+            actor_id: Some("mcp_token:99".to_owned()),
+            transport: Some("streamable_http".to_owned()),
+            action: "mcp.tool.get_entry",
+            target_path: Some("content/collections/pages/secret.md".to_owned()),
+            diff_summary: Some(json!({ "collection": "articles" }).to_string()),
+            outcome: "ok",
+        })
+        .await?;
+
+        let articles_only_role = create!(Role {
+            handle: "articles_no_assets_w1",
+            title: "Articles Only",
+            permissions: json!(["ai.view", "entries.view:articles"]),
+        })
+        .await?;
+        let articles_only_user = create!(User {
+            name: "Articles Only Viewer",
+            email: "articles-only-w1@fieldnotes.dev",
+            password: "password-secret-123",
+        })
+        .await?;
+        assign_role(&articles_only_user, &articles_only_role).await?;
+
+        let scoped_inbox: Value = app
+            .get("/cp/ai-inbox")
+            .acting_as(&articles_only_user)
+            .header("accept", "application/json")
+            .await
+            .json();
+        let scoped_actions: Vec<&str> = scoped_inbox["activity"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|row| row["rawAction"].as_str())
+            .collect();
+        assert!(
+            !scoped_actions.contains(&"mcp.tool.update_asset_meta"),
+            "user without assets.view must never see forged mcp.tool.update_asset_meta row: {scoped_actions:?}"
+        );
+        assert!(
+            !scoped_actions.contains(&"mcp.tool.get_entry"),
+            "forged MCP diff_summary JSON must never grant collection visibility: {scoped_actions:?}"
+        );
+
+        // User WITH `assets.view` DOES see `mcp.tool.update_asset_meta`.
+        let assets_viewer_role = create!(Role {
+            handle: "assets_viewer_w1",
+            title: "Assets Viewer",
+            permissions: json!(["ai.view", "assets.view"]),
+        })
+        .await?;
+        let assets_viewer_user = create!(User {
+            name: "Assets Viewer",
+            email: "assets-viewer-w1@fieldnotes.dev",
+            password: "password-secret-123",
+        })
+        .await?;
+        assign_role(&assets_viewer_user, &assets_viewer_role).await?;
+        let assets_inbox: Value = app
+            .get("/cp/ai-inbox")
+            .acting_as(&assets_viewer_user)
+            .header("accept", "application/json")
+            .await
+            .json();
+        assert!(
+            assets_inbox["activity"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|row| row["rawAction"] == "mcp.tool.update_asset_meta"),
+            "user with assets.view should see mcp.tool.update_asset_meta"
+        );
+
+        // 2. Safe Bulk vs Single-Item Asset Proposals:
+        //    Seed one alt-only proposal, one MCP credit+focalPoint proposal, and one MCP clearAlt proposal.
+        let p_alt_only = create!(AiProposal {
+            kind: "alt_text",
+            status: "pending",
+            target_key: alt_only_asset.path.clone(),
+            collection: None::<String>,
+            site: None::<String>,
+            payload_json: json!({
+                "alt": "Safe bulk alt text"
+            })
+            .to_string(),
+            requested_by_user_id: Some(admin.id),
+            decided_by_user_id: None::<i64>,
+            decided_at: None::<laravel::time::Timestamp>,
+        })
+        .await?;
+        let p_credit_only = create!(AiProposal {
+            kind: "alt_text",
+            status: "pending",
+            target_key: credit_only_asset.path.clone(),
+            collection: None::<String>,
+            site: None::<String>,
+            payload_json: json!({
+                "source": "mcp",
+                "credit": "Photo by Nadia",
+                "focalPoint": [0.3, 0.7]
+            })
+            .to_string(),
+            requested_by_user_id: Some(admin.id),
+            decided_by_user_id: None::<i64>,
+            decided_at: None::<laravel::time::Timestamp>,
+        })
+        .await?;
+        let p_clear_alt = create!(AiProposal {
+            kind: "alt_text",
+            status: "pending",
+            target_key: clear_alt_asset.path.clone(),
+            collection: None::<String>,
+            site: None::<String>,
+            payload_json: json!({
+                "source": "mcp",
+                "clearAlt": true
+            })
+            .to_string(),
+            requested_by_user_id: Some(admin.id),
+            decided_by_user_id: None::<i64>,
+            decided_at: None::<laravel::time::Timestamp>,
+        })
+        .await?;
+
+        // Verify DTO fields exposed by GET /cp/ai-inbox.
+        let admin_inbox: Value = app
+            .get("/cp/ai-inbox")
+            .acting_as(&admin)
+            .header("accept", "application/json")
+            .await
+            .json();
+        let alt_list = admin_inbox["altTextProposals"].as_array().unwrap();
+        let dto_credit = alt_list
+            .iter()
+            .find(|p| p["id"] == p_credit_only.id)
+            .expect("credit-only proposal in inbox");
+        assert_eq!(dto_credit["source"], "mcp");
+        assert_eq!(dto_credit["proposedCredit"], "Photo by Nadia");
+        assert_eq!(dto_credit["hasNonAltPatch"], true);
+        let dto_clear = alt_list
+            .iter()
+            .find(|p| p["id"] == p_clear_alt.id)
+            .expect("clear-alt proposal in inbox");
+        assert_eq!(dto_clear["clearAlt"], true);
+        assert_eq!(dto_clear["hasNonAltPatch"], true);
+
+        // `approve-all` approves ONLY the alt-only proposal and skips both non-alt MCP proposals!
+        let bulk_resp = app
+            .post("/cp/ai/proposals/approve-all")
+            .acting_as(&admin)
+            .header("accept", "application/json")
+            .json(json!({ "kind": "alt_text" }))
+            .await;
+        bulk_resp.assert_ok();
+        let bulk_json: Value = bulk_resp.json();
+        assert_eq!(bulk_json["approvedCount"], 1);
+        assert_eq!(bulk_json["failedCount"], 0);
+        assert_eq!(bulk_json["skippedCount"], 2);
+        assert_eq!(bulk_json["remainingCount"], 2);
+
+        assert_eq!(AiProposal::find_or_fail(p_alt_only.id).await?.status, "approved");
+        assert_eq!(AiProposal::find_or_fail(p_credit_only.id).await?.status, "pending");
+        assert_eq!(AiProposal::find_or_fail(p_clear_alt.id).await?.status, "pending");
+
+        // Single-item approve succeeds for `credit`-only proposal even when `alt: ""` is passed
+        // (leaving existing alt untouched while applying credit + focal point).
+        let approve_credit = app
+            .post(format!("/cp/ai/proposals/{}/approve", p_credit_only.id))
+            .acting_as(&admin)
+            .header("accept", "application/json")
+            .json(json!({ "alt": "" }))
+            .await;
+        approve_credit.assert_ok();
+        let credit_meta = state
+            .media_service
+            .get_meta(&credit_only_asset.path)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(credit_meta.alt.as_deref(), Some("Keep existing alt"));
+        assert_eq!(credit_meta.credit.as_deref(), Some("Photo by Nadia"));
+        assert_eq!(credit_meta.focal_point, [0.3, 0.7]);
+
+        // Single-item approve succeeds for `clear_alt: true` proposal with empty `alt: ""`
+        // (clearing the existing alt text cleanly).
+        let approve_clear = app
+            .post(format!("/cp/ai/proposals/{}/approve", p_clear_alt.id))
+            .acting_as(&admin)
+            .header("accept", "application/json")
+            .json(json!({ "alt": "" }))
+            .await;
+        approve_clear.assert_ok();
+        let cleared_meta = state
+            .media_service
+            .get_meta(&clear_alt_asset.path)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(cleared_meta.alt, None);
+
+        Ok(())
+    })
+    .await
+}

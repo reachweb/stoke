@@ -1,4 +1,4 @@
-//! Schema and content authoring MCP tools (`T3.3`, scopes `mcp:schema`, `mcp:write`, `mcp:publish`).
+//! Schema and content authoring MCP tools (`T3.3`, `T10.1`, scopes `mcp:schema`, `mcp:write`, `mcp:publish`).
 //!
 //! - `create_collection` (`mcp:schema`)
 //! - `create_blueprint` (`mcp:schema`)
@@ -6,6 +6,7 @@
 //! - `delete_entry` (`mcp:write`, backlink guard, draft-only guard on published and scheduled entries)
 //! - `upsert_global` (`mcp:write` + publish guard)
 //! - `upsert_navigation` (`mcp:write` + publish guard + reference validation)
+//! - `update_asset_meta` (`mcp:write` + `mcp:publish` / draft-only staging + `AssetMetaReviewSink`)
 
 use chrono::{DateTime, Utc};
 use indexmap::IndexMap;
@@ -25,9 +26,13 @@ use stoke_core::schema::{
     FieldType, FieldValue, Fieldset, SectionPlacement, compile_blueprint_to_json_schema,
 };
 use stoke_core::store::{ContentGraph, MAX_LINEAGE_HOPS, UpsertEntryInput};
+use stoke_media::{
+    AssetMetaUpdate, MediaError, asset_meta_etag, normalize_asset_rel_path, sidecar_path_for,
+    validate_focal_point,
+};
 use stoke_templates::validate_template_name;
 
-use crate::auth::{EditorialReviewRequest, McpScope};
+use crate::auth::{AssetMetaReviewRequest, EditorialReviewRequest, McpScope};
 use crate::error::{McpErrorDetail, McpToolError};
 use crate::server::StokeMcpServer;
 use crate::tools::introspection::SortDirectionParam;
@@ -40,6 +45,9 @@ use crate::tools::{
 /// Maximum navigation tree nesting depth accepted by `upsert_navigation`.
 const MAX_NAV_DEPTH: usize = 64;
 
+/// Maximum character length permitted for asset sidecar text fields (`alt`, `caption`, `credit`).
+const MAX_ASSET_META_TEXT_CHARS: usize = 2_000;
+
 // =============================================================================
 // Tool Parameter Types
 // =============================================================================
@@ -47,41 +55,41 @@ const MAX_NAV_DEPTH: usize = 64;
 /// Input parameters for `create_collection`.
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
 pub struct CreateCollectionParams {
-    /// Collection handle (`^[a-z0-9_]+$`, e.g. `"articles"`).
+    /// Collection handle (`^[a-z0-9_]+$`).
     pub handle: String,
-    /// Human-readable display title.
+    /// Display title.
     pub title: String,
-    /// Optional URI route pattern (e.g. `"/blog/{slug}"` or `"/{parent_uri}/{slug}"`).
+    /// URI route pattern (e.g. `"/blog/{slug}"`).
     #[serde(default)]
     pub route: Option<String>,
-    /// Optional default MiniJinja template path (default: `"{handle}/show.html"`).
+    /// Default template (default: `"{handle}/show.html"`).
     #[serde(default)]
     pub template: Option<String>,
-    /// Optional default MiniJinja layout path (default: `"layouts/base.html"`).
+    /// Default layout (default: `"layouts/base.html"`).
     #[serde(default)]
     pub layout: Option<String>,
-    /// Whether entries use dated filenames (`YYYY-MM-DD.<slug>.md`).
+    /// Use dated filenames (`YYYY-MM-DD.<slug>.md`).
     #[serde(default)]
     pub dated: bool,
-    /// Whether the collection maintains a hierarchical page tree (`content/trees/collections/{handle}.yaml`).
+    /// Enable hierarchical page tree.
     #[serde(default)]
     pub structured: bool,
-    /// Default sort field handle (default: `"title"`).
+    /// Default sort field (default: `"title"`).
     #[serde(default)]
     pub sort_field: Option<String>,
-    /// Default sort direction (`"asc"` or `"desc"`, default: `"asc"`).
+    /// Default sort direction (`"asc"` | `"desc"`).
     #[serde(default)]
     pub sort_dir: Option<SortDirectionParam>,
-    /// Associated taxonomy handles.
+    /// Taxonomy handles.
     #[serde(default)]
     pub taxonomies: Vec<String>,
-    /// Optional list of enabled site handles (empty means all configured sites).
+    /// Enabled site handles (empty = all sites).
     #[serde(default)]
     pub sites: Vec<String>,
-    /// Optional default Blueprint key override.
+    /// Default Blueprint key override.
     #[serde(default)]
     pub default_blueprint: Option<String>,
-    /// Whether editorial revisions are tracked for entries in this collection.
+    /// Track editorial revisions.
     #[serde(default)]
     pub revisions: bool,
 }
@@ -89,31 +97,31 @@ pub struct CreateCollectionParams {
 /// Input parameters for `create_blueprint`.
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
 pub struct CreateBlueprintParams {
-    /// Target namespace (e.g. `"collections/articles"`, `"globals"`, `"taxonomies/tags"`, `"blocks"`, `"fieldsets"`).
+    /// Namespace (`"collections/<h>"`, `"globals"`, `"taxonomies/<h>"`, `"blocks"`, `"fieldsets"`).
     pub namespace: String,
     /// Schema handle (`^[a-z0-9_]+$`).
     pub handle: String,
-    /// Human-readable title.
+    /// Display title.
     pub title: String,
-    /// Optional description for editors and AI agents.
+    /// Schema description.
     #[serde(default)]
     pub description: Option<String>,
-    /// Optional Control Panel icon identifier.
+    /// Control Panel icon name.
     #[serde(default)]
     pub icon: Option<String>,
-    /// Optional hex accent color.
+    /// Hex accent color.
     #[serde(default)]
     pub color: Option<String>,
-    /// Ordered Blueprint sections mapping section handle -> `{ display, placement?, fields: [...] }`.
+    /// Sections map: `handle -> { display, placement?, fields }`.
     #[serde(default)]
     pub sections: Option<IndexMap<String, Value>>,
-    /// Direct field list when `namespace == "fieldsets"` (if omitted for fieldsets, fields from `sections` are flattened).
+    /// Direct fields list for `fieldsets` namespace.
     #[serde(default)]
     pub fields: Option<Vec<Value>>,
-    /// Allow overwriting an existing schema file (default: `false`).
+    /// Allow overwriting existing schema.
     #[serde(default)]
     pub overwrite: bool,
-    /// Optional BLAKE3 ETag of an existing schema file for optimistic concurrency updates.
+    /// BLAKE3 ETag for optimistic locking.
     #[serde(default)]
     pub expected_etag: Option<String>,
 }
@@ -145,38 +153,38 @@ impl From<UpsertEntryStatusParam> for EntryStatus {
 /// Input parameters for `upsert_entry`.
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
 pub struct UpsertEntryParams {
-    /// Optional existing entry ID. When omitted, reuses any existing entry matching `(collection, site, slug)` or generates a new ULID.
+    /// Existing entry ID (omitted: match `(collection, site, slug)` or new ULID).
     #[serde(default)]
     pub id: Option<String>,
-    /// Owning collection handle (must exist).
+    /// Owning collection handle.
     pub collection: String,
-    /// Optional blueprint key override (e.g. `"collections/articles/article"`).
+    /// Blueprint key override.
     #[serde(default)]
     pub blueprint: Option<String>,
-    /// Optional site handle (defaults to existing entry's site or the configured default site).
+    /// Site handle (defaults to entry/default site).
     #[serde(default)]
     pub site: Option<String>,
-    /// Optional multi-site translation lineage origin entry ID.
+    /// Multi-site origin entry ID.
     #[serde(default)]
     pub origin_id: Option<String>,
     /// URL slug (`^[a-z0-9]+(?:-[a-z0-9]+)*$`).
     pub slug: String,
-    /// Lifecycle status (default: `"draft"`). `"published"` and `"scheduled"` become `"in_review"` under draft-only policy or without `mcp:publish`.
+    /// Status (default: `"draft"`; live statuses downgrade to `"in_review"` without publish rights).
     #[serde(default)]
     pub status: UpsertEntryStatusParam,
-    /// Optional publication timestamp (RFC 3339).
+    /// Publication timestamp (RFC 3339).
     #[serde(default)]
     pub published_at: Option<DateTime<Utc>>,
-    /// Blueprint-governed content fields (plain Markdown strings on `aesop` fields automatically convert to `Vec<AesopNode>`).
+    /// Blueprint fields (Markdown strings on `aesop` fields convert automatically).
     #[serde(default)]
     pub data: IndexMap<String, Value>,
-    /// Optional trailing Markdown body after frontmatter.
+    /// Trailing Markdown body.
     #[serde(default)]
     pub body_markdown: Option<String>,
-    /// Optional BLAKE3 ETag for optimistic concurrency control.
+    /// BLAKE3 ETag for optimistic locking.
     #[serde(default)]
     pub expected_etag: Option<String>,
-    /// Optional human-readable commit/audit summary note.
+    /// Commit/audit summary note.
     #[serde(default)]
     pub commit_message: Option<String>,
 }
@@ -184,12 +192,12 @@ pub struct UpsertEntryParams {
 /// Input parameters for `delete_entry`.
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
 pub struct DeleteEntryParams {
-    /// Unique ID of the entry to delete.
+    /// Entry ID.
     pub id: String,
-    /// Force deletion even when other entries or navigations reference this entry (default: `false`).
+    /// Delete even if backlinks exist.
     #[serde(default)]
     pub force: bool,
-    /// Optional BLAKE3 ETag for optimistic concurrency control.
+    /// BLAKE3 ETag for optimistic locking.
     #[serde(default)]
     pub expected_etag: Option<String>,
 }
@@ -197,20 +205,20 @@ pub struct DeleteEntryParams {
 /// Input parameters for `upsert_global`.
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
 pub struct UpsertGlobalParams {
-    /// Global set handle (`^[a-z0-9_]+$`, e.g. `"site"`).
+    /// Global set handle (`^[a-z0-9_]+$`).
     pub handle: String,
-    /// Optional site handle (defaults to configured default site).
+    /// Site handle (default: default site).
     #[serde(default)]
     pub site: Option<String>,
-    /// Optional display title for the global set.
+    /// Display title.
     #[serde(default)]
     pub title: Option<String>,
-    /// Optional blueprint key override (default: `"globals/{handle}"`).
+    /// Blueprint key override.
     #[serde(default)]
     pub blueprint: Option<String>,
-    /// Global field values validated against the global Blueprint (when present).
+    /// Global field values.
     pub data: IndexMap<String, Value>,
-    /// Optional BLAKE3 ETag for optimistic concurrency control.
+    /// BLAKE3 ETag for optimistic locking.
     #[serde(default)]
     pub expected_etag: Option<String>,
 }
@@ -218,24 +226,24 @@ pub struct UpsertGlobalParams {
 /// Single node in a navigation tree passed to `upsert_navigation`.
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
 pub struct NavNodeInput {
-    /// Optional stable node identifier.
+    /// Node ID.
     #[serde(default)]
     pub id: Option<String>,
-    /// Display label shown in menus.
+    /// Menu label.
     pub title: String,
-    /// Optional referenced entry ID (must exist in the content graph).
+    /// Referenced entry ID.
     #[serde(default)]
     pub entry_id: Option<String>,
-    /// Optional explicit URL (`https://...`, `http://...`, `/path`, `#anchor`, `mailto:...`, `tel:...`).
+    /// Explicit URL (`https://`, `http://`, `/path`, `#anchor`, `mailto:`, `tel:`).
     #[serde(default)]
     pub url: Option<String>,
-    /// Optional link target attribute (e.g. `"_blank"`).
+    /// Link target (e.g. `"_blank"`).
     #[serde(default)]
     pub target: Option<String>,
-    /// Optional custom metadata fields.
+    /// Custom metadata fields.
     #[serde(default)]
     pub data: IndexMap<String, Value>,
-    /// Nested child navigation items.
+    /// Child nodes.
     #[serde(default)]
     pub children: Vec<NavNodeInput>,
 }
@@ -243,22 +251,56 @@ pub struct NavNodeInput {
 /// Input parameters for `upsert_navigation`.
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
 pub struct UpsertNavigationParams {
-    /// Navigation handle (`^[a-z0-9_]+$`, e.g. `"main"`).
+    /// Navigation handle (`^[a-z0-9_]+$`).
     pub handle: String,
-    /// Optional site handle (defaults to configured default site).
+    /// Site handle (default: default site).
     #[serde(default)]
     pub site: Option<String>,
-    /// Optional display title for the navigation menu.
+    /// Display title.
     #[serde(default)]
     pub title: Option<String>,
-    /// Optional maximum nesting depth enforced on `tree`.
+    /// Max tree depth.
     #[serde(default)]
     pub max_depth: Option<usize>,
-    /// Top-level navigation items.
+    /// Top-level items.
     pub tree: Vec<NavNodeInput>,
-    /// Optional BLAKE3 ETag for optimistic concurrency control.
+    /// BLAKE3 ETag for optimistic locking.
     #[serde(default)]
     pub expected_etag: Option<String>,
+}
+
+/// Input parameters for `update_asset_meta`.
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+pub struct UpdateAssetMetaParams {
+    /// Asset path on media disk (e.g. `"heroes/banner.png"`).
+    pub path: String,
+    /// Alt text (empty clears; max 2000 chars).
+    #[serde(default)]
+    pub alt: Option<String>,
+    /// Clear `alt`.
+    #[serde(default)]
+    pub clear_alt: bool,
+    /// Caption (empty clears; max 2000 chars).
+    #[serde(default)]
+    pub caption: Option<String>,
+    /// Clear `caption`.
+    #[serde(default)]
+    pub clear_caption: bool,
+    /// Credit (empty clears; max 2000 chars).
+    #[serde(default)]
+    pub credit: Option<String>,
+    /// Clear `credit`.
+    #[serde(default)]
+    pub clear_credit: bool,
+    /// Focal point `[x, y]` in `0.0..=1.0`.
+    #[serde(default)]
+    pub focal_point: Option<[f32; 2]>,
+    /// Sidecar BLAKE3 ETag for optimistic locking.
+    #[serde(default)]
+    pub expected_etag: Option<String>,
+    /// Commit/audit summary note.
+    #[serde(default)]
+    pub commit_message: Option<String>,
 }
 
 // =============================================================================
@@ -1161,6 +1203,295 @@ impl StokeMcpServer {
         )
         .await
     }
+
+    #[tool(
+        name = "update_asset_meta",
+        description = "Update asset .meta/*.yaml (alt, caption, credit, focal_point) with ETag locking and draft-only staging.",
+        annotations(
+            title = "Update Asset Meta",
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
+    )]
+    pub async fn update_asset_meta(
+        &self,
+        Parameters(params): Parameters<UpdateAssetMetaParams>,
+        context: RequestContext<RoleServer>,
+    ) -> Result<CallToolResult, McpToolError> {
+        self.execute_tool(
+            &context,
+            "update_asset_meta",
+            McpScope::Write,
+            move |caller| async move {
+                let norm_path = normalize_asset_rel_path(&params.path).map_err(|err| {
+                    tracing::warn!(
+                        target: "stoke::mcp::media",
+                        path = %params.path,
+                        error = %err,
+                        "blocked unsafe asset path in update_asset_meta"
+                    );
+                    McpToolError::path_traversal_blocked(
+                        "Unsafe asset path: must be a clean relative path without traversal, leading slashes, or reserved '.meta' segments.",
+                    )
+                })?;
+
+                let alt_patch = resolve_asset_meta_text_patch(
+                    "alt",
+                    params.alt.as_deref(),
+                    params.clear_alt,
+                    "clear_alt",
+                )?;
+                let caption_patch = resolve_asset_meta_text_patch(
+                    "caption",
+                    params.caption.as_deref(),
+                    params.clear_caption,
+                    "clear_caption",
+                )?;
+                let credit_patch = resolve_asset_meta_text_patch(
+                    "credit",
+                    params.credit.as_deref(),
+                    params.clear_credit,
+                    "clear_credit",
+                )?;
+
+                if let Some(fp) = params.focal_point {
+                    validate_focal_point(fp).map_err(|err| {
+                        McpToolError::blueprint_validation_failed(
+                            format!("Invalid focal_point for '{norm_path}': {err}"),
+                            vec![McpErrorDetail {
+                                field_path: "focal_point".to_owned(),
+                                rule: "range".to_owned(),
+                                expected: "Two finite coordinates [x, y] in 0.0..=1.0".to_owned(),
+                                actual: format!("[{}, {}]", fp[0], fp[1]),
+                                fix_hint: "Pass [x, y] with values between 0.0 and 1.0, e.g. [0.5, 0.5]."
+                                    .to_owned(),
+                            }],
+                            None,
+                        )
+                    })?;
+                }
+
+                if alt_patch.is_none()
+                    && caption_patch.is_none()
+                    && credit_patch.is_none()
+                    && params.focal_point.is_none()
+                {
+                    return Err(McpToolError::blueprint_validation_failed(
+                        "Empty metadata patch: specify at least one of alt, clear_alt, caption, clear_caption, credit, clear_credit, or focal_point.",
+                        vec![McpErrorDetail {
+                            field_path: "patch".to_owned(),
+                            rule: "required".to_owned(),
+                            expected: "At least one metadata field update or clear flag".to_owned(),
+                            actual: "<empty>".to_owned(),
+                            fix_hint: "Provide e.g. alt, caption, credit, focal_point, or clear_alt: true."
+                                .to_owned(),
+                        }],
+                        None,
+                    ));
+                }
+
+                let notes = match params.commit_message.as_deref() {
+                    Some(raw) if raw.contains('\0') => {
+                        return Err(McpToolError::blueprint_validation_failed(
+                            "Parameter 'commit_message' must not contain NUL bytes.",
+                            vec![McpErrorDetail {
+                                field_path: "commit_message".to_owned(),
+                                rule: "no_nul".to_owned(),
+                                expected: "UTF-8 string without NUL bytes".to_owned(),
+                                actual: "<contains NUL>".to_owned(),
+                                fix_hint: "Remove NUL characters from 'commit_message'.".to_owned(),
+                            }],
+                            None,
+                        ));
+                    }
+                    Some(raw) => {
+                        let trimmed = raw.trim();
+                        if trimmed.chars().count() > MAX_ASSET_META_TEXT_CHARS {
+                            return Err(McpToolError::blueprint_validation_failed(
+                                format!(
+                                    "Parameter 'commit_message' exceeds maximum length of {MAX_ASSET_META_TEXT_CHARS} characters."
+                                ),
+                                vec![McpErrorDetail {
+                                    field_path: "commit_message".to_owned(),
+                                    rule: "max_length".to_owned(),
+                                    expected: format!("At most {MAX_ASSET_META_TEXT_CHARS} characters"),
+                                    actual: format!("{} characters", trimmed.chars().count()),
+                                    fix_hint: "Shorten 'commit_message'.".to_owned(),
+                                }],
+                                None,
+                            ));
+                        }
+                        (!trimmed.is_empty()).then(|| trimmed.to_owned())
+                    }
+                    None => None,
+                };
+
+                let policy = self.policy();
+                let requires_staging =
+                    caller.effective_draft_only(&policy) || !caller.has_scope(McpScope::Publish.as_str());
+
+                if requires_staging {
+                    let exists = self
+                        .media_service()
+                        .disk()
+                        .exists(&norm_path)
+                        .await
+                        .map_err(|err| map_media_error(err, &norm_path))?;
+                    if !exists {
+                        return Err(McpToolError::not_found(format!(
+                            "Asset '{norm_path}' was not found."
+                        )));
+                    }
+
+                    let before_meta = self
+                        .media_service()
+                        .get_meta(&norm_path)
+                        .await
+                        .map_err(|err| map_media_error(err, &norm_path))?;
+                    let before_etag = before_meta.as_ref().and_then(asset_meta_etag);
+
+                    if let Some(ref expected) = params.expected_etag
+                        && before_etag.as_deref() != Some(expected.as_str())
+                    {
+                        return Err(McpToolError::conflict_etag_mismatch(format!(
+                            "ETag conflict for asset '{norm_path}': expected '{expected}', but current ETag is {}. Refetch 'stoke://assets/{norm_path}/meta' and retry with the latest etag.",
+                            before_etag.as_deref().unwrap_or("<none>")
+                        )));
+                    }
+
+                    let Some(sink) = self.asset_meta_review_sink() else {
+                        return Err(McpToolError::draft_policy_enforced(
+                            "Cannot update asset metadata directly while draft-only policy is active or caller lacks 'mcp:publish' scope, and no approval inbox sink is configured.",
+                        ));
+                    };
+
+                    let req = AssetMetaReviewRequest {
+                        path: norm_path.clone(),
+                        alt: match &alt_patch {
+                            Some(Some(val)) => Some(val.clone()),
+                            _ => None,
+                        },
+                        caption: match &caption_patch {
+                            Some(Some(val)) => Some(val.clone()),
+                            _ => None,
+                        },
+                        credit: match &credit_patch {
+                            Some(Some(val)) => Some(val.clone()),
+                            _ => None,
+                        },
+                        focal_point: params.focal_point,
+                        clear_alt: matches!(alt_patch, Some(None)),
+                        clear_caption: matches!(caption_patch, Some(None)),
+                        clear_credit: matches!(credit_patch, Some(None)),
+                        expected_etag: params.expected_etag.clone().or_else(|| before_etag.clone()),
+                        actor_id: caller.actor_id.clone(),
+                        actor_type: caller.actor_type.clone(),
+                        user_id: caller.user_id,
+                        notes: notes.clone(),
+                    };
+
+                    let receipt = sink.stage_asset_meta(req).await.map_err(|err| {
+                        McpToolError::internal_error(format!(
+                            "Failed to stage asset metadata proposal for '{norm_path}': {err}"
+                        ))
+                    })?;
+
+                    let diff_summary = notes.unwrap_or_else(|| {
+                        format!("Staged asset metadata proposal for '{norm_path}' (awaiting approval)")
+                    });
+
+                    return ToolOutcome::json(&json!({
+                        "path": norm_path,
+                        "staged": true,
+                        "policy_downgraded_to_draft": true,
+                        "proposal_id": receipt.proposal_id,
+                        "status": receipt.status,
+                    }))
+                    .map(|o| {
+                        o.with_target_path(norm_path)
+                            .with_diff_summary(diff_summary)
+                            .with_before_hash(before_etag)
+                    });
+                }
+
+                // Capture pre-update ETag for audit history / diff detection; the authoritative
+                // optimistic-concurrency check runs atomically inside `MediaService::write_lock`.
+                let before_etag = self
+                    .media_service()
+                    .get_meta(&norm_path)
+                    .await
+                    .map_err(|err| map_media_error(err, &norm_path))?
+                    .as_ref()
+                    .and_then(asset_meta_etag);
+
+                let mut patch = AssetMetaUpdate::new();
+                patch.alt = alt_patch;
+                patch.caption = caption_patch;
+                patch.credit = credit_patch;
+                patch.focal_point = params.focal_point;
+
+                let updated_meta = self
+                    .media_service()
+                    .update_meta_with_etag(&norm_path, patch, params.expected_etag.as_deref())
+                    .await
+                    .map_err(|err| map_media_error(err, &norm_path))?;
+                let after_etag = asset_meta_etag(&updated_meta);
+
+                let sidecar_rel = sidecar_path_for(&norm_path)
+                    .map_err(|err| map_media_error(err, &norm_path))?;
+                let cfg = self.content_store().config();
+                let workspace_sidecar_path = if let Some(raw_root) = cfg
+                    .storage
+                    .local_disk_root(self.media_service().disk_name())
+                {
+                    let ws_root = self.content_store().root().to_path_buf();
+                    let raw_root_owned = raw_root.to_owned();
+                    let normalized_root = tokio::task::spawn_blocking(move || {
+                        normalize_workspace_disk_root(&ws_root, &raw_root_owned)
+                    })
+                    .await
+                    .ok()
+                    .flatten();
+                    normalized_root.map(|trimmed| {
+                        if trimmed.is_empty() {
+                            sidecar_rel.clone()
+                        } else {
+                            format!("{trimmed}/{sidecar_rel}")
+                        }
+                    })
+                } else {
+                    None
+                };
+
+                let changed_files = if before_etag != after_etag {
+                    workspace_sidecar_path.clone().into_iter().collect()
+                } else {
+                    Vec::new()
+                };
+
+                let target_path = workspace_sidecar_path.unwrap_or_else(|| norm_path.clone());
+                let diff_summary = notes
+                    .unwrap_or_else(|| format!("Updated asset metadata for '{norm_path}'"));
+
+                ToolOutcome::json(&json!({
+                    "path": norm_path,
+                    "meta": updated_meta,
+                    "etag": after_etag,
+                    "policy_downgraded_to_draft": false,
+                }))
+                .map(|o| {
+                    o.with_target_path(target_path)
+                        .with_diff_summary(diff_summary)
+                        .with_changed_files(changed_files)
+                        .with_before_hash(before_etag)
+                        .with_after_hash(after_etag)
+                })
+            },
+        )
+        .await
+    }
 }
 
 // =============================================================================
@@ -1560,6 +1891,176 @@ fn is_safe_nav_url(url: &str) -> bool {
         || lower.starts_with("http://")
         || lower.starts_with("mailto:")
         || lower.starts_with("tel:")
+}
+
+fn resolve_asset_meta_text_patch(
+    field_name: &str,
+    raw: Option<&str>,
+    clear_flag: bool,
+    clear_field_name: &str,
+) -> Result<Option<Option<String>>, McpToolError> {
+    if let Some(text) = raw {
+        if text.contains('\0') {
+            return Err(McpToolError::blueprint_validation_failed(
+                format!("Parameter '{field_name}' must not contain NUL bytes."),
+                vec![McpErrorDetail {
+                    field_path: field_name.to_owned(),
+                    rule: "no_nul".to_owned(),
+                    expected: "UTF-8 string without NUL bytes".to_owned(),
+                    actual: "<contains NUL>".to_owned(),
+                    fix_hint: format!("Remove NUL characters from '{field_name}'."),
+                }],
+                None,
+            ));
+        }
+        let trimmed = text.trim();
+        if clear_flag && !trimmed.is_empty() {
+            return Err(McpToolError::blueprint_validation_failed(
+                format!(
+                    "Conflicting parameters: cannot set both non-empty '{field_name}' and '{clear_field_name}: true'."
+                ),
+                vec![McpErrorDetail {
+                    field_path: field_name.to_owned(),
+                    rule: "conflict".to_owned(),
+                    expected: format!("Either '{field_name}' or '{clear_field_name}: true'"),
+                    actual: trimmed.to_owned(),
+                    fix_hint: format!(
+                        "Omit '{field_name}' when clearing, or set '{clear_field_name}: false'."
+                    ),
+                }],
+                None,
+            ));
+        }
+        if trimmed.chars().count() > MAX_ASSET_META_TEXT_CHARS {
+            return Err(McpToolError::blueprint_validation_failed(
+                format!(
+                    "Parameter '{field_name}' exceeds maximum length of {MAX_ASSET_META_TEXT_CHARS} characters."
+                ),
+                vec![McpErrorDetail {
+                    field_path: field_name.to_owned(),
+                    rule: "max_length".to_owned(),
+                    expected: format!("At most {MAX_ASSET_META_TEXT_CHARS} characters"),
+                    actual: format!("{} characters", trimmed.chars().count()),
+                    fix_hint: format!(
+                        "Shorten '{field_name}' to {MAX_ASSET_META_TEXT_CHARS} characters or fewer."
+                    ),
+                }],
+                None,
+            ));
+        }
+        if trimmed.is_empty() {
+            return Ok(Some(None));
+        }
+        return Ok(Some(Some(trimmed.to_owned())));
+    }
+
+    if clear_flag {
+        return Ok(Some(None));
+    }
+
+    Ok(None)
+}
+
+fn collect_clean_rel_parts(path: &std::path::Path) -> Option<String> {
+    let mut parts = Vec::new();
+    for comp in path.components() {
+        match comp {
+            std::path::Component::Normal(seg) => parts.push(seg.to_str()?.to_owned()),
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir
+            | std::path::Component::RootDir
+            | std::path::Component::Prefix(_) => return None,
+        }
+    }
+    Some(parts.join("/"))
+}
+
+fn normalize_workspace_disk_root(
+    workspace_root: &std::path::Path,
+    raw_disk_root: &str,
+) -> Option<String> {
+    let replaced = raw_disk_root.trim().replace('\\', "/");
+    if replaced.is_empty() {
+        return Some(String::new());
+    }
+    let bytes = replaced.as_bytes();
+    let has_drive_prefix = bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':';
+    let raw_path = std::path::Path::new(&replaced);
+
+    if raw_path.is_absolute() || has_drive_prefix {
+        if let Ok(rel) = raw_path.strip_prefix(workspace_root)
+            && let Some(clean) = collect_clean_rel_parts(rel)
+        {
+            return Some(clean);
+        }
+        let canon_root = std::fs::canonicalize(workspace_root).ok()?;
+        let canon_disk = std::fs::canonicalize(raw_path).ok()?;
+        let rel = canon_disk.strip_prefix(&canon_root).ok()?;
+        return collect_clean_rel_parts(rel);
+    }
+
+    collect_clean_rel_parts(raw_path)
+}
+
+fn map_media_error(err: MediaError, path: &str) -> McpToolError {
+    match err {
+        MediaError::AssetNotFound(_) => {
+            McpToolError::not_found(format!("Asset '{path}' was not found."))
+        }
+        MediaError::EtagMismatch {
+            path,
+            expected,
+            actual,
+        } => McpToolError::conflict_etag_mismatch(format!(
+            "ETag conflict for asset '{path}': expected '{expected}', but current ETag is {actual}. Refetch 'stoke://assets/{path}/meta' and retry with the latest etag."
+        )),
+        MediaError::InvalidPath(msg) => {
+            tracing::warn!(
+                target: "stoke::mcp::media",
+                path = %path,
+                error = %msg,
+                "blocked unsafe asset path during media operation"
+            );
+            McpToolError::path_traversal_blocked(
+                "Unsafe asset path: must be a clean relative path within the media root.",
+            )
+        }
+        MediaError::InvalidFocalPoint { x, y } => McpToolError::blueprint_validation_failed(
+            format!("Invalid focal_point [{x}, {y}] for '{path}'."),
+            vec![McpErrorDetail {
+                field_path: "focal_point".to_owned(),
+                rule: "range".to_owned(),
+                expected: "Two finite coordinates [x, y] in 0.0..=1.0".to_owned(),
+                actual: format!("[{x}, {y}]"),
+                fix_hint: "Pass [x, y] with values between 0.0 and 1.0.".to_owned(),
+            }],
+            None,
+        ),
+        MediaError::SidecarParse(msg) | MediaError::SidecarSerialize(msg) => {
+            tracing::warn!(
+                target: "stoke::mcp::media",
+                path = %path,
+                error = %msg,
+                "sidecar metadata error"
+            );
+            McpToolError::blueprint_validation_failed(
+                format!("Sidecar metadata error for '{path}'."),
+                vec![],
+                None,
+            )
+        }
+        other => {
+            tracing::warn!(
+                target: "stoke::mcp::media",
+                path = %path,
+                error = %other,
+                "media metadata operation failed"
+            );
+            McpToolError::internal_error(format!(
+                "Media metadata operation failed for '{path}'."
+            ))
+        }
+    }
 }
 
 async fn read_file_blake3(root: &std::path::Path, rel: &str) -> Option<String> {
@@ -2312,5 +2813,380 @@ mod tests {
         assert!(!is_err, "unexpected error: {resp}");
         assert_eq!(resp["status"], "scheduled");
         assert_eq!(resp["policy_downgraded_to_draft"], false);
+    }
+
+    #[derive(Debug, Default)]
+    struct RecordingAssetMetaSink {
+        requests: std::sync::Mutex<Vec<crate::auth::AssetMetaReviewRequest>>,
+    }
+
+    impl RecordingAssetMetaSink {
+        fn snapshot(&self) -> Vec<crate::auth::AssetMetaReviewRequest> {
+            self.requests.lock().expect("asset meta sink lock").clone()
+        }
+    }
+
+    impl crate::auth::AssetMetaReviewSink for RecordingAssetMetaSink {
+        fn stage_asset_meta<'a>(
+            &'a self,
+            request: crate::auth::AssetMetaReviewRequest,
+        ) -> crate::auth::BoxFuture<'a, Result<crate::auth::AssetMetaReviewReceipt, String>> {
+            let mut guard = self.requests.lock().expect("asset meta sink lock");
+            guard.push(request);
+            let id = guard.len() as i64;
+            Box::pin(async move {
+                Ok(crate::auth::AssetMetaReviewReceipt {
+                    proposal_id: Some(id),
+                    status: "pending".to_owned(),
+                })
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn update_asset_meta_direct_write_etag_and_clearing_work() {
+        let fx = build_rich_fixture(McpPolicy::default()).await;
+
+        let initial_meta = fx
+            .server
+            .media_service()
+            .get_meta("heroes/banner.png")
+            .await
+            .unwrap()
+            .expect("fixture sidecar");
+        let initial_etag = stoke_media::asset_meta_etag(&initial_meta).expect("initial etag");
+
+        // 1. Direct write with matching expected_etag updates alt, credit, focal_point, and clears caption.
+        let (is_err, resp) = call_tool_via_mcp(
+            fx.server.clone(),
+            "update_asset_meta",
+            json!({
+                "path": "heroes/banner.png",
+                "alt": "Updated studio banner",
+                "clear_caption": true,
+                "credit": "Photo by Ada",
+                "focal_point": [0.75, 0.25],
+                "expected_etag": initial_etag,
+                "commit_message": "Refine hero alt text"
+            }),
+        )
+        .await;
+        assert!(!is_err, "unexpected error: {resp}");
+        assert_eq!(resp["path"], "heroes/banner.png");
+        assert_eq!(resp["policy_downgraded_to_draft"], false);
+        assert_eq!(resp["meta"]["alt"], "Updated studio banner");
+        assert!(resp["meta"].get("caption").is_none());
+        assert_eq!(resp["meta"]["credit"], "Photo by Ada");
+        assert_eq!(resp["meta"]["focal_point"], json!([0.75, 0.25]));
+        let updated_etag = resp["etag"].as_str().expect("updated etag").to_owned();
+        assert_ne!(updated_etag, initial_etag);
+
+        let audit = fx.audit_sink.snapshot();
+        let last = audit.last().expect("audit row");
+        assert_eq!(last.action, "mcp.tool.update_asset_meta");
+        assert_eq!(last.outcome, "ok");
+        assert_eq!(
+            last.changed_files,
+            vec!["storage/app/public/assets/heroes/.meta/banner.png.yaml"]
+        );
+
+        // 2. Idempotent repeat with identical values writes zero files (changed_files empty, same ETag).
+        let (is_err, noop_resp) = call_tool_via_mcp(
+            fx.server.clone(),
+            "update_asset_meta",
+            json!({
+                "path": "heroes/banner.png",
+                "alt": "Updated studio banner",
+                "expected_etag": updated_etag
+            }),
+        )
+        .await;
+        assert!(!is_err, "unexpected error: {noop_resp}");
+        assert_eq!(noop_resp["etag"], updated_etag);
+        assert!(
+            fx.audit_sink
+                .snapshot()
+                .last()
+                .expect("audit row")
+                .changed_files
+                .is_empty(),
+            "unchanged metadata update must not report changed_files"
+        );
+
+        // 3. Stale expected_etag fails with CONFLICT_ETAG_MISMATCH.
+        let (is_err, conflict) = call_tool_via_mcp(
+            fx.server.clone(),
+            "update_asset_meta",
+            json!({
+                "path": "heroes/banner.png",
+                "alt": "Stale edit",
+                "expected_etag": initial_etag
+            }),
+        )
+        .await;
+        assert!(is_err);
+        assert_eq!(conflict["error"]["code"], CONFLICT_ETAG_MISMATCH);
+
+        // 4. Empty string clears alt text.
+        let (is_err, cleared) = call_tool_via_mcp(
+            fx.server.clone(),
+            "update_asset_meta",
+            json!({
+                "path": "heroes/banner.png",
+                "alt": "",
+                "expected_etag": updated_etag
+            }),
+        )
+        .await;
+        assert!(!is_err, "unexpected error: {cleared}");
+        assert!(cleared["meta"].get("alt").is_none());
+    }
+
+    #[tokio::test]
+    async fn update_asset_meta_validates_inputs_paths_missing_assets_and_scopes() {
+        let fx = build_rich_fixture(McpPolicy::default()).await;
+
+        // Invalid focal point -> BLUEPRINT_VALIDATION_FAILED
+        let (is_err, bad_fp) = call_tool_via_mcp(
+            fx.server.clone(),
+            "update_asset_meta",
+            json!({
+                "path": "heroes/banner.png",
+                "focal_point": [1.5, 0.5]
+            }),
+        )
+        .await;
+        assert!(is_err);
+        assert_eq!(bad_fp["error"]["code"], BLUEPRINT_VALIDATION_FAILED);
+
+        // Empty patch -> BLUEPRINT_VALIDATION_FAILED
+        let (is_err, empty) = call_tool_via_mcp(
+            fx.server.clone(),
+            "update_asset_meta",
+            json!({ "path": "heroes/banner.png" }),
+        )
+        .await;
+        assert!(is_err);
+        assert_eq!(empty["error"]["code"], BLUEPRINT_VALIDATION_FAILED);
+
+        // Oversized (> 2000 chars) and NUL byte strings -> BLUEPRINT_VALIDATION_FAILED
+        let (is_err, long_alt) = call_tool_via_mcp(
+            fx.server.clone(),
+            "update_asset_meta",
+            json!({
+                "path": "heroes/banner.png",
+                "alt": "a".repeat(2_001)
+            }),
+        )
+        .await;
+        assert!(is_err);
+        assert_eq!(long_alt["error"]["code"], BLUEPRINT_VALIDATION_FAILED);
+
+        let (is_err, nul_alt) = call_tool_via_mcp(
+            fx.server.clone(),
+            "update_asset_meta",
+            json!({
+                "path": "heroes/banner.png",
+                "alt": "hello\0world"
+            }),
+        )
+        .await;
+        assert!(is_err);
+        assert_eq!(nul_alt["error"]["code"], BLUEPRINT_VALIDATION_FAILED);
+
+        // Traversal and .meta paths -> PATH_TRAVERSAL_BLOCKED
+        for bad_path in [
+            "../secret.png",
+            "heroes/.meta/banner.png.yaml",
+            "/etc/passwd",
+        ] {
+            let (is_err, resp) = call_tool_via_mcp(
+                fx.server.clone(),
+                "update_asset_meta",
+                json!({ "path": bad_path, "alt": "No" }),
+            )
+            .await;
+            assert!(is_err, "expected error for path '{bad_path}'");
+            assert_eq!(resp["error"]["code"], PATH_TRAVERSAL_BLOCKED);
+        }
+
+        // Missing asset -> NOT_FOUND
+        let (is_err, missing) = call_tool_via_mcp(
+            fx.server.clone(),
+            "update_asset_meta",
+            json!({ "path": "heroes/does-not-exist.png", "alt": "Missing" }),
+        )
+        .await;
+        assert!(is_err);
+        assert_eq!(missing["error"]["code"], crate::error::NOT_FOUND);
+
+        // Read-only caller lacking `mcp:write` -> UNAUTHORIZED_SCOPE
+        let ro_caller = McpCallerContext::from_token(
+            5,
+            None,
+            "mcp_token:5",
+            vec!["mcp:read".to_owned()],
+            true,
+        );
+        let ro_server = fx.server.clone().with_default_caller(ro_caller);
+        let (is_err, denied) = call_tool_via_mcp(
+            ro_server,
+            "update_asset_meta",
+            json!({ "path": "heroes/banner.png", "alt": "Denied" }),
+        )
+        .await;
+        assert!(is_err);
+        assert_eq!(denied["error"]["code"], UNAUTHORIZED_SCOPE);
+    }
+
+    #[tokio::test]
+    async fn update_asset_meta_draft_only_stages_with_sink_and_fails_closed_without_sink() {
+        let draft_policy = McpPolicy {
+            read_only: false,
+            draft_only_policy: true,
+        };
+
+        // 1. Without AssetMetaReviewSink -> fails closed with DRAFT_POLICY_ENFORCED and audits denied.
+        let fx_no_sink = build_rich_fixture(draft_policy).await;
+        let (is_err, blocked) = call_tool_via_mcp(
+            fx_no_sink.server.clone(),
+            "update_asset_meta",
+            json!({
+                "path": "heroes/banner.png",
+                "alt": "Should fail closed"
+            }),
+        )
+        .await;
+        assert!(is_err);
+        assert_eq!(blocked["error"]["code"], DRAFT_POLICY_ENFORCED);
+        let denied_audit = fx_no_sink.audit_sink.snapshot();
+        assert_eq!(denied_audit.last().unwrap().outcome, "denied");
+        // Verify sidecar on disk stayed untouched.
+        let untouched = fx_no_sink
+            .server
+            .media_service()
+            .get_meta("heroes/banner.png")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(untouched.alt.as_deref(), Some("Studio hero banner"));
+
+        // 2. With AssetMetaReviewSink -> stages proposal without touching .meta/*.yaml.
+        let meta_sink = std::sync::Arc::new(RecordingAssetMetaSink::default());
+        let staged_server = fx_no_sink
+            .server
+            .clone()
+            .with_asset_meta_review_sink(meta_sink.clone());
+
+        let (is_err, staged) = call_tool_via_mcp(
+            staged_server,
+            "update_asset_meta",
+            json!({
+                "path": "heroes/banner.png",
+                "alt": "Proposed accessible alt",
+                "credit": "Photo Studio",
+                "focal_point": [0.4, 0.6],
+                "clear_caption": true,
+                "commit_message": "Needs editor sign-off"
+            }),
+        )
+        .await;
+        assert!(!is_err, "unexpected error: {staged}");
+        assert_eq!(staged["path"], "heroes/banner.png");
+        assert_eq!(staged["staged"], true);
+        assert_eq!(staged["policy_downgraded_to_draft"], true);
+        assert_eq!(staged["proposal_id"], 1);
+        assert_eq!(staged["status"], "pending");
+
+        let recorded = meta_sink.snapshot();
+        assert_eq!(recorded.len(), 1);
+        assert_eq!(recorded[0].path, "heroes/banner.png");
+        assert_eq!(recorded[0].alt.as_deref(), Some("Proposed accessible alt"));
+        assert_eq!(recorded[0].credit.as_deref(), Some("Photo Studio"));
+        assert_eq!(recorded[0].focal_point, Some([0.4, 0.6]));
+        assert!(recorded[0].clear_caption);
+        assert!(!recorded[0].clear_alt);
+        assert!(recorded[0].expected_etag.is_some());
+        assert_eq!(recorded[0].notes.as_deref(), Some("Needs editor sign-off"));
+
+        let ok_audit = fx_no_sink.audit_sink.snapshot();
+        let last_audit = ok_audit.last().unwrap();
+        assert_eq!(last_audit.outcome, "ok");
+        assert!(last_audit.changed_files.is_empty());
+
+        // Sidecar on disk must remain untouched until human approval!
+        let still_untouched = fx_no_sink
+            .server
+            .media_service()
+            .get_meta("heroes/banner.png")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(still_untouched.alt.as_deref(), Some("Studio hero banner"));
+        assert_eq!(still_untouched.caption.as_deref(), Some("Primary banner"));
+    }
+
+    #[tokio::test]
+    async fn update_asset_meta_external_absolute_disk_root_omits_changed_files() {
+        let fx = build_rich_fixture(McpPolicy::default()).await;
+        let external_dir = tempfile::TempDir::new().expect("external temp dir");
+
+        // Configure `storage.asset_root` to an absolute directory OUTSIDE the workspace root.
+        let ext_path_str = external_dir.path().to_string_lossy().replace('\\', "/");
+        let existing_cfg =
+            std::fs::read_to_string(fx.dir.path().join("config/stoke.yaml")).unwrap();
+        let replaced_cfg = existing_cfg.replace(
+            "asset_root: storage/app/public/assets",
+            &format!("asset_root: \"{ext_path_str}\""),
+        );
+        assert_ne!(replaced_cfg, existing_cfg, "fixture config must contain asset_root");
+        write_fixture_file(fx.dir.path(), "config/stoke.yaml", &replaced_cfg);
+        fx.server.content_store().reload_full().await.unwrap();
+
+        let (is_err, resp) = call_tool_via_mcp(
+            fx.server.clone(),
+            "update_asset_meta",
+            json!({
+                "path": "heroes/banner.png",
+                "alt": "External disk root edit"
+            }),
+        )
+        .await;
+        assert!(!is_err, "unexpected error: {resp}");
+        let audit = fx.audit_sink.snapshot();
+        let last = audit.last().expect("audit row");
+        assert!(
+            last.changed_files.is_empty(),
+            "absolute local_disk_root outside workspace must not report changed_files, got: {:?}",
+            last.changed_files
+        );
+
+        // Unit assertions on `normalize_workspace_disk_root`.
+        assert_eq!(
+            super::normalize_workspace_disk_root(fx.dir.path(), "./storage/app\\public/assets/"),
+            Some("storage/app/public/assets".to_owned())
+        );
+        assert_eq!(
+            super::normalize_workspace_disk_root(fx.dir.path(), "../outside"),
+            None
+        );
+        assert_eq!(
+            super::normalize_workspace_disk_root(fx.dir.path(), "C:\\outside\\assets"),
+            None
+        );
+        assert_eq!(
+            super::normalize_workspace_disk_root(fx.dir.path(), &ext_path_str),
+            None
+        );
+        let inside_abs = fx
+            .dir
+            .path()
+            .join("storage/app/public/assets")
+            .to_string_lossy()
+            .into_owned();
+        assert_eq!(
+            super::normalize_workspace_disk_root(fx.dir.path(), &inside_abs),
+            Some("storage/app/public/assets".to_owned())
+        );
     }
 }
