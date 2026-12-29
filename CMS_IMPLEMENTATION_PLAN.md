@@ -21,7 +21,8 @@ Update counts and statuses as tasks are completed. Pick the first unchecked task
 | **Phase 6** | End-to-End Agent Benchmark, Security Hardening & Production Readiness | `1R + 5T` | 6 | `6 / 6` | `Complete` |
 | **v0.2** | Visual Click-to-Edit Overlays in Split-Screen Live Preview | `1T` | 1 | `1 / 1` | `Complete` |
 | **Phase 10** | MCP Prompts, `update_asset_meta` & Durable Bulk AI Workflows | `1R + 6T` | 7 | `7 / 7` | `Complete` |
-| **Total** | **All Phases + v0.2 + Phase 10** | **`10R + 64T`** | **74** | **`74 / 74`** | **`Complete`** |
+| **Phase 11** | Forms Engine (Forms 2.0 + Easy Forms), Automagic URLs, Connect, Anti-Spam & MCP | `1R + 9T` | 10 | `0 / 10` | `Planned` |
+| **Total** | **All Phases + v0.2 + Phases 10–11** | **`11R + 73T`** | **84** | **`74 / 84`** | **`In Progress`** |
 
 ---
 
@@ -43,9 +44,9 @@ Stoke achieves this by fusing three mutually reinforcing pillars into a single c
 
 | Principle | Concrete Implementation Rule |
 | :--- | :--- |
-| **Flat Files for Content, SQL for Operations** | Entries, Blueprints, Fieldsets, Taxonomies, Globals, Navs, and Asset metadata live in Git-friendly Markdown/YAML. Users, Sessions, RBAC Roles, MCP Personal Access Tokens, Durable Workflow checkpoints, Editorial Reviews, Audit Logs, and the FTS5 Search Index live in SQLite (default, zero-config) or PostgreSQL (multi-node production). Never pollute Git diffs with login timestamps or session tokens. |
+| **Flat Files for Content, SQL for Operations** | Entries, Blueprints, Fieldsets, Taxonomies, Globals, Navs, Form definitions/Blueprints (`content/forms/*.yaml`, `blueprints/forms/*.yaml`), and Asset metadata live in Git-friendly Markdown/YAML. Users, Sessions, RBAC Roles, MCP Personal Access Tokens, Durable Workflow checkpoints, Editorial Reviews, Audit Logs, Form Submissions & delivery logs (plus private non-public form uploads), and the FTS5 Search Index live in SQLite (default, zero-config) or PostgreSQL (multi-node production). Never pollute Git diffs with login timestamps, session tokens, or visitor PII. |
 | **Deterministic Serialization** | Every YAML/frontmatter write uses `IndexMap` key ordering (Blueprint field order, system keys first) and atomic temp-file + `fsync` + `rename` writes. Round-tripping an unchanged entry produces a zero-byte Git diff. |
-| **Zero-JS Public Delivery by Default** | Public pages render purely server-side via MiniJinja to clean semantic HTML. React/Inertia JavaScript loads **only** on Control Panel routes (`/cp/*`). |
+| **Zero-JS Public Delivery by Default** | Public pages (including `{{ form(...) }}` and Automagic standalone `/f/{handle}` forms) render purely server-side via MiniJinja to clean semantic HTML and work without JavaScript via POST/PRG. React/Inertia JavaScript loads **only** on Control Panel routes (`/cp/*`); an optional, standalone ~3 KB progressive script (`stoke-forms.js`) may be opted into per form for AJAX submit, live `show_when`, and Precognition blur validation. |
 | **Fail-Loud Schema Validation** | Invalid frontmatter, broken relation UUIDs, missing asset paths, or broken template references emit structured diagnostics (`file`, `field_path`, `expected`, `actual`, `fix_hint`) across CLI (`stoke validate`), CP, and MCP. |
 | **Compiled Engine, Runtime Schemas** | Rust static typing guarantees safety and speed for the CMS runtime, while user content types stay dynamic YAML Blueprints so new sites never require Rust recompilation to add a field or collection. |
 
@@ -108,7 +109,8 @@ Research against `laravel/rust-framework` (`laravel-rust` crate, lib name `larav
 | **Core Content Engine** | Flat-file Markdown+YAML & pure YAML entries; `ArcSwap<ContentGraph>`; `notify` watcher; YAML Blueprints, Tabs/Sections, Fieldsets (`import`), reusable Blocks; 18 core fieldtypes; Conditional `show_when`; Runtime Validator; Augmentation w/ cycle protection; Query Builder; Collections (flat, dated, structured trees), Taxonomies, Globals, Navs; SQLite FTS5 search. | Drafts vs. Revisions snapshots; Multi-site localization & entry lineage fallback; Optimistic concurrency ETags; Full `stoke validate --strict` CI mode. | Remote/API `ContentLoader` plugins (JSON, CSV, Airtable, HTTP); Optional Postgres content driver for >100k-entry catalogs; GraphQL endpoint; `stoke codegen` TS/Rust SDK generator. |
 | **Templating & Delivery** | Catch-all URI router; Data Cascade; MiniJinja engine w/ hot reload & custom filters/functions; Signed on-the-fly WebP/AVIF image transforms + disk cache; Zero-plugin `seo_head()`, Open Graph, JSON-LD, `/sitemap.xml`, `/robots.txt`, `/rss.xml`; Read-only `/api/v1/content/*` JSON API. | Static HTML response cache w/ instant tag invalidation; `stoke build --static` full static HTML export; Outgoing Webhooks (`entry.*`, `blueprint.*`). | Edge CDN purge adapters (Cloudflare, Fastly); Incremental static regeneration; Multi-theme packaging & marketplace registry. |
 | **Control Panel (Inertia)** | Auth + RBAC roles; Studio shell + `Cmd+K` Command Palette; Collection/Taxonomy Data Tables (search/filter/sort/bulk); Dynamic Blueprint-to-Form renderer; TipTap/Aesop editor w/ `/` slash commands & inline sets; `@dnd-kit` Replicator & Nav tree builder; Slideout nested editor; Element Cards/Chips; Asset Manager + Focal Point picker; Blueprint Visual Builder & Globals editor. | Split-screen **Live Preview** over Reverb (device frames, transient draft overlay, scroll sync); Multi-user presence & soft-locking; Durable Workflow **Editorial Approvals** & **Scheduled Publishing**; Git status/diff/commit viewer; **AI/MCP Activity Log, PAT Manager & Draft Approval Inbox**; Multi-site switcher. | Visual drag-and-drop click-to-edit overlays inside Live Preview iframe; Custom CP fieldtype plugin registry; Automated editorial analytics dashboard; Real-time Yjs CRDT co-editing inside TipTap. |
-| **AI-First / AX Layer** | `stoke init` (`AGENTS.md`, `CLAUDE.md`, `.mcp.json`, 6 `.agents/skills/*/SKILL.md`); Blueprint-to-JSON-Schema 2020-12 compiler; Embedded `rmcp` server (`stdio` + Streamable HTTP `/mcp`); 22 deterministic MCP tools + `stoke://` resources; Scoped PAT auth + structured self-healing error protocol. | Draft-only agent policy & CP approval inbox integration; Automated **"Zero-to-Site" Agent Benchmark** harness; MCP audit trail & diff rollback. | MCP Prompts & Sampling workflows (bulk alt-text generation, automated translation workflows via Durable Workflows); Semantic vector search (`sqlite-vec` / `pgvector`) MCP tool. |
+| **AI-First / AX Layer** | `stoke init` (`AGENTS.md`, `CLAUDE.md`, `.mcp.json`, 6 `.agents/skills/*/SKILL.md`); Blueprint-to-JSON-Schema 2020-12 compiler; Embedded `rmcp` server (`stdio` + Streamable HTTP `/mcp`); 22 deterministic MCP tools + `stoke://` resources; Scoped PAT auth + structured self-healing error protocol. | Draft-only agent policy & CP approval inbox integration; Automated **"Zero-to-Site" Agent Benchmark** harness; MCP audit trail & diff rollback. | MCP Prompts & durable bulk AI workflows (**shipped in Phase 10**); Semantic vector & hybrid RRF search (**shipped in v0.3**); Scoped MCP Forms & Submissions tools (`mcp:submissions`, **Phase 11**). |
+| **Forms Engine (Phase 11)** | *(Planned in Phase 11)* | *(Planned in Phase 11)* | **Phase 11:** Flat-file Form configs/Blueprints (`20` core `FieldType`s + non-data layout items), reusable entry-scoped forms, Automagic standalone URLs (`/f/{handle}`), Zero-JS `{{ form(...) }}` + opt-in ~3 KB progressive script, private/ephemeral file uploads, layered anti-spam + Spam rescue, Connect tab (`laravel::mail` + custom `lettre` SMTP, `laravel::slack`, HMAC Webhooks), 3-panel CP Form Builder + `.live()` Submissions Inbox + CSV/JSON export, and `mcp:submissions` MCP tools. **Post-Phase 11:** Multi-page branching & visual logic tree, partial/abandoned submissions, `address`/`image_choices` fields, response analytics charts, third-party CRM connectors. |
 
 ---
 
@@ -146,6 +148,8 @@ stoke/
 │   │   └── tags/tag.yaml
 │   ├── globals/
 │   │   └── site.yaml
+│   ├── forms/
+│   │   └── contact.yaml               # Form Blueprint (reuses core FieldTypes + file/time + layout items)
 │   └── assets/
 │       └── default.yaml               # Custom metadata fields for uploaded assets
 ├── fieldsets/                         # Reusable YAML field groups (`import: seo`)
@@ -174,6 +178,8 @@ stoke/
 │   │       └── rust.yaml
 │   ├── globals/
 │   │   └── site.yaml
+│   ├── forms/
+│   │   └── contact.yaml               # Form settings, Connect rules, Automagic URL, limits, spam config
 │   └── drafts/                        # Optional uncommitted/working draft overlays (gitignored or branch-tracked)
 ├── templates/                         # Public MiniJinja templates (Zero-JS HTML-first)
 │   ├── layouts/
@@ -187,11 +193,16 @@ stoke/
 │   ├── blocks/
 │   │   ├── hero.html
 │   │   └── callout.html
+│   ├── forms/                         # Optional themeable form partials & Automagic page override
+│   │   ├── form.html
+│   │   └── automagic.html
+│   ├── emails/                        # Optional MiniJinja form notification & auto-responder templates
 │   └── partials/
 │       ├── nav.html
 │       └── pagination.html
 ├── storage/
 │   ├── app/public/assets/             # Uploaded media + `.meta/<filename>.yaml` sidecars
+│   ├── app/private/form-uploads/      # Quarantined visitor form uploads (never public, never Git-tracked)
 │   ├── cache/
 │   │   ├── images/                    # Transformed WebP/AVIF derivative cache
 │   │   └── html/                      # Optional static HTML page cache
@@ -231,7 +242,7 @@ stoke/
 │   │   └── console.rs                 # `stoke:init`, `stoke:mcp`, `stoke:validate`, `stoke:build`, `stoke:reindex`, `stoke:token`
 │   ├── http/
 │   │   ├── middleware/                # `RequirePermission`, `McpBearerAuth`, `StaticHtmlCache`
-│   │   └── handlers/                  # `public.rs`, `media.rs`, `cp/*` (entries, blueprints, assets, preview, git, workflows, mcp_inbox)
+│   │   └── handlers/                  # `public.rs`, `media.rs`, `forms.rs`, `cp/*` (entries, blueprints, assets, forms, preview, git, workflows, mcp_inbox)
 │   ├── models/                        # `User`, `Role`, `McpToken`, `EditorialReview`, `Revision`, `AuditLog`
 │   ├── events/                        # `PreviewUpdated`, `EntrySaved`, `McpActionLogged` (`#[event(broadcast(...))]`)
 │   └── workflows/                     # `EditorialApprovalWorkflow`, `ScheduledPublishWorkflow` (`#[workflow]`)
@@ -776,16 +787,33 @@ All six call the same `stoke-core` functions as the Control Panel. Terms have no
     - **Input Schema:** `{ "type": "object", "required": ["taxonomy", "slug"], "properties": { "taxonomy": { "type": "string" }, "slug": { "type": "string" }, "site": { "type": "string" }, "force": { "type": "boolean", "default": false }, "remove_links": { "type": "boolean", "default": false } } }`
     - **Output Schema:** `{ "deleted_id": "string", "removed_path": "string", "unlinked_entries": ["string"], "broken_backlinks": ["string"] }`
 
+#### E. Forms & Submissions Tools *(Phase 11 — `mcp:read`, `mcp:schema`, `mcp:publish`, and opt-in `mcp:submissions`)*
+
+Form definitions and blueprints use existing read/schema scopes, while visitor submissions carry PII and are gated behind a dedicated 5th scope (`mcp:submissions`, **off by default** on new PATs and stdio configs). Submission text returned to MCP clients is wrapped in `<untrusted_submission_data>` boundaries to mitigate indirect prompt injection from public form inputs, and uploaded files are exposed strictly as metadata (never raw binary bytes).
+
+- **`list_forms`** *(Scope: `mcp:read`)* — Lists all configured forms, handles, Automagic URLs, status (`open|scheduled|closed|limit_reached`), blueprint keys, and aggregate submission/unread counts (zero PII).
+- **`get_form`** *(Scope: `mcp:read`)* — Returns a single form's canonical YAML config, compiled Draft 2020-12 JSON Schema, active Connect summary (with `.env` secret names redacted), and Automagic URL.
+- **`upsert_form`** *(Scope: `mcp:schema`)* — Creates or updates `content/forms/{handle}.yaml` and `blueprints/forms/{handle}.yaml` atomically with `expected_etag`, validating form-safe fieldtypes and `send_when` conditions.
+- **`delete_form`** *(Scope: `mcp:schema` + `mcp:publish`)* — Deletes a form config and blueprint; blocks with `BROKEN_REFERENCE` if stored submissions exist unless `force: true`.
+- **`query_submissions`** *(Scope: `mcp:submissions`)* — Queries paginated submissions by `form`, `status` (`unread|read|replied|archived|spam`), `entry_id`, `search`, and date range with optional `redact_pii: true` masking and attachment metadata.
+- **`get_submission`** *(Scope: `mcp:submissions`)* — Retrieves one submission's fields, linked entry/URI metadata, attachment metadata, internal notes, and email/Slack/webhook delivery receipts.
+- **`triage_submission`** *(Scope: `mcp:submissions`)* — Updates submission status (`read`, `unread`, `replied`, `archived`, `spam`, or `not_spam` rescue with optional `dispatch_notifications: true`) and appends an internal editorial note.
+- **`summarize_form_submissions`** *(Scope: `mcp:submissions`)* — Returns PII-safe aggregate counts by status, day, linked entry, and choice/rating option distribution without returning raw personal fields.
+
 ### Complete MCP Resource Catalog
 
 | Resource URI Template | MIME Type | Purpose |
 | :--- | :--- | :--- |
-| `stoke://site/map` | `application/json` | Live snapshot of site topology, collections, routes, and templates. |
+| `stoke://site/map` | `application/json` | Live snapshot of site topology, collections, routes, forms, and templates. |
 | `stoke://blueprints/{namespace}/{handle}` | `application/yaml` | Raw canonical Blueprint YAML source. |
 | `stoke://blueprints/{namespace}/{handle}/schema.json` | `application/schema+json` | Compiled Draft 2020-12 JSON Schema for a Blueprint or Global Block. |
 | `stoke://content/{collection}/{slug}` | `text/markdown` | Raw flat-file entry source (YAML frontmatter + Markdown body). |
 | `stoke://templates/{path}` | `text/html` | MiniJinja template source under `templates/`. |
 | `stoke://validation/report` | `application/json` | Latest cached output of `validate_project`. |
+| `stoke://assets/missing-alt` | `application/json` | *(Phase 10)* Raster assets missing alt text with sidecar ETags and backlinks. |
+| `stoke://assets/{path}/meta` | `application/yaml` | *(Phase 10)* Sidecar `.meta/*.yaml` metadata for a specific asset. |
+| `stoke://forms/{handle}` | `application/yaml` | *(Phase 11)* Raw canonical `content/forms/{handle}.yaml` configuration. |
+| `stoke://forms/{handle}/schema.json` | `application/schema+json` | *(Phase 11)* Compiled Draft 2020-12 JSON Schema for a form's public submission payload. |
 
 ### Blueprint-to-JSON-Schema Compiler Algorithm
 
@@ -1954,3 +1982,230 @@ Every task below is scoped for a single focused coding-agent or engineer session
     2. Add zero-key copyable MCP prompt fallbacks prefixed with `brand.name` and active site URL across Assets (`GenerateAltTextDialog`), `LocalizationPanel`, and Entry Editor SEO tab.
     3. Run full Rust + Frontend + Playwright verification gate and light/dark parity checks.
   - **Verification:** `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`, `npm run typecheck && npm run test:coverage && npm run build`, and `cargo build --bin stoke && npm run test:e2e` pass cleanly.
+
+---
+
+### Phase 11: Forms Engine (Forms 2.0 + Easy Forms Ergonomics), Automagic URLs, Connect, Anti-Spam & MCP (10 Tasks: 1 Research + 9 Build)
+
+#### Competitive Research Synthesis & Architectural Decisions
+
+Designed by synthesizing **Statamic Forms 2.0 & Forms Pro (Statamic 6.44+)**, **Statamic Easy Forms (`easy-forms.dev`)**, **Craft CMS (Formie / Freeform)**, **Kirby DreamForm**, and **Payload Form Builder**, grounded directly in Stoke's flat-file/SQL split and `laravel-rust v0.7.0`'s built-in `laravel::mail` and `laravel::slack` modules:
+
+| Capability | Adopted From | Stoke Phase 11 Implementation |
+| :--- | :--- | :--- |
+| **Flat-File Definitions + SQL Submissions** | Statamic Forms + Stoke core invariant | `content/forms/<handle>.yaml` + `blueprints/forms/<handle>.yaml` live in Git (deterministic `IndexMap` YAML 1.2, `ArcSwap<ContentGraph>` hot reload, `stoke-git` allowlisted). Submissions, spam state, delivery logs, internal notes, and private upload records live in SQLite/Postgres (zero PII in Git). |
+| **3-Panel Live Visual Form Builder** | Statamic Forms 2.0 | Left categorized field palette, center live 12-column form preview with drag/drop + coral selection ring, right contextual field inspector + YAML/JSON Schema preview — built inside Quiet Studio (`Ink and Coral`). |
+| **Single-Tag WCAG 2.1 AA Rendering + Opt-In Progressive Script** | Easy Forms (`easy-forms.dev`) | `{{ form("contact") }}` renders clean, themeable, WCAG 2.1 AA HTML working **100% Zero-JS** via POST/PRG, with low-level helpers (`form_open`, `form_fields`, `form_honeypot`, `form_errors`, `form_old`) for full custom markup. Opt-in ~3 KB gzipped `stoke-forms.js` adds AJAX submit, live `show_when`, and **Precognition** blur validation without breaking `StaticHtmlCacheMiddleware` or `stoke build --static`. |
+| **Automagic Standalone URLs** | Statamic Forms Pro | One toggle exposes any form at `/f/{handle}` (multi-site `/{site_prefix}/f/{handle}`) with brand/form overrides, custom thank-you/closed states, and `noindex` by default — zero custom template required (`templates/forms/automagic.html` optional override). |
+| **Reusable Entry-Scoped Forms** | Statamic Forms Pro | Attach one form (`event_rsvp`, `job_application`) to many entries via `{{ form("event_rsvp", entry=entry) }}` using an HMAC-signed `entry_id` binding, isolating per-entry caps, notifications, and CP inbox filtering. |
+| **Operational Form Controls** | Statamic Forms 2.0 | Submission caps (`total`, `daily`, `weekly`, `monthly`, or `per_entry`), open/close date schedule, `require_login`, `store: false` pass-through mode (email/Slack/webhook without persisting PII), configurable retention auto-pruning, and IP privacy mode (`none` | `hashed` | `full`). |
+| **Centralized "Connect" Tab** | Statamic Forms 2.0 + Craft Formie | Conditional email notifications & visitor auto-responders (`laravel::mail` Resend/SES/Log/Failover + custom `lettre` rustls SMTP transport), first-party **Slack** notifications (`laravel::slack` Block Kit), and SSRF-hardened HMAC **Webhooks** (`form.submitted`) with queued delivery logs & one-click retry/resend. |
+| **Layered Anti-Spam + Spam Quarantine Rescue** | Craft Formie / Freeform + Easy Forms | Built-in Honeypot (with silent fake-success mode), HMAC-signed minimum fill-time, IPv6 `/64` per-form rate limiting (`request.ip_network()`), keyword/email/IP blocklist, and pluggable **Cloudflare Turnstile / hCaptcha / Altcha**. Flagged entries land in a CP **Spam** tab where **"Not spam"** rescues the submission and retroactively dispatches missed Connect deliveries. |
+| **Private & Ephemeral File Uploads** | Statamic `files` vs. `assets` + Stoke security | Dedicated `FieldType::File` supporting persisted private storage (`storage/app/private/form-uploads/...`, authenticated CP download, never public/Git) or `ephemeral_email_only` (attached to queued notification emails and deleted immediately after delivery), enforcing magic-byte sniffing, MIME/extension allowlists, and `LimitUploads` caps. |
+| **Scoped AI/MCP Access (PII-Safe)** | Stoke AX architecture | Form configs/Blueprints on `mcp:read` / `mcp:schema`; visitor submissions gated behind a new opt-in 5th scope **`mcp:submissions`** (off by default on new PATs), wrapped in `<untrusted_submission_data>` prompt-injection delimiters, with metadata-only file uploads and PII-safe `summarize_form_submissions`. |
+
+> **Explicitly Deferred Beyond Phase 11 (Forward-Compatible Schema Hooks Preserved):** `address` (country-aware + autocomplete) and `image_choices` fieldtypes; multi-page/wizard forms & visual branching logic trees (`sections` maps 1:1 to future pages); partial/abandoned submissions & Save-and-Resume; CP response analytics charts; third-party CRM connectors (Google Sheets, HubSpot, Mailchimp — served by Webhooks in Phase 11).
+
+#### Reuse-First Fieldtype & Form Builder Palette Matrix (Easy Forms + Forms 2.0 Parity)
+
+Stoke reuses **11 of its existing 18 `FieldType`s** via clean `config` display modes and adds only **2 net-new `FieldType` variants** (`File` and `Time`, bringing the core enum from 18 → **20**) plus non-data **`BlueprintFieldEntry::Presentation`** layout items and **2 validation rules** (`Accepted`, `Phone`). Every new `FieldType` ships with a unique 14px Lucide icon in `resources/js/lib/fieldTypeIcon.ts` and `docs/BLUEPRINT_REFERENCE.md` in the same change.
+
+| 3-Panel Palette Item | Underlying `FieldType` / AST | Key `config` / `validate` Presets | Notes |
+| :--- | :--- | :--- | :--- |
+| **Short Text** | `text` *(existing)* | `input_type: text`, `placeholder`, `autocomplete` | Standard `<input type="text">` |
+| **Email** | `text` *(existing)* | `input_type: email`, `validate: [email]` | Available as Reply-To / Auto-responder target in Connect |
+| **Phone** | `text` *(existing)* | `input_type: tel`, `international: bool`, `default_country`, `validate: [phone]` | Easy Forms-style country selector when progressive script is enabled; works as `<input type="tel">` Zero-JS |
+| **Website URL** | `text` *(existing)* | `input_type: url`, `validate: [url]` | Strict `http://`/`https://` validation |
+| **Hidden** | `text` *(existing)* | `input_type: hidden`, `default` / `from_query` | Hidden metadata (UTM params, referral codes) |
+| **Long Text** | `textarea` *(existing)* | `rows`, `max_length` | `<textarea>` |
+| **Number / Counter / Currency** | `number` *(existing)* | `display: number \| counter \| currency`, `min`, `max`, `step`, `currency`, `prefix` | Stepper buttons for Counter; formatted prefix for Currency |
+| **Star Rating / Opinion Scale** | `number` *(existing)* | `display: rating \| scale`, `integer: true`, `min: 1`, `max: 5 \| 10`, `low_label`, `high_label` | Zero-JS accessible radio group styled as stars or 1–10 scale |
+| **Date / Date Range** | `date` *(existing)* | `mode: single \| range`, `time_enabled`, `min_date`, `max_date` | Native `<input type="date">` Zero-JS; range renders start/end pair |
+| **Time** | **`time` *(NEW — Lucide `Clock`)*** | `format: 12h \| 24h`, `min_time`, `max_time`, `step_minutes` | Standalone wall-clock `HH:MM` / `HH:MM:SS` (usable in Entries & Forms) |
+| **Dropdown / Combobox / Radio** | `select` *(existing)* | `display: dropdown \| combobox \| radio`, `options`, `searchable`, `multiple` | Native `<select>` / `<input type="radio">` Zero-JS; Combobox enhances with search |
+| **Checkboxes / Ranking** | `checkboxes` *(existing)* | `display: checkboxes \| ranking`, `options`, `min_items`, `max_items` | Ranking stores ordered `List<String>` with up/down Zero-JS controls + drag enhancement |
+| **Toggle / Yes-No / Consent** | `toggle` *(existing)* | `display: switch \| yes_no \| consent`, `consent_markdown`, `validate: [accepted]` | `ValidationRule::Accepted` requires `Bool(true)` for GDPR consent |
+| **File Upload** | **`file` *(NEW — Lucide `Paperclip`)*** | `max_files`, `max_size_mb`, `allowed_extensions`, `allowed_mimes`, `storage_mode: private \| ephemeral_email_only` | Public untrusted uploads strictly isolated from CMS `asset` media library |
+| **Field Group** | `group` *(existing)* | Nested form-safe child fields | Logical grouping (`<fieldset>`) with shared `show_when` |
+| **Heading / Paragraph / Divider / Spacer** | **`BlueprintFieldEntry::Presentation` *(NEW non-data AST)*** | `kind: heading \| paragraph \| divider \| spacer`, `text`, `level`, `show_when` | Carries no submitted value; omitted from JSON Schema `properties` & submission rows |
+
+*Admin-only CMS fieldtypes (`aesop`, `replicator`, `entries`, `terms`, `asset`, `slug`, `code`, `markdown`, `link`) are rejected by `blueprints/forms/*` validation so public forms never expose internal CMS relations or ProseMirror payloads.*
+
+---
+
+#### Paraframe Design-First Gate & Required Frames (`board_id: 01ma4hp9c1xcnp1pqp8j3hbcac`)
+
+> **Design-First Gate:** Applies strictly to Wave 3 Control Panel UI tasks (`T11.6`–`T11.8`) and the Automagic standalone page reference (`T11.5`). **Do not code any Wave 3 CP UI screen before its Paraframe frame is created and approved on board `Stoke` (`01ma4hp9c1xcnp1pqp8j3hbcac`)** and its `frame:<id>` pinned back into `T11.5`–`T11.8` below. Backend, storage, anti-spam, Connect delivery, and templating engine tasks (`R11.1`, `T11.1`–`T11.5` engine) may proceed in parallel while these frames are designed.
+
+All prompts below follow the locked **`Stoke: Ink and Coral`** Design Guide (`01ma6wn0q7sspcpqsxxw1b3e9d`), `Fieldnotes Journal` (`fieldnotes.dev`) content world, Theo Brennan (Admin), `1440×900` desktop / `390×844` mobile viewports, `Inter` + `JetBrains Mono`, Ink/Bone primary actions, Coral (`#FF5A4D` / `#FF6F62`) strictly for selected/active/on states, Crimson (`#A8123A` / `#D02F5C`) strictly for errors/destructive actions, and Violet (`#6D5CE7` / `#9A8DF7`) strictly for AI/MCP.
+
+| # | Frame Title | Viewport / Theme | Target Task | Status |
+| :---: | :--- | :---: | :---: | :---: |
+| **F1** | `Forms: index` | `1440×900` Light | `T11.6` | *Needs design* |
+| **F2** | `Forms: empty` | `1440×900` Light | `T11.6` | *Needs design* |
+| **F3** | `Forms: new form dialog` | `1440×900` Light | `T11.6` | *Needs design* |
+| **F4** | `Form Builder: 3-panel editor (light)` | `1440×900` Light | `T11.6` | *Needs design* |
+| **F5** | `Form Builder: 3-panel editor (dark)` | `1440×900` Dark | `T11.6` | *Needs design* |
+| **F6** | `Form: Connect tab (emails, Slack, webhooks)` | `1440×900` Light | `T11.7` | *Needs design* |
+| **F7** | `Form: Edit email notification slideout` | `1440×900` Light | `T11.7` | *Needs design* |
+| **F8** | `Form: Settings & Automagic URL` | `1440×900` Light | `T11.7` | *Needs design* |
+| **F9** | `Submissions: inbox table` | `1440×900` Light | `T11.8` | *Needs design* |
+| **F10** | `Submissions: spam tab & rescue` | `1440×900` Light | `T11.8` | *Needs design* |
+| **F11** | `Submissions: detail slideout` | `1440×900` Light | `T11.8` | *Needs design* |
+| **F12** | `Forms & Submissions: mobile` | `390×844` Light | `T11.6`–`T11.8` | *Needs design* |
+| **F13** | `Automagic Form: standalone public page` | `1440×900` Light | `T11.5` | *Needs design* |
+
+*Smaller states reusing existing board patterns (no extra frame required): delete-form / delete-submission `480px` confirmation dialogs (follows `frame:vlfusm5nsn`), Connect Slack/Webhook slideouts (follows F7), Submissions empty/no-results states (follows `frame:t4xyd8cb6u`), and the 5th opt-in `mcp:submissions` checkbox row inside the existing Create MCP Token dialog (`frame:2k6d5bpipq`).*
+
+<details>
+<summary><strong>Copy-Pasteable Paraframe Prompt Pack (F1–F13) — Ready for Board <code>Stoke</code> (<code>01ma4hp9c1xcnp1pqp8j3hbcac</code>)</strong></summary>
+
+1. **F1 — `Forms: index` (`1440×900`, Light):**
+   > Follow the Stoke `Ink and Coral` Design Guide on board `Stoke`. Desktop `1440×900`, Light mode. Standard shared shell (`Fieldnotes Journal` / `fieldnotes.dev`, Theo Brennan Admin). In the left `248px` Studio Rail under Content (between Globals and Assets), highlight **Forms** active with the 3px coral bar, `#FFEFEB` soft fill, coral icon, and subtle unread counter `12`. Page header: title `Forms`, subtitle `Collect submissions and route notifications`, primary Ink (`#1B1B1F`) button `+ New form`. Compact `36px`-row DataTable showing 4 realistic forms: **Contact** (`contact`, Automagic pill `/f/contact`, `48` submissions with coral-dot `8 unread`, status emerald `Open`, `14m ago`), **Workshop RSVP** (`workshop_rsvp`, chip `Entry-scoped`, `124 / 150`, `4 unread`, status emerald `Open`, `2h ago`), **Newsletter Pitch** (`newsletter_pitch`, Automagic pill `/f/newsletter-pitch`, `19` submissions, `0 unread`, status indigo `Scheduled`, `3d ago`), and **2026 Reader Survey** (`reader_survey`, `312` submissions, status muted `Closed`, `2w ago`). Right-aligned quick link `Submissions` and `⋯` row menu (`Edit form`, `Copy Automagic URL`, `Duplicate`, `Delete`). Filter pills (`All 4`, `Open 2`, `Scheduled 1`, `Closed 1`) + search input.
+
+2. **F2 — `Forms: empty` (`1440×900`, Light):**
+   > Follow the Stoke `Ink and Coral` Design Guide on board `Stoke`. Desktop `1440×900`, Light mode. Left Studio Rail with **Forms** active (count `0`). Centered quiet empty state matching `Newsletters: empty collection` and `Taxonomies: empty`: single Lucide `Inbox` icon (thin 1.5px stroke, muted), heading `No forms yet`, one sentence `Create a form to capture reader inquiries, RSVPs, or uploads without wiring custom backends.`, and one primary Ink (`#1B1B1F`) button `+ New form`. No illustrations or marketing cards.
+
+3. **F3 — `Forms: new form dialog` (`1440×900`, Light):**
+   > Follow the Stoke `Ink and Coral` Design Guide on board `Stoke`. Desktop `1440×900`, Light mode, dimmed backdrop (no blur) over `Forms: index`, centered `480px`-wide dialog (`12px` radius). Header: `New form` + close `×`. Fields: `Title` (`Workshop RSVP`), `Handle` (`workshop_rsvp` in `JetBrains Mono` with auto-sync lock), `Starter template` segmented/card selector (`Blank`, `Contact` selected with coral border + `#FFF5F2` fill, `Event RSVP`, `Newsletter signup`), and `Store submissions in database` coral toggle (on by default, muted helper text `Turn off to pass directly to email or webhooks without storing visitor data`). Footer: secondary `Cancel`, primary Ink `Create form`.
+
+4. **F4 — `Form Builder: 3-panel editor (light)` (`1440×900`, Light):**
+   > Follow the Stoke `Ink and Coral` Design Guide on board `Stoke`. Desktop `1440×900`, Light mode, Studio Rail collapsed to icons (`56px`) so the 3-panel Form Builder breathes comfortably. Sticky `52px` top bar: breadcrumbs `Forms / Contact`, emerald `Open` status chip, coral-underlined tabs **`Builder`** (active), `Connect`, `Settings`, `Submissions 48`, secondary `Preview /f/contact` link button, and primary Ink `Save` (`⌘S`). Below the top bar, 3 clean bordered panels: (1) **Left `236px` Field Palette** with search input and compact grouped draggable tiles (14px Lucide icons): *Text & Contact* (`Short Text`, `Email`, `Phone`, `Website URL`, `Long Text`, `Hidden`), *Choice & Survey* (`Dropdown`, `Radio`, `Checkboxes`, `Star Rating`, `Opinion Scale`, `Consent`), *Dates & Numbers* (`Number`, `Currency`, `Date`, `Time`), *Upload & Layout* (`File Upload`, `Group`, `Heading`, `Divider`); (2) **Center Canvas (`#FAFAFB`)** with a centered `68ch` white form card previewing `Contact` fields on a 12-col grid: `Name` (50%), **`Email` (50%, selected with coral `#EE4436` outline, 3px coral left bar, drag handle, duplicate & delete icon buttons)**, `Topic` radio options (`Editorial pitch`, `Partnerships`, `Bug report`), `Message` textarea (`100%`), `Attachment` file dropzone (`PDF, PNG up to 10 MB`), and `Privacy consent` checkbox, plus subtle bottom drop bar `+ Drop a field here or pick from palette`; (3) **Right `336px` Field Inspector** showing settings for selected `Email` field (`Label`, `Handle` mono `email`, `Width` segmented `25 / 50 / 100` with `50` active, `Placeholder`, `Instructions`, `Required` coral switch ON, `Validation` pills `email`, collapsible `Conditional visibility (show_when)` section, and footer toggle `View YAML / Schema`).
+
+5. **F5 — `Form Builder: 3-panel editor (dark)` (`1440×900`, Dark):**
+   > Exact dark-mode counterpart of **F4 (`Form Builder: 3-panel editor`)** following the Stoke `Ink and Coral` Design Guide Dark tokens: `#0D0D0F` canvas, `#151518` sidebar/inspector/form surface, `#1D1D21` subtle palette tiles, `#2A2A30` borders, `#F5F5F6` primary text, Bone (`#F5F5F6` fill / `#0D0D0F` text) `Save` button, coral `#FF6F62` switches and `#FF8075` selected field outline & active `Builder` tab underline.
+
+6. **F6 — `Form: Connect tab (emails, Slack, webhooks)` (`1440×900`, Light):**
+   > Follow the Stoke `Ink and Coral` Design Guide on board `Stoke`. Desktop `1440×900`, Light mode. `Forms / Contact` header with **`Connect`** tab active (coral underline). Centered `880px` max-width workspace with 3 quiet white bordered sections: (1) **Email Notifications** (header + `+ Add email` button, mailer status badge `Resend · queued` with Settings link): 2 compact cards — **Editorial team alert** (`To: editorial@fieldnotes.dev`, `Reply-To: {email}`, `Subject: New contact: {topic}`, badge `Attach files`, enabled coral switch ON, `Test`, `Edit`, `⋯`) and **Visitor confirmation** (`To: {email}`, condition pill `when consent = true`, template `emails/contact_receipt.html`, enabled coral switch ON, `Test`, `Edit`, `⋯`); (2) **Slack** (`+ Add Slack rule`): 1 card routing `#editorial-inbox` (`Webhook env: STOKE_SLACK_EDITORIAL_WEBHOOK`, condition pill `when topic = Partnerships`, enabled switch ON, `Test`, `Edit`); (3) **Webhooks** (`+ Add webhook`): 1 card `https://hooks.fieldnotes.dev/crm` (`HMAC-SHA256`, `form.submitted`, last delivery emerald `200 OK · 14m ago`, `Test`, `Edit`). No marketing hero banners or third-party logos cluttering the page.
+
+7. **F7 — `Form: Edit email notification slideout` (`1440×900`, Light):**
+   > Follow the Stoke `Ink and Coral` Design Guide on board `Stoke`. Desktop `1440×900`, Light mode. `560px` right slideout (`12px` radius, dimmed backdrop, no blur) over **F6 (`Form: Connect tab`)** titled `Edit email notification`. Fields: `Name` (`Editorial team alert`), `Enabled` coral switch, `To` tag input with clickable field variable chips (`+ {email}`, `+ {name}`, `+ {topic}`), collapsible `CC / BCC`, `Reply-To` (`{email}`), `Subject` (`New contact from {name}: {topic}`), `Body mode` segmented (`Built-in summary`, `Custom Markdown`, `MiniJinja template`), template path input (`templates/emails/contact_admin.html`), `Attach uploaded files` coral switch ON (helper note `Respects 10 MB mail limit`), and collapsible **Conditional send (`send_when`)** rule builder (`topic` `equals` `Partnerships`). Footer: `Send test email`, `Cancel`, primary Ink `Save notification`.
+
+8. **F8 — `Form: Settings & Automagic URL` (`1440×900`, Light):**
+   > Follow the Stoke `Ink and Coral` Design Guide on board `Stoke`. Desktop `1440×900`, Light mode. `Forms / Contact` header with **`Settings`** tab active (coral underline). Centered `820px` single-column settings cards: (1) **Automagic Standalone URL** — coral switch ON, copyable mono URL `https://fieldnotes.dev/f/contact` (`Copy`, `Open`), `Page title`, `Intro text`, `Thank-you message` vs `Redirect URL` toggle, `Hide from search engines (noindex)` switch ON, plus compact MiniJinja embed box `{{ form("contact") }}` with `Copy`; (2) **Access, Scope & Limits** — `Entry-scoped form` toggle (off, helper `Attach across multiple entries with isolated submission limits`), `Require sign-in` toggle, `Submission cap` (`Unlimited` / `Total` / `Daily` / `Weekly` / `Monthly`), `Open / Close schedule` date-time pickers; (3) **Storage & Privacy** — `Store submissions` coral switch ON, `Auto-delete after` (`90 days`), `IP address storage` segmented (`None` / `Hashed` selected / `Full`); (4) **Spam Protection** — `Honeypot` switch ON (`_hp_website` + `Silent fake-success` ON), `Minimum fill time` (`2 seconds`), `Per-IP rate limit` (`5 / 10 min`), `CAPTCHA` dropdown (`Cloudflare Turnstile` with env-status badge `TURNSTILE_SECRET_KEY configured`), `Blocked keywords / emails` tag input; (5) **Danger zone** — crimson `Delete form` button.
+
+9. **F9 — `Submissions: inbox table` (`1440×900`, Light):**
+   > Follow the Stoke `Ink and Coral` Design Guide on board `Stoke`. Desktop `1440×900`, Light mode. `Forms / Contact` header with **`Submissions 48`** tab active (coral underline). Sub-bar: coral-underlined status filter tabs **`All 48`** (active), `Unread 8`, `Spam 5`, `Archived 3`; search input (`Search submissions...`); Entry filter dropdown (`All entries`, shown when entry-scoped); date range picker; secondary `Export ▾` button (`CSV`, `JSON`). Compact `36px`-row DataTable with 2 rows checked (`#FFF5F2` soft fill, 3px coral left bar) and dark floating bulk-action bar at bottom (`2 selected` | `Mark read` | `Mark spam` | `Export selected` | crimson `Delete`). Columns: checkbox, unread dot, **Name** (`Clara Osei`, `Henrik Lind`, `Maya Patel`, `Devon Brooks`), **Email** (mono), **Topic** (neutral chip), **Message** (single-line truncated), **Files** (subtle paperclip + `1`), **Submitted** (mono `14m ago`, `2h ago`, `Yesterday`). Unread rows use medium-weight primary text; read rows use secondary text.
+
+10. **F10 — `Submissions: spam tab & rescue` (`1440×900`, Light):**
+    > Follow the Stoke `Ink and Coral` Design Guide on board `Stoke`. Desktop `1440×900`, Light mode. Same `Forms / Contact / Submissions` screen as **F9**, now with **`Spam 5`** tab active (coral underline). Quiet neutral notice banner at top: `Flagged submissions don't trigger emails or webhooks and auto-delete after 30 days.` with right-aligned `Empty spam` crimson text button. Compact `36px`-row DataTable showing 5 quarantined items with muted reason pills (`Honeypot`, `Too fast · 0.6s`, `Blocked keyword`, `Turnstile failed`), and per-row quick action button **`Not spam`** (rescues & delivers notifications) + crimson trash icon.
+
+11. **F11 — `Submissions: detail slideout` (`1440×900`, Light):**
+    > Follow the Stoke `Ink and Coral` Design Guide on board `Stoke`. Desktop `1440×900`, Light mode. `560px` right slideout (`12px` radius, dimmed backdrop) over **F9 (`Submissions: inbox table`)**. Header: submission ID `sub_01JMX9K2` (mono), prev/next `↑` `↓` (`K` / `J`) stepper buttons, status dropdown (`Unread` / `Read` / `Replied` / `Archived`), `Mark spam`, crimson trash icon, close `×`. Body: clean vertical key-value answers for `Clara Osei` (`clara@studiokind.co`, Topic `Partnerships`, Star rating `5 / 5`, Message paragraph, Consent emerald check `Accepted · Dec 29, 14:12`); **Attachments** section showing 1 compact card (`partnership-brief.pdf · 420 KB · PDF` + `Download` button); **Context** muted metadata row (`Site: English`, `Page: /contact`, `IP: hashed · 9f2a…c1`, `Submitted: Dec 29, 2026 14:12`); collapsible **Deliveries** section showing 3 receipt rows (`Editorial team alert · Email` emerald `Delivered`, `Visitor confirmation · Email` emerald `Delivered`, `CRM Webhook` crimson `Failed (502)` with `Retry` button); **Internal notes** timeline with 1 note from Theo Brennan and compact note input (`Add internal note...`).
+
+12. **F12 — `Forms & Submissions: mobile` (`390×844`, Light):**
+    > Follow the Stoke `Ink and Coral` Design Guide on board `Stoke`. Mobile `390×844`, Light mode (matching `Articles: mobile` and `Entry Editor: mobile`). Sticky `52px` mobile top bar with hamburger menu, `Contact · Submissions`, and `Export` icon button. Scrollable horizontal filter tabs (`All 48`, `Unread 8`, `Spam 5`). Stacked bordered submission cards (`12px` inner padding, unread dot, submitter name + mono email, topic chip, 2-line message snippet, paperclip badge if file attached, relative time). Tapping a card opens a full-screen detail sheet.
+
+13. **F13 — `Automagic Form: standalone public page` (`1440×900`, Light):**
+    > Standalone public-facing Automagic Form page served at `https://fieldnotes.dev/f/contact` (NOT the Control Panel — clean, distraction-free editorial web page with zero CMS chrome). Calm `#FAFAFB` backdrop, centered `600px` white card (`1px solid #E4E4E8`, `12px` radius, `32px` padding). Top brand lockup: `Fieldnotes Journal` monogram + title `Get in touch` + 1-sentence intro. Clean WCAG 2.1 AA form layout matching the `Contact` blueprint: 2-column `Name` + `Email` row (with `Email` showing an inline crimson error state `Enter a valid email address` for reference), `Topic` radio group, `Message` textarea, accessible `Attachment` file input dropzone, `Privacy consent` checkbox, and full-width Ink submit button `Send message`. Subtle footer `Powered by Fieldnotes Journal`.
+
+</details>
+
+---
+
+#### Phase 11 Atomic Task Tracker (`1R + 9T` Across 4 Waves)
+
+- [ ] **R11.1 — [Research] Forms Architecture, `laravel::mail` / `lettre` SMTP, Stateless Public POST/PRG, Anti-Spam & MCP PII Spec**
+  - **Depends on:** T2.9, T3.5, T10.2
+  - **Files:** `docs/research/R11.1_forms_engine_and_submissions_spec.md`
+  - **Steps:**
+    1. Audit `laravel-rust v0.7.0`'s `laravel::mail` (`Resend`, `Ses`, `Log`, `Failover`, `Drivers::extend`, `Attachment` size limits, `mail::fake()`, queue placement) and `laravel::slack` (`Webhook`, Block Kit `Message`) against compiled crate sources, and lock the `lettre` (`tokio1-rustls-tls` / `aws-lc-rs`, zero OpenSSL) custom `SmtpTransport` contract (`src/compat/mail.rs`, `src/services/mail_smtp.rs`).
+    2. Lock the canonical YAML 1.2 schemas for `content/forms/<handle>.yaml` (`FormConfig`, `AutomagicConfig`, `FormLimits`, `SpamConfig`, `ConnectConfig`, `PrivacyConfig`) and `blueprints/forms/<handle>.yaml`, including `FieldType::File`, `FieldType::Time`, `BlueprintFieldEntry::Presentation`, `ValidationRule::{Accepted, Phone}`, and strict rejection of admin-only CMS fieldtypes.
+    3. Lock the **Zero-JS Public Submission & Static-Cache Compatibility Protocol**: stateless HMAC `_stoke_form_sig` (handle + optional `entry_id` + `issued_at`), `Origin`/`Sec-Fetch-Site` CSRF defense, `GET /forms/{handle}/token` refresh for fully static/CDN-exported pages, signed short-lived `HttpOnly` PRG flash cookie for errors/old input (with `StaticHtmlCacheMiddleware` bypass strictly when the cookie is present), and `Precognition: true` header handling without persisting or firing Connect jobs.
+    4. Lock the SQL schema (`form_submissions`, `form_submission_files`, `form_deliveries`, `form_submission_notes`), `db::transaction` duplicate-insert guards, private upload quarantine path & magic-byte validation, `ephemeral_email_only` cleanup lifecycle, CSV formula-injection escaping, RBAC permissions (`forms.view`, `forms.manage`, `submissions.view`, `submissions.manage`, `submissions.export`, `submissions.delete`), and the 5th opt-in **`McpScope::Submissions`** (`mcp:submissions`) + `<untrusted_submission_data>` indirect prompt-injection defense.
+  - **Verification:** `docs/research/R11.1_forms_engine_and_submissions_spec.md` is verified against compiled crate sources and unblocks `T11.1`–`T11.9`.
+
+##### Wave 1 — Core Schema, Reuse-First Fieldtypes & Operational Storage
+
+- [ ] **T11.1 — Extend Core Blueprints (`File`, `Time`, `Presentation`, `Accepted`/`Phone`) & Add Flat-File Form Models (`stoke-core`)**
+  - **Depends on:** R11.1, T1.4, T1.7
+  - **Files:** `crates/stoke-core/src/schema/{blueprint,field_value,validation,json_schema}.rs`, `crates/stoke-core/src/models/{form,mod}.rs`, `crates/stoke-core/src/store/{content_store,graph,watcher}.rs`, `crates/stoke-git/src/repo.rs`, `resources/js/types/blueprint.ts`, `resources/js/lib/fieldTypeIcon.ts`, `resources/js/components/fields/{FieldRenderer,TimeField,FileField}.tsx`, `docs/BLUEPRINT_REFERENCE.md`
+  - **Steps:**
+    1. Add `FieldType::File` (Lucide `Paperclip`) and `FieldType::Time` (Lucide `Clock`) to `stoke-core`, JSON Schema compiler, TS `FieldType` union, `FIELD_TYPE_ICONS`, `FieldRenderer`, and `docs/BLUEPRINT_REFERENCE.md` in the same change.
+    2. Add non-data `BlueprintFieldEntry::Presentation` (`heading`, `paragraph`, `divider`, `spacer` with optional `show_when`) skipped during entry/submission data validation and JSON Schema `properties` emission, plus `ValidationRule::Accepted` and `ValidationRule::Phone`.
+    3. Add `FormConfig` (`content/forms/<handle>.yaml`), `blueprints/forms/<handle>.yaml` namespace resolution (enforcing the form-safe fieldtype allowlist), atomic `ContentStore::{save_form, delete_form}` (with loader-limit guards from `V2.4`), `ContentGraph` form indexing, `ContentWatcher` hot reload, and `stoke-git` allowlist inclusion for `content/forms/` and `blueprints/forms/` (while keeping `storage/app/private/form-uploads/` strictly excluded).
+  - **Verification:** `cargo test -p stoke-core -p stoke-git`, `npm run typecheck && npm test` pass with zero warnings; round-trip YAML tests confirm zero-byte Git diffs and rejection of admin-only fieldtypes inside `blueprints/forms/`.
+
+- [ ] **T11.2 — Add Submissions Operational SQL Tables, Transactional Repository, Private Upload Storage, Retention Pruner & Export**
+  - **Depends on:** R11.1, T11.1
+  - **Files:** `database/migrations/2026_12_30_000017_create_forms_tables.rs`, `src/models/{form_submission,form_submission_file,form_delivery,form_submission_note,mod}.rs`, `src/services/form_submissions.rs`, `src/services/form_uploads.rs`, `src/console/prune.rs`, `src/console/upgrade.rs`, `tests/integration/form_submissions_store.rs`
+  - **Steps:**
+    1. Create dual-driver (SQLite + Postgres) migration `create_forms_tables` adding `form_submissions` (ULID id, `form_handle`, `site`, optional `entry_id`, `origin_uri`, `status` `unread|read|replied|archived|spam`, `spam_reasons_json`, `data_json`, `ip_hash_or_addr`, `user_agent`, `created_at`, `updated_at`), `form_submission_files`, `form_deliveries`, and `form_submission_notes`, and register them in `stoke upgrade` operational migration checks.
+    2. Implement `FormSubmissionService` wrapping all non-unique inserts in `db::transaction(...)` (per `v0.5.0` retry safety), enforcing submission limits (`total`, `daily`, `weekly`, `monthly`, `per_entry`) atomically inside the transaction, and supporting search, filtering, status transitions, internal notes, and PII redaction/anonymization.
+    3. Implement `FormUploadService` storing uploads strictly in private non-public storage (`SafePath`, magic-byte MIME verification, allowlist SVG/executable blocking, per-field `max_files` & `max_size_mb`), supporting both `private` persisted uploads and `ephemeral_email_only` temporary storage cleaned up after queued mail completion (plus orphan sweep in `stoke maintenance:prune`).
+    4. Implement streaming CSV (with `=`, `+`, `-`, `@`, `\t`, `\r` formula-injection neutralization) and JSON exporters, plus retention auto-pruning (`retention_days` & spam auto-prune) integrated into `stoke maintenance:prune`.
+  - **Verification:** `cargo test --test migrations_test --test form_submissions_store` verifies atomic cap enforcement under concurrency, private upload magic-byte rejection, ephemeral cleanup, retention pruning, and CSV formula-injection escaping.
+
+##### Wave 2 — Public Submission Pipeline, Anti-Spam, Connect Transports & Templating
+
+- [ ] **T11.3 — Implement Public Submission Endpoints, Precognition, Layered Anti-Spam, Entry Scoping & Webhooks**
+  - **Depends on:** R11.1, T11.1, T11.2
+  - **Files:** `src/http/handlers/forms.rs`, `src/services/form_spam.rs`, `src/services/webhooks.rs`, `src/events/form.rs`, `src/routes/{web,api,channels}.rs`, `tests/integration/public_forms.rs`
+  - **Steps:**
+    1. Mount stateless public endpoints: `POST /forms/{handle}` (supporting both Zero-JS `application/x-www-form-urlencoded` / `multipart/form-data` PRG redirects with signed 60s `HttpOnly` flash cookie and `Accept: application/json`), `GET /forms/{handle}/token` (stateless signed token minting for static/CDN pages), and `POST /api/v1/forms/{handle}` (JSON headless endpoint), bounded by `LimitUploads`.
+    2. Implement `Precognition: true` header handling: validates submitted field(s) against the form's Blueprint + `ConditionExpr` visibility pruning and returns `204 No Content` / `422 Unprocessable Entity` without storing submissions, triggering Connect deliveries, or counting against submission caps.
+    3. Implement the 5-layer `FormSpamGuard`: configurable honeypot (with silent fake-success mode), HMAC-signed minimum fill-time (`min_fill_seconds`), IPv6 `/64` per-form rate limiting (`request.ip_network()`), keyword/email/IP blocklist, and pluggable **Cloudflare Turnstile / hCaptcha / Altcha** server-side verification (SSRF-safe pinned endpoints, `.env`-only secrets, fail-closed). Quarantined spam writes `status = 'spam'` with `spam_reasons` and skips Connect deliveries.
+    4. Enforce open/close schedule, `require_login`, signed `entry_id` binding for entry-scoped forms, `store: false` pass-through mode (fires Connect deliveries without inserting a submission row), `form.submitted` outgoing HMAC webhooks via `WebhookDispatcher`, and immediate Reverb broadcast `FormSubmitted` on `private-cp.forms` / `private-cp.forms.{handle}`.
+  - **Verification:** `cargo test --test public_forms` verifies Zero-JS PRG errors/old-input, JSON API submit, Precognition `204`/`422`, honeypot silent fake-success, fill-time rejection, IPv6 `/64` throttling, mocked Turnstile/hCaptcha/Altcha, entry-scoped cap isolation, `store: false` pass-through, and `StaticHtmlCacheMiddleware` bypass on flash cookie.
+
+- [ ] **T11.4 — Implement Queued Connect Delivery Engine (`laravel::mail` + Custom `lettre` SMTP, Auto-Responders & `laravel::slack`)**
+  - **Depends on:** R11.1, T11.2, T11.3
+  - **Files:** `Cargo.toml`, `src/compat/mail.rs`, `src/services/mail_smtp.rs`, `src/services/form_connect.rs`, `src/jobs/deliver_form_connect.rs`, `src/app.rs`, `.env.example`, `tests/integration/form_connect.rs`
+  - **Steps:**
+    1. Wire `laravel::mail` (`resend`, optional `ses`, `log`, `failover`) in `src/app.rs` and register custom `smtp` transport (`Drivers::extend("smtp", ...)`) backed by `lettre` (`tokio1-rustls-tls` + `aws-lc-rs`, reading `MAIL_HOST`, `MAIL_PORT`, `MAIL_USERNAME`, `MAIL_PASSWORD`, `MAIL_ENCRYPTION`).
+    2. Build `DeliverFormEmailJob` and `DeliverFormSlackJob` (on `queue = "mail"` / `"webhooks"` with `form_deliveries` status tracking, retry/resend support, and `Option<JobId>` handling): evaluate `send_when` (`ConditionExpr`), interpolate `{field}` tokens in `to`/`reply_to`/`subject` with strict CRLF/header-injection rejection, render MiniJinja email templates (`templates/emails/*.html` or clean built-in default with HTML + plain text), attach uploaded files when enabled (respecting mail size caps and deleting `ephemeral_email_only` temp files once all email jobs settle), and deliver Slack Block Kit cards via `laravel::slack` (reading webhook URLs strictly from `.env` keys).
+    3. Support retroactive dispatch when a quarantined spam submission is rescued via **"Not spam"** (guarded by an idempotency key so deliveries never fire twice).
+  - **Verification:** `cargo test --test form_connect` uses `laravel::mail::fake()` and mocked Slack/webhook servers to verify conditional admin emails, visitor auto-responders, header-injection rejection, attachment delivery + ephemeral cleanup, Slack Block Kit payloads, and spam-rescue retroactive dispatch.
+
+- [ ] **T11.5 — Build MiniJinja `{{ form(...) }}` Helpers, Accessible Partials, Automagic Standalone URLs (`/f/{handle}`) & Opt-In `stoke-forms.js`**
+  - **Depends on:** R11.1, T11.1, T11.3
+  - **Files:** `crates/stoke-templates/src/{functions,forms,validator,static_export}.rs`, `crates/stoke-core/src/scaffold/templates.rs`, `src/http/handlers/forms.rs`, `src/routes/web.rs`, `resources/forms/stoke-forms.ts`, `vite.config.ts`, `tests/integration/form_templates_automagic.rs`
+  - **Paraframe Frames:** *Pending design — F13 (`Automagic Form: standalone public page`)*
+  - **Steps:**
+    1. Register MiniJinja functions `form(handle, entry=none, js=false, ...)`, `form_open(...)`, `form_fields(...)`, `form_honeypot(...)`, `form_errors(...)`, `form_old(...)`, and `form_close()`, rendering WCAG 2.1 AA markup (`aria-invalid`, `aria-describedby`, `role="alert"`, `<fieldset>`/`<legend>`, clean CSS custom properties) for all 11 reused + 2 new fieldtypes and `Presentation` layout items, overridable via `templates/forms/`.
+    2. Implement **Automagic standalone routes** (`GET /f/{handle}`, `GET /{site_prefix}/f/{handle}`) when `automagic.enabled: true`, honoring `noindex` default, custom branding/intro/thank-you/closed/limit-reached states, `require_login`, and optional `templates/forms/automagic.html` override.
+    3. Build and embed the opt-in standalone progressive script (`/vendor/stoke-forms/forms.js`, target `<= 4 KB` gzipped, zero React/Inertia dependencies) adding AJAX submit, live `ConditionExpr` `show_when` toggling, `Precognition` blur validation, file upload previews, and international phone country-code selector — while guaranteeing 100% functionality with JavaScript disabled.
+    4. Extend `ProjectValidator` (`stoke validate`) to verify every `form("...")` template reference resolves to an existing form and `StaticExporter` (`stoke build --static`) to emit cache-safe markup pointing to the configured submission origin + `/forms/{handle}/token`.
+  - **Verification:** `cargo test -p stoke-templates --test form_templates_automagic` renders Zero-JS forms, Automagic `/f/{handle}` states, entry-scoped forms, and static-exported HTML with zero SPA JS leaks; bundle check verifies `stoke-forms.js` <= 4 KB gzipped.
+
+##### Wave 3 — Control Panel UI *(Paraframe Design-First Gate: F1–F12)*
+
+- [ ] **T11.6 — Build CP Forms Index, Create Dialog, RBAC & 3-Panel Visual Form Builder**
+  - **Depends on:** T11.1, T11.5, *Paraframe F1–F5 & F12 approved*
+  - **Files:** `src/http/handlers/cp/forms.rs`, `src/http/handlers/cp/shared.rs`, `src/http/middleware/require_permission.rs`, `src/routes/web.rs`, `resources/js/types/forms.ts`, `resources/js/layouts/StudioLayout.tsx`, `resources/js/pages/Forms/{Index,Builder}.tsx`, `resources/js/components/forms/{CreateFormDialog,FormPalette,FormPreviewCanvas,FormFieldInspector,FormWorkspaceHeader}.tsx`, `tests/integration/cp_forms.rs`
+  - **Paraframe Frames:** *Pending design — F1 (`Forms: index`), F2 (`Forms: empty`), F3 (`Forms: new form dialog`), F4 (`Form Builder: 3-panel editor light`), F5 (`Form Builder: 3-panel editor dark`), F12 (`Forms & Submissions: mobile`)*
+  - **Steps:**
+    1. Add `Forms` to Studio Rail (with live unread count) and RBAC permissions (`forms.view`, `forms.manage`, `submissions.view`, `submissions.manage`, `submissions.export`, `submissions.delete`).
+    2. Build `Forms/Index.tsx` (status filters, search, compact `36px` rows, empty state, row actions, duplicate, delete confirm) and `CreateFormDialog.tsx` (with starter presets: Blank, Contact, Event RSVP, Newsletter signup).
+    3. Build the 3-panel `Forms/Builder.tsx` (`FormPalette` -> `@dnd-kit` `FormPreviewCanvas` with 12-col width resize, coral selection outline, inline duplicate/delete -> `FormFieldInspector` with validation rules, `show_when` builder, type-specific Easy Forms display options, and YAML/JSON Schema preview drawer), saving atomically via `PUT /cp/forms/{handle}/blueprint` with ETag conflict checks and `Cmd+S` `SaveScopeRegistry`.
+  - **Verification:** `cargo test --test cp_forms`, `npm run typecheck && npm run test:coverage && npm run build`, plus light/dark visual parity check against Paraframe F1–F5 & F12.
+
+- [ ] **T11.7 — Build CP Connect Tab (Email/Slack/Webhooks Composer + Test Send) & Settings / Automagic URL Tab**
+  - **Depends on:** T11.4, T11.6, *Paraframe F6–F8 approved*
+  - **Files:** `src/http/handlers/cp/forms.rs`, `resources/js/pages/Forms/{Connect,Settings}.tsx`, `resources/js/components/forms/{EmailRuleSlideout,SlackRuleSlideout,WebhookRuleSlideout}.tsx`, `tests/integration/cp_forms.rs`
+  - **Paraframe Frames:** *Pending design — F6 (`Form: Connect tab`), F7 (`Form: Edit email notification slideout`), F8 (`Form: Settings & Automagic URL`)*
+  - **Steps:**
+    1. Build `Forms/Connect.tsx` and slideouts (`EmailRuleSlideout`, `SlackRuleSlideout`, `WebhookRuleSlideout`) with field-variable picker chips (`{email}`, `{name}`), `send_when` conditional rule builder, mailer health indicator, `.env` secret-key pickers (never persisting raw Slack/webhook secrets in YAML), and `POST /cp/forms/{handle}/connect/test` test-send endpoints.
+    2. Build `Forms/Settings.tsx` managing Automagic URL toggle + branding/copy/noindex + copyable `{{ form("...") }}` snippet, entry-scoping, login guard, submission caps, open/close schedule, `store: false` pass-through, retention days, IP privacy mode, layered spam controls (with `.env` status badges for Turnstile/hCaptcha/Altcha), and crimson `Delete form` confirmation dialog.
+  - **Verification:** `cargo test --test cp_forms`, `npm run typecheck && npm run test:coverage && npm run build`, plus visual parity check against Paraframe F6–F8.
+
+- [ ] **T11.8 — Build CP Submissions Inbox (`.live()`), Spam Quarantine & Rescue Flow, Detail Slideout & Export**
+  - **Depends on:** T11.2, T11.3, T11.4, T11.6, *Paraframe F9–F12 approved*
+  - **Files:** `src/http/handlers/cp/form_submissions.rs`, `src/routes/web.rs`, `resources/js/pages/Forms/Submissions.tsx`, `resources/js/components/forms/{SubmissionDetailSlideout,SubmissionDeliveryLog}.tsx`, `tests/integration/cp_form_submissions.rs`
+  - **Paraframe Frames:** *Pending design — F9 (`Submissions: inbox table`), F10 (`Submissions: spam tab & rescue`), F11 (`Submissions: detail slideout`), F12 (`Forms & Submissions: mobile`)*
+  - **Steps:**
+    1. Implement `GET /cp/forms/{handle}/submissions` (Reverb `.live()` on `FormSubmitted`, dynamic Blueprint columns, `All | Unread | Spam | Archived` tabs, search, entry-scope filter, date range), bulk actions (`POST /cp/forms/{handle}/submissions/bulk`), `POST /cp/forms/{handle}/submissions/{id}/rescue` (**Not spam** + retroactive Connect dispatch), `POST /cp/forms/{handle}/submissions/{id}/notes`, `POST /cp/forms/{handle}/deliveries/{delivery_id}/retry`, authenticated private attachment download (`GET /cp/forms/{handle}/submissions/{id}/files/{file_id}` with `Content-Disposition: attachment` + `nosniff`), and streaming `GET /cp/forms/{handle}/submissions/export.{csv|json}`.
+    2. Build `Forms/Submissions.tsx` and `SubmissionDetailSlideout.tsx` (`560px` slideout with `J`/`K` keyboard navigation, clean formatted field rendering, safe attachment cards, delivery log + one-click Retry/Resend, and internal editorial notes).
+  - **Verification:** `cargo test --test cp_form_submissions`, `npm run typecheck && npm run test:coverage && npm run build`, plus visual parity check against Paraframe F9–F12.
+
+##### Wave 4 — MCP Server (`mcp:submissions`), CLI, Agent Skills, Security Audit & E2E
+
+- [ ] **T11.9 — Implement MCP Form & Submission Tools (`mcp:submissions`), CLI Commands, Agent Skills & Security/E2E Suite**
+  - **Depends on:** T11.1–T11.8
+  - **Files:** `crates/stoke-mcp/src/{auth,server,resources}.rs`, `crates/stoke-mcp/src/tools/forms.rs`, `src/services/mcp_sinks.rs`, `src/console/{mcp,forms}.rs`, `src/http/handlers/cp/ai_inbox.rs`, `resources/js/pages/Settings/Tokens.tsx`, `.agents/skills/stoke-{architecture,blueprints,content-modeling,templating,control-panel}/SKILL.md`, `docs/{MCP_GUIDE,BLUEPRINT_REFERENCE,DEPLOYMENT}.md`, `tests/integration/{mcp_http_transport,security_suite,forms_e2e}.rs`, `e2e/forms.spec.ts`
+  - **Steps:**
+    1. Add `McpScope::Submissions` (`"mcp:submissions"`, **off by default** on new PATs and stdio policy unless explicitly enabled) across `stoke-mcp`, `stoke token:create`, and `Settings/Tokens.tsx` (with clear PII warning badge).
+    2. Register the 8 Form & Submission MCP tools (`list_forms`, `get_form`, `upsert_form`, `delete_form`, `query_submissions`, `get_submission`, `triage_submission`, `summarize_form_submissions`) and 2 resources (`stoke://forms/{handle}`, `stoke://forms/{handle}/schema.json`) backed by a context-free `FormSubmissionMcpSink` trait + `SqlFormSubmissionMcpSink`. Wrap untrusted visitor fields in `<untrusted_submission_data>` delimiters, expose uploads strictly as metadata, and audit every submission read/triage call.
+    3. Add CLI commands `stoke forms:list`, `stoke forms:export <handle> --format csv|json`, and `stoke forms:prune`; update embedded `.agents/skills/`, `docs/MCP_GUIDE.md`, `docs/BLUEPRINT_REFERENCE.md`, and `docs/DEPLOYMENT.md` (mail/SMTP/Turnstile env vars + `mail` queue worker).
+    4. Add adversarial security tests in `tests/integration/security_suite.rs` (SMTP CRLF header injection, CSV formula injection, honeypot/fill-time/rate-limit/Turnstile bypass, private upload traversal & MIME spoofing, `mcp:submissions` fail-closed scope isolation, indirect prompt-injection delimiter escaping, static-cache flash-cookie isolation) and Playwright E2E coverage in `e2e/forms.spec.ts`.
+  - **Verification:** `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`, `npm run typecheck && npm run test:coverage && npm run build`, and `cargo build --bin stoke && npm run test:e2e` all pass cleanly with zero warnings.
