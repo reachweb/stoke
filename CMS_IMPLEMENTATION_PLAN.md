@@ -2035,25 +2035,27 @@ Stoke reuses **11 of its existing 18 `FieldType`s** via clean `config` display m
 
 #### Paraframe Design-First Gate & Required Frames (`board_id: 01ma4hp9c1xcnp1pqp8j3hbcac`)
 
-> **Design-First Gate:** Applies strictly to Wave 3 Control Panel UI tasks (`T11.6`–`T11.8`) and the Automagic standalone page reference (`T11.5`). **Do not code any Wave 3 CP UI screen before its Paraframe frame is created and approved on board `Stoke` (`01ma4hp9c1xcnp1pqp8j3hbcac`)** and its `frame:<id>` pinned back into `T11.5`–`T11.8` below. Backend, storage, anti-spam, Connect delivery, and templating engine tasks (`R11.1`, `T11.1`–`T11.5` engine) may proceed in parallel while these frames are designed.
+> **Design-First Gate:** Applies strictly to Wave 3 Control Panel UI tasks (`T11.6`–`T11.8`) and the Automagic standalone page reference (`T11.5`). Pinned frames on board **`Stoke`** (`01ma4hp9c1xcnp1pqp8j3hbcac`): `frame:3nb3dcqy58` (Forms: index), `frame:zkb2ep8y93` (Forms: empty), `frame:wvryf9ada4` (Forms: new form dialog), `frame:8thudjd3ku` (Form Builder: 3-panel editor, light), `frame:zdd5cm8bml` (Form Builder: 3-panel editor, dark), `frame:vdmhdtsajp` (Form: Connect tab), `frame:qdyu0to0bt` (Form: Edit email notification slideout), `frame:wn20q2mqnv` (Form: Settings & Automagic URL), `frame:8ya5u8rljb` (Submissions: inbox table), `frame:xilm593lc1` (Submissions: spam tab & rescue), `frame:21q8ldvxyh` (Submissions: detail slideout), `frame:wa79o58ker` (Forms & Submissions: mobile, 390×844), `frame:bvfnjrh69t` (Automagic Form: standalone public page). **Do not code any Wave 3 CP UI screen before its frame is approved.** For any other screen, modal, drawer, or UI state not yet on Paraframe, **pause before coding that UI** and provide a copy-pasteable Paraframe prompt first. Backend, storage, anti-spam, Connect delivery, and templating engine tasks (`R11.1`, `T11.1`–`T11.5` engine) may proceed in parallel.
 
 All prompts below follow the locked **`Stoke: Ink and Coral`** Design Guide (`01ma6wn0q7sspcpqsxxw1b3e9d`), `Fieldnotes Journal` (`fieldnotes.dev`) content world, Theo Brennan (Admin), `1440×900` desktop / `390×844` mobile viewports, `Inter` + `JetBrains Mono`, Ink/Bone primary actions, Coral (`#FF5A4D` / `#FF6F62`) strictly for selected/active/on states, Crimson (`#A8123A` / `#D02F5C`) strictly for errors/destructive actions, and Violet (`#6D5CE7` / `#9A8DF7`) strictly for AI/MCP.
 
-| # | Frame Title | Viewport / Theme | Target Task | Status |
-| :---: | :--- | :---: | :---: | :---: |
-| **F1** | `Forms: index` | `1440×900` Light | `T11.6` | *Needs design* |
-| **F2** | `Forms: empty` | `1440×900` Light | `T11.6` | *Needs design* |
-| **F3** | `Forms: new form dialog` | `1440×900` Light | `T11.6` | *Needs design* |
-| **F4** | `Form Builder: 3-panel editor (light)` | `1440×900` Light | `T11.6` | *Needs design* |
-| **F5** | `Form Builder: 3-panel editor (dark)` | `1440×900` Dark | `T11.6` | *Needs design* |
-| **F6** | `Form: Connect tab (emails, Slack, webhooks)` | `1440×900` Light | `T11.7` | *Needs design* |
-| **F7** | `Form: Edit email notification slideout` | `1440×900` Light | `T11.7` | *Needs design* |
-| **F8** | `Form: Settings & Automagic URL` | `1440×900` Light | `T11.7` | *Needs design* |
-| **F9** | `Submissions: inbox table` | `1440×900` Light | `T11.8` | *Needs design* |
-| **F10** | `Submissions: spam tab & rescue` | `1440×900` Light | `T11.8` | *Needs design* |
-| **F11** | `Submissions: detail slideout` | `1440×900` Light | `T11.8` | *Needs design* |
-| **F12** | `Forms & Submissions: mobile` | `390×844` Light | `T11.6`–`T11.8` | *Needs design* |
-| **F13** | `Automagic Form: standalone public page` | `1440×900` Light | `T11.5` | *Needs design* |
+| # | Frame Title | Viewport / Theme | Target Task | Frame Ref (board `01ma4hp9c1xcnp1pqp8j3hbcac`) | Status |
+| :---: | :--- | :---: | :---: | :---: | :---: |
+| **F1** | `Forms: index` | `1440×900` Light | `T11.6` | `frame:3nb3dcqy58` | Ready |
+| **F2** | `Forms: empty` | `1440×900` Light | `T11.6` | `frame:zkb2ep8y93` | Ready |
+| **F3** | `Forms: new form dialog` | `1440×900` Light | `T11.6` | `frame:wvryf9ada4` | Ready |
+| **F4** | `Form Builder: 3-panel editor (light)` | `1440×900` Light | `T11.6` | `frame:8thudjd3ku` | Ready |
+| **F5** | `Form Builder: 3-panel editor (dark)` | `1440×900` Dark | `T11.6` | `frame:zdd5cm8bml` | Ready |
+| **F6** | `Form: Connect tab (emails, Slack, webhooks)` | `1440×900` Light | `T11.7` | `frame:vdmhdtsajp` | Ready |
+| **F7** | `Form: Edit email notification slideout` | `1440×900` Light | `T11.7` | `frame:qdyu0to0bt` | Ready |
+| **F8** | `Form: Settings & Automagic URL` | `1440×900` Light | `T11.7` | `frame:wn20q2mqnv` | Ready |
+| **F9** | `Submissions: inbox table` | `1440×900` Light | `T11.8` | `frame:8ya5u8rljb` | Ready |
+| **F10** | `Submissions: spam tab & rescue` | `1440×900` Light | `T11.8` | `frame:xilm593lc1` | Ready |
+| **F11** | `Submissions: detail slideout` | `1440×900` Light | `T11.8` | `frame:21q8ldvxyh` | Ready |
+| **F12** | `Forms & Submissions: mobile` | `390×844` Light | `T11.6`–`T11.8` | `frame:wa79o58ker` | Ready |
+| **F13** | `Automagic Form: standalone public page` | `1440×900` Light | `T11.5` | `frame:bvfnjrh69t` | Ready |
+
+*F8 is longer than its 900px viewport: the Storage & Privacy, Spam Protection and Danger zone cards sit below the fold (see them with a full-page frame screenshot).*
 
 *Smaller states reusing existing board patterns (no extra frame required): delete-form / delete-submission `480px` confirmation dialogs (follows `frame:vlfusm5nsn`), Connect Slack/Webhook slideouts (follows F7), Submissions empty/no-results states (follows `frame:t4xyd8cb6u`), and the 5th opt-in `mcp:submissions` checkbox row inside the existing Create MCP Token dialog (`frame:2k6d5bpipq`).*
 
@@ -2160,7 +2162,7 @@ All prompts below follow the locked **`Stoke: Ink and Coral`** Design Guide (`01
 - [ ] **T11.5 — Build MiniJinja `{{ form(...) }}` Helpers, Accessible Partials, Automagic Standalone URLs (`/f/{handle}`) & Opt-In `stoke-forms.js`**
   - **Depends on:** R11.1, T11.1, T11.3
   - **Files:** `crates/stoke-templates/src/{functions,forms,validator,static_export}.rs`, `crates/stoke-core/src/scaffold/templates.rs`, `src/http/handlers/forms.rs`, `src/routes/web.rs`, `resources/forms/stoke-forms.ts`, `vite.config.ts`, `tests/integration/form_templates_automagic.rs`
-  - **Paraframe Frames:** *Pending design — F13 (`Automagic Form: standalone public page`)*
+  - **Paraframe Frames:** `frame:bvfnjrh69t` (Automagic Form: standalone public page)
   - **Steps:**
     1. Register MiniJinja functions `form(handle, entry=none, js=false, ...)`, `form_open(...)`, `form_fields(...)`, `form_honeypot(...)`, `form_errors(...)`, `form_old(...)`, and `form_close()`, rendering WCAG 2.1 AA markup (`aria-invalid`, `aria-describedby`, `role="alert"`, `<fieldset>`/`<legend>`, clean CSS custom properties) for all 11 reused + 2 new fieldtypes and `Presentation` layout items, overridable via `templates/forms/`.
     2. Implement **Automagic standalone routes** (`GET /f/{handle}`, `GET /{site_prefix}/f/{handle}`) when `automagic.enabled: true`, honoring `noindex` default, custom branding/intro/thank-you/closed/limit-reached states, `require_login`, and optional `templates/forms/automagic.html` override.
@@ -2173,7 +2175,7 @@ All prompts below follow the locked **`Stoke: Ink and Coral`** Design Guide (`01
 - [ ] **T11.6 — Build CP Forms Index, Create Dialog, RBAC & 3-Panel Visual Form Builder**
   - **Depends on:** T11.1, T11.5, *Paraframe F1–F5 & F12 approved*
   - **Files:** `src/http/handlers/cp/forms.rs`, `src/http/handlers/cp/shared.rs`, `src/http/middleware/require_permission.rs`, `src/routes/web.rs`, `resources/js/types/forms.ts`, `resources/js/layouts/StudioLayout.tsx`, `resources/js/pages/Forms/{Index,Builder}.tsx`, `resources/js/components/forms/{CreateFormDialog,FormPalette,FormPreviewCanvas,FormFieldInspector,FormWorkspaceHeader}.tsx`, `tests/integration/cp_forms.rs`
-  - **Paraframe Frames:** *Pending design — F1 (`Forms: index`), F2 (`Forms: empty`), F3 (`Forms: new form dialog`), F4 (`Form Builder: 3-panel editor light`), F5 (`Form Builder: 3-panel editor dark`), F12 (`Forms & Submissions: mobile`)*
+  - **Paraframe Frames:** `frame:3nb3dcqy58` (Forms: index), `frame:zkb2ep8y93` (Forms: empty), `frame:wvryf9ada4` (Forms: new form dialog), `frame:8thudjd3ku` (Form Builder: 3-panel editor, light), `frame:zdd5cm8bml` (Form Builder: 3-panel editor, dark), `frame:wa79o58ker` (Forms & Submissions: mobile, 390×844)
   - **Steps:**
     1. Add `Forms` to Studio Rail (with live unread count) and RBAC permissions (`forms.view`, `forms.manage`, `submissions.view`, `submissions.manage`, `submissions.export`, `submissions.delete`).
     2. Build `Forms/Index.tsx` (status filters, search, compact `36px` rows, empty state, row actions, duplicate, delete confirm) and `CreateFormDialog.tsx` (with starter presets: Blank, Contact, Event RSVP, Newsletter signup).
@@ -2183,7 +2185,7 @@ All prompts below follow the locked **`Stoke: Ink and Coral`** Design Guide (`01
 - [ ] **T11.7 — Build CP Connect Tab (Email/Slack/Webhooks Composer + Test Send) & Settings / Automagic URL Tab**
   - **Depends on:** T11.4, T11.6, *Paraframe F6–F8 approved*
   - **Files:** `src/http/handlers/cp/forms.rs`, `resources/js/pages/Forms/{Connect,Settings}.tsx`, `resources/js/components/forms/{EmailRuleSlideout,SlackRuleSlideout,WebhookRuleSlideout}.tsx`, `tests/integration/cp_forms.rs`
-  - **Paraframe Frames:** *Pending design — F6 (`Form: Connect tab`), F7 (`Form: Edit email notification slideout`), F8 (`Form: Settings & Automagic URL`)*
+  - **Paraframe Frames:** `frame:vdmhdtsajp` (Form: Connect tab), `frame:qdyu0to0bt` (Form: Edit email notification slideout), `frame:wn20q2mqnv` (Form: Settings & Automagic URL)
   - **Steps:**
     1. Build `Forms/Connect.tsx` and slideouts (`EmailRuleSlideout`, `SlackRuleSlideout`, `WebhookRuleSlideout`) with field-variable picker chips (`{email}`, `{name}`), `send_when` conditional rule builder, mailer health indicator, `.env` secret-key pickers (never persisting raw Slack/webhook secrets in YAML), and `POST /cp/forms/{handle}/connect/test` test-send endpoints.
     2. Build `Forms/Settings.tsx` managing Automagic URL toggle + branding/copy/noindex + copyable `{{ form("...") }}` snippet, entry-scoping, login guard, submission caps, open/close schedule, `store: false` pass-through, retention days, IP privacy mode, layered spam controls (with `.env` status badges for Turnstile/hCaptcha/Altcha), and crimson `Delete form` confirmation dialog.
@@ -2192,7 +2194,7 @@ All prompts below follow the locked **`Stoke: Ink and Coral`** Design Guide (`01
 - [ ] **T11.8 — Build CP Submissions Inbox (`.live()`), Spam Quarantine & Rescue Flow, Detail Slideout & Export**
   - **Depends on:** T11.2, T11.3, T11.4, T11.6, *Paraframe F9–F12 approved*
   - **Files:** `src/http/handlers/cp/form_submissions.rs`, `src/routes/web.rs`, `resources/js/pages/Forms/Submissions.tsx`, `resources/js/components/forms/{SubmissionDetailSlideout,SubmissionDeliveryLog}.tsx`, `tests/integration/cp_form_submissions.rs`
-  - **Paraframe Frames:** *Pending design — F9 (`Submissions: inbox table`), F10 (`Submissions: spam tab & rescue`), F11 (`Submissions: detail slideout`), F12 (`Forms & Submissions: mobile`)*
+  - **Paraframe Frames:** `frame:8ya5u8rljb` (Submissions: inbox table), `frame:xilm593lc1` (Submissions: spam tab & rescue), `frame:21q8ldvxyh` (Submissions: detail slideout), `frame:wa79o58ker` (Forms & Submissions: mobile, 390×844)
   - **Steps:**
     1. Implement `GET /cp/forms/{handle}/submissions` (Reverb `.live()` on `FormSubmitted`, dynamic Blueprint columns, `All | Unread | Spam | Archived` tabs, search, entry-scope filter, date range), bulk actions (`POST /cp/forms/{handle}/submissions/bulk`), `POST /cp/forms/{handle}/submissions/{id}/rescue` (**Not spam** + retroactive Connect dispatch), `POST /cp/forms/{handle}/submissions/{id}/notes`, `POST /cp/forms/{handle}/deliveries/{delivery_id}/retry`, authenticated private attachment download (`GET /cp/forms/{handle}/submissions/{id}/files/{file_id}` with `Content-Disposition: attachment` + `nosniff`), and streaming `GET /cp/forms/{handle}/submissions/export.{csv|json}`.
     2. Build `Forms/Submissions.tsx` and `SubmissionDetailSlideout.tsx` (`560px` slideout with `J`/`K` keyboard navigation, clean formatted field rendering, safe attachment cards, delivery log + one-click Retry/Resend, and internal editorial notes).
