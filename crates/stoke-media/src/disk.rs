@@ -953,32 +953,23 @@ impl MediaService {
         };
 
         let (width, height) = if is_raster_image_mime(&detected_mime) {
-            let dims = imagesize::blob_size(&final_bytes)
-                .map_err(|err| MediaError::UnsupportedImageDimensions(err.to_string()))?;
-            let width = u32::try_from(dims.width).map_err(|_| {
-                MediaError::UnsupportedImageDimensions("image width exceeds u32".to_owned())
-            })?;
-            let height = u32::try_from(dims.height).map_err(|_| {
-                MediaError::UnsupportedImageDimensions("image height exceeds u32".to_owned())
-            })?;
-            if width == 0 || height == 0 {
-                return Err(MediaError::UnsupportedImageDimensions(
-                    "image dimensions must be greater than zero".to_owned(),
-                ));
-            }
-            let pixel_area = u64::from(width).saturating_mul(u64::from(height));
-            if width > self.config.max_width
-                || height > self.config.max_height
+            let ((raw_w, raw_h), (eff_w, eff_h)) =
+                crate::transform::inspect_oriented_raster_dimensions(&final_bytes)?;
+            let pixel_area = u64::from(raw_w).saturating_mul(u64::from(raw_h));
+            if raw_w > self.config.max_width
+                || raw_h > self.config.max_height
+                || eff_w > self.config.max_width
+                || eff_h > self.config.max_height
                 || pixel_area > crate::transform::HARD_MAX_DECODE_PIXELS
             {
                 return Err(MediaError::DimensionsExceeded {
-                    width,
-                    height,
+                    width: eff_w,
+                    height: eff_h,
                     max_width: self.config.max_width,
                     max_height: self.config.max_height,
                 });
             }
-            (Some(width), Some(height))
+            (Some(eff_w), Some(eff_h))
         } else {
             (None, None)
         };
@@ -1373,13 +1364,9 @@ impl MediaService {
             .unwrap_or_else(|| "application/octet-stream".to_owned());
 
         let (width, height) = if is_raster_image_mime(&mime) {
-            imagesize::blob_size(&bytes)
+            crate::transform::inspect_oriented_raster_dimensions(&bytes)
                 .ok()
-                .and_then(|dims| {
-                    let w = u32::try_from(dims.width).ok()?;
-                    let h = u32::try_from(dims.height).ok()?;
-                    (w > 0 && h > 0).then_some((Some(w), Some(h)))
-                })
+                .map(|(_, (eff_w, eff_h))| (Some(eff_w), Some(eff_h)))
                 .unwrap_or((None, None))
         } else {
             (None, None)

@@ -38,9 +38,10 @@ use stoke_core::models::{Entry, NavNode};
 use stoke_core::schema::{AesopNode, EntryStatus, FieldValue};
 use stoke_core::store::ContentGraph;
 use stoke_media::{
-    AssetItem, AssetMetaUpdate, DEFAULT_FOCAL_POINT, HARD_MAX_DECODE_PIXELS, MediaError,
-    OutputFormat, SIDECAR_DIR_NAME, TransformParams, find_asset_backlinks, mime_matches_allowlist,
-    normalize_asset_rel_path, preset_url, signed_custom_url,
+    AssetItem, AssetMetaUpdate, CropRequest, DEFAULT_FOCAL_POINT, HARD_MAX_DECODE_PIXELS,
+    MediaError, OutputFormat, SIDECAR_DIR_NAME, TransformError, TransformParams,
+    find_asset_backlinks, mime_matches_allowlist, normalize_asset_rel_path, preset_url,
+    project_focal_point_to_crop, signed_custom_url,
 };
 use tokio::io::{AsyncReadExt as _, AsyncSeekExt as _};
 
@@ -101,8 +102,8 @@ pub struct AssetTranscriptSegmentDto {
     pub end_seconds: f64,
 }
 
-/// Enriched media asset DTO for `Assets/Index.tsx`, `MediaPickerModal.tsx`, `FocalPointEditor.tsx`,
-/// and `AssetField.tsx`.
+/// Enriched media asset DTO for `Assets/Index.tsx`, `MediaPickerModal.tsx`, `AssetDetailsPanel.tsx`,
+/// `FocalPointDialog.tsx`, `CropImageDialog.tsx`, and `AssetField.tsx`.
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AssetItemDto {
@@ -301,6 +302,28 @@ struct DeleteAssetPayload {
     path: String,
     #[serde(default)]
     force: bool,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CropRectPayload {
+    x: f64,
+    y: f64,
+    width: f64,
+    height: f64,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CropAssetPayload {
+    path: String,
+    crop: CropRectPayload,
+    #[serde(alias = "output_width")]
+    output_width: u32,
+    #[serde(alias = "output_height")]
+    output_height: u32,
+    #[serde(alias = "file_name")]
+    filename: String,
 }
 
 // ============================================================================
@@ -528,6 +551,207 @@ pub(crate) fn sanitize_upload_filename(raw: &str) -> Result<String, String> {
     } else {
         Ok(format!("{clean_stem}.{clean_ext}"))
     }
+}
+
+/// Validates and sanitizes the user-supplied destination filename stem for `POST /cp/assets/crop`.
+///
+/// Rejects path separators, traversal segments, leading dots, null/control bytes, and empty stems.
+/// Strips a matching trailing extension (e.g. `.jpg` / `.jpeg` for JPEG) if included.
+pub(crate) fn sanitize_crop_filename_stem(
+    raw: &str,
+    format: OutputFormat,
+) -> Result<String, (StatusCode, &'static str, String)> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err((
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "invalid_filename",
+            "File name is required.".to_owned(),
+        ));
+    }
+    if trimmed.len() > MAX_FILENAME_CHARS {
+        return Err((
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "invalid_filename",
+            format!("File name cannot exceed {MAX_FILENAME_CHARS} characters."),
+        ));
+    }
+    if trimmed.contains('/')
+        || trimmed.contains('\\')
+        || trimmed.contains("..")
+        || trimmed.contains('\0')
+        || trimmed.chars().any(char::is_control)
+        || trimmed.starts_with('.')
+    {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "invalid_filename",
+            "File name cannot contain path separators, traversal, or leading dots.".to_owned(),
+        ));
+    }
+
+    let stripped = match format {
+        OutputFormat::Jpeg => trimmed
+            .strip_suffix(".jpg")
+            .or_else(|| trimmed.strip_suffix(".JPG"))
+            .or_else(|| trimmed.strip_suffix(".jpeg"))
+            .or_else(|| trimmed.strip_suffix(".JPEG"))
+            .unwrap_or(trimmed),
+        OutputFormat::Png => trimmed
+            .strip_suffix(".png")
+            .or_else(|| trimmed.strip_suffix(".PNG"))
+            .unwrap_or(trimmed),
+        OutputFormat::Webp => trimmed
+            .strip_suffix(".webp")
+            .or_else(|| trimmed.strip_suffix(".WEBP"))
+            .unwrap_or(trimmed),
+        OutputFormat::Avif => trimmed,
+    };
+
+    let mut stem = String::with_capacity(stripped.len().min(MAX_FILENAME_CHARS));
+    let mut prev_dash = false;
+    for ch in stripped.chars() {
+        let lower = ch.to_ascii_lowercase();
+        if lower.is_ascii_alphanumeric() || lower == '_' {
+            stem.push(lower);
+            prev_dash = false;
+        } else if (lower == '-' || lower.is_whitespace() || lower == '.')
+            && !prev_dash
+            && !stem.is_empty()
+        {
+            stem.push('-');
+            prev_dash = true;
+        }
+        if stem.len() >= MAX_FILENAME_CHARS - 16 {
+            break;
+        }
+    }
+    let clean = stem.trim_matches(['-', '_', '.']);
+    if clean.is_empty() {
+        return Err((
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "invalid_filename",
+            "File name must contain letters or numbers.".to_owned(),
+        ));
+    }
+    Ok(clean.to_owned())
+}
+
+fn crop_extension_for_source(source_path: &str, format: OutputFormat) -> &'static str {
+    if format == OutputFormat::Jpeg
+        && Path::new(source_path)
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("jpeg"))
+    {
+        return "jpeg";
+    }
+    format.extension()
+}
+
+fn map_crop_transform_error(
+    err: TransformError,
+) -> laravel::Result<(StatusCode, String, &'static str)> {
+    match err {
+        TransformError::AssetNotFound(path) => Ok((
+            StatusCode::NOT_FOUND,
+            format!("Asset '{path}' was not found."),
+            "not_found",
+        )),
+        TransformError::InvalidPath(_) => Ok((
+            StatusCode::BAD_REQUEST,
+            "Invalid asset path.".to_owned(),
+            "invalid_path",
+        )),
+        TransformError::InvalidParams(msg) => Ok((
+            StatusCode::UNPROCESSABLE_ENTITY,
+            msg,
+            "invalid_crop",
+        )),
+        TransformError::UnsupportedSourceCodec(msg) => Ok((
+            StatusCode::UNPROCESSABLE_ENTITY,
+            msg,
+            "unsupported_crop_format",
+        )),
+        TransformError::DecompressionBomb(msg) | TransformError::DecodeFailed(msg) => Ok((
+            StatusCode::UNPROCESSABLE_ENTITY,
+            msg,
+            "invalid_image",
+        )),
+        TransformError::Busy => Ok((
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Image processing is busy; retry shortly.".to_owned(),
+            "transform_busy",
+        )),
+        other => Err(io::Error::other(format!("image crop failed: {other}")).into()),
+    }
+}
+
+/// Atomically stores a newly cropped image using [`stoke_media::MediaService::upload_new`],
+/// appending `-2`, `-3`, … on collision so an existing file can never be overwritten.
+async fn upload_unique_cropped_asset(
+    state: &AppState,
+    folder: &str,
+    stem: &str,
+    ext: &str,
+    bytes: Vec<u8>,
+    mime: &str,
+) -> Result<(AssetItem, bool), MediaError> {
+    let make_rel = |suffix: Option<usize>| -> String {
+        let file = match suffix {
+            None => format!("{stem}.{ext}"),
+            Some(n) => format!("{stem}-{n}.{ext}"),
+        };
+        if folder.is_empty() {
+            file
+        } else {
+            format!("{folder}/{file}")
+        }
+    };
+
+    let first = make_rel(None);
+    if !state.media_service.disk().exists(&first).await? {
+        match state
+            .media_service
+            .upload_new(&first, bytes.clone(), Some(mime))
+            .await
+        {
+            Ok(item) => return Ok((item, false)),
+            Err(MediaError::AssetAlreadyExists(_)) => {}
+            Err(err) => return Err(err),
+        }
+    }
+
+    for n in 2..=999 {
+        let candidate = make_rel(Some(n));
+        if state.media_service.disk().exists(&candidate).await? {
+            continue;
+        }
+        match state
+            .media_service
+            .upload_new(&candidate, bytes.clone(), Some(mime))
+            .await
+        {
+            Ok(item) => return Ok((item, true)),
+            Err(MediaError::AssetAlreadyExists(_)) => continue,
+            Err(err) => return Err(err),
+        }
+    }
+
+    let fallback = format!(
+        "{stem}-{}.{ext}",
+        ulid::Ulid::generate().to_string().to_ascii_lowercase()
+    );
+    let fallback_path = if folder.is_empty() {
+        fallback
+    } else {
+        format!("{folder}/{fallback}")
+    };
+    let item = state
+        .media_service
+        .upload_new(&fallback_path, bytes, Some(mime))
+        .await?;
+    Ok((item, true))
 }
 
 /// Clamps incoming focal point percentage coordinates (`0..=100`) and converts to normalized `[f32; 2]` (`0.0..=1.0`).
@@ -2672,6 +2896,205 @@ pub async fn upload(
             "thumbUrl": dto.thumb_url,
             "previewUrl": dto.preview_url,
             "asset": dto,
+        }),
+    ))
+}
+
+/// `POST /cp/assets/crop` — Crops an original raster image (JPEG, PNG, or WebP) on the server
+/// and saves the result as a new asset in the same folder without overwriting any existing file (`V2.5`).
+pub async fn crop(
+    Authenticated(user): Authenticated<User>,
+    state: Inject<AppState>,
+    mut request: Request,
+) -> laravel::Result<Response> {
+    let config = state.content_store.config();
+    let cp_prefix = config.brand.cp_prefix.trim_end_matches('/');
+    let payload: CropAssetPayload = read_json_payload(&mut request).await?;
+
+    let raw_path = payload.path.trim();
+    if raw_path.is_empty()
+        || raw_path.starts_with('/')
+        || raw_path.contains("..")
+        || raw_path.contains('\\')
+        || stoke_media::is_sidecar_path(raw_path)
+        || has_hidden_path_segment(raw_path)
+    {
+        return Ok(cp_json_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_path",
+            "Invalid asset path.",
+        ));
+    }
+
+    let clean_path = match normalize_asset_rel_path(raw_path) {
+        Ok(norm)
+            if !stoke_media::is_sidecar_path(&norm)
+                && !has_hidden_path_segment(&norm)
+                && stoke_media::sidecar_path_for(&norm).is_ok() =>
+        {
+            norm
+        }
+        _ => {
+            return Ok(cp_json_error(
+                StatusCode::BAD_REQUEST,
+                "invalid_path",
+                "Invalid asset path.",
+            ));
+        }
+    };
+
+    // Validate filename syntax early before decoding pixels.
+    let raw_filename = payload.filename.trim();
+    if raw_filename.is_empty() {
+        return Ok(cp_json_error(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "invalid_filename",
+            "File name is required.",
+        ));
+    }
+    if raw_filename.contains('/')
+        || raw_filename.contains('\\')
+        || raw_filename.contains("..")
+        || raw_filename.contains('\0')
+        || raw_filename.chars().any(char::is_control)
+        || raw_filename.starts_with('.')
+    {
+        return Ok(cp_json_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_filename",
+            "File name cannot contain path separators, traversal, or leading dots.",
+        ));
+    }
+
+    let crop_req = CropRequest {
+        x: payload.crop.x,
+        y: payload.crop.y,
+        width: payload.crop.width,
+        height: payload.crop.height,
+        output_width: payload.output_width,
+        output_height: payload.output_height,
+    };
+
+    let cropped = match state.image_transformer.crop_asset(&clean_path, crop_req).await {
+        Ok(result) => result,
+        Err(err) => {
+            let (status, message, code) = map_crop_transform_error(err)?;
+            return Ok(cp_json_error(status, code, message));
+        }
+    };
+
+    let stem = match sanitize_crop_filename_stem(&payload.filename, cropped.format) {
+        Ok(s) => s,
+        Err((status, code, message)) => return Ok(cp_json_error(status, code, message)),
+    };
+
+    let folder = clean_path
+        .rsplit_once('/')
+        .map_or("", |(parent, _)| parent);
+    let ext = crop_extension_for_source(&clean_path, cropped.format);
+
+    let (mut saved, renamed) = match upload_unique_cropped_asset(
+        &state,
+        folder,
+        &stem,
+        ext,
+        cropped.bytes,
+        cropped.format.mime_type(),
+    )
+    .await
+    {
+        Ok(pair) => {
+            state.invalidate_assets_count_cache();
+            state.invalidate_media_metadata_cache(Some(&pair.0.path));
+            pair
+        }
+        Err(err) => {
+            let (status, message, code) = map_media_error_to_http(err)?;
+            return Ok(cp_json_error(status, code, message));
+        }
+    };
+
+    // Copy alt, caption, credit, and custom metadata (excluding transcript fields) and project
+    // the source focal point into the cropped coordinate space.
+    let source_meta = state
+        .media_service
+        .get_meta(&clean_path)
+        .await
+        .ok()
+        .flatten();
+    let source_focal = source_meta
+        .as_ref()
+        .map_or(DEFAULT_FOCAL_POINT, |m| m.focal_point);
+    let projected_focal = project_focal_point_to_crop(
+        source_focal,
+        payload.crop.x,
+        payload.crop.y,
+        payload.crop.width,
+        payload.crop.height,
+    );
+
+    let mut patch = AssetMetaUpdate::new().with_focal_point(projected_focal);
+    if let Some(meta) = source_meta {
+        if let Some(alt) = meta.alt.filter(|s| !s.trim().is_empty()) {
+            patch = patch.with_alt(Some(alt));
+        }
+        if let Some(caption) = meta.caption.filter(|s| !s.trim().is_empty()) {
+            patch = patch.with_caption(Some(caption));
+        }
+        if let Some(credit) = meta.credit.filter(|s| !s.trim().is_empty()) {
+            patch = patch.with_credit(Some(credit));
+        }
+        if !meta.custom.is_empty() {
+            let mut copied_custom = meta.custom;
+            copied_custom.shift_remove("transcript");
+            copied_custom.shift_remove("transcript_segments");
+            if !copied_custom.is_empty() {
+                patch = patch.with_custom(copied_custom);
+            }
+        }
+    }
+
+    if let Ok(updated_meta) = state.media_service.update_meta(&saved.path, patch).await {
+        state.invalidate_media_metadata_cache(Some(&saved.path));
+        saved.meta = Some(updated_meta);
+    }
+
+    let graph = state.content_store.load();
+    let dto = build_asset_dto(&state, &graph, &saved, cp_prefix);
+
+    record_cp_audit(
+        &user,
+        "assets.crop",
+        Some(dto.path.clone()),
+        Some(format!(
+            "Cropped {} to {} ({}×{})",
+            clean_path, dto.filename, cropped.width, cropped.height
+        )),
+        None,
+        saved.meta.as_ref().and_then(|m| m.content_hash.clone()),
+    )
+    .await;
+
+    state
+        .auto_commit_media_if_enabled(
+            &[dto.path.as_str()],
+            "crop",
+            &dto.path,
+            &stoke_git::GitAuthor::new(&user.name, &user.email),
+        )
+        .await;
+
+    Ok(json_no_store(
+        StatusCode::CREATED,
+        json!({
+            "ok": true,
+            "url": dto.url,
+            "path": dto.path,
+            "alt": dto.alt,
+            "thumbUrl": dto.thumb_url,
+            "previewUrl": dto.preview_url,
+            "asset": dto,
+            "renamed": renamed,
         }),
     ))
 }
