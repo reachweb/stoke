@@ -1511,9 +1511,15 @@ sections:
     }
     assert!(
         audits.iter().any(|a| {
+            a.action == "mcp.tool.update_asset_meta" && a.outcome == "awaiting_approval"
+        }),
+        "expected awaiting_approval update_asset_meta audit row for draft-only staging"
+    );
+    assert!(
+        audits.iter().any(|a| {
             a.action == "mcp.tool.update_asset_meta" && a.outcome == "ok"
         }),
-        "expected ok update_asset_meta audit row"
+        "expected ok update_asset_meta audit row for direct publisher write"
     );
     assert_eq!(proposals.len(), 1);
     assert_eq!(proposals[0].kind, "alt_text");

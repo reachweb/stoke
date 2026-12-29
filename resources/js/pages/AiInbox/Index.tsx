@@ -222,13 +222,13 @@ const BATCH_PROGRESS_RELOAD_PROPS = [
     'workflows',
     'altTextProposals',
     'seoProposals',
-    'summary',
     'aiPendingCount',
 ];
 
 const LIVE_RELOAD_PROPS = [
     'activity',
     'reviews',
+    'summary',
     ...BATCH_PROGRESS_RELOAD_PROPS,
 ];
 
@@ -466,16 +466,43 @@ export default function AiInboxPage() {
         [activeWorkflowRows],
     );
 
+    const batchPollInFlightRef = React.useRef(false);
+
     // Poll lightweight progress props every 2.5s while any batch alt-text or SEO workflow is
     // active (even when Reverb is connected) so progress bars never lag 1 step behind `workflow_steps`.
+    // Skips ticks when the tab is hidden or a previous reload is still in flight.
     React.useEffect(() => {
-        if (!hasActiveBatchWorkflow) return;
-        const timer = setInterval(() => {
-            if (mountedRef.current) {
-                router.reload({ only: BATCH_PROGRESS_RELOAD_PROPS });
+        if (!hasActiveBatchWorkflow) {
+            batchPollInFlightRef.current = false;
+            return;
+        }
+        const triggerReload = () => {
+            if (!mountedRef.current || batchPollInFlightRef.current) return;
+            if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+            batchPollInFlightRef.current = true;
+            router.reload({
+                only: BATCH_PROGRESS_RELOAD_PROPS,
+                onFinish: () => {
+                    batchPollInFlightRef.current = false;
+                },
+            });
+        };
+        const timer = setInterval(triggerReload, 2500);
+        const onVisibilityChange = () => {
+            if (document.visibilityState === 'visible') {
+                triggerReload();
             }
-        }, 2500);
-        return () => clearInterval(timer);
+        };
+        if (typeof document !== 'undefined') {
+            document.addEventListener('visibilitychange', onVisibilityChange);
+        }
+        return () => {
+            clearInterval(timer);
+            if (typeof document !== 'undefined') {
+                document.removeEventListener('visibilitychange', onVisibilityChange);
+            }
+            batchPollInFlightRef.current = false;
+        };
     }, [hasActiveBatchWorkflow]);
 
     const recentCompletedWorkflows = React.useMemo(
@@ -705,13 +732,15 @@ export default function AiInboxPage() {
         const rawDraft = altDrafts[proposal.id] ?? proposal.proposedAlt;
         const alt = rawDraft.trim();
         const hasNonAlt = proposalHasNonAltChanges(proposal);
-        if (!alt && !proposal.clearAlt && !hasNonAlt) {
+        const hasProposedAlt = proposal.hasProposedAlt ?? proposal.proposedAlt.trim().length > 0;
+        const canApproveEmptyAlt = Boolean(proposal.clearAlt || (!hasProposedAlt && hasNonAlt));
+        if (!alt && !canApproveEmptyAlt) {
             toast.error('Alt text cannot be empty.');
             return;
         }
         const isEdited = alt !== proposal.proposedAlt.trim();
         const payload: Record<string, unknown> = {};
-        if (alt || isEdited) {
+        if (isEdited || hasProposedAlt) {
             payload.alt = alt;
         }
         setBusyProposalId(proposal.id);
@@ -2398,8 +2427,12 @@ export default function AiInboxPage() {
                                                 altDrafts[proposal.id] ?? proposal.proposedAlt;
                                             const busy = busyProposalId === proposal.id;
                                             const hasNonAlt = proposalHasNonAltChanges(proposal);
+                                            const hasProposedAlt =
+                                                proposal.hasProposedAlt ??
+                                                proposal.proposedAlt.trim().length > 0;
                                             const canApproveEmptyAlt = Boolean(
-                                                proposal.clearAlt || hasNonAlt,
+                                                proposal.clearAlt ||
+                                                    (!hasProposedAlt && hasNonAlt),
                                             );
                                             const isMcp = proposal.source === 'mcp';
                                             return (
@@ -2476,7 +2509,7 @@ export default function AiInboxPage() {
                                                             placeholder={
                                                                 proposal.clearAlt
                                                                     ? 'Alt text will be cleared on approval (or enter replacement)'
-                                                                    : hasNonAlt
+                                                                    : !hasProposedAlt && hasNonAlt
                                                                       ? 'Leave blank to keep existing alt text'
                                                                       : undefined
                                                             }

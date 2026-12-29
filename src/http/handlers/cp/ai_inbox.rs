@@ -20,6 +20,7 @@ use std::io;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use chrono::{DateTime, Duration, NaiveDate, Utc};
+use futures_util::future::join_all;
 use laravel::ai::PendingApproval;
 use laravel::auth::Authenticated;
 use laravel::axum::body::Body;
@@ -182,6 +183,7 @@ pub struct AiAltTextProposalDto {
     pub dimensions: Option<String>,
     pub backlink_count: usize,
     pub source: Option<String>,
+    pub has_proposed_alt: bool,
     pub proposed_alt: String,
     pub proposed_caption: Option<String>,
     pub proposed_credit: Option<String>,
@@ -1091,6 +1093,17 @@ async fn load_ai_inbox_snapshot(
     roles: &[Role],
     cp_prefix: &str,
 ) -> AiInboxSnapshot {
+    load_ai_inbox_snapshot_with_cells(state, user, roles, cp_prefix, None, None).await
+}
+
+async fn load_ai_inbox_snapshot_with_cells(
+    state: &AppState,
+    user: &User,
+    roles: &[Role],
+    cp_prefix: &str,
+    workflows_cell: Option<&OnceCell<Vec<AiActiveWorkflowDto>>>,
+    proposals_cell: Option<&OnceCell<(Vec<AiAltTextProposalDto>, Vec<AiSeoProposalDto>)>>,
+) -> AiInboxSnapshot {
     let now = Utc::now();
     let today = now.date_naive();
     let graph = state.content_store.load();
@@ -1718,9 +1731,22 @@ async fn load_ai_inbox_snapshot(
         });
     }
 
-    let workflows = load_active_ai_workflows(&graph, user, roles, cp_prefix, now).await;
-    let (alt_text_proposals, seo_proposals) =
-        load_pending_ai_proposals(state, &graph, user, roles, cp_prefix, now).await;
+    let workflows = match workflows_cell {
+        Some(cell) => cell
+            .get_or_init(|| async { load_active_ai_workflows(&graph, user, roles, cp_prefix, now).await })
+            .await
+            .clone(),
+        None => load_active_ai_workflows(&graph, user, roles, cp_prefix, now).await,
+    };
+    let (alt_text_proposals, seo_proposals) = match proposals_cell {
+        Some(cell) => cell
+            .get_or_init(|| async {
+                load_pending_ai_proposals(state, &graph, user, roles, cp_prefix, now).await
+            })
+            .await
+            .clone(),
+        None => load_pending_ai_proposals(state, &graph, user, roles, cp_prefix, now).await,
+    };
 
     let active_workflows_count = workflows
         .iter()
@@ -1891,16 +1917,15 @@ async fn load_live_batch_step_progress(
 ) -> Option<LiveBatchStepProgress> {
     #[derive(db::FromRow)]
     struct StepRow {
+        name: String,
         status: String,
         output: Option<String>,
     }
 
-    let pattern = format!("{step_prefix}%");
     let rows: Vec<StepRow> = db::table("workflow_steps")
-        .select(["status", "output"])
+        .select(["name", "status", "output"])
         .filter(db::col("run_id").eq(run_id))
         .filter(db::col("kind").eq("step"))
-        .filter(db::col("name").like(pattern))
         .order_by("id")
         .get()
         .await
@@ -1911,6 +1936,9 @@ async fn load_live_batch_step_progress(
 
     let mut progress = LiveBatchStepProgress::default();
     for row in rows {
+        if !row.name.starts_with(step_prefix) {
+            continue;
+        }
         if row.status == "failed" {
             progress.processed += 1;
             progress.failed += 1;
@@ -1973,46 +2001,139 @@ async fn load_active_ai_workflows(
     let can_edit_assets = roles_allow_any(user, roles, &["assets.edit", "assets.manage"], None);
 
     let owner_attr = user.id.to_string();
-    let make_filter = |wf_name: &str, status: WorkflowRunStatus, limit: usize| {
-        let mut filter = WorkflowRunFilter::new()
-            .workflow(wf_name)
-            .status(status)
-            .limit(limit);
-        if wf_name == AI_EDITORIAL_TASK_WORKFLOW_NAME && !is_ai_admin {
-            filter = filter.attribute("owner_user_id", owner_attr.as_str());
-        }
-        filter
-    };
+    let active_statuses = [
+        WorkflowRunStatus::Waiting,
+        WorkflowRunStatus::Running,
+        WorkflowRunStatus::Pending,
+    ];
+    let terminal_statuses = [
+        WorkflowRunStatus::Completed,
+        WorkflowRunStatus::Failed,
+        WorkflowRunStatus::Cancelled,
+    ];
 
-    // Query active statuses separately from terminal statuses (and scope `stoke.ai_editorial_task`
-    // by `owner_user_id` for non-admins) so bursts of newer completed or other-user runs can never
-    // crowd out an active `Waiting` / `Running` / `Pending` task.
+    let viewable_collections: Vec<&str> = if is_ai_admin {
+        Vec::new()
+    } else {
+        graph
+            .collections
+            .keys()
+            .map(String::as_str)
+            .filter(|col| user_can_view_collection(user, roles, col))
+            .collect()
+    };
+    let all_collections_visible =
+        is_ai_admin || viewable_collections.len() == graph.collections.len();
+
+    let mut active_filters: Vec<WorkflowRunFilter> = Vec::new();
+    let mut recent_filters: Vec<WorkflowRunFilter> = Vec::new();
+
+    // 1. Editorial task runs (scoped by `owner_user_id` for non-admins).
+    for status in active_statuses {
+        let mut f = WorkflowRunFilter::new()
+            .workflow(AI_EDITORIAL_TASK_WORKFLOW_NAME)
+            .status(status)
+            .limit(8);
+        if !is_ai_admin {
+            f = f.attribute("owner_user_id", owner_attr.as_str());
+        }
+        active_filters.push(f);
+    }
+    for status in terminal_statuses {
+        let mut f = WorkflowRunFilter::new()
+            .workflow(AI_EDITORIAL_TASK_WORKFLOW_NAME)
+            .status(status)
+            .limit(8);
+        if !is_ai_admin {
+            f = f.attribute("owner_user_id", owner_attr.as_str());
+        }
+        recent_filters.push(f);
+    }
+
+    // 2. Bulk alt-text runs (only queried when the viewer can see assets).
+    if is_ai_admin || can_view_assets {
+        for status in active_statuses {
+            active_filters.push(
+                WorkflowRunFilter::new()
+                    .workflow(AI_BULK_ALT_TEXT_WORKFLOW_NAME)
+                    .status(status)
+                    .limit(8),
+            );
+        }
+        for status in terminal_statuses {
+            recent_filters.push(
+                WorkflowRunFilter::new()
+                    .workflow(AI_BULK_ALT_TEXT_WORKFLOW_NAME)
+                    .status(status)
+                    .limit(8),
+            );
+        }
+    }
+
+    // 3. Collection-scoped AI workflows (`stoke.ai_translate`, `stoke.ai_bulk_seo`):
+    //    push permitted `collection` attributes into SQL when the user has a narrow collection
+    //    scope (<= 4 collections) or widen the window so unauthorized collections never crowd out
+    //    permitted runs.
+    if is_ai_admin || !viewable_collections.is_empty() {
+        for wf_name in ["stoke.ai_translate", AI_BULK_SEO_WORKFLOW_NAME] {
+            if !all_collections_visible && viewable_collections.len() <= 4 {
+                for &col in &viewable_collections {
+                    for status in active_statuses {
+                        active_filters.push(
+                            WorkflowRunFilter::new()
+                                .workflow(wf_name)
+                                .status(status)
+                                .attribute("collection", col)
+                                .limit(8),
+                        );
+                    }
+                    for status in terminal_statuses {
+                        recent_filters.push(
+                            WorkflowRunFilter::new()
+                                .workflow(wf_name)
+                                .status(status)
+                                .attribute("collection", col)
+                                .limit(8),
+                        );
+                    }
+                }
+            } else {
+                let per_status_limit = if all_collections_visible { 8 } else { 50 };
+                for status in active_statuses {
+                    active_filters.push(
+                        WorkflowRunFilter::new()
+                            .workflow(wf_name)
+                            .status(status)
+                            .limit(per_status_limit),
+                    );
+                }
+                for status in terminal_statuses {
+                    recent_filters.push(
+                        WorkflowRunFilter::new()
+                            .workflow(wf_name)
+                            .status(status)
+                            .limit(per_status_limit),
+                    );
+                }
+            }
+        }
+    }
+
+    // Execute active and recent workflow queries concurrently within the calling task so
+    // `laravel::context::Context` stays active while avoiding 24 sequential round-trips.
+    let (active_batches, recent_batches) = futures_util::future::join(
+        join_all(active_filters.into_iter().map(WorkflowController::list_runs)),
+        join_all(recent_filters.into_iter().map(WorkflowController::list_runs)),
+    )
+    .await;
+
     let mut active_runs = Vec::new();
+    for runs in active_batches.into_iter().flatten() {
+        active_runs.extend(runs);
+    }
     let mut recent_runs = Vec::new();
-    for wf_name in [
-        AI_EDITORIAL_TASK_WORKFLOW_NAME,
-        "stoke.ai_translate",
-        AI_BULK_ALT_TEXT_WORKFLOW_NAME,
-        AI_BULK_SEO_WORKFLOW_NAME,
-    ] {
-        for status in [
-            WorkflowRunStatus::Waiting,
-            WorkflowRunStatus::Running,
-            WorkflowRunStatus::Pending,
-        ] {
-            if let Ok(runs) = WorkflowController::list_runs(make_filter(wf_name, status, 8)).await {
-                active_runs.extend(runs);
-            }
-        }
-        for status in [
-            WorkflowRunStatus::Completed,
-            WorkflowRunStatus::Failed,
-            WorkflowRunStatus::Cancelled,
-        ] {
-            if let Ok(runs) = WorkflowController::list_runs(make_filter(wf_name, status, 8)).await {
-                recent_runs.extend(runs);
-            }
-        }
+    for runs in recent_batches.into_iter().flatten() {
+        recent_runs.extend(runs);
     }
 
     active_runs.sort_by_key(|a| std::cmp::Reverse(a.created_at));
@@ -2451,6 +2572,13 @@ pub async fn index(
         ));
     }
 
+    // Keep `workflows` and `proposals` in their own per-request `OnceCell`s so lightweight batch
+    // progress partial reloads (`only: ['workflows', 'altTextProposals', 'seoProposals', ...]`)
+    // never execute full `audit_logs` / `editorial_reviews` / diff queries, while full renders
+    // share the same cached results without duplicate work.
+    let workflows_cell: Arc<OnceCell<Vec<AiActiveWorkflowDto>>> = Arc::new(OnceCell::new());
+    let proposals_cell: Arc<OnceCell<(Vec<AiAltTextProposalDto>, Vec<AiSeoProposalDto>)>> =
+        Arc::new(OnceCell::new());
     let snapshot_cell: Arc<OnceCell<AiInboxSnapshot>> = Arc::new(OnceCell::new());
     let state_arc = Arc::new((*state).clone());
     let user_arc = Arc::new(user);
@@ -2458,6 +2586,8 @@ pub async fn index(
     let cp_prefix_arc = Arc::new(cp_prefix);
 
     let cell_a = Arc::clone(&snapshot_cell);
+    let wf_a = Arc::clone(&workflows_cell);
+    let prop_a = Arc::clone(&proposals_cell);
     let s_a = Arc::clone(&state_arc);
     let u_a = Arc::clone(&user_arc);
     let r_a = Arc::clone(&roles_arc);
@@ -2465,7 +2595,17 @@ pub async fn index(
     let activity_prop = live_on_private_pair::<McpActionLogged, EditorialReviewUpdated>(
         inertia::lazy(async move || -> Vec<McpActivityRowDto> {
             let snap = cell_a
-                .get_or_init(|| async move { load_ai_inbox_snapshot(&s_a, &u_a, &r_a, &p_a).await })
+                .get_or_init(|| async move {
+                    load_ai_inbox_snapshot_with_cells(
+                        &s_a,
+                        &u_a,
+                        &r_a,
+                        &p_a,
+                        Some(&wf_a),
+                        Some(&prop_a),
+                    )
+                    .await
+                })
                 .await;
             snap.activity.clone()
         }),
@@ -2474,6 +2614,8 @@ pub async fn index(
     )?;
 
     let cell_r = Arc::clone(&snapshot_cell);
+    let wf_r = Arc::clone(&workflows_cell);
+    let prop_r = Arc::clone(&proposals_cell);
     let s_r = Arc::clone(&state_arc);
     let u_r = Arc::clone(&user_arc);
     let r_r = Arc::clone(&roles_arc);
@@ -2481,7 +2623,17 @@ pub async fn index(
     let reviews_prop = live_on_private_pair::<McpActionLogged, EditorialReviewUpdated>(
         inertia::lazy(async move || -> Vec<AiReviewItemDto> {
             let snap = cell_r
-                .get_or_init(|| async move { load_ai_inbox_snapshot(&s_r, &u_r, &r_r, &p_r).await })
+                .get_or_init(|| async move {
+                    load_ai_inbox_snapshot_with_cells(
+                        &s_r,
+                        &u_r,
+                        &r_r,
+                        &p_r,
+                        Some(&wf_r),
+                        Some(&prop_r),
+                    )
+                    .await
+                })
                 .await;
             snap.reviews.clone()
         }),
@@ -2489,59 +2641,69 @@ pub async fn index(
         Some(500),
     )?;
 
-    let cell_w = Arc::clone(&snapshot_cell);
+    let wf_w = Arc::clone(&workflows_cell);
     let s_w = Arc::clone(&state_arc);
     let u_w = Arc::clone(&user_arc);
     let r_w = Arc::clone(&roles_arc);
     let p_w = Arc::clone(&cp_prefix_arc);
     let workflows_prop = live_on_private_pair::<McpActionLogged, EditorialReviewUpdated>(
         inertia::lazy(async move || -> Vec<AiActiveWorkflowDto> {
-            let snap = cell_w
-                .get_or_init(|| async move { load_ai_inbox_snapshot(&s_w, &u_w, &r_w, &p_w).await })
-                .await;
-            snap.workflows.clone()
+            wf_w.get_or_init(|| async move {
+                let graph = s_w.content_store.load();
+                load_active_ai_workflows(&graph, &u_w, &r_w, &p_w, Utc::now()).await
+            })
+            .await
+            .clone()
         }),
         "cp.ai.inbox",
         Some(500),
     )?;
 
-    let cell_alt = Arc::clone(&snapshot_cell);
+    let prop_alt = Arc::clone(&proposals_cell);
     let s_alt = Arc::clone(&state_arc);
     let u_alt = Arc::clone(&user_arc);
     let r_alt = Arc::clone(&roles_arc);
     let p_alt = Arc::clone(&cp_prefix_arc);
     let alt_proposals_prop = live_on_private_pair::<McpActionLogged, EditorialReviewUpdated>(
         inertia::lazy(async move || -> Vec<AiAltTextProposalDto> {
-            let snap = cell_alt
+            prop_alt
                 .get_or_init(|| async move {
-                    load_ai_inbox_snapshot(&s_alt, &u_alt, &r_alt, &p_alt).await
+                    let graph = s_alt.content_store.load();
+                    load_pending_ai_proposals(&s_alt, &graph, &u_alt, &r_alt, &p_alt, Utc::now())
+                        .await
                 })
-                .await;
-            snap.alt_text_proposals.clone()
+                .await
+                .0
+                .clone()
         }),
         "cp.ai.inbox",
         Some(500),
     )?;
 
-    let cell_seo = Arc::clone(&snapshot_cell);
+    let prop_seo = Arc::clone(&proposals_cell);
     let s_seo = Arc::clone(&state_arc);
     let u_seo = Arc::clone(&user_arc);
     let r_seo = Arc::clone(&roles_arc);
     let p_seo = Arc::clone(&cp_prefix_arc);
     let seo_proposals_prop = live_on_private_pair::<McpActionLogged, EditorialReviewUpdated>(
         inertia::lazy(async move || -> Vec<AiSeoProposalDto> {
-            let snap = cell_seo
+            prop_seo
                 .get_or_init(|| async move {
-                    load_ai_inbox_snapshot(&s_seo, &u_seo, &r_seo, &p_seo).await
+                    let graph = s_seo.content_store.load();
+                    load_pending_ai_proposals(&s_seo, &graph, &u_seo, &r_seo, &p_seo, Utc::now())
+                        .await
                 })
-                .await;
-            snap.seo_proposals.clone()
+                .await
+                .1
+                .clone()
         }),
         "cp.ai.inbox",
         Some(500),
     )?;
 
     let cell_s = Arc::clone(&snapshot_cell);
+    let wf_s = Arc::clone(&workflows_cell);
+    let prop_s = Arc::clone(&proposals_cell);
     let s_s = Arc::clone(&state_arc);
     let u_s = Arc::clone(&user_arc);
     let r_s = Arc::clone(&roles_arc);
@@ -2549,7 +2711,17 @@ pub async fn index(
     let summary_prop = live_on_private_pair::<McpActionLogged, EditorialReviewUpdated>(
         inertia::lazy(async move || -> AiInboxSummaryDto {
             let snap = cell_s
-                .get_or_init(|| async move { load_ai_inbox_snapshot(&s_s, &u_s, &r_s, &p_s).await })
+                .get_or_init(|| async move {
+                    load_ai_inbox_snapshot_with_cells(
+                        &s_s,
+                        &u_s,
+                        &r_s,
+                        &p_s,
+                        Some(&wf_s),
+                        Some(&prop_s),
+                    )
+                    .await
+                })
                 .await;
             snap.summary.clone()
         }),

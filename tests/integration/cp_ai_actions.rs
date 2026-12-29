@@ -4975,6 +4975,8 @@ media:
         }
 
         // 5. Shared `"ai.bulk"` RPM bucket scaled strictly by 50 (`rate_limit_rpm = 100` -> 2/min):
+        //    validation failures (`422`) and empty-scope no-ops (`status: "empty"`) MUST NOT
+        //    consume the user's bulk rate-limit slots before real dispatches.
         state
             .content_store
             .update_config(|cfg| {
@@ -4983,6 +4985,23 @@ media:
             })
             .await
             .unwrap();
+
+        let invalid_seo = app
+            .post("/cp/api/ai/entries/articles/seo/bulk")
+            .acting_as(&rpm_user)
+            .header("accept", "application/json")
+            .json(json!({ "entryIds": [] }))
+            .await;
+        invalid_seo.assert_status(422);
+
+        let empty_alt = app
+            .post("/cp/api/ai/assets/alt-text/bulk")
+            .acting_as(&rpm_user)
+            .header("accept", "application/json")
+            .json(json!({ "scope": "selected", "paths": ["../escape.png"] }))
+            .await;
+        empty_alt.assert_ok();
+        assert_eq!(empty_alt.json()["status"], "empty");
 
         let b1 = app
             .post("/cp/api/ai/entries/articles/seo/bulk")

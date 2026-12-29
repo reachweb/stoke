@@ -206,6 +206,7 @@ export interface AiAltTextProposalDto {
     dimensions?: string | null;
     backlinkCount: number;
     source?: 'mcp' | 'builtin_ai' | string | null;
+    hasProposedAlt?: boolean;
     proposedAlt: string;
     proposedCaption?: string | null;
     proposedCredit?: string | null;

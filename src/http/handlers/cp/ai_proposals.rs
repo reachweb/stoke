@@ -19,7 +19,9 @@ use laravel::workflow::RunId;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use stoke_core::models::Entry;
-use stoke_core::schema::{CoercionOptions, EntryStatus, FieldValue};
+use stoke_core::schema::{
+    CoercionOptions, EntryStatus, FieldValue, SeoFieldLocation, resolve_entry_seo_schema,
+};
 use stoke_core::store::{ContentGraph, StoreError, UpsertEntryInput};
 use stoke_media::{
     AssetMetaUpdate, MediaError, normalize_asset_rel_path, preset_url, validate_focal_point,
@@ -36,8 +38,8 @@ use crate::http::handlers::cp::assets::{
 };
 use crate::http::handlers::cp::entries::{
     broadcast_entry_saved, entry_display_title, forbidden_response, format_relative_time,
-    load_user_roles, not_found_response, record_cp_audit, resolve_blueprint_dto, roles_allow_any,
-    roles_allow_permission, status_slug,
+    load_user_roles, not_found_response, record_cp_audit, roles_allow_any, roles_allow_permission,
+    status_slug,
 };
 use crate::http::handlers::cp::revisions::record_entry_revision_best_effort;
 use crate::http::handlers::cp::shared::extract_site_domain;
@@ -195,34 +197,14 @@ fn user_can_approve_seo_for_entry(
     true
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum SeoFieldTarget {
-    TopLevel(String),
-    NestedGroup { group: String, subfield: String },
-}
+pub(crate) type SeoFieldTarget = SeoFieldLocation;
 
 pub(crate) fn apply_seo_field_target(
     data: &mut indexmap::IndexMap<String, FieldValue>,
     target: SeoFieldTarget,
     value: String,
 ) {
-    match target {
-        SeoFieldTarget::TopLevel(handle) => {
-            data.insert(handle, FieldValue::String(value));
-        }
-        SeoFieldTarget::NestedGroup { group, subfield } => {
-            let entry = data
-                .entry(group)
-                .or_insert_with(|| FieldValue::Map(indexmap::IndexMap::new()));
-            if let FieldValue::Map(map) = entry {
-                map.insert(subfield, FieldValue::String(value));
-            } else {
-                let mut map = indexmap::IndexMap::new();
-                map.insert(subfield, FieldValue::String(value));
-                *entry = FieldValue::Map(map);
-            }
-        }
-    }
+    target.apply_str(data, value);
 }
 
 pub(crate) fn extract_nested_seo_group_str(
@@ -246,41 +228,13 @@ pub(crate) fn read_seo_field_target(
     data: &indexmap::IndexMap<String, FieldValue>,
     target: &SeoFieldTarget,
 ) -> Option<String> {
-    match target {
-        SeoFieldTarget::TopLevel(handle) => match data.get(handle) {
-            Some(FieldValue::String(s)) if !s.trim().is_empty() => Some(s.trim().to_owned()),
-            _ => None,
-        },
-        SeoFieldTarget::NestedGroup { group, subfield } => match data.get(group) {
-            Some(FieldValue::Map(map)) => match map.get(subfield) {
-                Some(FieldValue::String(s)) if !s.trim().is_empty() => Some(s.trim().to_owned()),
-                _ => None,
-            },
-            _ => None,
-        },
-    }
+    target.read_non_empty_str(data)
 }
 
-/// Returns `true` when `entry` is missing any Blueprint-declared SEO meta title or description
-/// slot (returning `false` when the Blueprint declares neither slot).
-pub(crate) fn entry_is_missing_seo(graph: &ContentGraph, entry: &Entry) -> bool {
-    let (title_target, desc_target) = resolve_entry_seo_field_handles(graph, entry);
-    if title_target.is_none() && desc_target.is_none() {
-        return false;
-    }
-    let missing_title = title_target
-        .as_ref()
-        .is_some_and(|target| read_seo_field_target(&entry.data, target).is_none());
-    let missing_desc = desc_target
-        .as_ref()
-        .is_some_and(|target| read_seo_field_target(&entry.data, target).is_none());
-    missing_title || missing_desc
-}
-
-pub(crate) fn resolve_entry_seo_field_handles(
+fn resolve_entry_seo_schema_strict(
     graph: &ContentGraph,
     entry: &Entry,
-) -> (Option<SeoFieldTarget>, Option<SeoFieldTarget>) {
+) -> stoke_core::schema::EntrySeoSchema {
     let bp = graph.blueprint_for_entry(entry).or_else(|| {
         graph
             .collections
@@ -288,98 +242,63 @@ pub(crate) fn resolve_entry_seo_field_handles(
             .and_then(|col| col.default_blueprint.as_deref())
             .and_then(|key| graph.resolve_collection_blueprint(key, &entry.collection))
     });
+    let resolved = bp.and_then(|b| b.resolve_fields(&graph.fieldsets, &graph.blocks).ok());
+    resolve_entry_seo_schema(resolved.as_deref(), &graph.fieldsets, &entry.data, false)
+}
 
-    if let Some(bp) = bp {
-        let fields: Vec<_> = resolve_blueprint_dto(graph, bp)
-            .sections
-            .into_iter()
-            .flat_map(|s| s.fields)
-            .collect();
-
-        let seo_group_subfields: Option<Vec<&str>> = fields
-            .iter()
-            .find(|f| f.handle == "seo" && f.field_type == "group")
-            .map(|g| g.fields.iter().map(|sf| sf.handle.as_str()).collect());
-
-        let pick_declared =
-            |top_candidates: &[&str], group_candidates: &[&str]| -> Option<SeoFieldTarget> {
-                // 1. Prefer an explicit top-level SEO field declared on the Blueprint.
-                for &c in top_candidates {
-                    if fields.iter().any(|f| f.field_type != "group" && f.handle == c) {
-                        return Some(SeoFieldTarget::TopLevel(c.to_owned()));
-                    }
-                }
-                // 2. Detect a Blueprint-declared `seo` group field and match its subfields.
-                if let Some(ref subfields) = seo_group_subfields {
-                    for &c in group_candidates {
-                        if subfields.contains(&c) {
-                            return Some(SeoFieldTarget::NestedGroup {
-                                group: "seo".to_owned(),
-                                subfield: c.to_owned(),
-                            });
-                        }
-                    }
-                }
-                // Undeclared slot on a resolved Blueprint must return `None` so callers never
-                // write unknown keys that fail Blueprint validation.
-                None
-            };
-
-        return (
-            pick_declared(
-                &["seo_meta_title", "meta_title", "seo_title"],
-                &["seo_meta_title", "meta_title", "seo_title", "title"],
-            ),
-            pick_declared(
-                &["seo_meta_description", "meta_description", "seo_description"],
-                &[
-                    "seo_meta_description",
-                    "meta_description",
-                    "seo_description",
-                    "description",
-                ],
-            ),
-        );
+fn read_seo_slot_value(
+    graph: &ContentGraph,
+    entry: &Entry,
+    slot: &stoke_core::schema::SeoFieldSlot,
+) -> Option<String> {
+    if slot.localizable {
+        return slot.location.read_non_empty_str(&entry.data);
     }
-
-    // Schemaless fallback strictly when `bp.is_none()`: inspect existing frontmatter keys, then
-    // default canonical `seo_title` / `seo_description` top-level handles.
-    let pick_fallback =
-        |top_candidates: &[&str], group_candidates: &[&str]| -> Option<SeoFieldTarget> {
-            for &c in top_candidates {
-                if entry.data.contains_key(c) {
-                    return Some(SeoFieldTarget::TopLevel(c.to_owned()));
-                }
-            }
-            if let Some(FieldValue::Map(seo_map)) = entry.data.get("seo") {
-                for &c in group_candidates {
-                    if seo_map.contains_key(c) {
-                        return Some(SeoFieldTarget::NestedGroup {
-                            group: "seo".to_owned(),
-                            subfield: c.to_owned(),
-                        });
+    match &slot.location {
+        SeoFieldLocation::TopLevel(handle) => match graph.resolve_entry_field(entry, handle) {
+            FieldValue::String(s) if !s.trim().is_empty() => Some(s.trim().to_owned()),
+            _ => None,
+        },
+        SeoFieldLocation::NestedGroup { group, subfield } => {
+            match graph.resolve_entry_field(entry, group) {
+                FieldValue::Map(map) => match map.get(subfield) {
+                    Some(FieldValue::String(s)) if !s.trim().is_empty() => {
+                        Some(s.trim().to_owned())
                     }
-                }
+                    _ => None,
+                },
+                _ => None,
             }
-            Some(SeoFieldTarget::TopLevel(
-                top_candidates[top_candidates.len() - 1].to_owned(),
-            ))
-        };
+        }
+    }
+}
 
+/// Returns `true` when `entry` is missing any Blueprint-declared SEO meta title or description
+/// slot (returning `false` when the Blueprint declares neither slot).
+pub(crate) fn entry_is_missing_seo(graph: &ContentGraph, entry: &Entry) -> bool {
+    let schema = resolve_entry_seo_schema_strict(graph, entry);
+    if schema.title.is_none() && schema.description.is_none() {
+        return false;
+    }
+    let missing_title = schema
+        .title
+        .as_ref()
+        .is_some_and(|slot| read_seo_slot_value(graph, entry, slot).is_none());
+    let missing_desc = schema
+        .description
+        .as_ref()
+        .is_some_and(|slot| read_seo_slot_value(graph, entry, slot).is_none());
+    missing_title || missing_desc
+}
+
+pub(crate) fn resolve_entry_seo_field_handles(
+    graph: &ContentGraph,
+    entry: &Entry,
+) -> (Option<SeoFieldTarget>, Option<SeoFieldTarget>) {
+    let schema = resolve_entry_seo_schema_strict(graph, entry);
     (
-        pick_fallback(
-            &["seo_meta_title", "meta_title", "seo_title"],
-            &["seo_meta_title", "meta_title", "seo_title", "title"],
-        ),
-        pick_fallback(
-            &["seo_meta_description", "meta_description", "seo_description"],
-            &[
-                "seo_meta_description",
-                "meta_description",
-                "seo_description",
-                "description",
-            ],
-        ),
+        schema.title.map(|s| s.location),
+        schema.description.map(|s| s.location),
     )
 }
 
@@ -823,6 +742,7 @@ pub(crate) async fn load_pending_ai_proposals(
             norm_path: String,
             meta: Option<stoke_media::AssetMeta>,
             source: Option<String>,
+            has_proposed_alt: bool,
             proposed_alt: String,
             proposed_caption: Option<String>,
             proposed_credit: Option<String>,
@@ -896,6 +816,7 @@ pub(crate) async fn load_pending_ai_proposals(
                     return None;
                 }
                 let meta = media_service.get_meta(&norm_path).await.ok().flatten();
+                let has_proposed_alt = proposed_alt_opt.is_some();
                 let proposed_alt = match proposed_alt_opt {
                     Some(alt) => alt,
                     None if clear_alt => String::new(),
@@ -919,6 +840,7 @@ pub(crate) async fn load_pending_ai_proposals(
                     norm_path,
                     meta,
                     source,
+                    has_proposed_alt,
                     proposed_alt,
                     proposed_caption,
                     proposed_credit,
@@ -987,6 +909,7 @@ pub(crate) async fn load_pending_ai_proposals(
                 dimensions,
                 backlink_count,
                 source: item.source,
+                has_proposed_alt: item.has_proposed_alt,
                 proposed_alt: item.proposed_alt,
                 proposed_caption: item.proposed_caption,
                 proposed_credit: item.proposed_credit,

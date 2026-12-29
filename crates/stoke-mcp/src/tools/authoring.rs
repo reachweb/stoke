@@ -1413,6 +1413,7 @@ impl StokeMcpServer {
                         o.with_target_path(norm_path)
                             .with_diff_summary(diff_summary)
                             .with_before_hash(before_etag)
+                            .with_outcome("awaiting_approval")
                     });
                 }
 
@@ -3111,7 +3112,7 @@ mod tests {
 
         let ok_audit = fx_no_sink.audit_sink.snapshot();
         let last_audit = ok_audit.last().unwrap();
-        assert_eq!(last_audit.outcome, "ok");
+        assert_eq!(last_audit.outcome, "awaiting_approval");
         assert!(last_audit.changed_files.is_empty());
 
         // Sidecar on disk must remain untouched until human approval!

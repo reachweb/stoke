@@ -46,6 +46,8 @@ pub(crate) struct ToolOutcome {
     pub diff_summary: Option<String>,
     pub before_hash: Option<String>,
     pub after_hash: Option<String>,
+    /// Optional audit outcome override (defaults to `"ok"`, e.g. `"awaiting_approval"` for staged mutations).
+    pub outcome: Option<&'static str>,
     /// Every file the tool wrote or removed; empty when nothing changed.
     pub changed_files: Vec<String>,
     /// Entries changed on the side, each audited under its own path.
@@ -102,6 +104,11 @@ impl ToolOutcome {
         self.after_hash = hash;
         self
     }
+
+    pub(crate) fn with_outcome(mut self, outcome: &'static str) -> Self {
+        self.outcome = Some(outcome);
+        self
+    }
 }
 
 impl StokeMcpServer {
@@ -139,7 +146,8 @@ impl StokeMcpServer {
                     record.after_hash = Some(entry.after_hash);
                     self.emit_audit_record(record, start).await;
                 }
-                let mut record = McpAuditRecord::for_caller(&caller, action, "ok");
+                let audit_outcome = outcome.outcome.unwrap_or("ok");
+                let mut record = McpAuditRecord::for_caller(&caller, action, audit_outcome);
                 record.target_path = outcome.target_path;
                 record.changed_files = outcome.changed_files;
                 record.diff_summary = outcome.diff_summary;

@@ -3914,9 +3914,27 @@ async fn mcp_update_asset_meta_stages_in_ai_inbox_enforces_etag_and_applies_full
             Some("Temporary caption to clear")
         );
 
-        broadcasts.assert_broadcasted::<McpActionLogged>();
+        // Exactly one `McpActionLogged` broadcast per staged `update_asset_meta` call (no duplicates),
+        // with `outcome: "awaiting_approval"`.
+        let staged_broadcasts: Vec<_> = broadcasts
+            .broadcast_named("mcp.action.logged")
+            .into_iter()
+            .filter(|ev| ev.payload["action"] == "mcp.tool.update_asset_meta")
+            .collect();
+        assert_eq!(
+            staged_broadcasts.len(),
+            2,
+            "each staged update_asset_meta call must broadcast exactly once: {staged_broadcasts:?}"
+        );
+        assert!(
+            staged_broadcasts
+                .iter()
+                .all(|ev| ev.payload["outcome"] == "awaiting_approval"),
+            "staged update_asset_meta broadcasts must carry awaiting_approval outcome"
+        );
 
-        // 3. Staged proposal appears in GET /cp/ai-inbox.
+        // 3. Staged proposal appears in GET /cp/ai-inbox with `hasProposedAlt: true` and
+        //    activity row marked `held` / `Awaiting approval`.
         let inbox = app
             .get("/cp/ai-inbox")
             .acting_as(&admin)
@@ -3926,10 +3944,20 @@ async fn mcp_update_asset_meta_stages_in_ai_inbox_enforces_etag_and_applies_full
         let inbox_json: Value = inbox.json();
         assert_eq!(inbox_json["summary"]["altTextProposalsCount"], 1);
         assert_eq!(inbox_json["altTextProposals"][0]["id"], proposal2_id);
+        assert_eq!(inbox_json["altTextProposals"][0]["hasProposedAlt"], true);
         assert_eq!(
             inbox_json["altTextProposals"][0]["proposedAlt"],
             "Editorial studio hero"
         );
+        let staged_activity = inbox_json["activity"]
+            .as_array()
+            .expect("activity array")
+            .iter()
+            .find(|row| row["rawAction"] == "mcp.tool.update_asset_meta")
+            .expect("update_asset_meta activity row");
+        assert_eq!(staged_activity["outcome"], "awaiting_approval");
+        assert_eq!(staged_activity["statusKind"], "held");
+        assert_eq!(staged_activity["statusLabel"], "Awaiting approval");
 
         // 4. Approve via POST /cp/ai/proposals/{id}/approve applies alt, credit, focal_point, and clears caption.
         let approve_resp = app
@@ -3976,9 +4004,14 @@ async fn mcp_update_asset_meta_stages_in_ai_inbox_enforces_etag_and_applies_full
             .header("accept", "application/json")
             .await;
         inbox_credit_only.assert_ok();
+        let credit_only_json: Value = inbox_credit_only.json();
         assert_eq!(
-            inbox_credit_only.json()["altTextProposals"][0]["id"],
+            credit_only_json["altTextProposals"][0]["id"],
             proposal3_id
+        );
+        assert_eq!(
+            credit_only_json["altTextProposals"][0]["hasProposedAlt"],
+            false
         );
 
         // Simulate concurrent disk sidecar drift before human approves proposal #3.

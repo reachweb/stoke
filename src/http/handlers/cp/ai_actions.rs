@@ -462,11 +462,6 @@ pub async fn entry_seo_bulk(
         return Ok(err.into_cp_response());
     }
 
-    let bulk_rpm = bulk_ai_rate_limit_rpm(live_cfg.ai.rate_limit_rpm);
-    if let Err(resp) = enforce_ai_rate_limit(user.id, AI_BULK_RATE_LIMIT_ACTION, bulk_rpm).await {
-        return Ok(resp);
-    }
-
     let payload: BulkSeoRequestPayload = match read_optional_json(&mut request).await {
         Ok(p) => p,
         Err(resp) => return Ok(resp),
@@ -636,6 +631,11 @@ pub async fn entry_seo_bulk(
         ));
     }
 
+    let bulk_rpm = bulk_ai_rate_limit_rpm(live_cfg.ai.rate_limit_rpm);
+    if let Err(resp) = enforce_ai_rate_limit(user.id, AI_BULK_RATE_LIMIT_ACTION, bulk_rpm).await {
+        return Ok(resp);
+    }
+
     let total_count = target_ids.len();
     let unique_key = compute_bulk_seo_unique_key(&collection, &target_ids);
 
@@ -764,11 +764,6 @@ pub async fn entry_translate_bulk(
     }
     if let Err(err) = ensure_daily_budget_available(&live_cfg.ai).await {
         return Ok(err.into_cp_response());
-    }
-
-    let bulk_rpm = bulk_ai_rate_limit_rpm(live_cfg.ai.rate_limit_rpm);
-    if let Err(resp) = enforce_ai_rate_limit(user.id, AI_BULK_RATE_LIMIT_ACTION, bulk_rpm).await {
-        return Ok(resp);
     }
 
     let payload: BulkTranslateRequestPayload = match read_required_json(&mut request).await {
@@ -929,6 +924,15 @@ pub async fn entry_translate_bulk(
                     }
                 }
             }
+        }
+    }
+
+    if !planned.is_empty() {
+        let bulk_rpm = bulk_ai_rate_limit_rpm(live_cfg.ai.rate_limit_rpm);
+        if let Err(resp) =
+            enforce_ai_rate_limit(user.id, AI_BULK_RATE_LIMIT_ACTION, bulk_rpm).await
+        {
+            return Ok(resp);
         }
     }
 
@@ -1389,13 +1393,6 @@ pub async fn asset_alt_text_bulk(
         return Ok(err.into_cp_response());
     }
 
-    // Scale bulk dispatch RPM down strictly by 50 using the shared per-user bulk bucket so bulk
-    // dispatches cannot amplify `ai.rate_limit_rpm`.
-    let bulk_rpm = bulk_ai_rate_limit_rpm(live_cfg.ai.rate_limit_rpm);
-    if let Err(resp) = enforce_ai_rate_limit(user.id, AI_BULK_RATE_LIMIT_ACTION, bulk_rpm).await {
-        return Ok(resp);
-    }
-
     let payload: BulkAltTextRequestPayload = match read_optional_json(&mut request).await {
         Ok(p) => p,
         Err(resp) => return Ok(resp),
@@ -1516,6 +1513,13 @@ pub async fn asset_alt_text_bulk(
                 "message": "No raster images without alt text found in this scope.",
             }),
         ));
+    }
+
+    // Scale bulk dispatch RPM down strictly by 50 using the shared per-user bulk bucket so bulk
+    // dispatches cannot amplify `ai.rate_limit_rpm` (only consumed once targets are non-empty).
+    let bulk_rpm = bulk_ai_rate_limit_rpm(live_cfg.ai.rate_limit_rpm);
+    if let Err(resp) = enforce_ai_rate_limit(user.id, AI_BULK_RATE_LIMIT_ACTION, bulk_rpm).await {
+        return Ok(resp);
     }
 
     let folder_label = if use_selected {

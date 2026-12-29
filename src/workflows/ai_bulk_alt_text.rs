@@ -15,8 +15,6 @@
 use chrono::Utc;
 use laravel::config::ai::Ai;
 use laravel::container::Inject;
-use laravel::db;
-use laravel::model::create;
 use laravel::queue::Queueable;
 use laravel::workflow::{Run, fatal, workflow};
 use serde::{Deserialize, Serialize};
@@ -27,10 +25,12 @@ use crate::ai::{AiServiceError, ensure_daily_budget_available};
 use crate::compat::ai::{ensure_ai_alt_text_enabled, resolve_live_ai_config};
 use crate::events::McpActionLogged;
 use crate::http::handlers::cp::ai_proposals::stage_ai_proposal;
-use crate::models::AuditLog;
 use crate::services::ai_audit::sanitize_error;
 use crate::state::AppState;
-use crate::workflows::{WORKFLOW_ATTR_MAX_CHARS, truncate_workflow_attr};
+use crate::workflows::{
+    BatchProgressTracker, WORKFLOW_ATTR_MAX_CHARS, record_batch_audit_summary,
+    truncate_workflow_attr,
+};
 
 /// Registered durable workflow name for [`AiBulkAltTextWorkflow`].
 pub const AI_BULK_ALT_TEXT_WORKFLOW_NAME: &str = "stoke.ai_bulk_alt_text";
@@ -113,17 +113,11 @@ impl AiBulkAltTextWorkflow {
         };
         let total_items = self.paths.len().min(MAX_BULK_ALT_TEXT_BATCH);
 
-        run.set_attribute("owner_user_id", self.requested_by_user_id.to_string());
+        BatchProgressTracker::init_run_attributes(run, self.requested_by_user_id, total_items);
         run.set_attribute(
             "folder",
             truncate_workflow_attr(&folder_label, WORKFLOW_ATTR_MAX_CHARS),
         );
-        run.set_attribute("total_items", total_items.to_string());
-        run.set_attribute("processed_items", "0");
-        run.set_attribute("succeeded_items", "0");
-        run.set_attribute("failed_items", "0");
-        run.set_attribute("total_tokens", "0");
-        run.set_attribute("status", "running");
 
         // Fail fast (into retryable `Failed` workflow status) when AI alt text is globally
         // disabled or unconfigured at start time so an admin can enable AI and requeue cleanly.
@@ -146,13 +140,7 @@ impl AiBulkAltTextWorkflow {
             return Err(err);
         }
 
-        let mut processed_items: usize = 0;
-        let mut succeeded_items: usize = 0;
-        let mut failed_items: usize = 0;
-        let mut total_tokens: u64 = 0;
-        let mut last_model: Option<String> = None;
-        let mut proposal_ids: Vec<i64> = Vec::new();
-        let mut stopped_budget = false;
+        let mut tracker = BatchProgressTracker::default();
 
         for (idx, path) in self.paths.iter().take(total_items).enumerate() {
             let step_name = format!("alt_item_{idx}");
@@ -273,114 +261,55 @@ impl AiBulkAltTextWorkflow {
                     proposal_id,
                     model,
                     tokens,
-                } => {
-                    processed_items += 1;
-                    succeeded_items += 1;
-                    total_tokens = total_tokens.saturating_add(tokens);
-                    if !model.trim().is_empty() {
-                        last_model = Some(model);
-                    }
-                    proposal_ids.push(proposal_id);
-                }
-                BulkAltStepResult::Failed { .. } => {
-                    processed_items += 1;
-                    failed_items += 1;
-                }
-                BulkAltStepResult::BudgetExhausted => {
-                    stopped_budget = true;
-                }
+                } => tracker.record_staged(proposal_id, model, tokens),
+                BulkAltStepResult::Failed { .. } => tracker.record_failed(),
+                BulkAltStepResult::BudgetExhausted => tracker.record_budget_exhausted(),
             }
 
-            run.set_attribute("processed_items", processed_items.to_string());
-            run.set_attribute("succeeded_items", succeeded_items.to_string());
-            run.set_attribute("failed_items", failed_items.to_string());
-            run.set_attribute("total_tokens", total_tokens.to_string());
-            if let Some(ref model) = last_model {
-                run.set_attribute(
-                    "model",
-                    truncate_workflow_attr(model, WORKFLOW_ATTR_MAX_CHARS),
-                );
-            }
+            tracker.sync_run_attributes(run);
 
-            if stopped_budget {
+            if tracker.stopped_budget {
                 break;
             }
         }
 
-        let final_status = if stopped_budget {
-            if succeeded_items > 0 {
-                "partial"
-            } else {
-                "budget_exhausted"
-            }
-        } else if failed_items > 0 && succeeded_items > 0 {
-            "partial"
-        } else if failed_items > 0 && succeeded_items == 0 {
-            "failed"
-        } else {
-            "completed"
-        };
+        let final_status = tracker.final_status();
         run.set_attribute("status", final_status);
-
-        let stopped_reason = stopped_budget
-            .then(|| "Daily AI token budget exhausted; stopped remaining items.".to_owned());
+        let stopped_reason = tracker.stopped_reason();
 
         let audit_summary = json!({
             "folder": folder_label,
             "total_items": total_items,
-            "processed": processed_items,
-            "staged": succeeded_items,
-            "failed": failed_items,
+            "processed": tracker.processed_items,
+            "staged": tracker.succeeded_items,
+            "failed": tracker.failed_items,
             "status": final_status,
-            "model": last_model,
-            "total_tokens": total_tokens,
+            "model": tracker.last_model,
+            "total_tokens": tracker.total_tokens,
             "requested_by": self.requested_by_name,
         })
         .to_string();
-        let audit_outcome = if succeeded_items > 0 {
-            "awaiting_approval"
-        } else if failed_items > 0 || stopped_budget {
-            "error"
-        } else {
-            "ok"
-        };
-        let actor_id_tx = format!("user:{}", self.requested_by_user_id);
-        let target_folder_tx = folder_label.clone();
 
-        let _ = run
-            .step("record_audit_summary", async move {
-                db::transaction(async move |_tx| {
-                    create!(AuditLog {
-                        actor_type: "ai_sdk",
-                        actor_id: Some(actor_id_tx),
-                        transport: Some("laravel_ai".to_owned()),
-                        action: "ai.alt_text.bulk",
-                        target_path: Some(target_folder_tx),
-                        diff_summary: Some(audit_summary),
-                        before_hash: None::<String>,
-                        after_hash: None::<String>,
-                        outcome: audit_outcome,
-                        duration_ms: None::<i64>,
-                    })
-                    .await
-                })
-                .await
-                .map_err(|err| laravel::Error::msg(sanitize_error(&err.to_string())))?;
-                Ok::<(), laravel::Error>(())
-            })
-            .tries(2)
-            .await;
+        record_batch_audit_summary(
+            run,
+            self.requested_by_user_id,
+            "ai.alt_text.bulk",
+            folder_label.clone(),
+            audit_summary,
+            tracker.audit_outcome(),
+        )
+        .await;
 
         Ok(AiBulkAltTextOutcome {
             folder: folder_label,
             status: final_status.to_owned(),
             total_items,
-            processed_items,
-            succeeded_items,
-            failed_items,
-            total_tokens,
-            model: last_model,
-            proposal_ids,
+            processed_items: tracker.processed_items,
+            succeeded_items: tracker.succeeded_items,
+            failed_items: tracker.failed_items,
+            total_tokens: tracker.total_tokens,
+            model: tracker.last_model,
+            proposal_ids: tracker.proposal_ids,
             stopped_reason,
         })
     }

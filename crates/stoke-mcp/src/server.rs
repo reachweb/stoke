@@ -627,16 +627,21 @@ impl StokeMcpServer {
     }
 }
 
-/// Strips control characters and newlines, collapses whitespace runs, and clamps character length
-/// so user-configured `config/stoke.yaml` values are always safe in MCP `initialize` metadata
-/// and prompt headers.
+/// Strips control characters, Unicode bidirectional override/isolate format characters (`Cf`),
+/// and newlines, collapses whitespace runs, and clamps character length so user-configured
+/// `config/stoke.yaml` values are always safe in MCP `initialize` metadata and prompt headers.
 pub(crate) fn sanitize_identity_text(raw: &str, max_chars: usize) -> String {
     let cleaned: String = raw
         .chars()
         .filter_map(|ch| {
             if matches!(ch, '\n' | '\r' | '\t') {
                 Some(' ')
-            } else if ch.is_control() {
+            } else if ch.is_control()
+                || matches!(
+                    ch,
+                    '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
+                )
+            {
                 None
             } else {
                 Some(ch)
@@ -1743,16 +1748,27 @@ mod tests {
             "https://fieldnotes.dev/de"
         );
 
-        // 3. Control characters, newlines, and excessive lengths are sanitized & clamped.
+        // 3. Control characters, Unicode bidi overrides, newlines, and excessive lengths are
+        //    sanitized & clamped.
         let mut dirty_cfg = StokeConfig::default();
-        dirty_cfg.brand.name = format!("  Acme\n\r\tStudio\x00\x07  {}", "x".repeat(120));
-        dirty_cfg.sites[0].url = "https://acme.example\r\n\x1b/live".to_owned();
+        dirty_cfg.brand.name = format!(
+            "  Acme\u{202E}\u{2066}\n\r\tStudio\x00\x07\u{200F}  {}",
+            "x".repeat(120)
+        );
+        dirty_cfg.sites[0].url = "https://acme.example\r\n\x1b\u{202E}/live".to_owned();
         let (dirty_title, dirty_desc, dirty_instr) = build_server_identity(&dirty_cfg);
 
         for text in [&dirty_title, &dirty_desc, &dirty_instr] {
             assert!(
                 !text.chars().any(char::is_control),
                 "control chars must be stripped from identity field: {text:?}"
+            );
+            assert!(
+                !text.chars().any(|c| matches!(
+                    c,
+                    '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
+                )),
+                "bidi control chars must be stripped from identity field: {text:?}"
             );
         }
         assert!(dirty_title.starts_with("Stoke CMS — Acme Studio "));

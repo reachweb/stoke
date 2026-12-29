@@ -493,9 +493,6 @@ impl AssetMetaReviewSink for SqlAssetMetaReviewSink {
                     let now_ts = chrono_to_jiff(chrono::Utc::now())
                         .unwrap_or_else(|_| laravel::now().timestamp());
                     let target_key = request.path.clone();
-                    let path_for_event = request.path.clone();
-                    let actor_type_for_event = request.actor_type.clone();
-                    let actor_id_for_event = request.actor_id.clone();
 
                     let payload_val = serde_json::json!({
                         "source": "mcp",
@@ -543,25 +540,9 @@ impl AssetMetaReviewSink for SqlAssetMetaReviewSink {
                     .await
                     .map_err(|err| format!("failed to persist ai_proposals row: {err}"))?;
 
-                    let event = McpActionLogged {
-                        actor_type: actor_type_for_event,
-                        actor_id: Some(actor_id_for_event),
-                        transport: None,
-                        action: "mcp.tool.update_asset_meta".to_owned(),
-                        target_path: Some(path_for_event),
-                        outcome: "awaiting_approval".to_owned(),
-                        duration_ms: None,
-                        created_at: chrono::Utc::now().to_rfc3339(),
-                    };
-                    if let Err(err) = laravel::event::dispatch(event).await {
-                        tracing::warn!(
-                            target: "stoke::broadcast",
-                            proposal_id = row.id,
-                            error = %err,
-                            "failed to broadcast McpActionLogged event for staged asset metadata proposal (continuing)"
-                        );
-                    }
-
+                    // `ReverbMcpEventHook` broadcasts `McpActionLogged` (`outcome = "awaiting_approval"`)
+                    // once after the tool's audit record is persisted, so no duplicate broadcast is
+                    // dispatched here.
                     Ok(AssetMetaReviewReceipt {
                         proposal_id: Some(row.id),
                         status: row.status,

@@ -1518,20 +1518,166 @@ describe('AiInbox/Index.tsx Wave 6 tabs, workflows, and source filter', () => {
                 screen.getByTestId('workflow-status-completed-wf_ok_batch'),
             ).toBeInTheDocument();
 
-            // 2.5s lightweight progress poll fires even without waiting for 4s offline fallback
+            const batchReloadCalls = () =>
+                mocks.reload.mock.calls.filter(
+                    (call) =>
+                        Array.isArray((call[0] as { only?: string[] } | undefined)?.only) &&
+                        !(call[0] as { only: string[] }).only.includes('activity'),
+                );
+
+            // 2.5s lightweight progress poll fires without requesting heavy `summary`/`activity`/`reviews`
             vi.advanceTimersByTime(2500);
-            expect(mocks.reload).toHaveBeenCalledWith({
+            expect(batchReloadCalls()).toHaveLength(1);
+            expect(batchReloadCalls()[0][0]).toEqual({
                 only: [
                     'workflows',
                     'altTextProposals',
                     'seoProposals',
-                    'summary',
                     'aiPendingCount',
                 ],
+                onFinish: expect.any(Function),
             });
+
+            // Overlapping batch poll ticks are skipped while the prior reload is still in flight.
+            vi.advanceTimersByTime(2500);
+            expect(batchReloadCalls()).toHaveLength(1);
+
+            // Completing the in-flight reload allows the next tick to fire.
+            const firstCallOpts = batchReloadCalls()[0][0] as { onFinish?: () => void };
+            firstCallOpts.onFinish?.();
+            vi.advanceTimersByTime(2500);
+            expect(batchReloadCalls()).toHaveLength(2);
+            const secondCallOpts = batchReloadCalls()[1][0] as { onFinish?: () => void };
+            secondCallOpts.onFinish?.();
+
+            // Background tabs (`document.visibilityState === 'hidden'`) do not poll; returning
+            // to visible triggers an immediate catch-up reload.
+            const originalVisibility = Object.getOwnPropertyDescriptor(document, 'visibilityState');
+            try {
+                Object.defineProperty(document, 'visibilityState', {
+                    configurable: true,
+                    value: 'hidden',
+                });
+                vi.advanceTimersByTime(5000);
+                expect(batchReloadCalls()).toHaveLength(2);
+
+                Object.defineProperty(document, 'visibilityState', {
+                    configurable: true,
+                    value: 'visible',
+                });
+                document.dispatchEvent(new Event('visibilitychange'));
+                expect(batchReloadCalls()).toHaveLength(3);
+            } finally {
+                if (originalVisibility) {
+                    Object.defineProperty(document, 'visibilityState', originalVisibility);
+                } else {
+                    delete (document as unknown as Record<string, unknown>).visibilityState;
+                }
+            }
         } finally {
             vi.useRealTimers();
         }
+    });
+
+    it('enforces hasProposedAlt on MCP proposals combining alt + credit and omits alt override on credit-only approval', async () => {
+        const base = makeWave6InboxPayload();
+        const payload: AiInboxPayload = {
+            ...base,
+            reviews: [],
+            summary: {
+                ...base.summary,
+                heldCount: 0,
+                altTextProposalsCount: 2,
+            },
+            altTextProposals: [
+                {
+                    id: 21,
+                    path: 'heroes/both.png',
+                    filename: 'both.png',
+                    thumbUrl: '/img/thumb/heroes/both.png',
+                    dimensions: '1200 × 800',
+                    backlinkCount: 1,
+                    source: 'mcp',
+                    hasProposedAlt: true,
+                    proposedAlt: 'Proposed mountain alt',
+                    proposedCaption: null,
+                    proposedCredit: 'Photo by Samira',
+                    proposedFocalPoint: null,
+                    clearAlt: false,
+                    clearCaption: false,
+                    clearCredit: false,
+                    hasNonAltPatch: true,
+                    model: null,
+                    totalTokens: null,
+                    createdRelative: '1m ago',
+                    canDecide: true,
+                    approveUrl: '/cp/ai/proposals/21/approve',
+                    rejectUrl: '/cp/ai/proposals/21/reject',
+                },
+                {
+                    id: 22,
+                    path: 'heroes/credit-only.png',
+                    filename: 'credit-only.png',
+                    thumbUrl: '/img/thumb/heroes/credit-only.png',
+                    dimensions: '1200 × 800',
+                    backlinkCount: 0,
+                    source: 'mcp',
+                    hasProposedAlt: false,
+                    proposedAlt: 'Existing disk alt',
+                    proposedCaption: null,
+                    proposedCredit: 'Archive Credit',
+                    proposedFocalPoint: null,
+                    clearAlt: false,
+                    clearCaption: false,
+                    clearCredit: false,
+                    hasNonAltPatch: true,
+                    model: null,
+                    totalTokens: null,
+                    createdRelative: '2m ago',
+                    canDecide: true,
+                    approveUrl: '/cp/ai/proposals/22/approve',
+                    rejectUrl: '/cp/ai/proposals/22/reject',
+                },
+            ],
+        };
+        mockPageProps = { ...baseSharedProps(true), ...payload };
+        const fetchMock = vi.fn().mockResolvedValue(
+            new Response(JSON.stringify({ ok: true, message: 'Saved metadata.' }), {
+                status: 200,
+                headers: { 'Content-Type': 'application/json' },
+            }),
+        );
+        vi.stubGlobal('fetch', fetchMock);
+
+        renderWithTooltip(<AiInboxPage />);
+
+        // 1. Proposal #21 has `hasProposedAlt: true` + credit: clearing input disables Approve
+        //    so UI never submits an invalid `{ alt: "" }` that backend would reject with 422.
+        const bothInput = screen.getByTestId('alt-proposal-input-21');
+        expect(bothInput).not.toHaveAttribute(
+            'placeholder',
+            'Leave blank to keep existing alt text',
+        );
+        fireEvent.change(bothInput, { target: { value: '' } });
+        expect(screen.getByTestId('approve-alt-21')).toBeDisabled();
+
+        // 2. Proposal #22 has `hasProposedAlt: false` (prefilled with existing disk alt):
+        //    approving without editing sends `{}` (no `alt` override), preserving existing disk alt.
+        const creditOnlyInput = screen.getByTestId('alt-proposal-input-22');
+        expect(creditOnlyInput).toHaveAttribute(
+            'placeholder',
+            'Leave blank to keep existing alt text',
+        );
+        fireEvent.click(screen.getByTestId('approve-alt-22'));
+        await waitFor(() => {
+            expect(fetchMock).toHaveBeenCalledWith(
+                '/cp/ai/proposals/22/approve',
+                expect.objectContaining({
+                    method: 'POST',
+                    body: JSON.stringify({}),
+                }),
+            );
+        });
     });
 });
 

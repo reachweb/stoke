@@ -25,7 +25,7 @@ use stoke_core::fs::SafePath;
 use stoke_core::schema::{FieldValue, compile_blueprint_to_json_schema};
 use stoke_core::store::ContentGraph;
 use stoke_media::{
-    AssetMeta, MediaError, asset_meta_etag, find_asset_backlinks, normalize_asset_rel_path,
+    AssetMeta, MediaError, asset_meta_etag, find_all_asset_backlinks, normalize_asset_rel_path,
     serialize_sidecar_yaml,
 };
 use stoke_templates::validate_template_name;
@@ -462,15 +462,6 @@ pub(crate) fn format_asset_backlink_refs_json(
         .collect()
 }
 
-pub(crate) fn build_asset_backlinks_json(
-    graph: &ContentGraph,
-    disk_name: &str,
-    path: &str,
-) -> Vec<Value> {
-    let ref_ids = find_asset_backlinks(graph, disk_name, path);
-    format_asset_backlink_refs_json(graph, &ref_ids)
-}
-
 async fn read_assets_missing_alt_resource(
     server: &StokeMcpServer,
     full_uri: &str,
@@ -532,6 +523,8 @@ async fn read_assets_missing_alt_resource(
     let disk_name = server.media_service().disk_name().to_owned();
 
     let items = tokio::task::spawn_blocking(move || {
+        let all_backlinks = (!capped.is_empty())
+            .then(|| find_all_asset_backlinks(&graph, &disk_name));
         capped
             .into_iter()
             .map(|entry| {
@@ -539,7 +532,11 @@ async fn read_assets_missing_alt_resource(
                     Some((dir, file)) => (dir.to_owned(), file.to_owned()),
                     None => (String::new(), entry.path.clone()),
                 };
-                let backlinks = build_asset_backlinks_json(&graph, &disk_name, &entry.path);
+                let backlinks = all_backlinks
+                    .as_ref()
+                    .and_then(|map| map.get(&entry.path))
+                    .map(|refs| format_asset_backlink_refs_json(&graph, refs))
+                    .unwrap_or_default();
 
                 json!({
                     "path": entry.path,

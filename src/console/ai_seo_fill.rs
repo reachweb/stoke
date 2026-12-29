@@ -718,6 +718,17 @@ async fn execute_ai_seo_fill(
                         });
                         continue;
                     }
+                    if fresh_entry.content_hash != entry.content_hash {
+                        failed += 1;
+                        items.push(failed_seo_item(
+                            &fresh_entry,
+                            &format!(
+                                "Entry '{}' was modified concurrently on disk (ETag mismatch); re-run to retry.",
+                                fresh_entry.id
+                            ),
+                        ));
+                        continue;
+                    }
                     let (title_target, desc_target) =
                         resolve_entry_seo_field_handles(&fresh_graph, &fresh_entry);
                     drop(fresh_graph);
@@ -725,13 +736,13 @@ async fn execute_ai_seo_fill(
                     if title_target.is_none() && desc_target.is_none() {
                         failed += 1;
                         items.push(failed_seo_item(
-                            entry,
+                            &fresh_entry,
                             "Blueprint declares no SEO fields.",
                         ));
                         continue;
                     }
 
-                    let mut next_data = entry.data.clone();
+                    let mut next_data = fresh_entry.data.clone();
                     let mut written_title: Option<String> = None;
                     let mut written_description: Option<String> = None;
                     if let Some(target) = title_target {
@@ -762,19 +773,19 @@ async fn execute_ai_seo_fill(
                     match state
                         .content_store
                         .upsert_entry(UpsertEntryInput {
-                            id: Some(entry.id.clone()),
-                            collection: entry.collection.clone(),
-                            blueprint: Some(entry.blueprint.clone()),
-                            site: Some(entry.site.clone()),
-                            origin_id: entry.origin_id.clone(),
-                            slug: entry.slug.clone(),
-                            status: entry.status,
-                            published_at: entry.published_at,
+                            id: Some(fresh_entry.id.clone()),
+                            collection: fresh_entry.collection.clone(),
+                            blueprint: Some(fresh_entry.blueprint.clone()),
+                            site: Some(fresh_entry.site.clone()),
+                            origin_id: fresh_entry.origin_id.clone(),
+                            slug: fresh_entry.slug.clone(),
+                            status: fresh_entry.status,
+                            published_at: fresh_entry.published_at,
                             updated_at: None,
                             updated_by: Some("Stoke CLI".to_owned()),
                             data: next_data,
-                            body_markdown: entry.body_markdown.clone(),
-                            expected_etag: Some(entry.content_hash.clone()),
+                            body_markdown: fresh_entry.body_markdown.clone(),
+                            expected_etag: Some(fresh_entry.content_hash.clone()),
                             coercion_options: CoercionOptions::default(),
                         })
                         .await
@@ -787,11 +798,11 @@ async fn execute_ai_seo_fill(
                             processed += 1;
                             applied += 1;
                             items.push(AiSeoFillCliItem {
-                                entry_id: entry.id.clone(),
-                                collection: entry.collection.clone(),
-                                site: entry.site.clone(),
-                                slug: entry.slug.clone(),
-                                status: status_slug(entry.status).to_owned(),
+                                entry_id: fresh_entry.id.clone(),
+                                collection: fresh_entry.collection.clone(),
+                                site: fresh_entry.site.clone(),
+                                slug: fresh_entry.slug.clone(),
+                                status: status_slug(fresh_entry.status).to_owned(),
                                 seo_title: written_title,
                                 seo_description: written_description,
                                 excerpt: Some(result.meta.excerpt),
@@ -803,7 +814,7 @@ async fn execute_ai_seo_fill(
                         }
                         Err(err) => {
                             failed += 1;
-                            items.push(failed_seo_item(entry, &err.to_string()));
+                            items.push(failed_seo_item(&fresh_entry, &err.to_string()));
                         }
                     }
                 }
