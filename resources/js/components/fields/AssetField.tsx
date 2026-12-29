@@ -38,6 +38,7 @@ import { FocalPointDialog } from '@/components/media/FocalPointDialog';
 import { MediaPickerModal } from '@/components/media/MediaPickerModal';
 import { useOptionalSlideoutStack } from '@/components/studio/SlideoutStackContext';
 import { Button } from '@/components/ui/button';
+import { Dialog, DialogContent, DialogDescription, DialogTitle } from '@/components/ui/dialog';
 import { uploadAssetFile, userHasAnyPermission } from '@/lib/assetApi';
 import { resolveCpPrefixFromDom } from '@/lib/csrf';
 import {
@@ -140,6 +141,8 @@ interface AssetDetailsSlideoutContentProps {
     onAssetSaved: (updated: AssetItemDto) => void;
     onAssetCropped: (created: AssetItemDto) => void;
     onClose: () => void;
+    /** Force-closes the slideout without prompting to discard edits to the replaced image. */
+    onForceClose: () => void;
 }
 
 /**
@@ -157,6 +160,7 @@ function AssetDetailsSlideoutContent({
     onAssetSaved,
     onAssetCropped,
     onClose,
+    onForceClose,
 }: AssetDetailsSlideoutContentProps) {
     const [currentAsset, setCurrentAsset] = React.useState<AssetItemDto>(initialAsset);
     const [focalOpen, setFocalOpen] = React.useState(false);
@@ -211,7 +215,8 @@ function AssetDetailsSlideoutContent({
                 openerElement={cropOpener}
                 onCropped={(created) => {
                     onAssetCropped(created);
-                    onClose();
+                    onDirtyChange(false, 0);
+                    onForceClose();
                 }}
             />
         </>
@@ -623,6 +628,7 @@ export function AssetField({
                             onAssetSaved={(updated) => rememberAssets([updated])}
                             onAssetCropped={(created) => applyCroppedAssetAtIndex(created, index)}
                             onClose={close}
+                            onForceClose={() => slideoutStack.forcePopLayer(layerId)}
                         />
                     ),
                 });
@@ -901,26 +907,25 @@ export function AssetField({
 
             {/* Fallback 480px Details Slideout when rendered outside SlideoutStackProvider */}
             {inlineDetailsTarget && (
-                <div
-                    role="dialog"
-                    aria-modal="true"
-                    aria-label={`${inlineDetailsTarget.asset.filename} details`}
-                    className="fixed inset-0 z-[105] flex items-center justify-end"
+                <Dialog
+                    open
+                    onOpenChange={(nextOpen) => {
+                        if (!nextOpen) setInlineDetailsTarget(null);
+                    }}
                 >
-                    <div
-                        aria-hidden="true"
-                        onClick={() => setInlineDetailsTarget(null)}
-                        className="fixed inset-0 bg-scrim-light"
-                    />
-                    <div className="relative z-[106] flex h-full w-full max-w-[480px] flex-col border-l border-border bg-surface shadow-slideout">
+                    <DialogContent
+                        hideCloseButton
+                        overlayClassName="z-[105] bg-scrim-light"
+                        className="fixed inset-y-0 left-auto right-0 top-0 z-[106] flex h-full w-full max-w-[480px] translate-x-0 translate-y-0 flex-col gap-0 rounded-none rounded-l-lg border-y-0 border-r-0 border-l border-border bg-surface p-0 shadow-slideout"
+                    >
                         <div className="flex shrink-0 items-center justify-between border-b border-border px-6 py-4">
                             <div className="min-w-0">
-                                <h2 className="truncate text-[17px] font-semibold text-ink">
+                                <DialogTitle className="truncate text-[17px] font-semibold text-ink">
                                     {inlineDetailsTarget.asset.filename}
-                                </h2>
-                                <p className="truncate font-mono text-xs text-ink-muted">
+                                </DialogTitle>
+                                <DialogDescription className="truncate font-mono text-xs text-ink-muted">
                                     {inlineDetailsTarget.asset.path}
-                                </p>
+                                </DialogDescription>
                             </div>
                             <button
                                 type="button"
@@ -944,9 +949,10 @@ export function AssetField({
                                 applyCroppedAssetAtIndex(created, inlineDetailsTarget.index)
                             }
                             onClose={() => setInlineDetailsTarget(null)}
+                            onForceClose={() => setInlineDetailsTarget(null)}
                         />
-                    </div>
-                </div>
+                    </DialogContent>
+                </Dialog>
             )}
         </FieldWrapper>
     );

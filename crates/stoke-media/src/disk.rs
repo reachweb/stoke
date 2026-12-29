@@ -757,6 +757,18 @@ pub struct AssetItem {
     pub meta: Option<AssetMeta>,
 }
 
+enum UploadTarget<'a> {
+    Fixed {
+        rel_path: &'a str,
+        fail_if_exists: bool,
+    },
+    UniqueInFolder {
+        folder: &'a str,
+        stem: &'a str,
+        ext: &'a str,
+    },
+}
+
 /// High-level media manager wrapping a [`MediaDisk`] with upload validation, intrinsic
 /// dimension extraction, strict YAML 1.2 sidecar persistence, and backlink-safe mutations.
 #[derive(Clone)]
@@ -838,14 +850,18 @@ impl MediaService {
         bytes: Vec<u8>,
         declared_mime: Option<&str>,
     ) -> Result<AssetItem, MediaError> {
-        self.upload_inner(
-            rel_path,
-            bytes,
-            declared_mime,
-            &self.config.allowed_mime_types,
-            false,
-        )
-        .await
+        let (item, _) = self
+            .upload_inner(
+                UploadTarget::Fixed {
+                    rel_path,
+                    fail_if_exists: false,
+                },
+                bytes,
+                declared_mime,
+                &self.config.allowed_mime_types,
+            )
+            .await?;
+        Ok(item)
     }
 
     /// Validates, inspects, and atomically creates a NEW asset and its `.meta/<file>.yaml`
@@ -857,12 +873,38 @@ impl MediaService {
         bytes: Vec<u8>,
         declared_mime: Option<&str>,
     ) -> Result<AssetItem, MediaError> {
+        let (item, _) = self
+            .upload_inner(
+                UploadTarget::Fixed {
+                    rel_path,
+                    fail_if_exists: true,
+                },
+                bytes,
+                declared_mime,
+                &self.config.allowed_mime_types,
+            )
+            .await?;
+        Ok(item)
+    }
+
+    /// Validates, inspects, and atomically creates a NEW asset in `folder` named `<stem>.<ext>`,
+    /// appending `-2`, `-3`, … under `write_lock` if the name is taken so existing files can never
+    /// be overwritten and the encoded payload is moved without cloning.
+    ///
+    /// Returns `(asset, renamed)` where `renamed` is `true` if a collision suffix was appended.
+    pub async fn upload_new_unique(
+        &self,
+        folder: &str,
+        stem: &str,
+        ext: &str,
+        bytes: Vec<u8>,
+        declared_mime: Option<&str>,
+    ) -> Result<(AssetItem, bool), MediaError> {
         self.upload_inner(
-            rel_path,
+            UploadTarget::UniqueInFolder { folder, stem, ext },
             bytes,
             declared_mime,
             &self.config.allowed_mime_types,
-            true,
         )
         .await
     }
@@ -877,20 +919,39 @@ impl MediaService {
         declared_mime: Option<&str>,
         allowed_mimes: &[String],
     ) -> Result<AssetItem, MediaError> {
-        self.upload_inner(rel_path, bytes, declared_mime, allowed_mimes, false)
-            .await
+        let (item, _) = self
+            .upload_inner(
+                UploadTarget::Fixed {
+                    rel_path,
+                    fail_if_exists: false,
+                },
+                bytes,
+                declared_mime,
+                allowed_mimes,
+            )
+            .await?;
+        Ok(item)
     }
 
     async fn upload_inner(
         &self,
-        rel_path: &str,
+        target: UploadTarget<'_>,
         bytes: Vec<u8>,
         declared_mime: Option<&str>,
         allowed_mimes: &[String],
-        fail_if_exists: bool,
-    ) -> Result<AssetItem, MediaError> {
-        let normalized_path = normalize_asset_rel_path(rel_path)?;
-        let sidecar_path = sidecar_path_for(&normalized_path)?;
+    ) -> Result<(AssetItem, bool), MediaError> {
+        let initial_rel = match target {
+            UploadTarget::Fixed { rel_path, .. } => rel_path.to_owned(),
+            UploadTarget::UniqueInFolder { folder, stem, ext } => {
+                if folder.is_empty() {
+                    format!("{stem}.{ext}")
+                } else {
+                    format!("{folder}/{stem}.{ext}")
+                }
+            }
+        };
+        let mut normalized_path = normalize_asset_rel_path(&initial_rel)?;
+        let mut sidecar_path = sidecar_path_for(&normalized_path)?;
 
         if bytes.is_empty() {
             return Err(MediaError::EmptyUpload);
@@ -956,9 +1017,7 @@ impl MediaService {
             let ((raw_w, raw_h), (eff_w, eff_h)) =
                 crate::transform::inspect_oriented_raster_dimensions(&final_bytes)?;
             let pixel_area = u64::from(raw_w).saturating_mul(u64::from(raw_h));
-            if raw_w > self.config.max_width
-                || raw_h > self.config.max_height
-                || eff_w > self.config.max_width
+            if eff_w > self.config.max_width
                 || eff_h > self.config.max_height
                 || pixel_area > crate::transform::HARD_MAX_DECODE_PIXELS
             {
@@ -974,12 +1033,60 @@ impl MediaService {
             (None, None)
         };
 
+        let content_hash = blake3::hash(&final_bytes).to_hex().to_string();
+
         let _guard = self.write_lock.lock().await;
 
-        let already_exists = self.disk.exists(&normalized_path).await?;
-        if fail_if_exists && already_exists {
-            return Err(MediaError::AssetAlreadyExists(normalized_path));
-        }
+        let (already_exists, renamed) = match target {
+            UploadTarget::Fixed { fail_if_exists, .. } => {
+                let exists = self.disk.exists(&normalized_path).await?;
+                if fail_if_exists && exists {
+                    return Err(MediaError::AssetAlreadyExists(normalized_path));
+                }
+                (exists, false)
+            }
+            UploadTarget::UniqueInFolder { folder, stem, ext } => {
+                if !self.disk.exists(&normalized_path).await? {
+                    (false, false)
+                } else {
+                    let mut chosen: Option<(String, String)> = None;
+                    for n in 2..=999usize {
+                        let cand_raw = if folder.is_empty() {
+                            format!("{stem}-{n}.{ext}")
+                        } else {
+                            format!("{folder}/{stem}-{n}.{ext}")
+                        };
+                        let cand_norm = normalize_asset_rel_path(&cand_raw)?;
+                        if !self.disk.exists(&cand_norm).await? {
+                            let cand_sidecar = sidecar_path_for(&cand_norm)?;
+                            chosen = Some((cand_norm, cand_sidecar));
+                            break;
+                        }
+                    }
+                    let (chosen_path, chosen_sidecar) = match chosen {
+                        Some(pair) => pair,
+                        None => {
+                            let ts = Utc::now().timestamp_nanos_opt().unwrap_or(0);
+                            let short_hash = &content_hash[..8];
+                            let cand_raw = if folder.is_empty() {
+                                format!("{stem}-{short_hash}-{ts}.{ext}")
+                            } else {
+                                format!("{folder}/{stem}-{short_hash}-{ts}.{ext}")
+                            };
+                            let cand_norm = normalize_asset_rel_path(&cand_raw)?;
+                            if self.disk.exists(&cand_norm).await? {
+                                return Err(MediaError::AssetAlreadyExists(cand_norm));
+                            }
+                            let cand_sidecar = sidecar_path_for(&cand_norm)?;
+                            (cand_norm, cand_sidecar)
+                        }
+                    };
+                    normalized_path = chosen_path;
+                    sidecar_path = chosen_sidecar;
+                    (false, true)
+                }
+            }
+        };
 
         let previous_bytes = if already_exists {
             let read_limit = self.existing_asset_read_limit(&normalized_path).await?;
@@ -1003,7 +1110,6 @@ impl MediaService {
             None
         };
 
-        let content_hash = blake3::hash(&final_bytes).to_hex().to_string();
         let meta = match existing_editorial {
             Some(prev) => AssetMeta {
                 alt: prev.alt,
@@ -1049,12 +1155,15 @@ impl MediaService {
         }
 
         let url = self.disk.public_url(&normalized_path).await?;
-        Ok(AssetItem {
-            path: normalized_path,
-            disk: self.disk_name.clone(),
-            url,
-            meta: Some(meta),
-        })
+        Ok((
+            AssetItem {
+                path: normalized_path,
+                disk: self.disk_name.clone(),
+                url,
+                meta: Some(meta),
+            },
+            renamed,
+        ))
     }
 
     /// Lists all non-sidecar assets inside `dir` (`""` for root), hydrating optional `.meta/*.yaml`

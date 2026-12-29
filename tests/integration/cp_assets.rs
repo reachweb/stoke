@@ -2212,10 +2212,13 @@ async fn cp_assets_crop_handles_formats_exif_collisions_metadata_audit_cache_and
                 .assert_status(400);
         }
 
-        // Empty filename stems -> 422; unsafe path-like filename stems -> 400
+        // Empty, punctuation-only, or oversized filename stems -> 422; unsafe path-like stems -> 400
+        let oversized_name = "a".repeat(200);
         for (bad_name, expected_status) in [
             ("", 422),
             ("   ", 422),
+            ("---", 422),
+            (oversized_name.as_str(), 422),
             ("../evil", 400),
             ("sub/name", 400),
             (".hidden", 400),
@@ -2235,6 +2238,23 @@ async fn cp_assets_crop_handles_formats_exif_collisions_metadata_audit_cache_and
                 .await
                 .assert_status(expected_status);
         }
+
+        // Oversized/punctuation-only filename fails fast with `invalid_filename` before decoding pixels.
+        let fast_fail = app
+            .post("/cp/assets/crop")
+            .header("Accept", "application/json")
+            .json(json!({
+                "path": "images/2026/mark.svg",
+                "crop": { "x": 0.0, "y": 0.0, "width": 1.0, "height": 1.0 },
+                "outputWidth": 16,
+                "outputHeight": 16,
+                "filename": "---"
+            }))
+            .acting_as(&admin)
+            .await;
+        fast_fail.assert_status(422);
+        let fast_fail_body: Value = fast_fail.json();
+        assert_eq!(fast_fail_body["error"], "invalid_filename");
 
         Ok(())
     })

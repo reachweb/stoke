@@ -127,28 +127,31 @@ export function AssetDetailsPanel({
         caption: asset.caption ?? '',
         credit: asset.credit ?? '',
     });
+    const baselineRef = React.useRef(baseline);
+    baselineRef.current = baseline;
 
     React.useEffect(() => {
+        const prev = baselineRef.current;
         const nextAlt = asset.alt ?? '';
         const nextCaption = asset.caption ?? '';
         const nextCredit = asset.credit ?? '';
-        setBaseline((prev) => {
-            const pathChanged = prev.path !== asset.path;
-            if (
-                pathChanged ||
-                (alt === prev.alt && caption === prev.caption && credit === prev.credit)
-            ) {
-                setAlt(nextAlt);
-                setCaption(nextCaption);
-                setCredit(nextCredit);
-            }
-            return {
-                path: asset.path,
-                alt: nextAlt,
-                caption: nextCaption,
-                credit: nextCredit,
-            };
-        });
+        const pathChanged = prev.path !== asset.path;
+        if (
+            pathChanged ||
+            (alt === prev.alt && caption === prev.caption && credit === prev.credit)
+        ) {
+            setAlt(nextAlt);
+            setCaption(nextCaption);
+            setCredit(nextCredit);
+        }
+        const nextBase = {
+            path: asset.path,
+            alt: nextAlt,
+            caption: nextCaption,
+            credit: nextCredit,
+        };
+        baselineRef.current = nextBase;
+        setBaseline(nextBase);
     }, [asset.path, asset.alt, asset.caption, asset.credit]); // eslint-disable-line react-hooks/exhaustive-deps
 
     const dirtyCount = React.useMemo(() => {

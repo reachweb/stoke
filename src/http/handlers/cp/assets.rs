@@ -555,11 +555,13 @@ pub(crate) fn sanitize_upload_filename(raw: &str) -> Result<String, String> {
 
 /// Validates and sanitizes the user-supplied destination filename stem for `POST /cp/assets/crop`.
 ///
-/// Rejects path separators, traversal segments, leading dots, null/control bytes, and empty stems.
-/// Strips a matching trailing extension (e.g. `.jpg` / `.jpeg` for JPEG) if included.
+/// Rejects path separators, traversal segments, leading dots, null/control bytes, oversized names,
+/// and stems with no letters or numbers. When `format` is `Some(...)`, strips a matching trailing
+/// extension (e.g. `.jpg`/`.jpeg` for JPEG); when `None` (pre-decode validation), strips any
+/// supported raster crop extension so invalid names fail before decoding pixels.
 pub(crate) fn sanitize_crop_filename_stem(
     raw: &str,
-    format: OutputFormat,
+    format: Option<OutputFormat>,
 ) -> Result<String, (StatusCode, &'static str, String)> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -591,21 +593,11 @@ pub(crate) fn sanitize_crop_filename_stem(
     }
 
     let stripped = match format {
-        OutputFormat::Jpeg => trimmed
-            .strip_suffix(".jpg")
-            .or_else(|| trimmed.strip_suffix(".JPG"))
-            .or_else(|| trimmed.strip_suffix(".jpeg"))
-            .or_else(|| trimmed.strip_suffix(".JPEG"))
-            .unwrap_or(trimmed),
-        OutputFormat::Png => trimmed
-            .strip_suffix(".png")
-            .or_else(|| trimmed.strip_suffix(".PNG"))
-            .unwrap_or(trimmed),
-        OutputFormat::Webp => trimmed
-            .strip_suffix(".webp")
-            .or_else(|| trimmed.strip_suffix(".WEBP"))
-            .unwrap_or(trimmed),
-        OutputFormat::Avif => trimmed,
+        Some(OutputFormat::Jpeg) => strip_ascii_suffix(trimmed, &[".jpg", ".jpeg"]),
+        Some(OutputFormat::Png) => strip_ascii_suffix(trimmed, &[".png"]),
+        Some(OutputFormat::Webp) => strip_ascii_suffix(trimmed, &[".webp"]),
+        Some(OutputFormat::Avif) => trimmed,
+        None => strip_ascii_suffix(trimmed, &[".jpg", ".jpeg", ".png", ".webp"]),
     };
 
     let mut stem = String::with_capacity(stripped.len().min(MAX_FILENAME_CHARS));
@@ -635,6 +627,20 @@ pub(crate) fn sanitize_crop_filename_stem(
         ));
     }
     Ok(clean.to_owned())
+}
+
+fn strip_ascii_suffix<'a>(value: &'a str, suffixes: &[&str]) -> &'a str {
+    for suffix in suffixes {
+        if value.len() >= suffix.len() {
+            let split_at = value.len() - suffix.len();
+            if value.is_char_boundary(split_at)
+                && value[split_at..].eq_ignore_ascii_case(suffix)
+            {
+                return &value[..split_at];
+            }
+        }
+    }
+    value
 }
 
 fn crop_extension_for_source(source_path: &str, format: OutputFormat) -> &'static str {
@@ -687,8 +693,8 @@ fn map_crop_transform_error(
     }
 }
 
-/// Atomically stores a newly cropped image using [`stoke_media::MediaService::upload_new`],
-/// appending `-2`, `-3`, … on collision so an existing file can never be overwritten.
+/// Atomically stores a newly cropped image via [`stoke_media::MediaService::upload_new_unique`]
+/// (zero-clone happy path, appending `-2`, `-3`, … under lock on collision).
 async fn upload_unique_cropped_asset(
     state: &AppState,
     folder: &str,
@@ -697,61 +703,10 @@ async fn upload_unique_cropped_asset(
     bytes: Vec<u8>,
     mime: &str,
 ) -> Result<(AssetItem, bool), MediaError> {
-    let make_rel = |suffix: Option<usize>| -> String {
-        let file = match suffix {
-            None => format!("{stem}.{ext}"),
-            Some(n) => format!("{stem}-{n}.{ext}"),
-        };
-        if folder.is_empty() {
-            file
-        } else {
-            format!("{folder}/{file}")
-        }
-    };
-
-    let first = make_rel(None);
-    if !state.media_service.disk().exists(&first).await? {
-        match state
-            .media_service
-            .upload_new(&first, bytes.clone(), Some(mime))
-            .await
-        {
-            Ok(item) => return Ok((item, false)),
-            Err(MediaError::AssetAlreadyExists(_)) => {}
-            Err(err) => return Err(err),
-        }
-    }
-
-    for n in 2..=999 {
-        let candidate = make_rel(Some(n));
-        if state.media_service.disk().exists(&candidate).await? {
-            continue;
-        }
-        match state
-            .media_service
-            .upload_new(&candidate, bytes.clone(), Some(mime))
-            .await
-        {
-            Ok(item) => return Ok((item, true)),
-            Err(MediaError::AssetAlreadyExists(_)) => continue,
-            Err(err) => return Err(err),
-        }
-    }
-
-    let fallback = format!(
-        "{stem}-{}.{ext}",
-        ulid::Ulid::generate().to_string().to_ascii_lowercase()
-    );
-    let fallback_path = if folder.is_empty() {
-        fallback
-    } else {
-        format!("{folder}/{fallback}")
-    };
-    let item = state
+    state
         .media_service
-        .upload_new(&fallback_path, bytes, Some(mime))
-        .await?;
-    Ok((item, true))
+        .upload_new_unique(folder, stem, ext, bytes, Some(mime))
+        .await
 }
 
 /// Clamps incoming focal point percentage coordinates (`0..=100`) and converts to normalized `[f32; 2]` (`0.0..=1.0`).
@@ -2943,27 +2898,9 @@ pub async fn crop(
         }
     };
 
-    // Validate filename syntax early before decoding pixels.
-    let raw_filename = payload.filename.trim();
-    if raw_filename.is_empty() {
-        return Ok(cp_json_error(
-            StatusCode::UNPROCESSABLE_ENTITY,
-            "invalid_filename",
-            "File name is required.",
-        ));
-    }
-    if raw_filename.contains('/')
-        || raw_filename.contains('\\')
-        || raw_filename.contains("..")
-        || raw_filename.contains('\0')
-        || raw_filename.chars().any(char::is_control)
-        || raw_filename.starts_with('.')
-    {
-        return Ok(cp_json_error(
-            StatusCode::BAD_REQUEST,
-            "invalid_filename",
-            "File name cannot contain path separators, traversal, or leading dots.",
-        ));
+    // Validate filename syntax, length, and alphanumeric content BEFORE decoding pixels.
+    if let Err((status, code, message)) = sanitize_crop_filename_stem(&payload.filename, None) {
+        return Ok(cp_json_error(status, code, message));
     }
 
     let crop_req = CropRequest {
@@ -2983,7 +2920,7 @@ pub async fn crop(
         }
     };
 
-    let stem = match sanitize_crop_filename_stem(&payload.filename, cropped.format) {
+    let stem = match sanitize_crop_filename_stem(&payload.filename, Some(cropped.format)) {
         Ok(s) => s,
         Err((status, code, message)) => return Ok(cp_json_error(status, code, message)),
     };
@@ -3033,30 +2970,69 @@ pub async fn crop(
         payload.crop.height,
     );
 
-    let mut patch = AssetMetaUpdate::new().with_focal_point(projected_focal);
+    let mut core_patch = AssetMetaUpdate::new().with_focal_point(projected_focal);
+    let mut custom_to_copy = None;
     if let Some(meta) = source_meta {
         if let Some(alt) = meta.alt.filter(|s| !s.trim().is_empty()) {
-            patch = patch.with_alt(Some(alt));
+            core_patch = core_patch.with_alt(Some(alt));
         }
         if let Some(caption) = meta.caption.filter(|s| !s.trim().is_empty()) {
-            patch = patch.with_caption(Some(caption));
+            core_patch = core_patch.with_caption(Some(caption));
         }
         if let Some(credit) = meta.credit.filter(|s| !s.trim().is_empty()) {
-            patch = patch.with_credit(Some(credit));
+            core_patch = core_patch.with_credit(Some(credit));
         }
         if !meta.custom.is_empty() {
             let mut copied_custom = meta.custom;
             copied_custom.shift_remove("transcript");
             copied_custom.shift_remove("transcript_segments");
             if !copied_custom.is_empty() {
-                patch = patch.with_custom(copied_custom);
+                custom_to_copy = Some(copied_custom);
             }
         }
     }
 
-    if let Ok(updated_meta) = state.media_service.update_meta(&saved.path, patch).await {
-        state.invalidate_media_metadata_cache(Some(&saved.path));
-        saved.meta = Some(updated_meta);
+    let had_custom = custom_to_copy.is_some();
+    let full_patch = match custom_to_copy {
+        Some(custom) => core_patch.clone().with_custom(custom),
+        None => core_patch.clone(),
+    };
+
+    match state.media_service.update_meta(&saved.path, full_patch).await {
+        Ok(updated_meta) => {
+            state.invalidate_media_metadata_cache(Some(&saved.path));
+            saved.meta = Some(updated_meta);
+        }
+        Err(MediaError::SidecarSerialize(reason)) if had_custom => {
+            tracing::warn!(
+                path = %saved.path,
+                source = %clean_path,
+                reason = %reason,
+                "copied custom metadata exceeded sidecar limit; retrying with core metadata only"
+            );
+            match state.media_service.update_meta(&saved.path, core_patch).await {
+                Ok(updated_meta) => {
+                    state.invalidate_media_metadata_cache(Some(&saved.path));
+                    saved.meta = Some(updated_meta);
+                }
+                Err(fallback_err) => {
+                    tracing::warn!(
+                        path = %saved.path,
+                        source = %clean_path,
+                        error = %fallback_err,
+                        "failed to persist core metadata onto cropped asset"
+                    );
+                }
+            }
+        }
+        Err(err) => {
+            tracing::warn!(
+                path = %saved.path,
+                source = %clean_path,
+                error = %err,
+                "failed to copy metadata onto cropped asset"
+            );
+        }
     }
 
     let graph = state.content_store.load();

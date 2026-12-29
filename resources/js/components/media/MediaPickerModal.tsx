@@ -139,6 +139,7 @@ export function MediaPickerModal({
     const [focusedPath, setFocusedPath] = React.useState<string | null>(null);
 
     // Inline Alt text, Caption & Credit editing for the currently focused asset.
+    const syncedPathRef = React.useRef<string | null>(null);
     const [draftAlt, setDraftAlt] = React.useState('');
     const [draftCaption, setDraftCaption] = React.useState('');
     const [draftCredit, setDraftCredit] = React.useState('');
@@ -242,9 +243,13 @@ export function MediaPickerModal({
         return assets.find((a) => a.path === focusedPath) ?? selectedMap[focusedPath] ?? null;
     }, [assets, focusedPath, selectedMap]);
 
-    // Sync right-rail inline metadata inputs when focused asset switches (preserve drafts on focal save).
-    const syncedPathRef = React.useRef<string | null>(null);
+    // Sync right-rail inline metadata inputs when focused asset switches or modal reopens
+    // (preserves drafts on same-asset focal save while open).
     React.useEffect(() => {
+        if (!open) {
+            syncedPathRef.current = null;
+            return;
+        }
         const nextPath = focusedAsset?.path ?? null;
         if (syncedPathRef.current !== nextPath) {
             syncedPathRef.current = nextPath;
@@ -252,7 +257,7 @@ export function MediaPickerModal({
             setDraftCaption(focusedAsset?.caption ?? '');
             setDraftCredit(focusedAsset?.credit ?? '');
         }
-    }, [focusedAsset?.path, focusedAsset?.alt, focusedAsset?.caption, focusedAsset?.credit]);
+    }, [open, focusedAsset?.path, focusedAsset?.alt, focusedAsset?.caption, focusedAsset?.credit]);
 
     const selectedAssets = React.useMemo<AssetItemDto[]>(
         () =>

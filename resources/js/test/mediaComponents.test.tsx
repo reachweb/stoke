@@ -682,6 +682,145 @@ describe('CropImageDialog (V2.5, frame:fc2xwsrfng, frame:pla8u0szce, frame:gdbwe
         expect(onOpenChange).not.toHaveBeenCalled();
         expect(filenameInput.value).toBe('my-custom-name');
     });
+
+    it('reshapes cropRect when re-locking custom aspect ratio, caps to ceilingDims, reconciles EXIF after preset switch, and uses aria-hidden on handles', async () => {
+        const squareAsset = makeAsset({
+            path: 'images/square.jpg',
+            filename: 'square.jpg',
+            mimeType: 'image/jpeg',
+            width: 1600,
+            height: 1600,
+            focalPoint: { x: 50, y: 50 },
+        });
+        const created = makeAsset({
+            path: 'images/square-1600x800.jpg',
+            filename: 'square-1600x800.jpg',
+            mimeType: 'image/jpeg',
+            width: 1600,
+            height: 800,
+        });
+
+        const fetchMock = vi.fn().mockResolvedValue(
+            new Response(
+                JSON.stringify({ ok: true, path: created.path, asset: created, renamed: false }),
+                { status: 201, headers: { 'Content-Type': 'application/json' } },
+            ),
+        );
+        globalThis.fetch = fetchMock as unknown as typeof fetch;
+
+        const { unmount } = render(
+            <TooltipProvider>
+                <CropImageDialog
+                    open
+                    onOpenChange={vi.fn()}
+                    asset={squareAsset}
+                    maxWidth={4096}
+                    maxHeight={4096}
+                />
+            </TooltipProvider>,
+        );
+
+        // Fix #10: Decorative handles use aria-hidden="true" (never role="presentation" + aria-label)
+        const seHandle = screen.getByTestId('crop-handle-se');
+        expect(seHandle).toHaveAttribute('aria-hidden', 'true');
+        expect(seHandle).not.toHaveAttribute('role');
+        expect(seHandle).not.toHaveAttribute('aria-label');
+
+        // Fix #1 & #2: Switch to Custom, unlock, enter 5000x2500 (exceeds maxWidth=4096 and photo=1600),
+        // then re-lock -> Save stays enabled, caps to 1600x800, and cropRect reshapes to 2:1 (no stretch!)
+        fireEvent.click(screen.getByTestId('crop-size-custom'));
+        fireEvent.click(screen.getByTestId('crop-aspect-lock')); // unlock
+        fireEvent.change(screen.getByLabelText('Custom width in pixels'), {
+            target: { value: '5000' },
+        });
+        fireEvent.change(screen.getByLabelText('Custom height in pixels'), {
+            target: { value: '2500' },
+        });
+        fireEvent.click(screen.getByTestId('crop-aspect-lock')); // re-lock -> must reshape cropRect to 2:1
+
+        const saveBtn = screen.getByRole('button', { name: /save as new image/i });
+        expect(saveBtn).toBeEnabled();
+        expect(screen.getByTestId('crop-saves-as')).toHaveTextContent('1600 × 800, JPEG');
+
+        await act(async () => {
+            fireEvent.click(saveBtn);
+        });
+        await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(1));
+
+        const sent = JSON.parse(String(fetchMock.mock.calls[0][1]?.body)) as {
+            crop: { x: number; y: number; width: number; height: number };
+            outputWidth: number;
+            outputHeight: number;
+        };
+        expect(sent.outputWidth).toBe(1600);
+        expect(sent.outputHeight).toBe(800);
+        // Source is 1600x1600, so normalized crop aspect ratio matches pixel aspect ratio directly.
+        const sentAspect = sent.crop.width / sent.crop.height;
+        expect(sentAspect).toBeCloseTo(2.0, 2);
+
+        unmount();
+
+        // Fix #2 (server maxWidth/maxHeight smaller than source photo): caps to 2048x2048
+        const hugeAsset = makeAsset({
+            path: 'images/huge.jpg',
+            filename: 'huge.jpg',
+            mimeType: 'image/jpeg',
+            width: 3000,
+            height: 3000,
+        });
+        const { unmount: unmountHuge } = render(
+            <TooltipProvider>
+                <CropImageDialog
+                    open
+                    onOpenChange={vi.fn()}
+                    asset={hugeAsset}
+                    maxWidth={2048}
+                    maxHeight={2048}
+                />
+            </TooltipProvider>,
+        );
+        fireEvent.click(screen.getByTestId('crop-size-custom'));
+        fireEvent.change(screen.getByLabelText('Custom width in pixels'), {
+            target: { value: '2500' },
+        });
+        fireEvent.change(screen.getByLabelText('Custom height in pixels'), {
+            target: { value: '2500' },
+        });
+        expect(screen.getByTestId('crop-saves-as')).toHaveTextContent('2048 × 2048, JPEG');
+        expect(screen.getByTestId('crop-custom-warning')).toHaveTextContent(
+            'Maximum output size on this site is 2048 × 2048, so the crop saves at 2048 × 2048.',
+        );
+        unmountHuge();
+
+        // Fix #3: EXIF dimension load reconciles cropRect even AFTER user already switched size presets
+        const exifAsset = makeAsset({
+            path: 'images/exif-late.jpg',
+            filename: 'exif-late.jpg',
+            mimeType: 'image/jpeg',
+            width: 1200,
+            height: 800,
+        });
+        render(
+            <TooltipProvider>
+                <CropImageDialog open onOpenChange={vi.fn()} asset={exifAsset} />
+            </TooltipProvider>,
+        );
+        // Switch preset BEFORE img.onLoad fires (sets isDirty = true)
+        fireEvent.click(screen.getByTestId('crop-size-common-square'));
+        expect(screen.getByTestId('crop-saves-as')).toHaveTextContent('800 × 800, JPEG');
+
+        // Browser finishes loading EXIF-rotated portrait image (800x1200)
+        const stageImg = screen.getByTestId('crop-photo-stage').querySelector('img')!;
+        Object.defineProperty(stageImg, 'naturalWidth', { value: 800, configurable: true });
+        Object.defineProperty(stageImg, 'naturalHeight', { value: 1200, configurable: true });
+        fireEvent.load(stageImg);
+
+        expect(screen.getByTestId('crop-size-note')).toHaveTextContent('This photo is 800 × 1200.');
+        expect(screen.getByTestId('crop-saves-as')).toHaveTextContent('800 × 800, JPEG');
+        // On 800x1200 portrait, a 1:1 square crop spans full width (100%) and 800/1200 height (67%)
+        const cropBox = screen.getByTestId('crop-selection-box');
+        expect(cropBox.getAttribute('aria-valuetext')).toContain('800 by 800');
+    });
 });
 
 describe('AssetDetailsPanel sidebar & format/permission gating (V2.5, frame:zg3mdsjdys)', () => {
@@ -993,6 +1132,78 @@ describe('MediaPickerModal (T4.10 & V2.5, frame:yum0w6hnzz)', () => {
         expect(newCard).toHaveAttribute('aria-pressed', 'true');
         expect(screen.getByText('1 selected')).toBeInTheDocument();
     });
+
+    it('discards unsaved alt/caption/credit drafts when canceled and reopened on the same asset', async () => {
+        const assetA = makeAsset({
+            path: 'images/hero.png',
+            filename: 'hero.png',
+            alt: 'Persisted alt',
+            caption: 'Persisted caption',
+            credit: 'Persisted credit',
+        });
+
+        globalThis.fetch = vi.fn().mockImplementation(
+            async () =>
+                new Response(
+                    JSON.stringify({
+                        assets: [assetA],
+                        folders: [],
+                        summary: { totalFiles: 1 },
+                        permissions: { canUpload: true, canEdit: true },
+                    }),
+                    { status: 200, headers: { 'Content-Type': 'application/json' } },
+                ),
+        ) as unknown as typeof fetch;
+
+        const { rerender } = render(
+            <MediaPickerModal
+                open
+                onOpenChange={vi.fn()}
+                mode="single"
+                selectedPaths={['images/hero.png']}
+                onSelect={vi.fn()}
+            />,
+        );
+
+        await waitFor(() => {
+            expect((screen.getByLabelText(/alt text/i) as HTMLInputElement).value).toBe(
+                'Persisted alt',
+            );
+        });
+
+        fireEvent.change(screen.getByLabelText(/alt text/i), {
+            target: { value: 'Abandoned draft alt' },
+        });
+        expect((screen.getByLabelText(/alt text/i) as HTMLInputElement).value).toBe(
+            'Abandoned draft alt',
+        );
+
+        // Close without saving, then reopen on the same asset
+        rerender(
+            <MediaPickerModal
+                open={false}
+                onOpenChange={vi.fn()}
+                mode="single"
+                selectedPaths={['images/hero.png']}
+                onSelect={vi.fn()}
+            />,
+        );
+        rerender(
+            <MediaPickerModal
+                open
+                onOpenChange={vi.fn()}
+                mode="single"
+                selectedPaths={['images/hero.png']}
+                onSelect={vi.fn()}
+            />,
+        );
+
+        await waitFor(() => {
+            expect((screen.getByLabelText(/alt text/i) as HTMLInputElement).value).toBe(
+                'Persisted alt',
+            );
+        });
+    });
 });
 
 describe('MediaPickerModal inside a slideout', () => {
@@ -1288,5 +1499,79 @@ describe('AssetField (T4.10 & V2.5, frame:gsb97bg36e)', () => {
 
         fireEvent.click(screen.getByRole('button', { name: /remove a\.png/i }));
         expect(onChange).toHaveBeenCalledWith(['images/b.png']);
+    });
+
+    it('closes a dirty 480px Details slideout cleanly after cropping without prompting to discard old asset edits', async () => {
+        const asset = makeAsset({ path: 'images/studio-desk.png', filename: 'studio-desk.png' });
+        const cropped = makeAsset({
+            path: 'images/studio-desk-1080x1350.png',
+            filename: 'studio-desk-1080x1350.png',
+            width: 1080,
+            height: 1350,
+        });
+
+        globalThis.fetch = vi.fn().mockResolvedValue(
+            new Response(
+                JSON.stringify({ ok: true, path: cropped.path, asset: cropped, renamed: false }),
+                { status: 201, headers: { 'Content-Type': 'application/json' } },
+            ),
+        ) as unknown as typeof fetch;
+
+        const onChange = vi.fn();
+        const fieldDef: ResolvedFieldDef = {
+            handle: 'cover',
+            display: 'Cover Image',
+            type: 'asset',
+            required: false,
+            localizable: false,
+            width: 100,
+            isMultiple: false,
+            validate: [],
+            config: { max_files: 1 },
+        };
+
+        render(
+            <TooltipProvider>
+                <SlideoutStackProvider>
+                    <AssetField
+                        field={fieldDef}
+                        name="data.cover"
+                        id="field-cover"
+                        value={asset.path}
+                        onChange={onChange}
+                        context={{
+                            site: 'default',
+                            assetsByPath: { [asset.path]: asset },
+                        }}
+                    />
+                    <SlideoutStackHost />
+                </SlideoutStackProvider>
+            </TooltipProvider>,
+        );
+
+        // Open 480px Details slideout and make it dirty
+        fireEvent.click(screen.getByRole('button', { name: 'studio-desk.png' }));
+        const slideout = await screen.findByRole('dialog', { name: 'studio-desk.png' });
+        fireEvent.change(within(slideout).getByLabelText(/alt text/i), {
+            target: { value: 'Unsaved edit on old asset' },
+        });
+
+        // Open Crop from inside the dirty slideout and save
+        const cropBtn = within(within(slideout).getByTestId('slideout-preview-actions')).getByRole(
+            'button',
+            { name: 'Crop' },
+        );
+        fireEvent.click(cropBtn);
+        const cropDialog = await screen.findByTestId('crop-image-dialog');
+
+        await act(async () => {
+            fireEvent.click(within(cropDialog).getByRole('button', { name: 'Save and use' }));
+        });
+
+        await waitFor(() => {
+            expect(onChange).toHaveBeenCalledWith('images/studio-desk-1080x1350.png');
+            expect(screen.queryByRole('dialog', { name: 'studio-desk.png' })).toBeNull();
+        });
+        expect(screen.queryByText(/discard unsaved changes/i)).toBeNull();
     });
 });

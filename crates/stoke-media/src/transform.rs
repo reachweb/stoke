@@ -602,39 +602,37 @@ pub fn decode_raster_safe(
         }
     }
 
-    // Layer 2: Header-only dimension preflight BEFORE pixel allocation.
-    let dims = imagesize::blob_size(bytes).map_err(|err| {
+    // Layer 2: Header-only `imagesize::blob_size` preflight BEFORE pixel allocation or decoder init.
+    // Raw axes are bounded by `max(max_width, max_height)` here so EXIF 90/270-rotated photos are
+    // not prematurely rejected under asymmetric limits; Layer 4 enforces exact oriented
+    // `max_width` × `max_height` right after reading the decoder's EXIF orientation and before
+    // allocating pixel buffers.
+    let header = imagesize::blob_size(bytes).map_err(|err| {
         TransformError::DecodeFailed(format!("failed to inspect source image header: {err}"))
     })?;
-    let width = u32::try_from(dims.width).map_err(|_| {
-        TransformError::DecompressionBomb(format!("source image width {} overflows u32", dims.width))
-    })?;
-    let height = u32::try_from(dims.height).map_err(|_| {
-        TransformError::DecompressionBomb(format!(
-            "source image height {} overflows u32",
-            dims.height
-        ))
-    })?;
-
-    if width == 0 || height == 0 {
+    let raw_w = u32::try_from(header.width).unwrap_or(u32::MAX);
+    let raw_h = u32::try_from(header.height).unwrap_or(u32::MAX);
+    if raw_w == 0 || raw_h == 0 {
         return Err(TransformError::DecompressionBomb(
-            "source image dimensions must be greater than zero".to_owned(),
+            "source image header reports zero dimensions".to_owned(),
         ));
     }
 
     let effective_pixel_cap = max_decode_pixels.clamp(1, HARD_MAX_DECODE_PIXELS);
-    let area = u64::from(width).saturating_mul(u64::from(height));
-    if width > config.max_width || height > config.max_height || area > effective_pixel_cap {
+    let area = u64::from(raw_w).saturating_mul(u64::from(raw_h));
+    let max_side = config.max_width.max(config.max_height);
+    if raw_w > max_side || raw_h > max_side || area > effective_pixel_cap {
         return Err(TransformError::DecompressionBomb(format!(
-            "source image {width}x{height} ({area} px) exceeds limits ({}x{}, max {effective_pixel_cap} px)",
+            "source image {raw_w}x{raw_h} ({area} px) exceeds limits ({}x{}, max {effective_pixel_cap} px)",
             config.max_width, config.max_height
         )));
     }
 
-    // Layer 3: `image::ImageReader` with explicit `Limits`.
+    // Layer 3: `image::ImageReader` with explicit `Limits` (allow raw swapped axes up to `max_side`;
+    // Layer 4 enforces exact oriented `max_width` x `max_height` before decoding pixels).
     let mut limits = Limits::default();
-    limits.max_image_width = Some(config.max_width);
-    limits.max_image_height = Some(config.max_height);
+    limits.max_image_width = Some(max_side);
+    limits.max_image_height = Some(max_side);
     limits.max_alloc = Some(MAX_DECODER_ALLOC_BYTES);
 
     let mut reader = ImageReader::new(Cursor::new(bytes))
@@ -987,10 +985,15 @@ pub fn inspect_oriented_raster_dimensions(bytes: &[u8]) -> Result<OrientedRaster
         ));
     }
 
+    let mut limits = Limits::default();
+    limits.max_alloc = Some(MAX_DECODER_ALLOC_BYTES);
     let swaps_axes = ImageReader::new(Cursor::new(bytes))
         .with_guessed_format()
         .ok()
-        .and_then(|reader| reader.into_decoder().ok())
+        .and_then(|mut reader| {
+            reader.limits(limits);
+            reader.into_decoder().ok()
+        })
         .and_then(|mut decoder| decoder.orientation().ok())
         .is_some_and(|orientation| {
             matches!(
@@ -2743,5 +2746,111 @@ mod tests {
                 .await,
             Err(TransformError::Busy)
         ));
+    }
+
+    #[tokio::test]
+    async fn asymmetric_limits_check_exif_oriented_dimensions_for_upload_and_crop() {
+        let dir = TempDir::new().unwrap();
+        let assets_dir = dir.path().join("assets");
+        let cache_dir = dir.path().join("cache");
+        let disk: Arc<dyn MediaDisk> = Arc::new(LocalMediaDisk::new(&assets_dir));
+        let config = MediaConfig {
+            max_width: 150,
+            max_height: 80,
+            ..MediaConfig::default()
+        };
+        let media_service = Arc::new(MediaService::new("public", disk, config.clone()));
+        let transformer = ImageTransformer::new(Arc::clone(&media_service), cache_dir, config.clone());
+
+        // Raw 60x120 JPEG with EXIF Orientation=6 (Rotate90 CW) -> oriented 120x60.
+        // Fits asymmetric limits (150x80) even though raw height (120) exceeds max_height (80).
+        let fits_oriented = inject_jpeg_exif_orientation(&make_split_color_jpeg(60, 120), 6);
+        let uploaded = media_service
+            .upload("asym/fits.jpg", fits_oriented, Some("image/jpeg"))
+            .await
+            .expect("oriented 120x60 should fit 150x80 limits");
+        let meta = uploaded.meta.expect("sidecar meta");
+        assert_eq!((meta.width, meta.height), (Some(120), Some(60)));
+
+        let cropped = transformer
+            .crop_asset(
+                "asym/fits.jpg",
+                CropRequest {
+                    x: 0.0,
+                    y: 0.0,
+                    width: 0.5,
+                    height: 1.0,
+                    output_width: 60,
+                    output_height: 60,
+                },
+            )
+            .await
+            .expect("crop on oriented 120x60 should succeed within 150x80 limits");
+        assert_eq!((cropped.source_width, cropped.source_height), (120, 60));
+        assert_eq!((cropped.width, cropped.height), (60, 60));
+
+        // Raw 60x180 JPEG with EXIF Orientation=6 (Rotate90 CW) -> oriented 180x60.
+        // Exceeds max_width (150) after EXIF rotation and must be rejected on upload & decode.
+        let too_wide_oriented = inject_jpeg_exif_orientation(&make_split_color_jpeg(60, 180), 6);
+        assert!(matches!(
+            media_service
+                .upload("asym/too-wide.jpg", too_wide_oriented.clone(), Some("image/jpeg"))
+                .await,
+            Err(MediaError::DimensionsExceeded {
+                width: 180,
+                height: 60,
+                max_width: 150,
+                max_height: 80,
+            })
+        ));
+        assert!(matches!(
+            decode_raster_safe(
+                &too_wide_oriented,
+                "asym/too-wide.jpg",
+                &config,
+                DEFAULT_MAX_DECODE_PIXELS
+            ),
+            Err(TransformError::DecompressionBomb(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn upload_new_unique_suffixes_collisions_atomically_without_overwriting() {
+        let (_dir, media_service, _transformer) = setup_transformer();
+        let first_bytes = make_rgb_png(32, 24);
+        let second_bytes = make_split_color_png(32, 24);
+        let third_bytes = make_rgba_png(32, 24);
+
+        let (first, renamed_first) = media_service
+            .upload_new_unique("crops", "harbor", "png", first_bytes.clone(), Some("image/png"))
+            .await
+            .unwrap();
+        assert_eq!(first.path, "crops/harbor.png");
+        assert!(!renamed_first);
+
+        let (second, renamed_second) = media_service
+            .upload_new_unique("crops", "harbor", "png", second_bytes, Some("image/png"))
+            .await
+            .unwrap();
+        assert_eq!(second.path, "crops/harbor-2.png");
+        assert!(renamed_second);
+
+        let (third, renamed_third) = media_service
+            .upload_new_unique("crops", "harbor", "png", third_bytes, Some("image/png"))
+            .await
+            .unwrap();
+        assert_eq!(third.path, "crops/harbor-3.png");
+        assert!(renamed_third);
+
+        // Original file bytes remain intact.
+        assert_eq!(
+            media_service
+                .disk()
+                .get_bytes("crops/harbor.png", 1024 * 1024)
+                .await
+                .unwrap()
+                .unwrap(),
+            first_bytes
+        );
     }
 }
