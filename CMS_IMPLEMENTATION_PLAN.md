@@ -20,7 +20,8 @@ Update counts and statuses as tasks are completed. Pick the first unchecked task
 | **Phase 5** | Split-Screen Live Preview (Reverb), Durable Workflows, Git & Polish | `1R + 8T` | 9 | `9 / 9` | `Complete` |
 | **Phase 6** | End-to-End Agent Benchmark, Security Hardening & Production Readiness | `1R + 5T` | 6 | `6 / 6` | `Complete` |
 | **v0.2** | Visual Click-to-Edit Overlays in Split-Screen Live Preview | `1T` | 1 | `1 / 1` | `Complete` |
-| **Total** | **All Phases + v0.2** | **`9R + 58T`** | **67** | **`67 / 67`** | **`Complete`** |
+| **Phase 10** | MCP Prompts, `update_asset_meta` & Durable Bulk AI Workflows | `1R + 6T` | 7 | `7 / 7` | `Complete` |
+| **Total** | **All Phases + v0.2 + Phase 10** | **`10R + 64T`** | **74** | **`74 / 74`** | **`Complete`** |
 
 ---
 
@@ -1915,7 +1916,7 @@ Every task below is scoped for a single focused coding-agent or engineer session
     4. Document all 25 tools, 8 resources, and 4 prompts across `docs/MCP_GUIDE.md` and `.agents/skills/`.
   - **Verification:** `cargo test -p stoke-mcp`, `cargo test --test mcp_http_transport --test skills_consistency` pass cleanly with zero warnings.
 
-- [ ] **T10.3 — Implement Durable `AiBulkAltTextWorkflow` & Lift Bulk Alt-Text Ceiling to 50**
+- [x] **T10.3 — Implement Durable `AiBulkAltTextWorkflow` & Lift Bulk Alt-Text Ceiling to 50**
   - **Depends on:** R10.1, T10.1
   - **Files:** `src/workflows/ai_bulk_alt_text.rs`, `src/workflows/mod.rs`, `src/http/handlers/cp/{ai_actions,ai_inbox,ai_proposals,workflows}.rs`, `resources/js/components/media/GenerateAltTextDialog.tsx`, `resources/js/pages/AiInbox/Index.tsx`, `tests/integration/cp_ai_actions.rs`
   - **Paraframe Frames:** `frame:dcogwqss4l` (Assets: generate alt text modal), `frame:vwfyyoovh6` (AI / MCP Inbox: alt text tab & workflows strip)
@@ -1925,7 +1926,7 @@ Every task below is scoped for a single focused coding-agent or engineer session
     3. Update `GenerateAltTextDialog.tsx` to show the 50-asset durable batch flow and link directly to the live progress strip in `/cp/ai-inbox`.
   - **Verification:** `cargo test --test cp_ai_actions --test cp_ai_inbox` verifies 50-item batch dispatch, failure isolation, budget stop, cancellation, and live approval in `/cp/ai-inbox`.
 
-- [ ] **T10.4 — Implement Durable `AiBulkSeoMetaWorkflow` & Bulk SEO Generation Endpoint**
+- [x] **T10.4 — Implement Durable `AiBulkSeoMetaWorkflow` & Bulk SEO Generation Endpoint**
   - **Depends on:** R10.1, T10.3
   - **Files:** `src/workflows/ai_bulk_seo.rs`, `src/workflows/mod.rs`, `src/http/handlers/cp/{ai_actions,ai_inbox,ai_proposals,workflows}.rs`, `src/routes/web.rs`, `resources/js/pages/Entries/Index.tsx`, `resources/js/pages/AiInbox/Index.tsx`, `tests/integration/cp_ai_actions.rs`
   - **Paraframe Frames:** `frame:gwlp7turlq` (Entry Editor: SEO AI assistant), `frame:tkjr7j60pm` (AI / MCP Inbox: SEO metadata tab)
@@ -1935,7 +1936,7 @@ Every task below is scoped for a single focused coding-agent or engineer session
     3. Wire bulk SEO action into `Entries/Index.tsx` bulk bar and live workflow progress strip in `AiInbox/Index.tsx`.
   - **Verification:** `cargo test --test cp_ai_actions --test cp_ai_inbox` proves RBAC fail-closed behavior, staged proposals for published entries, and live progress/approval.
 
-- [ ] **T10.5 — Add Bulk Multi-Site Translation Dispatch Endpoint & Entries Index Integration**
+- [x] **T10.5 — Add Bulk Multi-Site Translation Dispatch Endpoint & Entries Index Integration**
   - **Depends on:** R10.1, T5.8, T10.4
   - **Files:** `src/http/handlers/cp/ai_actions.rs`, `src/routes/web.rs`, `resources/js/pages/Entries/Index.tsx`, `resources/js/components/studio/LocalizationPanel.tsx`, `tests/integration/cp_ai_actions.rs`
   - **Paraframe Frames:** `frame:vwfyyoovh6` (AI / MCP Inbox: active workflows strip)
@@ -1944,7 +1945,7 @@ Every task below is scoped for a single focused coding-agent or engineer session
     2. Surface bulk translate action in `Entries/Index.tsx` for multi-site collections when AI translation is enabled.
   - **Verification:** `cargo test --test cp_ai_actions` confirms RBAC enforcement, deduplication, cap enforcement, and queued `in_review` translations.
 
-- [ ] **T10.6 — Multi-Project MCP Identity Snippets, Zero-Key Copy-Prompt UX & Phase 10 Verification Gate**
+- [x] **T10.6 — Multi-Project MCP Identity Snippets, Zero-Key Copy-Prompt UX & Phase 10 Verification Gate**
   - **Depends on:** T10.2, T10.3, T10.4, T10.5
   - **Files:** `src/http/handlers/cp/ai_inbox.rs`, `resources/js/components/media/GenerateAltTextDialog.tsx`, `resources/js/components/studio/LocalizationPanel.tsx`, `resources/js/pages/Entries/Edit.tsx`, `resources/js/pages/Settings/Tokens.tsx`, `tests/integration/cp_ai_inbox.rs`
   - **Paraframe Frames:** `frame:dcogwqss4l`, `frame:gwlp7turlq`, `frame:vwfyyoovh6`, `frame:tkjr7j60pm`
