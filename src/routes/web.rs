@@ -266,6 +266,15 @@ pub fn cp_routes_with_upload_limit(
                             .locked_section("assets"),
                     );
                 route
+                    .post("/assets/crop", cp_assets::crop)
+                    .middleware(
+                        RequirePermission::new("assets.upload")
+                            .or_permissions(&["assets.manage"])
+                            .resource("Assets")
+                            .permission_label("crop assets")
+                            .locked_section("assets"),
+                    );
+                route
                     .post("/assets/folders", cp_assets::create_folder)
                     .precognitive()
                     .middleware(

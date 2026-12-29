@@ -20,7 +20,7 @@ use laravel::http::{IntoResponse, Request, Response, StatusCode};
 use laravel::inertia::{Props, props};
 use serde::Serialize;
 use serde_json::Value;
-use stoke_core::config::{BrandConfig, SiteConfig, StokeConfig};
+use stoke_core::config::{BrandConfig, MediaFit, SiteConfig, StokeConfig};
 use url::Url;
 
 use crate::compat::ai::{
@@ -245,6 +245,47 @@ pub struct SharedSite {
     pub domain: String,
     pub monogram: String,
     pub is_default: bool,
+}
+
+/// Configured responsive image preset exposed to Control Panel dialogs (`V2.5`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SharedMediaPreset {
+    pub name: String,
+    pub width: Option<u32>,
+    pub height: Option<u32>,
+    pub fit: String,
+}
+
+/// Configured media dimension limits exposed to Control Panel crop dialogs (`V2.5`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SharedMediaLimits {
+    pub max_width: u32,
+    pub max_height: u32,
+}
+
+fn media_fit_slug(fit: MediaFit) -> &'static str {
+    match fit {
+        MediaFit::Cover => "cover",
+        MediaFit::Contain => "contain",
+        MediaFit::Crop => "crop",
+        MediaFit::Inside => "inside",
+    }
+}
+
+fn build_shared_media_presets(config: &StokeConfig) -> Vec<SharedMediaPreset> {
+    config
+        .media
+        .presets
+        .iter()
+        .map(|(name, preset)| SharedMediaPreset {
+            name: name.clone(),
+            width: preset.width,
+            height: preset.height,
+            fit: media_fit_slug(preset.fit).to_owned(),
+        })
+        .collect()
 }
 
 /// Flashed toast messages shared as `props.flash`.
@@ -748,6 +789,24 @@ pub async fn build_shared_props(request: &Request) -> laravel::Result<Props> {
         SharedAiConfig::disabled()
     };
 
+    let (media_presets, media_limits) = if auth.user.is_some() {
+        (
+            build_shared_media_presets(&config),
+            SharedMediaLimits {
+                max_width: config.media.max_width,
+                max_height: config.media.max_height,
+            },
+        )
+    } else {
+        (
+            Vec::new(),
+            SharedMediaLimits {
+                max_width: config.media.max_width,
+                max_height: config.media.max_height,
+            },
+        )
+    };
+
     Ok(props! {
         brand,
         auth,
@@ -758,6 +817,8 @@ pub async fn build_shared_props(request: &Request) -> laravel::Result<Props> {
         aiPendingCount => ai_pending_count,
         reverb,
         ai,
+        mediaPresets => media_presets,
+        mediaLimits => media_limits,
     })
 }
 

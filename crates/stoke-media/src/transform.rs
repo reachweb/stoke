@@ -602,39 +602,37 @@ pub fn decode_raster_safe(
         }
     }
 
-    // Layer 2: Header-only dimension preflight BEFORE pixel allocation.
-    let dims = imagesize::blob_size(bytes).map_err(|err| {
+    // Layer 2: Header-only `imagesize::blob_size` preflight BEFORE pixel allocation or decoder init.
+    // Raw axes are bounded by `max(max_width, max_height)` here so EXIF 90/270-rotated photos are
+    // not prematurely rejected under asymmetric limits; Layer 4 enforces exact oriented
+    // `max_width` × `max_height` right after reading the decoder's EXIF orientation and before
+    // allocating pixel buffers.
+    let header = imagesize::blob_size(bytes).map_err(|err| {
         TransformError::DecodeFailed(format!("failed to inspect source image header: {err}"))
     })?;
-    let width = u32::try_from(dims.width).map_err(|_| {
-        TransformError::DecompressionBomb(format!("source image width {} overflows u32", dims.width))
-    })?;
-    let height = u32::try_from(dims.height).map_err(|_| {
-        TransformError::DecompressionBomb(format!(
-            "source image height {} overflows u32",
-            dims.height
-        ))
-    })?;
-
-    if width == 0 || height == 0 {
+    let raw_w = u32::try_from(header.width).unwrap_or(u32::MAX);
+    let raw_h = u32::try_from(header.height).unwrap_or(u32::MAX);
+    if raw_w == 0 || raw_h == 0 {
         return Err(TransformError::DecompressionBomb(
-            "source image dimensions must be greater than zero".to_owned(),
+            "source image header reports zero dimensions".to_owned(),
         ));
     }
 
     let effective_pixel_cap = max_decode_pixels.clamp(1, HARD_MAX_DECODE_PIXELS);
-    let area = u64::from(width).saturating_mul(u64::from(height));
-    if width > config.max_width || height > config.max_height || area > effective_pixel_cap {
+    let area = u64::from(raw_w).saturating_mul(u64::from(raw_h));
+    let max_side = config.max_width.max(config.max_height);
+    if raw_w > max_side || raw_h > max_side || area > effective_pixel_cap {
         return Err(TransformError::DecompressionBomb(format!(
-            "source image {width}x{height} ({area} px) exceeds limits ({}x{}, max {effective_pixel_cap} px)",
+            "source image {raw_w}x{raw_h} ({area} px) exceeds limits ({}x{}, max {effective_pixel_cap} px)",
             config.max_width, config.max_height
         )));
     }
 
-    // Layer 3: `image::ImageReader` with explicit `Limits`.
+    // Layer 3: `image::ImageReader` with explicit `Limits` (allow raw swapped axes up to `max_side`;
+    // Layer 4 enforces exact oriented `max_width` x `max_height` before decoding pixels).
     let mut limits = Limits::default();
-    limits.max_image_width = Some(config.max_width);
-    limits.max_image_height = Some(config.max_height);
+    limits.max_image_width = Some(max_side);
+    limits.max_image_height = Some(max_side);
     limits.max_alloc = Some(MAX_DECODER_ALLOC_BYTES);
 
     let mut reader = ImageReader::new(Cursor::new(bytes))
@@ -926,6 +924,124 @@ pub struct TransformedImage {
     pub cache_hit: bool,
 }
 
+/// Default high-quality setting used when saving cropped JPEG and WebP assets.
+pub const CROP_ENCODE_QUALITY: u8 = 92;
+
+/// Validated normalized crop rectangle (`0.0..=1.0` fractions of the EXIF-oriented image)
+/// and target output dimensions for [`ImageTransformer::crop_asset`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CropRequest {
+    /// Left edge as a `0.0..=1.0` fraction of the oriented source width.
+    pub x: f64,
+    /// Top edge as a `0.0..=1.0` fraction of the oriented source height.
+    pub y: f64,
+    /// Width as a `(0.0, 1.0]` fraction of the oriented source width.
+    pub width: f64,
+    /// Height as a `(0.0, 1.0]` fraction of the oriented source height.
+    pub height: f64,
+    /// Target output width in pixels (`1..=max_width`, never larger than source crop).
+    pub output_width: u32,
+    /// Target output height in pixels (`1..=max_height`, never larger than source crop).
+    pub output_height: u32,
+}
+
+/// Output bytes and geometry produced by [`ImageTransformer::crop_asset`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CroppedImage {
+    /// Encoded image bytes in the original source format.
+    pub bytes: Vec<u8>,
+    /// Preserved source raster format (`Jpeg`, `Png`, or `Webp`).
+    pub format: OutputFormat,
+    /// Saved output width in pixels.
+    pub width: u32,
+    /// Saved output height in pixels.
+    pub height: u32,
+    /// EXIF-oriented source image width in pixels.
+    pub source_width: u32,
+    /// EXIF-oriented source image height in pixels.
+    pub source_height: u32,
+}
+
+/// Raw and EXIF-oriented pixel dimensions: `((raw_width, raw_height), (oriented_width, oriented_height))`.
+pub type OrientedRasterDimensions = ((u32, u32), (u32, u32));
+
+/// Inspects raw and EXIF-oriented `(width, height)` for raster image bytes without decoding pixels.
+///
+/// Returns `Ok(((raw_w, raw_h), (oriented_w, oriented_h)))`. When the image container has no
+/// readable EXIF orientation (for example AVIF or minimal header-only fixtures), oriented
+/// dimensions fall back to the raw header dimensions from `imagesize::blob_size`.
+pub fn inspect_oriented_raster_dimensions(bytes: &[u8]) -> Result<OrientedRasterDimensions, MediaError> {
+    let dims = imagesize::blob_size(bytes)
+        .map_err(|err| MediaError::UnsupportedImageDimensions(err.to_string()))?;
+    let raw_w = u32::try_from(dims.width).map_err(|_| {
+        MediaError::UnsupportedImageDimensions("image width exceeds u32".to_owned())
+    })?;
+    let raw_h = u32::try_from(dims.height).map_err(|_| {
+        MediaError::UnsupportedImageDimensions("image height exceeds u32".to_owned())
+    })?;
+    if raw_w == 0 || raw_h == 0 {
+        return Err(MediaError::UnsupportedImageDimensions(
+            "image dimensions must be greater than zero".to_owned(),
+        ));
+    }
+
+    let mut limits = Limits::default();
+    limits.max_alloc = Some(MAX_DECODER_ALLOC_BYTES);
+    let swaps_axes = ImageReader::new(Cursor::new(bytes))
+        .with_guessed_format()
+        .ok()
+        .and_then(|mut reader| {
+            reader.limits(limits);
+            reader.into_decoder().ok()
+        })
+        .and_then(|mut decoder| decoder.orientation().ok())
+        .is_some_and(|orientation| {
+            matches!(
+                orientation,
+                Orientation::Rotate90
+                    | Orientation::Rotate270
+                    | Orientation::Rotate90FlipH
+                    | Orientation::Rotate270FlipH
+            )
+        });
+
+    let oriented = if swaps_axes {
+        (raw_h, raw_w)
+    } else {
+        (raw_w, raw_h)
+    };
+    Ok(((raw_w, raw_h), oriented))
+}
+
+/// Projects a source focal point (`0.0..=1.0`) into its relative position inside a normalized
+/// crop rectangle (`x`, `y`, `width`, `height` in `0.0..=1.0`), clamped to `0.0..=1.0`.
+#[must_use]
+pub fn project_focal_point_to_crop(
+    focal: [f32; 2],
+    crop_x: f64,
+    crop_y: f64,
+    crop_w: f64,
+    crop_h: f64,
+) -> [f32; 2] {
+    if !crop_x.is_finite()
+        || !crop_y.is_finite()
+        || !crop_w.is_finite()
+        || !crop_h.is_finite()
+        || crop_w <= 0.0
+        || crop_h <= 0.0
+    {
+        return DEFAULT_FOCAL_POINT;
+    }
+    let fx = f64::from(focal[0]).clamp(0.0, 1.0);
+    let fy = f64::from(focal[1]).clamp(0.0, 1.0);
+    let nx = ((fx - crop_x) / crop_w).clamp(0.0, 1.0);
+    let ny = ((fy - crop_y) / crop_h).clamp(0.0, 1.0);
+    let rx = (nx * 10_000.0).round() / 10_000.0;
+    let ry = (ny * 10_000.0).round() / 10_000.0;
+    #[allow(clippy::cast_possible_truncation)]
+    [rx as f32, ry as f32]
+}
+
 type InFlightResult = Result<TransformedImage, SharedTransformError>;
 type InFlightMap = StdMutex<HashMap<String, watch::Sender<Option<InFlightResult>>>>;
 
@@ -1067,6 +1183,147 @@ impl ImageTransformer {
     ) -> Result<TransformedImage, TransformError> {
         params.validate(self.config.max_width, self.config.max_height)?;
         self.execute_transform(asset_path, params, None).await
+    }
+
+    /// Crops the original stored asset at `asset_path` using normalized `0.0..=1.0` coordinates
+    /// relative to the EXIF-oriented image, preserving the original format (JPEG, PNG, or WebP)
+    /// and never enlarging past the cropped source region.
+    ///
+    /// Reuses [`decode_raster_safe`], [`resize_color_correct`], and [`encode_pixels`] inside
+    /// the transformer's existing concurrency semaphore and `tokio::task::spawn_blocking`.
+    pub async fn crop_asset(
+        &self,
+        asset_path: &str,
+        crop: CropRequest,
+    ) -> Result<CroppedImage, TransformError> {
+        let normalized_path = normalize_asset_rel_path(asset_path)?;
+        validate_crop_request_pre_decode(&crop, &self.config, self.max_decode_pixels)?;
+
+        let source_bytes = self.load_source_bytes(&normalized_path).await?;
+        let file_name = normalized_path
+            .rsplit('/')
+            .next()
+            .unwrap_or(&normalized_path)
+            .to_owned();
+
+        let detected_mime = sniff_mime_type(&source_bytes, &file_name).map_err(|err| match err {
+            MediaError::EmptyUpload => {
+                TransformError::DecodeFailed("source image payload is empty".to_owned())
+            }
+            MediaError::DisallowedMimeType { mime } => TransformError::UnsupportedSourceCodec(
+                format!("source MIME type `{mime}` cannot be cropped"),
+            ),
+            MediaError::MimeMismatch { declared, detected } => {
+                TransformError::UnsupportedSourceCodec(format!(
+                    "source MIME mismatch: declared `{declared}` vs detected `{detected}`"
+                ))
+            }
+            other => TransformError::DecodeFailed(other.to_string()),
+        })?;
+
+        let (format, quality) = match detected_mime.as_str() {
+            "image/jpeg" => (OutputFormat::Jpeg, CROP_ENCODE_QUALITY),
+            "image/png" => (OutputFormat::Png, 100u8),
+            "image/webp" => (OutputFormat::Webp, CROP_ENCODE_QUALITY),
+            other => {
+                return Err(TransformError::UnsupportedSourceCodec(format!(
+                    "cropping is only supported for JPEG, PNG, and WebP (got `{other}`)"
+                )));
+            }
+        };
+
+        if format == OutputFormat::Webp
+            && (crop.output_width > 16_383 || crop.output_height > 16_383)
+        {
+            return Err(TransformError::InvalidParams(format!(
+                "webp output dimensions {}x{} exceed WebP maximum 16383x16383",
+                crop.output_width, crop.output_height
+            )));
+        }
+
+        let general_permit = tokio::time::timeout(
+            self.acquire_timeout,
+            Arc::clone(&self.general_semaphore).acquire_owned(),
+        )
+        .await
+        .map_err(|_| TransformError::Busy)?
+        .map_err(|_| TransformError::Busy)?;
+
+        let config = self.config.clone();
+        let max_decode_pixels = self.max_decode_pixels;
+
+        tokio::task::spawn_blocking(move || {
+            let _permit = general_permit;
+
+            let img = decode_raster_safe(&source_bytes, &file_name, &config, max_decode_pixels)?;
+            let (src_w, src_h) = (img.width(), img.height());
+
+            if crop.output_width > src_w || crop.output_height > src_h {
+                return Err(TransformError::InvalidParams(format!(
+                    "output dimensions {}x{} cannot exceed oriented source image dimensions {}x{}",
+                    crop.output_width, crop.output_height, src_w, src_h
+                )));
+            }
+
+            let sw = f64::from(src_w);
+            let sh = f64::from(src_h);
+            let left = (crop.x * sw).clamp(0.0, sw);
+            let top = (crop.y * sh).clamp(0.0, sh);
+            let right = ((crop.x + crop.width).min(1.0) * sw).clamp(left, sw);
+            let bottom = ((crop.y + crop.height).min(1.0) * sh).clamp(top, sh);
+            let box_w = right - left;
+            let box_h = bottom - top;
+
+            if box_w < 1.0 || box_h < 1.0 {
+                return Err(TransformError::InvalidParams(
+                    "crop rectangle must cover at least 1x1 pixels".to_owned(),
+                ));
+            }
+
+            // Allow a sub-pixel floating-point tolerance (0.5 px) for exact rational fractions
+            // like `1000 / 1500`, while rejecting any genuine enlargement (>= 1 px).
+            if f64::from(crop.output_width) > box_w + 0.5
+                || f64::from(crop.output_height) > box_h + 0.5
+            {
+                return Err(TransformError::InvalidParams(format!(
+                    "output dimensions {}x{} cannot enlarge the selected crop area ({:.1}x{:.1} px)",
+                    crop.output_width, crop.output_height, box_w, box_h
+                )));
+            }
+
+            let geom = ComputedGeometry {
+                dst_width: crop.output_width,
+                dst_height: crop.output_height,
+                crop_box: CropBox {
+                    left,
+                    top,
+                    width: box_w,
+                    height: box_h,
+                },
+                is_upscale: false,
+            };
+
+            let resized = resize_color_correct(img, geom)?;
+            let (out_w, out_h) = resized.dimensions();
+            // `image-webp` v0.2's lossy encoder only handles opaque pixels; use lossless VP8L
+            // when transparent pixels are present so WebP transparency is always preserved.
+            let effective_quality = match (&format, &resized) {
+                (OutputFormat::Webp, ResizedPixels::Rgba8 { .. }) => 100,
+                _ => quality,
+            };
+            let encoded = encode_pixels(&resized, format, effective_quality, None)?;
+
+            Ok(CroppedImage {
+                bytes: encoded,
+                format,
+                width: out_w,
+                height: out_h,
+                source_width: src_w,
+                source_height: src_h,
+            })
+        })
+        .await
+        .map_err(|err| TransformError::Storage(format!("image crop worker panicked: {err}")))?
     }
 
     async fn execute_transform(
@@ -1424,6 +1681,59 @@ impl ImageTransformer {
 enum SingleflightRole {
     Leader(watch::Sender<Option<InFlightResult>>),
     Follower(watch::Receiver<Option<InFlightResult>>),
+}
+
+fn validate_crop_request_pre_decode(
+    crop: &CropRequest,
+    config: &MediaConfig,
+    max_decode_pixels: u64,
+) -> Result<(), TransformError> {
+    if !crop.x.is_finite()
+        || !crop.y.is_finite()
+        || !crop.width.is_finite()
+        || !crop.height.is_finite()
+    {
+        return Err(TransformError::InvalidParams(
+            "crop rectangle coordinates must be finite numbers".to_owned(),
+        ));
+    }
+
+    const BOUND_EPSILON: f64 = 1e-6;
+    if crop.x < 0.0
+        || crop.y < 0.0
+        || crop.x > 1.0
+        || crop.y > 1.0
+        || crop.width <= 0.0
+        || crop.height <= 0.0
+        || crop.width > 1.0 + BOUND_EPSILON
+        || crop.height > 1.0 + BOUND_EPSILON
+        || crop.x + crop.width > 1.0 + BOUND_EPSILON
+        || crop.y + crop.height > 1.0 + BOUND_EPSILON
+    {
+        return Err(TransformError::InvalidParams(
+            "crop rectangle must lie strictly inside the image (0.0..=1.0)".to_owned(),
+        ));
+    }
+
+    if crop.output_width == 0 || crop.output_height == 0 {
+        return Err(TransformError::InvalidParams(
+            "output width and height must be at least 1 pixel".to_owned(),
+        ));
+    }
+
+    let effective_pixel_cap = max_decode_pixels.clamp(1, HARD_MAX_DECODE_PIXELS);
+    let out_area = u64::from(crop.output_width).saturating_mul(u64::from(crop.output_height));
+    if crop.output_width > config.max_width
+        || crop.output_height > config.max_height
+        || out_area > effective_pixel_cap
+    {
+        return Err(TransformError::InvalidParams(format!(
+            "output dimensions {}x{} ({out_area} px) exceed configured limits ({}x{}, max {effective_pixel_cap} px)",
+            crop.output_width, crop.output_height, config.max_width, config.max_height
+        )));
+    }
+
+    Ok(())
 }
 
 fn compute_cache_key(
@@ -2036,5 +2346,511 @@ mod tests {
         assert!(!recovered.cache_hit, "corrupt 0-byte cache file must not be served as HIT");
         assert!(!recovered.bytes.is_empty());
         assert_eq!((recovered.width, recovered.height), (320, 320));
+    }
+
+    fn make_split_color_jpeg(width: u32, height: u32) -> Vec<u8> {
+        let mut img = image::RgbImage::new(width, height);
+        for (x, _y, px) in img.enumerate_pixels_mut() {
+            *px = if x < width / 2 {
+                image::Rgb([225, 25, 25])
+            } else {
+                image::Rgb([25, 35, 230])
+            };
+        }
+        let mut out = Vec::new();
+        let mut encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, 95);
+        encoder.encode_image(&DynamicImage::ImageRgb8(img)).unwrap();
+        out
+    }
+
+    /// Injects a standard TIFF/EXIF APP1 Orientation tag right after JPEG SOI (`FF D8`).
+    fn inject_jpeg_exif_orientation(raw_jpeg: &[u8], orientation: u16) -> Vec<u8> {
+        assert!(raw_jpeg.len() > 2 && raw_jpeg[0] == 0xFF && raw_jpeg[1] == 0xD8);
+        let mut app1 = Vec::new();
+        app1.extend_from_slice(&[0xFF, 0xE1]); // APP1 marker
+        app1.extend_from_slice(&34u16.to_be_bytes()); // length including these 2 bytes
+        app1.extend_from_slice(b"Exif\0\0");
+        // Big-endian TIFF header ("MM", 42, IFD0 at offset 8)
+        app1.extend_from_slice(b"MM");
+        app1.extend_from_slice(&42u16.to_be_bytes());
+        app1.extend_from_slice(&8u32.to_be_bytes());
+        // IFD0: 1 entry -> Orientation (0x0112), SHORT (3), count 1, value in upper 2 bytes
+        app1.extend_from_slice(&1u16.to_be_bytes());
+        app1.extend_from_slice(&0x0112u16.to_be_bytes());
+        app1.extend_from_slice(&3u16.to_be_bytes());
+        app1.extend_from_slice(&1u32.to_be_bytes());
+        app1.extend_from_slice(&orientation.to_be_bytes());
+        app1.extend_from_slice(&0u16.to_be_bytes());
+        // Next IFD offset = 0
+        app1.extend_from_slice(&0u32.to_be_bytes());
+
+        let mut out = Vec::with_capacity(raw_jpeg.len() + app1.len());
+        out.extend_from_slice(&raw_jpeg[..2]);
+        out.extend_from_slice(&app1);
+        out.extend_from_slice(&raw_jpeg[2..]);
+        out
+    }
+
+    fn make_rgba_webp(width: u32, height: u32) -> Vec<u8> {
+        let mut rgba = Vec::with_capacity((width * height * 4) as usize);
+        for _y in 0..height {
+            for x in 0..width {
+                if x < width / 2 {
+                    rgba.extend_from_slice(&[220, 40, 40, 255]);
+                } else {
+                    rgba.extend_from_slice(&[0, 0, 0, 0]);
+                }
+            }
+        }
+        let mut out = Vec::new();
+        image_webp::WebPEncoder::new(&mut out)
+            .encode(&rgba, width, height, image_webp::ColorType::Rgba8)
+            .unwrap();
+        out
+    }
+
+    #[test]
+    fn project_focal_point_to_crop_maps_and_clamps_coordinates() {
+        // Focal at center of crop [0.2, 0.8] x [0.1, 0.9] -> [0.5, 0.5]
+        let centered = project_focal_point_to_crop([0.5, 0.5], 0.2, 0.1, 0.6, 0.8);
+        assert!((centered[0] - 0.5).abs() < 1e-6);
+        assert!((centered[1] - 0.5).abs() < 1e-6);
+
+        // Focal at left quarter of crop [0.2, 0.6] -> (0.3 - 0.2) / 0.4 = 0.25
+        let quarter = project_focal_point_to_crop([0.3, 0.75], 0.2, 0.5, 0.4, 0.5);
+        assert!((quarter[0] - 0.25).abs() < 1e-6);
+        assert!((quarter[1] - 0.5).abs() < 1e-6);
+
+        // Focal outside crop clamps to [0.0, 1.0]
+        let clamped = project_focal_point_to_crop([0.05, 0.99], 0.25, 0.1, 0.5, 0.5);
+        assert_eq!(clamped, [0.0, 1.0]);
+    }
+
+    #[tokio::test]
+    async fn crop_asset_extracts_exact_region_and_preserves_format_and_alpha() {
+        let (_dir, media_service, transformer) = setup_transformer();
+
+        // 1. Split-color PNG (200x100: left half red, right half blue)
+        media_service
+            .upload("crops/split.png", make_split_color_png(200, 100), Some("image/png"))
+            .await
+            .unwrap();
+
+        let left = transformer
+            .crop_asset(
+                "crops/split.png",
+                CropRequest {
+                    x: 0.0,
+                    y: 0.0,
+                    width: 0.5,
+                    height: 1.0,
+                    output_width: 80,
+                    output_height: 80,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(left.format, OutputFormat::Png);
+        assert_eq!((left.width, left.height), (80, 80));
+        assert_eq!((left.source_width, left.source_height), (200, 100));
+        let left_rgb = image::load_from_memory(&left.bytes).unwrap().into_rgb8();
+        let px_left = left_rgb.get_pixel(40, 40);
+        assert!(px_left[0] > 200 && px_left[2] < 50, "expected red left crop, got {px_left:?}");
+
+        let right = transformer
+            .crop_asset(
+                "crops/split.png",
+                CropRequest {
+                    x: 0.5,
+                    y: 0.0,
+                    width: 0.5,
+                    height: 1.0,
+                    output_width: 100,
+                    output_height: 100,
+                },
+            )
+            .await
+            .unwrap();
+        let right_rgb = image::load_from_memory(&right.bytes).unwrap().into_rgb8();
+        let px_right = right_rgb.get_pixel(50, 50);
+        assert!(px_right[2] > 200 && px_right[0] < 50, "expected blue right crop, got {px_right:?}");
+
+        // 2. Transparent PNG keeps alpha channel intact.
+        media_service
+            .upload("crops/alpha.png", make_rgba_png(80, 80), Some("image/png"))
+            .await
+            .unwrap();
+        let alpha_png = transformer
+            .crop_asset(
+                "crops/alpha.png",
+                CropRequest {
+                    x: 0.0,
+                    y: 0.0,
+                    width: 1.0,
+                    height: 1.0,
+                    output_width: 40,
+                    output_height: 40,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(alpha_png.format, OutputFormat::Png);
+        let decoded_png = image::load_from_memory(&alpha_png.bytes).unwrap().into_rgba8();
+        assert_eq!(decoded_png.get_pixel(4, 20)[3], 255);
+        assert_eq!(decoded_png.get_pixel(35, 20)[3], 0);
+
+        // 3. Transparent WebP keeps format AND alpha channel intact.
+        media_service
+            .upload("crops/alpha.webp", make_rgba_webp(80, 80), Some("image/webp"))
+            .await
+            .unwrap();
+        let alpha_webp = transformer
+            .crop_asset(
+                "crops/alpha.webp",
+                CropRequest {
+                    x: 0.0,
+                    y: 0.0,
+                    width: 1.0,
+                    height: 1.0,
+                    output_width: 40,
+                    output_height: 40,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(alpha_webp.format, OutputFormat::Webp);
+        assert!(alpha_webp.bytes.starts_with(b"RIFF"));
+        let decoded_webp = image::load_from_memory(&alpha_webp.bytes).unwrap().into_rgba8();
+        assert_eq!(decoded_webp.get_pixel(4, 20)[3], 255);
+        assert_eq!(decoded_webp.get_pixel(35, 20)[3], 0);
+
+        // 4. JPEG keeps JPEG format.
+        media_service
+            .upload("crops/photo.jpg", make_split_color_jpeg(160, 100), Some("image/jpeg"))
+            .await
+            .unwrap();
+        let jpg_crop = transformer
+            .crop_asset(
+                "crops/photo.jpg",
+                CropRequest {
+                    x: 0.0,
+                    y: 0.0,
+                    width: 0.5,
+                    height: 1.0,
+                    output_width: 80,
+                    output_height: 100,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(jpg_crop.format, OutputFormat::Jpeg);
+        assert_eq!(&jpg_crop.bytes[..2], &[0xFF, 0xD8]);
+    }
+
+    #[tokio::test]
+    async fn crop_asset_applies_exif_orientation_before_cropping() {
+        let (_dir, media_service, transformer) = setup_transformer();
+
+        // Raw 120x60 JPEG (left half red, right half blue) with EXIF Orientation=6 (Rotate90 CW).
+        // Once rotated upright, image is 60x120 with TOP half red and BOTTOM half blue.
+        let rotated_jpg = inject_jpeg_exif_orientation(&make_split_color_jpeg(120, 60), 6);
+
+        // `inspect_oriented_raster_dimensions` must report raw (120, 60) and upright (60, 120).
+        let (raw_dims, oriented_dims) = inspect_oriented_raster_dimensions(&rotated_jpg).unwrap();
+        assert_eq!(raw_dims, (120, 60));
+        assert_eq!(oriented_dims, (60, 120));
+
+        // Uploading stores EXIF-oriented dimensions in the sidecar.
+        let uploaded = media_service
+            .upload("phone/rotated.jpg", rotated_jpg, Some("image/jpeg"))
+            .await
+            .unwrap();
+        let meta = uploaded.meta.expect("sidecar meta");
+        assert_eq!(meta.width, Some(60));
+        assert_eq!(meta.height, Some(120));
+
+        // Crop TOP half (y: 0..0.5) of oriented 60x120 -> 60x60 RED square.
+        let top_crop = transformer
+            .crop_asset(
+                "phone/rotated.jpg",
+                CropRequest {
+                    x: 0.0,
+                    y: 0.0,
+                    width: 1.0,
+                    height: 0.5,
+                    output_width: 60,
+                    output_height: 60,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!((top_crop.source_width, top_crop.source_height), (60, 120));
+        assert_eq!((top_crop.width, top_crop.height), (60, 60));
+        let top_rgb = image::load_from_memory(&top_crop.bytes).unwrap().into_rgb8();
+        let px_top = top_rgb.get_pixel(30, 30);
+        assert!(px_top[0] > 180 && px_top[2] < 70, "expected rotated top half red, got {px_top:?}");
+
+        // Crop BOTTOM half (y: 0.5..1.0) -> 60x60 BLUE square.
+        let bottom_crop = transformer
+            .crop_asset(
+                "phone/rotated.jpg",
+                CropRequest {
+                    x: 0.0,
+                    y: 0.5,
+                    width: 1.0,
+                    height: 0.5,
+                    output_width: 60,
+                    output_height: 60,
+                },
+            )
+            .await
+            .unwrap();
+        let bottom_rgb = image::load_from_memory(&bottom_crop.bytes).unwrap().into_rgb8();
+        let px_bottom = bottom_rgb.get_pixel(30, 30);
+        assert!(
+            px_bottom[2] > 180 && px_bottom[0] < 70,
+            "expected rotated bottom half blue, got {px_bottom:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn crop_asset_rejects_enlarging_bad_inputs_traversal_unsupported_and_busy() {
+        let (_dir, media_service, transformer) = setup_transformer();
+        media_service
+            .upload("valid/photo.png", make_rgb_png(100, 80), Some("image/png"))
+            .await
+            .unwrap();
+
+        // Never enlarge: exceeds source image dimensions.
+        assert!(matches!(
+            transformer
+                .crop_asset(
+                    "valid/photo.png",
+                    CropRequest {
+                        x: 0.0,
+                        y: 0.0,
+                        width: 1.0,
+                        height: 1.0,
+                        output_width: 120,
+                        output_height: 80,
+                    }
+                )
+                .await,
+            Err(TransformError::InvalidParams(_))
+        ));
+
+        // Never enlarge: exceeds selected crop box dimensions (50x40 crop asked for 60x40).
+        assert!(matches!(
+            transformer
+                .crop_asset(
+                    "valid/photo.png",
+                    CropRequest {
+                        x: 0.0,
+                        y: 0.0,
+                        width: 0.5,
+                        height: 0.5,
+                        output_width: 60,
+                        output_height: 40,
+                    }
+                )
+                .await,
+            Err(TransformError::InvalidParams(_))
+        ));
+
+        // Bad inputs: NaN, Infinity, negative coords, out-of-bounds, zero output, > max_width.
+        for bad in [
+            CropRequest { x: f64::NAN, y: 0.0, width: 0.5, height: 0.5, output_width: 20, output_height: 20 },
+            CropRequest { x: 0.0, y: f64::INFINITY, width: 0.5, height: 0.5, output_width: 20, output_height: 20 },
+            CropRequest { x: -0.1, y: 0.0, width: 0.5, height: 0.5, output_width: 20, output_height: 20 },
+            CropRequest { x: 0.6, y: 0.0, width: 0.5, height: 0.5, output_width: 20, output_height: 20 },
+            CropRequest { x: 0.0, y: 0.0, width: 0.0, height: 0.5, output_width: 20, output_height: 20 },
+            CropRequest { x: 0.0, y: 0.0, width: 0.5, height: 0.5, output_width: 0, output_height: 20 },
+            CropRequest { x: 0.0, y: 0.0, width: 1.0, height: 1.0, output_width: 5000, output_height: 80 },
+        ] {
+            assert!(
+                matches!(
+                    transformer.crop_asset("valid/photo.png", bad).await,
+                    Err(TransformError::InvalidParams(_))
+                ),
+                "expected InvalidParams for {bad:?}"
+            );
+        }
+
+        // Traversal and sidecar paths rejected.
+        for bad_path in ["../escape.png", "valid/../escape.png", ".meta/photo.png.yaml"] {
+            assert!(matches!(
+                transformer
+                    .crop_asset(
+                        bad_path,
+                        CropRequest {
+                            x: 0.0,
+                            y: 0.0,
+                            width: 1.0,
+                            height: 1.0,
+                            output_width: 10,
+                            output_height: 10,
+                        }
+                    )
+                    .await,
+                Err(TransformError::InvalidPath(_))
+            ));
+        }
+
+        // Unsupported formats (GIF, SVG, PDF) rejected cleanly.
+        let mut gif = Vec::new();
+        gif.extend_from_slice(b"GIF89a");
+        gif.extend_from_slice(&[1, 0, 1, 0, 0x80, 0, 0, 0, 0, 0, 255, 255, 255, 0x2C, 0, 0, 0, 0, 1, 0, 1, 0, 0, 2, 2, 0x44, 1, 0, 0x3B]);
+        media_service
+            .disk()
+            .put("valid/anim.gif", gif)
+            .await
+            .unwrap();
+        assert!(matches!(
+            transformer
+                .crop_asset(
+                    "valid/anim.gif",
+                    CropRequest {
+                        x: 0.0,
+                        y: 0.0,
+                        width: 1.0,
+                        height: 1.0,
+                        output_width: 1,
+                        output_height: 1,
+                    }
+                )
+                .await,
+            Err(TransformError::UnsupportedSourceCodec(_))
+        ));
+
+        // Respects concurrency semaphore limit (`Busy`).
+        let busy_transformer = transformer
+            .with_permits(1, 1)
+            .with_acquire_timeout(Duration::from_millis(40));
+        let _held = Arc::clone(&busy_transformer.general_semaphore)
+            .acquire_owned()
+            .await
+            .unwrap();
+        assert!(matches!(
+            busy_transformer
+                .crop_asset(
+                    "valid/photo.png",
+                    CropRequest {
+                        x: 0.0,
+                        y: 0.0,
+                        width: 1.0,
+                        height: 1.0,
+                        output_width: 40,
+                        output_height: 40,
+                    }
+                )
+                .await,
+            Err(TransformError::Busy)
+        ));
+    }
+
+    #[tokio::test]
+    async fn asymmetric_limits_check_exif_oriented_dimensions_for_upload_and_crop() {
+        let dir = TempDir::new().unwrap();
+        let assets_dir = dir.path().join("assets");
+        let cache_dir = dir.path().join("cache");
+        let disk: Arc<dyn MediaDisk> = Arc::new(LocalMediaDisk::new(&assets_dir));
+        let config = MediaConfig {
+            max_width: 150,
+            max_height: 80,
+            ..MediaConfig::default()
+        };
+        let media_service = Arc::new(MediaService::new("public", disk, config.clone()));
+        let transformer = ImageTransformer::new(Arc::clone(&media_service), cache_dir, config.clone());
+
+        // Raw 60x120 JPEG with EXIF Orientation=6 (Rotate90 CW) -> oriented 120x60.
+        // Fits asymmetric limits (150x80) even though raw height (120) exceeds max_height (80).
+        let fits_oriented = inject_jpeg_exif_orientation(&make_split_color_jpeg(60, 120), 6);
+        let uploaded = media_service
+            .upload("asym/fits.jpg", fits_oriented, Some("image/jpeg"))
+            .await
+            .expect("oriented 120x60 should fit 150x80 limits");
+        let meta = uploaded.meta.expect("sidecar meta");
+        assert_eq!((meta.width, meta.height), (Some(120), Some(60)));
+
+        let cropped = transformer
+            .crop_asset(
+                "asym/fits.jpg",
+                CropRequest {
+                    x: 0.0,
+                    y: 0.0,
+                    width: 0.5,
+                    height: 1.0,
+                    output_width: 60,
+                    output_height: 60,
+                },
+            )
+            .await
+            .expect("crop on oriented 120x60 should succeed within 150x80 limits");
+        assert_eq!((cropped.source_width, cropped.source_height), (120, 60));
+        assert_eq!((cropped.width, cropped.height), (60, 60));
+
+        // Raw 60x180 JPEG with EXIF Orientation=6 (Rotate90 CW) -> oriented 180x60.
+        // Exceeds max_width (150) after EXIF rotation and must be rejected on upload & decode.
+        let too_wide_oriented = inject_jpeg_exif_orientation(&make_split_color_jpeg(60, 180), 6);
+        assert!(matches!(
+            media_service
+                .upload("asym/too-wide.jpg", too_wide_oriented.clone(), Some("image/jpeg"))
+                .await,
+            Err(MediaError::DimensionsExceeded {
+                width: 180,
+                height: 60,
+                max_width: 150,
+                max_height: 80,
+            })
+        ));
+        assert!(matches!(
+            decode_raster_safe(
+                &too_wide_oriented,
+                "asym/too-wide.jpg",
+                &config,
+                DEFAULT_MAX_DECODE_PIXELS
+            ),
+            Err(TransformError::DecompressionBomb(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn upload_new_unique_suffixes_collisions_atomically_without_overwriting() {
+        let (_dir, media_service, _transformer) = setup_transformer();
+        let first_bytes = make_rgb_png(32, 24);
+        let second_bytes = make_split_color_png(32, 24);
+        let third_bytes = make_rgba_png(32, 24);
+
+        let (first, renamed_first) = media_service
+            .upload_new_unique("crops", "harbor", "png", first_bytes.clone(), Some("image/png"))
+            .await
+            .unwrap();
+        assert_eq!(first.path, "crops/harbor.png");
+        assert!(!renamed_first);
+
+        let (second, renamed_second) = media_service
+            .upload_new_unique("crops", "harbor", "png", second_bytes, Some("image/png"))
+            .await
+            .unwrap();
+        assert_eq!(second.path, "crops/harbor-2.png");
+        assert!(renamed_second);
+
+        let (third, renamed_third) = media_service
+            .upload_new_unique("crops", "harbor", "png", third_bytes, Some("image/png"))
+            .await
+            .unwrap();
+        assert_eq!(third.path, "crops/harbor-3.png");
+        assert!(renamed_third);
+
+        // Original file bytes remain intact.
+        assert_eq!(
+            media_service
+                .disk()
+                .get_bytes("crops/harbor.png", 1024 * 1024)
+                .await
+                .unwrap()
+                .unwrap(),
+            first_bytes
+        );
     }
 }

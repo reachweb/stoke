@@ -113,6 +113,17 @@ export interface AssetsIndexPayload {
     limits: AssetLimits;
 }
 
+export interface CropRectFraction {
+    /** Left edge as `0..=1` fraction of the EXIF-oriented image width. */
+    x: number;
+    /** Top edge as `0..=1` fraction of the EXIF-oriented image height. */
+    y: number;
+    /** Width as `(0, 1]` fraction of the EXIF-oriented image width. */
+    width: number;
+    /** Height as `(0, 1]` fraction of the EXIF-oriented image height. */
+    height: number;
+}
+
 export interface UploadQueueItem {
     id: string;
     file: File;

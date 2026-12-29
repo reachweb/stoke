@@ -24,10 +24,11 @@ pub use signer::{
     signed_custom_url, verify_transform,
 };
 pub use transform::{
-    ComputedGeometry, DEFAULT_MAX_DECODE_PIXELS, HARD_MAX_DECODE_PIXELS, ImageTransformer,
-    MAX_AVIF_PIXELS, MAX_DECODER_ALLOC_BYTES, OG_MAX_BYTES, ResizedPixels,
-    SEMAPHORE_ACQUIRE_TIMEOUT, TransformError, TransformedImage, compute_geometry,
-    decode_raster_safe, encode_pixels, resize_color_correct,
+    CROP_ENCODE_QUALITY, ComputedGeometry, CropRequest, CroppedImage, DEFAULT_MAX_DECODE_PIXELS,
+    HARD_MAX_DECODE_PIXELS, ImageTransformer, MAX_AVIF_PIXELS, MAX_DECODER_ALLOC_BYTES,
+    OG_MAX_BYTES, OrientedRasterDimensions, ResizedPixels, SEMAPHORE_ACQUIRE_TIMEOUT,
+    TransformError, TransformedImage, compute_geometry, decode_raster_safe, encode_pixels,
+    inspect_oriented_raster_dimensions, project_focal_point_to_crop, resize_color_correct,
 };
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

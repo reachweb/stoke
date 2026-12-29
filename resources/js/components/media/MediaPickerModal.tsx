@@ -3,6 +3,8 @@ import {
     AlertTriangle,
     Check,
     Clock,
+    Crop,
+    Crosshair,
     FileText,
     Folder,
     FolderOpen,
@@ -15,14 +17,21 @@ import {
     X,
 } from 'lucide-react';
 import { toast } from 'sonner';
+import { CropImageDialog } from '@/components/media/CropImageDialog';
+import { FocalPointDialog } from '@/components/media/FocalPointDialog';
 import { Button } from '@/components/ui/button';
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from '@/components/ui/dialog';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
+import { Textarea } from '@/components/ui/textarea';
 import { useReturnFocus } from '@/hooks/useReturnFocus';
 import { fetchAssetsList, updateAssetMeta, uploadAssetFile } from '@/lib/assetApi';
 import { resolveCpPrefixFromDom } from '@/lib/csrf';
-import { focalToObjectPosition, formatFocalLabel } from '@/lib/focalPoint';
+import {
+    focalToObjectPosition,
+    isCroppableRasterAsset,
+    isFocalPointSupported,
+} from '@/lib/focalPoint';
 import { cn } from '@/lib/utils';
 import type { AssetFolderNode, AssetItemDto } from '@/types/media';
 
@@ -49,6 +58,7 @@ export interface MediaPickerModalProps {
     assetsUrl?: string;
     uploadUrl?: string;
     metaUrl?: string;
+    cropUrl?: string;
     /** Control to focus on close when the one that opened the picker is gone. */
     getReturnFocus?: () => HTMLElement | null | undefined;
     /**
@@ -93,6 +103,7 @@ export function MediaPickerModal({
     assetsUrl = `${resolveCpPrefixFromDom()}/assets`,
     uploadUrl = `${resolveCpPrefixFromDom()}/assets/upload`,
     metaUrl = `${resolveCpPrefixFromDom()}/assets/meta`,
+    cropUrl = `${resolveCpPrefixFromDom()}/assets/crop`,
     getReturnFocus,
     onSelect,
 }: MediaPickerModalProps) {
@@ -117,16 +128,28 @@ export function MediaPickerModal({
     const [totalFiles, setTotalFiles] = React.useState(0);
     const [canUpload, setCanUpload] = React.useState(true);
     const [canEditMeta, setCanEditMeta] = React.useState(true);
+    const [limits, setLimits] = React.useState<{ maxWidth: number; maxHeight: number }>({
+        maxWidth: 4096,
+        maxHeight: 4096,
+    });
 
     // Selected asset map preserves selection order across folder switches.
     const [selectedMap, setSelectedMap] = React.useState<Record<string, AssetItemDto>>({});
     const [selectedOrder, setSelectedOrder] = React.useState<string[]>([]);
     const [focusedPath, setFocusedPath] = React.useState<string | null>(null);
 
-    // Inline Alt text & Caption editing for the currently focused asset.
+    // Inline Alt text, Caption & Credit editing for the currently focused asset.
+    const syncedPathRef = React.useRef<string | null>(null);
     const [draftAlt, setDraftAlt] = React.useState('');
     const [draftCaption, setDraftCaption] = React.useState('');
+    const [draftCredit, setDraftCredit] = React.useState('');
     const [committing, setCommitting] = React.useState(false);
+
+    // Nested Focal Point & Crop dialogs opened on top of the picker (`frame:yum0w6hnzz`)
+    const [focalDialogAsset, setFocalDialogAsset] = React.useState<AssetItemDto | null>(null);
+    const [focalDialogOpener, setFocalDialogOpener] = React.useState<HTMLElement | null>(null);
+    const [cropDialogAsset, setCropDialogAsset] = React.useState<AssetItemDto | null>(null);
+    const [cropDialogOpener, setCropDialogOpener] = React.useState<HTMLElement | null>(null);
 
     // Reset filter/selection state whenever the modal transitions to open.
     React.useEffect(() => {
@@ -179,6 +202,12 @@ export function MediaPickerModal({
                 setTotalFiles(res.summary.totalFiles);
                 setCanUpload(res.permissions.canUpload);
                 setCanEditMeta(res.permissions.canEdit);
+                if (res.limits?.maxWidth && res.limits?.maxHeight) {
+                    setLimits({
+                        maxWidth: res.limits.maxWidth,
+                        maxHeight: res.limits.maxHeight,
+                    });
+                }
 
                 // Hydrate any pre-selected paths found in the fetched list.
                 setSelectedMap((prev) => {
@@ -214,11 +243,21 @@ export function MediaPickerModal({
         return assets.find((a) => a.path === focusedPath) ?? selectedMap[focusedPath] ?? null;
     }, [assets, focusedPath, selectedMap]);
 
-    // Sync right-rail inline metadata inputs when focused asset switches.
+    // Sync right-rail inline metadata inputs when focused asset switches or modal reopens
+    // (preserves drafts on same-asset focal save while open).
     React.useEffect(() => {
-        setDraftAlt(focusedAsset?.alt ?? '');
-        setDraftCaption(focusedAsset?.caption ?? '');
-    }, [focusedAsset?.path, focusedAsset?.alt, focusedAsset?.caption]);
+        if (!open) {
+            syncedPathRef.current = null;
+            return;
+        }
+        const nextPath = focusedAsset?.path ?? null;
+        if (syncedPathRef.current !== nextPath) {
+            syncedPathRef.current = nextPath;
+            setDraftAlt(focusedAsset?.alt ?? '');
+            setDraftCaption(focusedAsset?.caption ?? '');
+            setDraftCredit(focusedAsset?.credit ?? '');
+        }
+    }, [open, focusedAsset?.path, focusedAsset?.alt, focusedAsset?.caption, focusedAsset?.credit]);
 
     const selectedAssets = React.useMemo<AssetItemDto[]>(
         () =>
@@ -325,21 +364,21 @@ export function MediaPickerModal({
             try {
                 let finalAssets = chosen;
 
-                // Persist inline alt/caption edits for the focused asset before inserting.
+                // Persist inline alt/caption/credit edits for the focused asset before inserting.
                 if (
                     focusedAsset &&
                     canEditMeta &&
                     chosen.some((a) => a.path === focusedAsset.path) &&
                     (draftAlt !== (focusedAsset.alt ?? '') ||
-                        draftCaption !== (focusedAsset.caption ?? ''))
+                        draftCaption !== (focusedAsset.caption ?? '') ||
+                        draftCredit !== (focusedAsset.credit ?? ''))
                 ) {
                     try {
                         const saved = await updateAssetMeta({
                             path: focusedAsset.path,
                             alt: draftAlt,
                             caption: draftCaption,
-                            credit: focusedAsset.credit ?? undefined,
-                            focalPoint: focusedAsset.focalPoint,
+                            credit: draftCredit,
                             metaUrl,
                         });
                         finalAssets = chosen.map((item) =>
@@ -367,6 +406,7 @@ export function MediaPickerModal({
             committing,
             draftAlt,
             draftCaption,
+            draftCredit,
             focusedAsset,
             metaUrl,
             onOpenChange,
@@ -425,6 +465,7 @@ export function MediaPickerModal({
         });
 
     return (
+        <>
         <Dialog open onOpenChange={onOpenChange}>
             <DialogContent
                 data-testid="media-picker-modal"
@@ -846,88 +887,160 @@ export function MediaPickerModal({
                         )}
                     </div>
 
-                    {/* Right Rail: Live Preview & Inline Alt/Caption */}
-                    <aside className="hidden w-[264px] shrink-0 flex-col gap-3.5 overflow-y-auto border-l border-border bg-surface p-4 md:flex">
-                        <div className="text-[10.5px] font-semibold uppercase tracking-[0.06em] text-ink-muted">
-                            Preview
-                        </div>
+                    {/* Right Rail: Preview, Focal point & Crop actions, Alt text, Caption, Credit (`frame:yum0w6hnzz`) */}
+                    <aside className="hidden w-[292px] shrink-0 flex-col gap-3 overflow-y-auto border-l border-border bg-surface p-4 md:flex">
                         {focusedAsset ? (
                             <>
-                                <div className="overflow-hidden rounded-md border border-border bg-subtle aspect-[16/10]">
-                                    {focusedAsset.isImage ? (
-                                        <img
-                                            src={
-                                                focusedAsset.previewUrl ??
-                                                focusedAsset.thumbUrl ??
-                                                focusedAsset.url
-                                            }
-                                            alt={focusedAsset.alt || focusedAsset.filename}
-                                            style={{
-                                                objectPosition: focalToObjectPosition(
-                                                    focusedAsset.focalPoint,
-                                                ),
-                                            }}
-                                            className={
-                                                focusedAsset.isSvg
-                                                    ? 'h-full w-full object-contain p-4'
-                                                    : 'h-full w-full object-cover'
-                                            }
-                                        />
-                                    ) : (
-                                        <div className="flex h-full w-full flex-col items-center justify-center gap-1.5 text-ink-muted">
-                                            <FileText className="h-8 w-8" strokeWidth={1.5} />
-                                            <span className="font-mono text-[11px] uppercase">
-                                                {extensionLabel(focusedAsset)}
-                                            </span>
+                                <div className="space-y-2">
+                                    <div className="aspect-[16/9] w-full overflow-hidden rounded-md border border-border bg-subtle">
+                                        {focusedAsset.isImage ? (
+                                            <img
+                                                src={
+                                                    focusedAsset.previewUrl ??
+                                                    focusedAsset.thumbUrl ??
+                                                    focusedAsset.url
+                                                }
+                                                alt={focusedAsset.alt || focusedAsset.filename}
+                                                style={{
+                                                    objectPosition: focalToObjectPosition(
+                                                        focusedAsset.focalPoint,
+                                                    ),
+                                                }}
+                                                className={
+                                                    focusedAsset.isSvg
+                                                        ? 'h-full w-full object-contain p-3'
+                                                        : 'h-full w-full object-cover'
+                                                }
+                                            />
+                                        ) : (
+                                            <div className="flex h-full w-full flex-col items-center justify-center gap-1.5 text-ink-muted">
+                                                <FileText className="h-7 w-7" strokeWidth={1.5} />
+                                                <span className="font-mono text-[11px] uppercase">
+                                                    {extensionLabel(focusedAsset)}
+                                                </span>
+                                            </div>
+                                        )}
+                                    </div>
+
+                                    {(isFocalPointSupported(focusedAsset) ||
+                                        (isCroppableRasterAsset(focusedAsset) && canUpload)) && (
+                                        <div
+                                            data-testid="picker-preview-actions"
+                                            className={cn(
+                                                'grid gap-2',
+                                                isFocalPointSupported(focusedAsset) &&
+                                                    isCroppableRasterAsset(focusedAsset) &&
+                                                    canUpload
+                                                    ? 'grid-cols-2'
+                                                    : 'grid-cols-1',
+                                            )}
+                                        >
+                                            {isFocalPointSupported(focusedAsset) && (
+                                                <Button
+                                                    type="button"
+                                                    variant="outline"
+                                                    size="sm"
+                                                    aria-haspopup="dialog"
+                                                    onClick={(e) => {
+                                                        setFocalDialogOpener(e.currentTarget);
+                                                        setFocalDialogAsset(focusedAsset);
+                                                    }}
+                                                    className="h-8 w-full gap-1.5 px-2.5 text-[12.5px]"
+                                                >
+                                                    <Crosshair
+                                                        className="h-3.5 w-3.5"
+                                                        strokeWidth={1.75}
+                                                        aria-hidden="true"
+                                                    />
+                                                    <span>Focal point</span>
+                                                </Button>
+                                            )}
+                                            {isCroppableRasterAsset(focusedAsset) && canUpload && (
+                                                <Button
+                                                    type="button"
+                                                    variant="outline"
+                                                    size="sm"
+                                                    aria-haspopup="dialog"
+                                                    onClick={(e) => {
+                                                        setCropDialogOpener(e.currentTarget);
+                                                        setCropDialogAsset(focusedAsset);
+                                                    }}
+                                                    className="h-8 w-full gap-1.5 px-2.5 text-[12.5px]"
+                                                >
+                                                    <Crop
+                                                        className="h-3.5 w-3.5"
+                                                        strokeWidth={1.75}
+                                                        aria-hidden="true"
+                                                    />
+                                                    <span>Crop</span>
+                                                </Button>
+                                            )}
                                         </div>
                                     )}
                                 </div>
 
-                                <div className="space-y-1">
-                                    <div className="break-all text-[13px] font-semibold text-ink">
+                                <div className="space-y-0.5">
+                                    <div className="break-all text-[13px] font-semibold leading-snug text-ink">
                                         {focusedAsset.filename}
                                     </div>
-                                    <div className="font-mono text-[11px] text-ink-muted">
+                                    <div className="font-mono text-[11px] tabular-nums text-ink-muted">
                                         {[
                                             focusedAsset.dimensions,
                                             focusedAsset.sizeLabel,
                                             extensionLabel(focusedAsset),
+                                            focusedAsset.updatedLabel &&
+                                            focusedAsset.updatedLabel !== '—'
+                                                ? focusedAsset.updatedLabel
+                                                : null,
                                         ]
                                             .filter(Boolean)
                                             .join(' · ')}
                                     </div>
                                 </div>
 
-                                <div className="space-y-1.5">
-                                    <Label
-                                        htmlFor="picker-alt-input"
-                                        className="text-[12px] font-medium text-ink"
-                                    >
-                                        Alt text
-                                    </Label>
-                                    <Input
+                                <div className="space-y-1">
+                                    <div className="flex items-center justify-between gap-2">
+                                        <Label
+                                            htmlFor="picker-alt-input"
+                                            className="text-[12px] font-medium text-ink"
+                                        >
+                                            Alt text
+                                        </Label>
+                                        <span className="font-mono text-[11px] tabular-nums text-ink-muted">
+                                            {draftAlt.length} / 125
+                                        </span>
+                                    </div>
+                                    <Textarea
                                         id="picker-alt-input"
                                         value={draftAlt}
                                         onChange={(e) => setDraftAlt(e.target.value)}
                                         disabled={!canEditMeta}
-                                        placeholder="Describe this image for screen readers…"
-                                        className="h-8 text-[12.5px]"
+                                        rows={2}
+                                        placeholder="Describe what's in the image for screen readers…"
+                                        className="min-h-[58px] resize-none py-1.5 text-[12.5px] leading-snug"
                                     />
-                                    {focusedAsset.isImage && !draftAlt.trim() && (
+                                    {focusedAsset.isImage && !draftAlt.trim() ? (
                                         <p className="flex items-center gap-1 text-[11px] text-draft">
                                             <AlertTriangle className="h-3 w-3 shrink-0" />
                                             <span>Missing alt text</span>
                                         </p>
+                                    ) : (
+                                        <p className="text-[11px] text-ink-muted">
+                                            Describe what&apos;s in the image for screen readers.
+                                        </p>
                                     )}
                                 </div>
 
-                                <div className="space-y-1.5">
-                                    <Label
-                                        htmlFor="picker-caption-input"
-                                        className="text-[12px] font-medium text-ink"
-                                    >
-                                        Caption
-                                    </Label>
+                                <div className="space-y-1">
+                                    <div className="flex items-center justify-between gap-2">
+                                        <Label
+                                            htmlFor="picker-caption-input"
+                                            className="text-[12px] font-medium text-ink"
+                                        >
+                                            Caption
+                                        </Label>
+                                        <span className="text-[11px] text-ink-muted">Optional</span>
+                                    </div>
                                     <Input
                                         id="picker-caption-input"
                                         value={draftCaption}
@@ -938,13 +1051,24 @@ export function MediaPickerModal({
                                     />
                                 </div>
 
-                                <div className="mt-auto rounded-md border border-border bg-subtle/50 px-2.5 py-2 text-[11px] text-ink-muted">
-                                    <div className="flex items-center justify-between">
-                                        <span>Focal point</span>
-                                        <span className="font-mono tabular-nums text-ink">
-                                            {formatFocalLabel(focusedAsset.focalPoint)}
-                                        </span>
+                                <div className="space-y-1">
+                                    <div className="flex items-center justify-between gap-2">
+                                        <Label
+                                            htmlFor="picker-credit-input"
+                                            className="text-[12px] font-medium text-ink"
+                                        >
+                                            Credit
+                                        </Label>
+                                        <span className="text-[11px] text-ink-muted">Optional</span>
                                     </div>
+                                    <Input
+                                        id="picker-credit-input"
+                                        value={draftCredit}
+                                        onChange={(e) => setDraftCredit(e.target.value)}
+                                        disabled={!canEditMeta}
+                                        placeholder="Photographer or source…"
+                                        className="h-8 text-[12.5px]"
+                                    />
                                 </div>
                             </>
                         ) : (
@@ -999,5 +1123,68 @@ export function MediaPickerModal({
                 </div>
             </DialogContent>
         </Dialog>
+
+        <FocalPointDialog
+            open={Boolean(focalDialogAsset)}
+            onOpenChange={(nextOpen) => {
+                if (!nextOpen) setFocalDialogAsset(null);
+            }}
+            asset={focalDialogAsset}
+            canEdit={canEditMeta}
+            metaEndpoint={metaUrl}
+            openerElement={focalDialogOpener}
+            onSaved={(updated) => {
+                setAssets((prev) =>
+                    prev.map((item) => (item.path === updated.path ? updated : item)),
+                );
+                setSelectedMap((prev) =>
+                    prev[updated.path] ? { ...prev, [updated.path]: updated } : prev,
+                );
+            }}
+        />
+
+        <CropImageDialog
+            open={Boolean(cropDialogAsset)}
+            onOpenChange={(nextOpen) => {
+                if (!nextOpen) setCropDialogAsset(null);
+            }}
+            asset={cropDialogAsset}
+            maxWidth={limits.maxWidth}
+            maxHeight={limits.maxHeight}
+            saveLabel="Save and select"
+            cropEndpoint={cropUrl}
+            openerElement={cropDialogOpener}
+            onCropped={(created) => {
+                setAssets((prev) => [
+                    created,
+                    ...prev.filter((item) => item.path !== created.path),
+                ]);
+                setTotalFiles((prev) => prev + 1);
+                syncedPathRef.current = null;
+                setFocusedPath(created.path);
+                if (mode === 'single') {
+                    setSelectedOrder([created.path]);
+                    setSelectedMap({ [created.path]: created });
+                } else {
+                    setSelectedOrder((prev) => {
+                        const withoutDup = prev.filter((p) => p !== created.path);
+                        if (maxSelection && withoutDup.length >= maxSelection) {
+                            const replaced = cropDialogAsset?.path
+                                ? withoutDup.map((p) =>
+                                      p === cropDialogAsset.path ? created.path : p,
+                                  )
+                                : [...withoutDup.slice(0, maxSelection - 1), created.path];
+                            return replaced;
+                        }
+                        return [...withoutDup, created.path];
+                    });
+                    setSelectedMap((prev) => ({
+                        ...prev,
+                        [created.path]: created,
+                    }));
+                }
+            }}
+        />
+        </>
     );
 }

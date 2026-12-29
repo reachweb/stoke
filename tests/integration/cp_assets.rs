@@ -1658,3 +1658,605 @@ git:
 
     Ok(())
 }
+
+fn build_split_jpeg_bytes(width: u32, height: u32) -> Vec<u8> {
+    let mut img = image::RgbImage::new(width, height);
+    for (x, _y, px) in img.enumerate_pixels_mut() {
+        *px = if x < width / 2 {
+            image::Rgb([220, 30, 30])
+        } else {
+            image::Rgb([30, 40, 225])
+        };
+    }
+    let mut out = Vec::new();
+    let mut enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, 95);
+    enc.encode_image(&image::DynamicImage::ImageRgb8(img)).unwrap();
+    out
+}
+
+fn inject_exif_orientation_6(raw_jpeg: &[u8]) -> Vec<u8> {
+    let mut app1 = Vec::new();
+    app1.extend_from_slice(&[0xFF, 0xE1]);
+    app1.extend_from_slice(&34u16.to_be_bytes());
+    app1.extend_from_slice(b"Exif\0\0");
+    app1.extend_from_slice(b"MM");
+    app1.extend_from_slice(&42u16.to_be_bytes());
+    app1.extend_from_slice(&8u32.to_be_bytes());
+    app1.extend_from_slice(&1u16.to_be_bytes());
+    app1.extend_from_slice(&0x0112u16.to_be_bytes());
+    app1.extend_from_slice(&3u16.to_be_bytes());
+    app1.extend_from_slice(&1u32.to_be_bytes());
+    app1.extend_from_slice(&6u16.to_be_bytes());
+    app1.extend_from_slice(&0u16.to_be_bytes());
+    app1.extend_from_slice(&0u32.to_be_bytes());
+
+    let mut out = Vec::with_capacity(raw_jpeg.len() + app1.len());
+    out.extend_from_slice(&raw_jpeg[..2]);
+    out.extend_from_slice(&app1);
+    out.extend_from_slice(&raw_jpeg[2..]);
+    out
+}
+
+fn build_rgba_png_bytes(width: u32, height: u32) -> Vec<u8> {
+    let mut img = image::RgbaImage::new(width, height);
+    for (x, _y, px) in img.enumerate_pixels_mut() {
+        *px = if x < width / 2 {
+            image::Rgba([220, 45, 35, 255])
+        } else {
+            image::Rgba([0, 0, 0, 0])
+        };
+    }
+    let mut out = Vec::new();
+    image::DynamicImage::ImageRgba8(img)
+        .write_to(&mut std::io::Cursor::new(&mut out), image::ImageFormat::Png)
+        .unwrap();
+    out
+}
+
+fn build_rgba_webp_bytes(width: u32, height: u32) -> Vec<u8> {
+    let mut img = image::RgbaImage::new(width, height);
+    for (x, _y, px) in img.enumerate_pixels_mut() {
+        *px = if x < width / 2 {
+            image::Rgba([35, 160, 75, 255])
+        } else {
+            image::Rgba([0, 0, 0, 0])
+        };
+    }
+    let mut out = Vec::new();
+    image::DynamicImage::ImageRgba8(img)
+        .write_to(&mut std::io::Cursor::new(&mut out), image::ImageFormat::WebP)
+        .unwrap();
+    out
+}
+
+#[tokio::test]
+async fn put_meta_with_only_focal_point_preserves_alt_caption_credit_and_custom_and_shares_presets()
+-> laravel::Result<()> {
+    let dir = build_assets_workspace(true);
+    let app = app_for_workspace(&dir);
+
+    app.scope(async || {
+        let admin = create_admin().await?;
+
+        // 1. Verify configured media presets are shared across CP pages (Assets and Entry editor).
+        let assets_page = AssertablePage::from_body(
+            &app.get("/cp/assets").acting_as(&admin).await.text(),
+        );
+        assets_page.has_count("mediaPresets", 2);
+        let presets = assets_page.page().props["mediaPresets"]
+            .as_array()
+            .expect("mediaPresets array");
+        assert!(presets.iter().any(|p| p["name"] == "hero" && p["width"] == 1920 && p["height"] == 1080 && p["fit"] == "cover"));
+        assert!(presets.iter().any(|p| p["name"] == "thumb" && p["width"] == 320 && p["height"] == 320 && p["fit"] == "cover"));
+
+        let entry_page = AssertablePage::from_body(
+            &app.get(format!("/cp/collections/articles/entries/{ARTICLE_ID}"))
+                .acting_as(&admin)
+                .await
+                .text(),
+        );
+        entry_page.has_count("mediaPresets", 2);
+
+        // 2. Upload an image and populate alt, caption, credit, custom metadata, and focal point.
+        let png = build_solid_png(200, 120, [90, 110, 130]);
+        app.post("/cp/assets/upload")
+            .header("Accept", "application/json")
+            .attach(
+                "file",
+                Attachment::from_data(png, "studio.png").mime("image/png"),
+            )
+            .acting_as(&admin)
+            .await
+            .assert_status(201);
+
+        let state = laravel::resolve::<app::state::AppState>().await?;
+        let mut custom = indexmap::IndexMap::new();
+        custom.insert(
+            "camera".to_owned(),
+            stoke_core::schema::field_value::FieldValue::String("Leica M11".to_owned()),
+        );
+        state
+            .media_service
+            .update_meta(
+                "studio.png",
+                stoke_media::AssetMetaUpdate::new()
+                    .with_alt(Some("Initial alt".to_owned()))
+                    .with_caption(Some("Initial caption".to_owned()))
+                    .with_credit(Some("Mei Lin Wong".to_owned()))
+                    .with_custom(custom)
+                    .with_focal_point([0.5, 0.5]),
+            )
+            .await
+            .unwrap();
+
+        // 3. Send ONLY `{ path, focalPoint }` to PUT /cp/assets/meta (as FocalPointDialog does).
+        let focal_only = app
+            .put("/cp/assets/meta")
+            .header("Accept", "application/json")
+            .json(json!({
+                "path": "studio.png",
+                "focalPoint": { "x": 32.0, "y": 68.0 }
+            }))
+            .acting_as(&admin)
+            .await;
+        focal_only.assert_ok();
+        let body: Value = focal_only.json();
+        assert_eq!(body["asset"]["focalPoint"]["x"], 32.0);
+        assert_eq!(body["asset"]["focalPoint"]["y"], 68.0);
+        assert_eq!(body["asset"]["alt"], "Initial alt");
+        assert_eq!(body["asset"]["caption"], "Initial caption");
+        assert_eq!(body["asset"]["credit"], "Mei Lin Wong");
+
+        // Verify custom metadata is also preserved on disk.
+        let meta = state.media_service.get_meta("studio.png").await.unwrap().unwrap();
+        assert_eq!(meta.alt.as_deref(), Some("Initial alt"));
+        assert_eq!(meta.caption.as_deref(), Some("Initial caption"));
+        assert_eq!(meta.credit.as_deref(), Some("Mei Lin Wong"));
+        assert_eq!(
+            meta.custom.get("camera"),
+            Some(&stoke_core::schema::field_value::FieldValue::String("Leica M11".to_owned()))
+        );
+        assert!((meta.focal_point[0] - 0.32).abs() < 1e-6);
+        assert!((meta.focal_point[1] - 0.68).abs() < 1e-6);
+
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn cp_assets_crop_handles_formats_exif_collisions_metadata_audit_cache_and_security()
+-> laravel::Result<()> {
+    let dir = build_assets_workspace(true);
+    let app = app_for_workspace(&dir);
+
+    app.scope(async || {
+        let admin = create_admin().await?;
+        let viewer = create_user_with_perms(
+            "Asset Viewer",
+            "crop-viewer@fieldnotes.dev",
+            "crop-viewer",
+            json!(["assets.view"]),
+        )
+        .await?;
+        let editor = create_user_with_perms(
+            "Asset Editor Only",
+            "crop-editor@fieldnotes.dev",
+            "crop-editor",
+            json!(["assets.view", "assets.edit"]),
+        )
+        .await?;
+        let uploader = create_user_with_perms(
+            "Asset Uploader",
+            "crop-uploader@fieldnotes.dev",
+            "crop-uploader",
+            json!(["assets.view", "assets.upload"]),
+        )
+        .await?;
+
+        // 1. Create folder `images/2026` and upload JPEG, transparent PNG, transparent WebP, and SVG.
+        app.post("/cp/assets/folders")
+            .header("Accept", "application/json")
+            .json(json!({ "name": "images" }))
+            .acting_as(&admin)
+            .await
+            .assert_status(201);
+        app.post("/cp/assets/folders")
+            .header("Accept", "application/json")
+            .json(json!({ "parent": "images", "name": "2026" }))
+            .acting_as(&admin)
+            .await
+            .assert_status(201);
+
+        let orig_png_bytes = build_rgba_png_bytes(160, 120);
+        app.post("/cp/assets/upload")
+            .header("Accept", "application/json")
+            .attach(
+                "file",
+                Attachment::from_data(orig_png_bytes.clone(), "harbor.png").mime("image/png"),
+            )
+            .form([("folder", "images/2026")])
+            .acting_as(&admin)
+            .await
+            .assert_status(201);
+
+        let orig_webp_bytes = build_rgba_webp_bytes(120, 100);
+        app.post("/cp/assets/upload")
+            .header("Accept", "application/json")
+            .attach(
+                "file",
+                Attachment::from_data(orig_webp_bytes.clone(), "moss.webp").mime("image/webp"),
+            )
+            .form([("folder", "images/2026")])
+            .acting_as(&admin)
+            .await
+            .assert_status(201);
+
+        let clean_svg = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><rect width="24" height="24"/></svg>"#;
+        app.post("/cp/assets/upload")
+            .header("Accept", "application/json")
+            .attach(
+                "file",
+                Attachment::from_data(clean_svg.to_vec(), "mark.svg").mime("image/svg+xml"),
+            )
+            .form([("folder", "images/2026")])
+            .acting_as(&admin)
+            .await
+            .assert_status(201);
+
+        // Populate rich metadata + custom + transcript + focal point on `harbor.png`.
+        let state = laravel::resolve::<app::state::AppState>().await?;
+        let mut custom = indexmap::IndexMap::new();
+        custom.insert(
+            "location".to_owned(),
+            stoke_core::schema::field_value::FieldValue::String("Lisbon".to_owned()),
+        );
+        custom.insert(
+            "transcript".to_owned(),
+            stoke_core::schema::field_value::FieldValue::String("Do not copy this transcript".to_owned()),
+        );
+        custom.insert(
+            "transcript_segments".to_owned(),
+            stoke_core::schema::field_value::FieldValue::List(vec![stoke_core::schema::field_value::FieldValue::String("seg-1".to_owned())]),
+        );
+        state
+            .media_service
+            .update_meta(
+                "images/2026/harbor.png",
+                stoke_media::AssetMetaUpdate::new()
+                    .with_alt(Some("Boats in morning mist".to_owned()))
+                    .with_caption(Some("Harbor at dawn".to_owned()))
+                    .with_credit(Some("Theo Brennan".to_owned()))
+                    .with_custom(custom)
+                    .with_focal_point([0.5, 0.5]),
+            )
+            .await
+            .unwrap();
+
+        let count_before = state.assets_count_cached().await;
+        assert_eq!(count_before, 3);
+
+        // 2. Permissions: viewer & editor-only are denied (403); uploader is allowed (201).
+        for denied_user in [&viewer, &editor] {
+            app.post("/cp/assets/crop")
+                .header("Accept", "application/json")
+                .json(json!({
+                    "path": "images/2026/harbor.png",
+                    "crop": { "x": 0.0, "y": 0.0, "width": 0.5, "height": 1.0 },
+                    "outputWidth": 80,
+                    "outputHeight": 120,
+                    "filename": "harbor-denied"
+                }))
+                .acting_as(denied_user)
+                .await
+                .assert_status(403);
+        }
+
+        // 3. Crop PNG with uploader -> 201 Created, same DTO shape as upload, alpha kept,
+        // metadata copied (minus transcript), focal projected, original unchanged byte for byte.
+        let crop_resp = app
+            .post("/cp/assets/crop")
+            .header("Accept", "application/json")
+            .json(json!({
+                "path": "images/2026/harbor.png",
+                "crop": { "x": 0.25, "y": 0.0, "width": 0.5, "height": 1.0 },
+                "outputWidth": 80,
+                "outputHeight": 120,
+                "filename": "harbor-80x120"
+            }))
+            .acting_as(&uploader)
+            .await;
+        crop_resp.assert_status(201);
+        let cropped: Value = crop_resp.json();
+        assert_eq!(cropped["ok"], true);
+        assert_eq!(cropped["renamed"], false);
+        assert_eq!(cropped["path"], "images/2026/harbor-80x120.png");
+        assert_eq!(cropped["alt"], "Boats in morning mist");
+        assert_eq!(cropped["thumbUrl"], "/img/thumb/images/2026/harbor-80x120.png");
+        assert!(cropped["url"].as_str().unwrap_or_default().starts_with("/img/custom/images/2026/harbor-80x120.png?"));
+        assert_eq!(cropped["asset"]["width"], 80);
+        assert_eq!(cropped["asset"]["height"], 120);
+        assert_eq!(cropped["asset"]["alt"], "Boats in morning mist");
+        assert_eq!(cropped["asset"]["caption"], "Harbor at dawn");
+        assert_eq!(cropped["asset"]["credit"], "Theo Brennan");
+        // Focal point [0.5, 0.5] inside crop x=[0.25..0.75], y=[0..1] -> [0.5, 0.5] -> 50% · 50%.
+        assert_eq!(cropped["asset"]["focalPoint"]["x"], 50.0);
+        assert_eq!(cropped["asset"]["focalPoint"]["y"], 50.0);
+
+        // Original file is unchanged byte for byte.
+        let orig_on_disk = fs::read(dir.path().join("storage/app/public/assets/images/2026/harbor.png")).unwrap();
+        assert_eq!(orig_on_disk, orig_png_bytes);
+
+        // New PNG preserves alpha channel.
+        let new_png_bytes = fs::read(dir.path().join("storage/app/public/assets/images/2026/harbor-80x120.png")).unwrap();
+        let decoded_new_png = image::load_from_memory(&new_png_bytes).unwrap().into_rgba8();
+        assert_eq!((decoded_new_png.width(), decoded_new_png.height()), (80, 120));
+        assert_eq!(decoded_new_png.get_pixel(5, 60)[3], 255);
+        assert_eq!(decoded_new_png.get_pixel(75, 60)[3], 0);
+
+        // Sidecar copied custom fields and omitted transcript.
+        let new_meta = state
+            .media_service
+            .get_meta("images/2026/harbor-80x120.png")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            new_meta.custom.get("location"),
+            Some(&stoke_core::schema::field_value::FieldValue::String("Lisbon".to_owned()))
+        );
+        assert!(!new_meta.custom.contains_key("transcript"));
+        assert!(!new_meta.custom.contains_key("transcript_segments"));
+
+        // Asset count cache was invalidated and incremented immediately.
+        assert_eq!(state.assets_count_cached().await, count_before + 1);
+
+        // Audit entry `assets.crop` recorded.
+        let audits = app::models::AuditLog::query().get().await?;
+        let crop_audits: Vec<_> = audits
+            .iter()
+            .filter(|row| row.action == "assets.crop")
+            .collect();
+        assert_eq!(crop_audits.len(), 1);
+        assert_eq!(
+            crop_audits[0].target_path.as_deref(),
+            Some("images/2026/harbor-80x120.png")
+        );
+
+        // 4. Name collision adds `-2`, `-3`, sets `renamed: true`, and never overwrites first file.
+        let first_crop_snapshot = new_png_bytes.clone();
+        let second_crop = app
+            .post("/cp/assets/crop")
+            .header("Accept", "application/json")
+            .json(json!({
+                "path": "images/2026/harbor.png",
+                "crop": { "x": 0.0, "y": 0.0, "width": 0.5, "height": 1.0 },
+                "outputWidth": 80,
+                "outputHeight": 120,
+                "filename": "harbor-80x120"
+            }))
+            .acting_as(&admin)
+            .await;
+        second_crop.assert_status(201);
+        let second_body: Value = second_crop.json();
+        assert_eq!(second_body["renamed"], true);
+        assert_eq!(second_body["path"], "images/2026/harbor-80x120-2.png");
+        // Focal [0.5, 0.5] on right boundary of crop x=[0..0.5] -> x = 1.0 (100%).
+        assert_eq!(second_body["asset"]["focalPoint"]["x"], 100.0);
+        // First crop file untouched!
+        assert_eq!(
+            fs::read(dir.path().join("storage/app/public/assets/images/2026/harbor-80x120.png")).unwrap(),
+            first_crop_snapshot
+        );
+
+        let third_crop = app
+            .post("/cp/assets/crop")
+            .header("Accept", "application/json")
+            .json(json!({
+                "path": "images/2026/harbor.png",
+                "crop": { "x": 0.0, "y": 0.0, "width": 0.25, "height": 1.0 },
+                "outputWidth": 40,
+                "outputHeight": 120,
+                "filename": "harbor-80x120"
+            }))
+            .acting_as(&admin)
+            .await;
+        third_crop.assert_status(201);
+        let third_body: Value = third_crop.json();
+        assert_eq!(third_body["renamed"], true);
+        assert_eq!(third_body["path"], "images/2026/harbor-80x120-3.png");
+        // Focal [0.5, 0.5] outside crop x=[0..0.25] clamps to 100%.
+        assert_eq!(third_body["asset"]["focalPoint"]["x"], 100.0);
+
+        // 5. Transparent WebP crop keeps WebP format and alpha channel.
+        let webp_crop = app
+            .post("/cp/assets/crop")
+            .header("Accept", "application/json")
+            .json(json!({
+                "path": "images/2026/moss.webp",
+                "crop": { "x": 0.0, "y": 0.0, "width": 1.0, "height": 1.0 },
+                "outputWidth": 60,
+                "outputHeight": 50,
+                "filename": "moss-60x50"
+            }))
+            .acting_as(&admin)
+            .await;
+        webp_crop.assert_status(201);
+        let webp_body: Value = webp_crop.json();
+        assert_eq!(webp_body["path"], "images/2026/moss-60x50.webp");
+        let new_webp = fs::read(dir.path().join("storage/app/public/assets/images/2026/moss-60x50.webp")).unwrap();
+        let decoded_webp = image::load_from_memory(&new_webp).unwrap().into_rgba8();
+        assert_eq!(decoded_webp.get_pixel(5, 25)[3], 255);
+        assert_eq!(decoded_webp.get_pixel(55, 25)[3], 0);
+
+        // 6. EXIF-rotated phone photo with stale UNROTATED sidecar (120x60 on disk, 60x120 oriented).
+        let rotated_jpg = inject_exif_orientation_6(&build_split_jpeg_bytes(120, 60));
+        app.post("/cp/assets/upload")
+            .header("Accept", "application/json")
+            .attach(
+                "file",
+                Attachment::from_data(rotated_jpg.clone(), "phone-rotated.jpg").mime("image/jpeg"),
+            )
+            .form([("folder", "images/2026")])
+            .acting_as(&admin)
+            .await
+            .assert_status(201);
+
+        // Simulate legacy unrotated sidecar on disk (width: 120, height: 60 instead of 60, 120).
+        let sidecar_path = dir
+            .path()
+            .join("storage/app/public/assets/images/2026/.meta/phone-rotated.jpg.yaml");
+        let existing_yaml = fs::read_to_string(&sidecar_path).unwrap();
+        let stale_yaml = existing_yaml
+            .replace("width: 60", "width: 120")
+            .replace("height: 120", "height: 60");
+        fs::write(&sidecar_path, stale_yaml).unwrap();
+
+        // Crop TOP half of upright 60x120 photo -> 60x60 RED square.
+        let exif_crop = app
+            .post("/cp/assets/crop")
+            .header("Accept", "application/json")
+            .json(json!({
+                "path": "images/2026/phone-rotated.jpg",
+                "crop": { "x": 0.0, "y": 0.0, "width": 1.0, "height": 0.5 },
+                "outputWidth": 60,
+                "outputHeight": 60,
+                "filename": "phone-top-60x60"
+            }))
+            .acting_as(&admin)
+            .await;
+        exif_crop.assert_status(201);
+        let exif_body: Value = exif_crop.json();
+        assert_eq!(exif_body["asset"]["width"], 60);
+        assert_eq!(exif_body["asset"]["height"], 60);
+        let exif_out = fs::read(dir.path().join("storage/app/public/assets/images/2026/phone-top-60x60.jpg")).unwrap();
+        let exif_rgb = image::load_from_memory(&exif_out).unwrap().into_rgb8();
+        let px = exif_rgb.get_pixel(30, 30);
+        assert!(px[0] > 180 && px[2] < 70, "expected EXIF-rotated top half red, got {px:?}");
+        // Original rotated JPEG unchanged byte for byte.
+        assert_eq!(
+            fs::read(dir.path().join("storage/app/public/assets/images/2026/phone-rotated.jpg")).unwrap(),
+            rotated_jpg
+        );
+
+        // 7. Validation & security rejections.
+        // Unsupported type (SVG) -> 422
+        app.post("/cp/assets/crop")
+            .header("Accept", "application/json")
+            .json(json!({
+                "path": "images/2026/mark.svg",
+                "crop": { "x": 0.0, "y": 0.0, "width": 1.0, "height": 1.0 },
+                "outputWidth": 16,
+                "outputHeight": 16,
+                "filename": "mark-crop"
+            }))
+            .acting_as(&admin)
+            .await
+            .assert_status(422);
+
+        // Never enlarge -> 422
+        app.post("/cp/assets/crop")
+            .header("Accept", "application/json")
+            .json(json!({
+                "path": "images/2026/harbor.png",
+                "crop": { "x": 0.0, "y": 0.0, "width": 0.5, "height": 0.5 },
+                "outputWidth": 120,
+                "outputHeight": 60,
+                "filename": "too-big"
+            }))
+            .acting_as(&admin)
+            .await
+            .assert_status(422);
+
+        // Output exceeds max_width -> 422
+        app.post("/cp/assets/crop")
+            .header("Accept", "application/json")
+            .json(json!({
+                "path": "images/2026/harbor.png",
+                "crop": { "x": 0.0, "y": 0.0, "width": 1.0, "height": 1.0 },
+                "outputWidth": 9999,
+                "outputHeight": 120,
+                "filename": "over-max"
+            }))
+            .acting_as(&admin)
+            .await
+            .assert_status(422);
+
+        // Out-of-bounds crop rectangle -> 422
+        app.post("/cp/assets/crop")
+            .header("Accept", "application/json")
+            .json(json!({
+                "path": "images/2026/harbor.png",
+                "crop": { "x": 0.8, "y": 0.0, "width": 0.5, "height": 1.0 },
+                "outputWidth": 40,
+                "outputHeight": 40,
+                "filename": "oob"
+            }))
+            .acting_as(&admin)
+            .await
+            .assert_status(422);
+
+        // Path traversal & sidecar path -> 400
+        for bad_path in ["../secret.png", "images/../../secret.png", "images/2026/.meta/harbor.png.yaml"] {
+            app.post("/cp/assets/crop")
+                .header("Accept", "application/json")
+                .json(json!({
+                    "path": bad_path,
+                    "crop": { "x": 0.0, "y": 0.0, "width": 1.0, "height": 1.0 },
+                    "outputWidth": 10,
+                    "outputHeight": 10,
+                    "filename": "ok"
+                }))
+                .acting_as(&admin)
+                .await
+                .assert_status(400);
+        }
+
+        // Empty, punctuation-only, or oversized filename stems -> 422; unsafe path-like stems -> 400
+        let oversized_name = "a".repeat(200);
+        for (bad_name, expected_status) in [
+            ("", 422),
+            ("   ", 422),
+            ("---", 422),
+            (oversized_name.as_str(), 422),
+            ("../evil", 400),
+            ("sub/name", 400),
+            (".hidden", 400),
+            ("a\\b", 400),
+            ("bad\0null", 400),
+        ] {
+            app.post("/cp/assets/crop")
+                .header("Accept", "application/json")
+                .json(json!({
+                    "path": "images/2026/harbor.png",
+                    "crop": { "x": 0.0, "y": 0.0, "width": 1.0, "height": 1.0 },
+                    "outputWidth": 40,
+                    "outputHeight": 40,
+                    "filename": bad_name
+                }))
+                .acting_as(&admin)
+                .await
+                .assert_status(expected_status);
+        }
+
+        // Oversized/punctuation-only filename fails fast with `invalid_filename` before decoding pixels.
+        let fast_fail = app
+            .post("/cp/assets/crop")
+            .header("Accept", "application/json")
+            .json(json!({
+                "path": "images/2026/mark.svg",
+                "crop": { "x": 0.0, "y": 0.0, "width": 1.0, "height": 1.0 },
+                "outputWidth": 16,
+                "outputHeight": 16,
+                "filename": "---"
+            }))
+            .acting_as(&admin)
+            .await;
+        fast_fail.assert_status(422);
+        let fast_fail_body: Value = fast_fail.json();
+        assert_eq!(fast_fail_body["error"], "invalid_filename");
+
+        Ok(())
+    })
+    .await
+}
