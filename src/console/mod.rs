@@ -14,6 +14,7 @@ pub mod reindex;
 pub mod skills;
 pub mod token;
 pub mod token_revoke;
+pub mod update_check;
 pub mod upgrade;
 pub mod user;
 pub mod user_role;
@@ -41,6 +42,9 @@ pub use reindex::{SearchReindexCommand, SearchReindexReport, SemanticReindexSumm
 pub use skills::SkillsSyncCommand;
 pub use token::TokenCreateCommand;
 pub use token_revoke::TokenRevokeCommand;
+pub use update_check::{
+    NO_UPDATE_NOTIFIER_ENV, UpdateCheckGuard, UpdateCheckMode, UpdateNoticeContext,
+};
 pub use upgrade::{UpgradeCommand, UpgradeReport};
 pub use user::UserCreateCommand;
 pub use user_role::UserRoleCommand;

@@ -184,6 +184,8 @@ Useful flags:
 - `--sync-scaffold`: refresh drifted starter companion files (`AGENTS.md`, `CLAUDE.md`, `.mcp.json`, `herd.yml`, `.env.example`) without touching `.env`, `config/stoke.yaml`, schemas, content, or templates.
 - `--check --json`: non-mutating CI check that exits `1` when updates or validation errors are detected.
 
+On interactive terminals, CLI commands check GitHub Releases at most once every 24 hours (cached in `~/.cache/stoke/update-check.json`) and print a non-blocking notice on `stderr` when a newer stable release is available. The check is skipped automatically in CI, non-TTY pipes, `--json`, `-q`/`--quiet`, `stoke mcp`, and `stoke upgrade`, or when `STOKE_NO_UPDATE_NOTIFIER=1` is set.
+
 ## Next steps
 
 - Wire custom templates for Live Preview and Click-to-Edit in [`docs/LIVE_PREVIEW.md`](LIVE_PREVIEW.md).

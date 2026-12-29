@@ -8,6 +8,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Added
+
+- **Non-Blocking Cached CLI Update Notifier (`STOKE_NO_UPDATE_NOTIFIER`):** Interactive TTY CLI commands (`stoke init`, `stoke validate`, `stoke build`, `stoke dev`, `stoke serve`, bare `stoke`/`--help`, etc.) now check GitHub Releases at most once every 24 hours (cached atomically in `$XDG_CACHE_HOME/stoke/update-check.json` or `~/.cache/stoke/update-check.json` with a 1-hour offline backoff and bounded timeouts) and print a non-blocking upgrade suggestion to `stderr` when a newer stable release is available, while `stoke upgrade` refreshes the cache automatically. Checks are skipped automatically in CI, non-TTY pipes/services, `--json`, `-q`/`--quiet`, `-n`/`--no-interaction`, `stoke --version`, `stoke mcp`, `stoke __git-cred`, `stoke upgrade`, `stoke key:generate`, and worker/daemon commands, or when `STOKE_NO_UPDATE_NOTIFIER=1` is set.
+
 ---
 
 ## [0.4.1] — 2026-12-29

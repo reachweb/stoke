@@ -84,6 +84,8 @@ stoke upgrade --check --json
 
 If an older `stoke` binary rejects an unknown key in `config/stoke.yaml` written by a newer release (for example, `git.track_media`), update the binary first with `stoke upgrade --binary-only` — it skips loading the site configuration — and then run `stoke upgrade --site-only`.
 
+On interactive TTY terminals, Stoke checks GitHub Releases at most once every 24 hours (cached in `$XDG_CACHE_HOME/stoke/update-check.json` or `~/.cache/stoke/update-check.json`, with a 1-hour backoff on network errors) and prints a non-blocking update hint on `stderr`. Set `STOKE_NO_UPDATE_NOTIFIER=1` to opt out; checks are already skipped automatically in CI, non-TTY environments, `--json`, `-q`/`--quiet`, `stoke mcp`, `stoke upgrade`, and background workers.
+
 > **Upgrade notes (`laravel-rust v0.5.0` -> `v0.7.0`):**
 > - **CDN `ASSET_URL` (`v0.7.0`):** If `ASSET_URL` is already set in your environment, `laravel-rust v0.7.0` and Stoke's public `{{ vite(...) }}` helper now load built Vite assets from that URL (earlier versions ignored it at runtime). Upload `public/build` to your CDN before deploying or remove `ASSET_URL`.
 > - **Trusted forwarded headers & S3 options (`v0.6.0`):** Set `STOKE_TRUSTED_FORWARDED_HEADERS=X-Forwarded-For,X-Forwarded-Proto` if your reverse proxy forwards client `X-Forwarded-Host` headers verbatim. S3 disks in `config/stoke.yaml` now also support `server_side_encryption`, `kms_key_id`, `bucket_key_enabled`, and `storage_class`, and asset deletions batch object + sidecar removal via `Disk::delete_many`.

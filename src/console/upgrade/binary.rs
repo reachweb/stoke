@@ -284,6 +284,19 @@ pub async fn check_or_update_binary(
         )
     })?;
 
+    if opts.requested_version.is_none()
+        && !opts.include_prerelease
+        && target_ver.pre.is_empty()
+        && !release.draft
+        && !release.prerelease
+        && !is_loopback_url(&api_base_url)
+    {
+        crate::console::update_check::record_observed_latest_release(
+            api_base_url.as_str().trim_end_matches('/'),
+            &target_ver,
+        );
+    }
+
     let is_explicit_version = opts.requested_version.is_some();
     if is_explicit_version && target_ver < current && !opts.allow_downgrade {
         return Err(format!(
@@ -578,7 +591,7 @@ fn build_http_client(api_base: &Url, allow_loopback_http: bool) -> Result<reqwes
         .map_err(|err| format!("failed to build HTTP client for release check: {err}"))
 }
 
-fn parse_semver_version(raw: &str) -> Result<Version, semver::Error> {
+pub(crate) fn parse_semver_version(raw: &str) -> Result<Version, semver::Error> {
     let trimmed = raw.trim();
     let stripped = trimmed
         .strip_prefix('v')
@@ -587,7 +600,7 @@ fn parse_semver_version(raw: &str) -> Result<Version, semver::Error> {
     Version::parse(stripped)
 }
 
-fn is_loopback_url(url: &Url) -> bool {
+pub(crate) fn is_loopback_url(url: &Url) -> bool {
     let Some(host) = url.host_str() else {
         return false;
     };
@@ -600,7 +613,7 @@ fn is_loopback_url(url: &Url) -> bool {
         .is_ok_and(|ip| ip.is_loopback())
 }
 
-fn validate_api_base_url(raw: &str) -> Result<Url, String> {
+pub(crate) fn validate_api_base_url(raw: &str) -> Result<Url, String> {
     let parsed =
         Url::parse(raw.trim()).map_err(|err| format!("invalid release API URL '{raw}': {err}"))?;
     if parsed.host_str().is_none() {
@@ -623,7 +636,7 @@ fn is_trusted_github_host(host: &str) -> bool {
             .is_some_and(|prefix| !prefix.is_empty() && !prefix.ends_with('.'))
 }
 
-fn is_trusted_release_url(url: &Url, api_base: &Url, allow_loopback_http: bool) -> bool {
+pub(crate) fn is_trusted_release_url(url: &Url, api_base: &Url, allow_loopback_http: bool) -> bool {
     let Some(host) = url.host_str() else {
         return false;
     };
@@ -662,7 +675,7 @@ fn validate_release_download_url(
     Ok(parsed)
 }
 
-fn apply_github_api_headers(
+pub(crate) fn apply_github_api_headers(
     mut req: reqwest::RequestBuilder,
     api_base: &Url,
 ) -> reqwest::RequestBuilder {

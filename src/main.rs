@@ -12,8 +12,9 @@ fn main() -> ExitCode {
     }
 
     if app::console::is_top_level_help_or_bare_invocation(std::env::args_os()) {
+        let update_check = app::console::UpdateCheckGuard::start_from_process_args();
         let program = std::env::args_os().next();
-        return match app::console::render_top_level_help(program.as_deref()) {
+        let code = match app::console::render_top_level_help(program.as_deref()) {
             Ok(help) => {
                 let mut stdout = std::io::stdout().lock();
                 match writeln!(stdout, "{help}") {
@@ -30,6 +31,8 @@ fn main() -> ExitCode {
                 ExitCode::FAILURE
             }
         };
+        update_check.finish_and_print(code);
+        return code;
     }
 
     if app::console::is_mcp_stdio_invocation(std::env::args_os())
@@ -49,5 +52,8 @@ fn main() -> ExitCode {
         return ExitCode::FAILURE;
     }
 
-    app::app::configure().run()
+    let update_check = app::console::UpdateCheckGuard::start_from_process_args();
+    let exit_code = app::app::configure().run();
+    update_check.finish_and_print(exit_code);
+    exit_code
 }

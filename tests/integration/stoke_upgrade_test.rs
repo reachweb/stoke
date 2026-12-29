@@ -1384,3 +1384,290 @@ async fn unknown_config_key_reports_clean_error_without_panic_across_cli_command
         String::from_utf8_lossy(&ph_status.stderr)
     );
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn cli_update_notifier_prints_non_blocking_cached_notice_only_on_interactive_ttys() {
+    use std::io::Read as _;
+    use std::os::fd::{FromRawFd as _, OwnedFd};
+    use std::process::Stdio;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    use tokio::net::TcpListener;
+
+    /// Runs `stoke` with `stdout` piped and `stderr` attached to a real Unix PTY so
+    /// `std::io::stderr().is_terminal()` is genuinely `true` inside the child process.
+    fn run_with_pty_stderr(
+        bin: &str,
+        cwd: &Path,
+        args: &[&str],
+        envs: &[(&str, &str)],
+    ) -> (std::process::ExitStatus, String, String) {
+        let mut master_raw: libc::c_int = -1;
+        let mut slave_raw: libc::c_int = -1;
+        // SAFETY: passing valid pointers for master/slave fds and null optional termios/winsize.
+        let rc = unsafe {
+            libc::openpty(
+                &mut master_raw,
+                &mut slave_raw,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            )
+        };
+        assert_eq!(rc, 0, "openpty failed: {}", std::io::Error::last_os_error());
+
+        // SAFETY: `openpty` returned valid newly opened file descriptors.
+        let mut master = unsafe { std::fs::File::from_raw_fd(master_raw) };
+        let slave = unsafe { OwnedFd::from_raw_fd(slave_raw) };
+
+        let mut cmd = std::process::Command::new(bin);
+        cmd.current_dir(cwd)
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::from(slave));
+
+        // Clear ambient CI / opt-out markers so the test behaves identically in GitHub Actions.
+        for var in [
+            "CI",
+            "CONTINUOUS_INTEGRATION",
+            "GITHUB_ACTIONS",
+            "GITLAB_CI",
+            "BUILDKITE",
+            "CIRCLECI",
+            "JENKINS_URL",
+            "TF_BUILD",
+            "STOKE_NO_UPDATE_NOTIFIER",
+            "APP_ENV",
+            "APP_KEY",
+        ] {
+            cmd.env_remove(var);
+        }
+        for (k, v) in envs {
+            cmd.env(k, v);
+        }
+
+        let mut child = cmd.spawn().expect("spawn stoke under PTY");
+        // Drop the parent's `Stdio` slave fd (already moved into `cmd`) so `master` sees EOF when
+        // the child exits.
+        drop(cmd);
+
+        let mut stdout_pipe = child.stdout.take().expect("piped stdout");
+        let stdout_handle = std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = stdout_pipe.read_to_end(&mut buf);
+            String::from_utf8_lossy(&buf).into_owned()
+        });
+
+        let mut pty_bytes = Vec::new();
+        let mut chunk = [0u8; 4096];
+        loop {
+            match master.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => pty_bytes.extend_from_slice(&chunk[..n]),
+                // Linux PTYs return EIO once the slave end closes.
+                Err(err) if err.raw_os_error() == Some(libc::EIO) => break,
+                Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(err) => panic!("failed reading PTY master: {err}"),
+            }
+        }
+
+        let status = child.wait().expect("wait stoke child");
+        let stdout = stdout_handle.join().expect("join stdout reader");
+        let stderr = String::from_utf8_lossy(&pty_bytes).into_owned();
+        (status, stdout, stderr)
+    }
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind mock");
+    let addr = listener.local_addr().expect("mock addr");
+    let hits = Arc::new(AtomicUsize::new(0));
+    let hits_srv = Arc::clone(&hits);
+    let server = tokio::spawn(async move {
+        let body = r#"{"tag_name":"v99.9.9","draft":false,"prerelease":false}"#;
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                break;
+            };
+            hits_srv.fetch_add(1, Ordering::SeqCst);
+            let mut req_buf = [0u8; 2048];
+            let _ = socket.read(&mut req_buf).await;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = socket.write_all(resp.as_bytes()).await;
+            let _ = socket.shutdown().await;
+        }
+    });
+
+    let api_base = format!("http://127.0.0.1:{}", addr.port());
+    let stoke_bin = env!("CARGO_BIN_EXE_stoke");
+    let xdg_dir = TempDir::new().expect("xdg cache dir");
+    let cwd = TempDir::new().expect("cwd");
+    let non_tty_site = TempDir::new().expect("non-tty site");
+    let pty_site = TempDir::new().expect("pty site");
+    let expected_header = format!(
+        "Update available: Stoke v{} -> v99.9.9",
+        env!("CARGO_PKG_VERSION")
+    );
+
+    // 1. Non-TTY piped `stoke init` makes ZERO network requests and emits NO update notice.
+    let non_tty = tokio::process::Command::new(stoke_bin)
+        .current_dir(cwd.path())
+        .args([
+            "init",
+            "--name",
+            "Piped Site",
+            "--preset",
+            "minimal",
+            "--frontend",
+            "none",
+            "--path",
+            non_tty_site.path().to_str().unwrap(),
+        ])
+        .env("XDG_CACHE_HOME", xdg_dir.path())
+        .env("STOKE_RELEASE_API_BASE", &api_base)
+        .env("NO_COLOR", "1")
+        .env_remove("CI")
+        .env_remove("GITHUB_ACTIONS")
+        .env_remove("STOKE_NO_UPDATE_NOTIFIER")
+        .output()
+        .await
+        .expect("run non-tty stoke init");
+    assert!(non_tty.status.success());
+    assert_eq!(hits.load(Ordering::SeqCst), 0, "non-TTY must never hit API");
+    assert!(!String::from_utf8_lossy(&non_tty.stderr).contains("Update available:"));
+    assert!(!xdg_dir.path().join("stoke/update-check.json").exists());
+
+    // 2. Interactive PTY `stoke init` runs non-blockingly, succeeds, warms cache, and prints notice.
+    let bin_owned = stoke_bin.to_owned();
+    let cwd_owned = cwd.path().to_path_buf();
+    let xdg_owned = xdg_dir.path().to_path_buf();
+    let pty_site_owned = pty_site.path().to_path_buf();
+    let api_owned = api_base.clone();
+    let (init_status, _init_stdout, init_stderr) = tokio::task::spawn_blocking(move || {
+        let pty_site_str = pty_site_owned.to_str().unwrap().to_owned();
+        let xdg_str = xdg_owned.to_str().unwrap().to_owned();
+        run_with_pty_stderr(
+            &bin_owned,
+            &cwd_owned,
+            &[
+                "init",
+                "--name",
+                "PTY Site",
+                "--preset",
+                "minimal",
+                "--frontend",
+                "none",
+                "--path",
+                &pty_site_str,
+            ],
+            &[
+                ("XDG_CACHE_HOME", &xdg_str),
+                ("STOKE_RELEASE_API_BASE", &api_owned),
+                ("NO_COLOR", "1"),
+            ],
+        )
+    })
+    .await
+    .expect("join pty init");
+
+    assert!(
+        init_status.success(),
+        "PTY stoke init must succeed; stderr={init_stderr}"
+    );
+    assert!(pty_site.path().join("config/stoke.yaml").is_file());
+    assert_eq!(
+        hits.load(Ordering::SeqCst),
+        1,
+        "first interactive run should check releases API once"
+    );
+    assert!(
+        init_stderr.contains(&expected_header),
+        "expected update notice on PTY stderr, got:\n{init_stderr}"
+    );
+    assert!(
+        init_stderr.contains("new site directory"),
+        "expected init-specific upgrade hint on PTY stderr, got:\n{init_stderr}"
+    );
+    assert!(xdg_dir.path().join("stoke/update-check.json").is_file());
+
+    // 3. Subsequent interactive PTY `stoke --help` uses warm cache (0 extra hits) and prints notice.
+    let bin_owned = stoke_bin.to_owned();
+    let cwd_owned = cwd.path().to_path_buf();
+    let xdg_owned = xdg_dir.path().to_path_buf();
+    let api_owned = api_base.clone();
+    let (help_status, help_stdout, help_stderr) = tokio::task::spawn_blocking(move || {
+        let xdg_str = xdg_owned.to_str().unwrap().to_owned();
+        run_with_pty_stderr(
+            &bin_owned,
+            &cwd_owned,
+            &["--help"],
+            &[
+                ("XDG_CACHE_HOME", &xdg_str),
+                ("STOKE_RELEASE_API_BASE", &api_owned),
+                ("NO_COLOR", "1"),
+            ],
+        )
+    })
+    .await
+    .expect("join pty help");
+    assert!(help_status.success());
+    assert!(help_stdout.contains("Usage: stoke [OPTIONS] <COMMAND>"));
+    assert_eq!(
+        hits.load(Ordering::SeqCst),
+        1,
+        "cached run must not hit releases API again"
+    );
+    assert!(
+        help_stderr.contains(&expected_header),
+        "expected cached notice on PTY --help stderr, got:\n{help_stderr}"
+    );
+
+    // 4. `STOKE_NO_UPDATE_NOTIFIER=1`, `CI=true`, and `--json` suppress notice even on a PTY.
+    for (extra_args, extra_env) in [
+        (vec!["--help"], Some(("STOKE_NO_UPDATE_NOTIFIER", "1"))),
+        (vec!["--help"], Some(("CI", "true"))),
+        (
+            vec!["validate", "--json", "--path", pty_site.path().to_str().unwrap()],
+            None,
+        ),
+    ] {
+        let bin_owned = stoke_bin.to_owned();
+        let cwd_owned = cwd.path().to_path_buf();
+        let xdg_owned = xdg_dir.path().to_path_buf();
+        let api_owned = api_base.clone();
+        let owned_args: Vec<String> = extra_args.into_iter().map(str::to_owned).collect();
+        let owned_env = extra_env.map(|(k, v)| (k.to_owned(), v.to_owned()));
+        let (st, out, err) = tokio::task::spawn_blocking(move || {
+            let xdg_str = xdg_owned.to_str().unwrap().to_owned();
+            let arg_refs: Vec<&str> = owned_args.iter().map(String::as_str).collect();
+            let mut envs = vec![
+                ("XDG_CACHE_HOME", xdg_str.as_str()),
+                ("STOKE_RELEASE_API_BASE", api_owned.as_str()),
+                ("NO_COLOR", "1"),
+            ];
+            if let Some((ref k, ref v)) = owned_env {
+                envs.push((k.as_str(), v.as_str()));
+            }
+            run_with_pty_stderr(&bin_owned, &cwd_owned, &arg_refs, &envs)
+        })
+        .await
+        .expect("join suppressed pty run");
+
+        assert!(st.success(), "suppressed command failed: err={err}");
+        assert!(
+            !err.contains("Update available:"),
+            "update notice must be suppressed, got stderr:\n{err}"
+        );
+        if out.trim_start().starts_with('{') {
+            let parsed: serde_json::Value =
+                serde_json::from_str(&out).expect("validate --json must stay pure JSON");
+            assert_eq!(parsed["valid"], serde_json::Value::Bool(true));
+        }
+    }
+
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+    server.abort();
+}
