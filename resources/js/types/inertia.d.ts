@@ -119,6 +119,18 @@ export interface SharedAiConfig {
     dailyTokenBudget: number | null;
 }
 
+export interface SharedMediaPreset {
+    name: string;
+    width: number | null;
+    height: number | null;
+    fit: 'cover' | 'contain' | 'crop' | 'inside' | string;
+}
+
+export interface SharedMediaLimits {
+    maxWidth: number;
+    maxHeight: number;
+}
+
 export interface SharedPageProps {
     brand: SharedBrand;
     auth: SharedAuth;
@@ -129,6 +141,8 @@ export interface SharedPageProps {
     aiPendingCount: number;
     reverb?: SharedReverbConfig;
     ai?: SharedAiConfig;
+    mediaPresets?: SharedMediaPreset[];
+    mediaLimits?: SharedMediaLimits;
     errors: Record<string, string>;
     [key: string]: unknown;
 }

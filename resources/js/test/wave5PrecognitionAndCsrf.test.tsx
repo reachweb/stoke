@@ -3,7 +3,7 @@ import { fireEvent, render, screen, waitFor, within } from '@testing-library/rea
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { getErrorMessageAtPath } from '@/components/fields/BlueprintForm';
 import { TermsRelationField } from '@/components/fields/TermsRelationField';
-import { FocalPointEditor } from '@/components/media/FocalPointEditor';
+import { FocalPointDialog } from '@/components/media/FocalPointDialog';
 import {
     LivePreviewPane,
     type PreviewSessionState,
@@ -11,6 +11,7 @@ import {
 import { TooltipProvider } from '@/components/ui/tooltip';
 import {
     createAssetFolder,
+    cropAssetFile,
     deleteAssetByPath,
     fetchAssetsList,
     updateAssetMeta,
@@ -1532,7 +1533,7 @@ describe('Slice 5 Review Fixes — CSRF Hardening, LivePreview, Precognition Rac
         }
     });
 
-    it('Fix 9: honors custom STOKE_CP_PREFIX (/admin) across assetApi, TermsRelationField, FocalPointEditor, Entries/Index, and Taxonomies/Index', async () => {
+    it('Fix 9: honors custom STOKE_CP_PREFIX (/admin) across assetApi, TermsRelationField, FocalPointDialog, Entries/Index, and Taxonomies/Index', async () => {
         const script = document.createElement('script');
         script.type = 'application/json';
         script.setAttribute('data-page', 'app');
@@ -1583,9 +1584,15 @@ describe('Slice 5 Review Fixes — CSRF Hardening, LivePreview, Precognition Rac
                     { status: 200, headers: { 'Content-Type': 'application/json' } },
                 );
             }
-            if (url.includes('/assets/meta') || url.includes('/assets/upload')) {
+            if (url.includes('/assets/meta') || url.includes('/assets/upload') || url.includes('/assets/crop')) {
                 return new Response(
-                    JSON.stringify({ ok: true, asset: stubAsset, url: stubAsset.url, path: stubAsset.path }),
+                    JSON.stringify({
+                        ok: true,
+                        asset: stubAsset,
+                        url: stubAsset.url,
+                        path: stubAsset.path,
+                        renamed: false,
+                    }),
                     { status: 200, headers: { 'Content-Type': 'application/json' } },
                 );
             }
@@ -1607,6 +1614,13 @@ describe('Slice 5 Review Fixes — CSRF Hardening, LivePreview, Precognition Rac
             useFetch: true,
         });
         await updateAssetMeta({ path: 'images/desk.png', alt: 'Desk' });
+        await cropAssetFile({
+            path: 'images/desk.png',
+            crop: { x: 0, y: 0, width: 1, height: 1 },
+            outputWidth: 400,
+            outputHeight: 300,
+            filename: 'desk-400x300',
+        });
         await deleteAssetByPath({ path: 'images/desk.png' });
         await createAssetFolder({ name: '2026' });
 
@@ -1614,6 +1628,7 @@ describe('Slice 5 Review Fixes — CSRF Hardening, LivePreview, Precognition Rac
             '/admin/assets',
             '/admin/assets/upload',
             '/admin/assets/meta',
+            '/admin/assets/crop',
             '/admin/assets',
             '/admin/assets/folders',
         ]);
@@ -1643,14 +1658,19 @@ describe('Slice 5 Review Fixes — CSRF Hardening, LivePreview, Precognition Rac
         });
         termsView.unmount();
 
-        // FocalPointEditor defaults to `/admin/assets/meta`.
+        // FocalPointDialog defaults to `/admin/assets/meta`.
         requestedUrls.length = 0;
         const focalView = render(
             <TooltipProvider>
-                <FocalPointEditor asset={stubAsset} canEdit canDelete onCancel={vi.fn()} />
+                <FocalPointDialog
+                    open
+                    onOpenChange={vi.fn()}
+                    asset={stubAsset}
+                    canEdit
+                />
             </TooltipProvider>,
         );
-        fireEvent.click(screen.getByRole('button', { name: /save/i }));
+        fireEvent.click(screen.getByRole('button', { name: /save focal point/i }));
         await waitFor(() => {
             expect(requestedUrls).toContain('/admin/assets/meta');
         });

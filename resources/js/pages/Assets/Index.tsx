@@ -1,15 +1,12 @@
 import * as React from 'react';
-import { Head, Link, router, usePage } from '@inertiajs/react';
+import { Head, router, usePage } from '@inertiajs/react';
 import {
     AlertCircle,
     AlertTriangle,
-    ArrowUpRight,
     Check,
     CheckCircle2,
     ChevronRight,
-    Copy,
-    Crosshair,
-    Download,
+    ExternalLink,
     FileAudio,
     FileText,
     Film,
@@ -21,16 +18,16 @@ import {
     Link2,
     List,
     Loader2,
-    RefreshCw,
     Search,
-    Trash2,
     Upload,
     X,
 } from 'lucide-react';
 import { AiIcon } from '@/components/icons/AiIcon';
 import { toast } from 'sonner';
+import { AssetDetailsPanel } from '@/components/media/AssetDetailsPanel';
 import { AudioTranscriptInspector } from '@/components/media/AudioTranscriptInspector';
-import { FocalPointEditor } from '@/components/media/FocalPointEditor';
+import { CropImageDialog } from '@/components/media/CropImageDialog';
+import { FocalPointDialog } from '@/components/media/FocalPointDialog';
 import { GenerateAltTextDialog } from '@/components/media/GenerateAltTextDialog';
 import { GenerateImageSlideout } from '@/components/media/GenerateImageSlideout';
 import { StudioLayout } from '@/layouts/StudioLayout';
@@ -39,7 +36,6 @@ import {
     SlideoutStackProvider,
     useSlideoutStack,
 } from '@/components/studio/SlideoutStackContext';
-import { StatusChip } from '@/components/studio/StatusChip';
 import {
     AlertDialog,
     AlertDialogAction,
@@ -66,14 +62,13 @@ import { copyTextToClipboard } from '@/lib/clipboard';
 import {
     createAssetFolder,
     deleteAssetByPath,
-    updateAssetMeta,
     uploadAssetFile,
 } from '@/lib/assetApi';
 import { buildJsonHeaders, cpFetch } from '@/lib/csrf';
 import {
     focalToObjectPosition,
     formatAssetBytes,
-    formatFocalLabel,
+    isFocalPointSupported,
 } from '@/lib/focalPoint';
 import { cn } from '@/lib/utils';
 import type { SharedPageProps, SharedSite } from '@/types/inertia';
@@ -126,6 +121,7 @@ function AssetsIndexContent() {
     const cpPrefix = (props.brand?.cpPrefix || '/cp').replace(/\/$/, '');
     const assetsUrl = `${cpPrefix}/assets`;
     const uploadUrl = `${cpPrefix}/assets/upload`;
+    const cropUrl = `${cpPrefix}/assets/crop`;
     const metaUrl = `${cpPrefix}/assets/meta`;
     const foldersUrl = `${cpPrefix}/assets/folders`;
 
@@ -161,11 +157,13 @@ function AssetsIndexContent() {
     const fileInputRef = React.useRef<HTMLInputElement | null>(null);
     const replaceInputRef = React.useRef<HTMLInputElement | null>(null);
 
-    // Quick inline inspector metadata editing
-    const [inspectorAlt, setInspectorAlt] = React.useState('');
-    const [inspectorCaption, setInspectorCaption] = React.useState('');
-    const [inspectorCredit, setInspectorCredit] = React.useState('');
-    const [savingMeta, setSavingMeta] = React.useState(false);
+    // Focal point & Crop dialogs (`frame:v759165x9i`, `frame:fc2xwsrfng`, `frame:pla8u0szce`)
+    const [focalDialogAsset, setFocalDialogAsset] = React.useState<AssetItemDto | null>(null);
+    const [focalDialogOpener, setFocalDialogOpener] = React.useState<HTMLElement | null>(null);
+    const [cropDialogAsset, setCropDialogAsset] = React.useState<AssetItemDto | null>(null);
+    const [cropDialogOpener, setCropDialogOpener] = React.useState<HTMLElement | null>(null);
+
+    // Inline AI alt-text drafting state
     const [generatingInlineAlt, setGeneratingInlineAlt] = React.useState(false);
     const activeAssetPathRef = React.useRef<string | null>(null);
     const inlineAltAbortRef = React.useRef<AbortController | null>(null);
@@ -199,17 +197,28 @@ function AssetsIndexContent() {
     const [deleteBacklinks, setDeleteBacklinks] = React.useState<AssetBacklink[]>([]);
     const [deleting, setDeleting] = React.useState(false);
 
+    const lastFilterSelectRef = React.useRef<string | null>(props.filters.select ?? null);
+
     // Sync local state whenever Inertia updates props.
     React.useEffect(() => {
         setAssets(props.assets ?? []);
         setFolders(props.folders ?? []);
         setSummary(props.summary);
+        const filterSelectChanged = props.filters.select !== lastFilterSelectRef.current;
+        lastFilterSelectRef.current = props.filters.select ?? null;
         setSelectedPath((prev) => {
-            if (props.filters.select && props.assets.some((a) => a.path === props.filters.select)) {
+            if (
+                filterSelectChanged &&
+                props.filters.select &&
+                props.assets.some((a) => a.path === props.filters.select)
+            ) {
                 return props.filters.select;
             }
             if (prev && props.assets.some((a) => a.path === prev)) {
                 return prev;
+            }
+            if (props.filters.select && props.assets.some((a) => a.path === props.filters.select)) {
+                return props.filters.select;
             }
             return props.assets[0]?.path ?? null;
         });
@@ -236,19 +245,7 @@ function AssetsIndexContent() {
             inlineAltAbortRef.current = null;
             setGeneratingInlineAlt(false);
         }
-        setInspectorAlt(selectedAsset?.alt ?? '');
-        setInspectorCaption(selectedAsset?.caption ?? '');
-        setInspectorCredit(selectedAsset?.credit ?? '');
-    }, [selectedAsset?.path, selectedAsset?.alt, selectedAsset?.caption, selectedAsset?.credit]);
-
-    const inspectorDirty = React.useMemo(() => {
-        if (!selectedAsset) return false;
-        return (
-            inspectorAlt !== (selectedAsset.alt ?? '') ||
-            inspectorCaption !== (selectedAsset.caption ?? '') ||
-            inspectorCredit !== (selectedAsset.credit ?? '')
-        );
-    }, [inspectorAlt, inspectorCaption, inspectorCredit, selectedAsset]);
+    }, [selectedAsset?.path]);
 
     // Navigate with query params via Inertia partial reload.
     const navigateFilters = React.useCallback(
@@ -408,30 +405,9 @@ function AssetsIndexContent() {
         [props.filters.folder, props.permissions.canUpload, updateAssetInList, uploadUrl],
     );
 
-    const handleSaveInspectorMeta = async (e?: React.FormEvent) => {
-        e?.preventDefault();
-        if (!selectedAsset || !props.permissions.canEdit || savingMeta) return;
-        setSavingMeta(true);
-        try {
-            const res = await updateAssetMeta({
-                path: selectedAsset.path,
-                alt: inspectorAlt,
-                caption: inspectorCaption,
-                credit: inspectorCredit,
-                focalPoint: selectedAsset.focalPoint,
-                metaUrl,
-            });
-            updateAssetInList(res.asset);
-            toast.success(res.message);
-            router.reload({ only: ['assets', 'summary'] });
-        } catch (err) {
-            toast.error(err instanceof Error ? err.message : 'Could not save metadata.');
-        } finally {
-            setSavingMeta(false);
-        }
-    };
-
-    const handleGenerateInlineAlt = async () => {
+    const handleGenerateInlineAlt = async (
+        onDraft: (alt: string, caption?: string | null) => void,
+    ) => {
         if (!selectedAsset || !selectedAsset.isRaster || !aiAltTextReady || generatingInlineAlt) {
             return;
         }
@@ -467,11 +443,7 @@ function AssetsIndexContent() {
                 toast.error(body.message || `Could not generate alt text (${resp.status}).`);
                 return;
             }
-            setInspectorAlt(body.alt);
-            if (body.caption) {
-                const nextCaption = body.caption;
-                setInspectorCaption((prev) => (prev.trim() ? prev : nextCaption));
-            }
+            onDraft(body.alt, body.caption);
             toast.success('Drafted alt text. Save metadata to apply.');
         } catch (err) {
             if (err instanceof DOMException && err.name === 'AbortError') return;
@@ -534,46 +506,22 @@ function AssetsIndexContent() {
         props.permissions.canUpload,
     ]);
 
-    const openFocalSlideout = React.useCallback(
-        (asset: AssetItemDto) => {
-            openCustomSlideout({
-                title: asset.filename,
-                subtitle: asset.path,
-                parentTitle: 'Assets',
-                renderContent: ({ layerId, depth, setDirty, registerSaveHandler, close }) => (
-                    <FocalPointEditor
-                        asset={asset}
-                        layerId={layerId}
-                        depth={depth}
-                        canEdit={props.permissions.canEdit}
-                        canDelete={props.permissions.canDelete}
-                        metaEndpoint={metaUrl}
-                        deleteEndpoint={assetsUrl}
-                        onDirtyChange={setDirty}
-                        onRegisterSaveHandler={registerSaveHandler}
-                        onSaved={(updated) => {
-                            updateAssetInList(updated);
-                            router.reload({ only: ['assets', 'summary'] });
-                        }}
-                        onDeleted={(deletedPath) => {
-                            removeAssetFromList(deletedPath);
-                            close();
-                            router.reload({ only: ['assets', 'folders', 'summary'] });
-                        }}
-                        onCancel={close}
-                    />
-                ),
-            });
+    const openFocalDialog = React.useCallback(
+        (asset: AssetItemDto, opener: HTMLElement | null = null) => {
+            if (!isFocalPointSupported(asset)) return;
+            setFocalDialogOpener(opener);
+            setFocalDialogAsset(asset);
         },
-        [
-            assetsUrl,
-            metaUrl,
-            openCustomSlideout,
-            props.permissions.canDelete,
-            props.permissions.canEdit,
-            removeAssetFromList,
-            updateAssetInList,
-        ],
+        [],
+    );
+
+    const openCropDialog = React.useCallback(
+        (asset: AssetItemDto, opener: HTMLElement | null = null) => {
+            if (!props.permissions.canUpload) return;
+            setCropDialogOpener(opener);
+            setCropDialogAsset(asset);
+        },
+        [props.permissions.canUpload],
     );
 
     const handleCreateFolder = async (e: React.FormEvent) => {
@@ -1135,8 +1083,10 @@ function AssetsIndexContent() {
                                                 data-asset-tile={asset.path}
                                                 aria-pressed={isSelected}
                                                 onClick={() => setSelectedPath(asset.path)}
-                                                onDoubleClick={() => {
-                                                    if (asset.isImage) openFocalSlideout(asset);
+                                                onDoubleClick={(e) => {
+                                                    if (isFocalPointSupported(asset)) {
+                                                        openFocalDialog(asset, e.currentTarget);
+                                                    }
                                                 }}
                                                 className={cn(
                                                     'group flex flex-col overflow-hidden rounded-lg border bg-surface text-left transition-all cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-border-focus',
@@ -1297,9 +1247,12 @@ function AssetsIndexContent() {
                                                                 setSelectedPath(asset.path);
                                                             }
                                                         }}
-                                                        onDoubleClick={() => {
-                                                            if (asset.isImage) {
-                                                                openFocalSlideout(asset);
+                                                        onDoubleClick={(e) => {
+                                                            if (isFocalPointSupported(asset)) {
+                                                                openFocalDialog(
+                                                                    asset,
+                                                                    e.currentTarget,
+                                                                );
                                                             }
                                                         }}
                                                         className={cn(
@@ -1409,29 +1362,40 @@ function AssetsIndexContent() {
                         )}
                     </section>
 
-                    {/* Right Details Inspector (`336px`, `frame:bkceokbkna`) */}
+                    {/* Right Details Inspector (`336px`, `frame:zg3mdsjdys`) */}
                     <aside className="hidden w-[336px] shrink-0 flex-col border-l border-border bg-surface md:flex">
-                        <div className="flex h-12 shrink-0 items-center justify-between border-b border-border px-4">
-                            <span className="text-[12px] font-semibold uppercase tracking-[0.06em] text-ink-muted">
+                        <div className="flex h-[52px] shrink-0 items-center justify-between border-b border-border pl-5 pr-3">
+                            <span className="text-[13px] font-semibold text-ink">
                                 Details
                             </span>
-                            {selectedAsset && selectedAsset.isImage && (
-                                <Button
-                                    type="button"
-                                    variant="ghost"
-                                    size="sm"
-                                    onClick={() => openFocalSlideout(selectedAsset)}
-                                    className="h-7 gap-1 px-2 text-[12px] text-ink-secondary hover:bg-subtle hover:text-ink"
-                                >
-                                    <Crosshair className="h-3.5 w-3.5" strokeWidth={1.75} />
-                                    <span>Edit focal point</span>
-                                </Button>
+                            {selectedAsset && (
+                                <div className="flex items-center gap-1">
+                                    <a
+                                        href={selectedAsset.url}
+                                        target="_blank"
+                                        rel="noopener noreferrer"
+                                        aria-label={`Open ${selectedAsset.filename} in new tab`}
+                                        title="Open file in new tab"
+                                        className="inline-flex h-7 w-7 items-center justify-center rounded-sm text-ink-muted transition-colors hover:bg-subtle hover:text-ink"
+                                    >
+                                        <ExternalLink className="h-4 w-4" strokeWidth={1.75} aria-hidden="true" />
+                                    </a>
+                                    <button
+                                        type="button"
+                                        onClick={() => setSelectedPath(null)}
+                                        aria-label="Clear selection"
+                                        title="Close details"
+                                        className="inline-flex h-7 w-7 items-center justify-center rounded-sm text-ink-muted transition-colors hover:bg-subtle hover:text-ink cursor-pointer"
+                                    >
+                                        <X className="h-4 w-4" strokeWidth={1.75} aria-hidden="true" />
+                                    </button>
+                                </div>
                             )}
                         </div>
 
                         {selectedAsset ? (
-                            <div className="flex flex-1 flex-col gap-4 overflow-y-auto p-4">
-                                {selectedAsset.category === 'audio' ? (
+                            selectedAsset.category === 'audio' ? (
+                                <div className="flex flex-1 flex-col gap-4 overflow-y-auto p-4">
                                     <AudioTranscriptInspector
                                         asset={selectedAsset}
                                         cpPrefix={cpPrefix}
@@ -1442,338 +1406,37 @@ function AssetsIndexContent() {
                                             router.reload({ only: ['assets', 'summary'] });
                                         }}
                                     />
-                                ) : (
-                                    <>
-                                        {/* Preview box with focal-point marker */}
-                                        <div className="group relative aspect-[16/10] w-full overflow-hidden rounded-md border border-border bg-subtle">
-                                            {selectedAsset.isImage ? (
-                                                <>
-                                                    <img
-                                                        src={
-                                                            selectedAsset.previewUrl ??
-                                                            selectedAsset.thumbUrl ??
-                                                            selectedAsset.url
-                                                        }
-                                                        alt={
-                                                            selectedAsset.alt ||
-                                                            selectedAsset.filename
-                                                        }
-                                                        style={{
-                                                            objectPosition: focalToObjectPosition(
-                                                                selectedAsset.focalPoint,
-                                                            ),
-                                                        }}
-                                                        className={
-                                                            selectedAsset.isSvg
-                                                                ? 'h-full w-full object-contain p-5'
-                                                                : 'h-full w-full object-cover'
-                                                        }
-                                                    />
-                                                    <button
-                                                        type="button"
-                                                        onClick={() =>
-                                                            openFocalSlideout(selectedAsset)
-                                                        }
-                                                        aria-label={`Open focal point editor for ${selectedAsset.filename}`}
-                                                        className="absolute inset-0 flex items-end justify-end bg-ink/0 p-2 opacity-0 transition-all group-hover:bg-ink/15 group-hover:opacity-100 cursor-pointer"
-                                                    >
-                                                        <span className="inline-flex items-center gap-1 rounded-sm bg-surface/95 px-2 py-1 text-[11px] font-medium text-ink shadow-xs">
-                                                            <Crosshair className="h-3 w-3 text-signal-strong" />
-                                                            <span>
-                                                                Focal{' '}
-                                                                {formatFocalLabel(
-                                                                    selectedAsset.focalPoint,
-                                                                )}
-                                                            </span>
-                                                        </span>
-                                                    </button>
-                                                </>
-                                            ) : (
-                                                <div className="flex h-full w-full flex-col items-center justify-center gap-1.5 text-ink-muted">
-                                                    <FileText
-                                                        className="h-8 w-8"
-                                                        strokeWidth={1.5}
-                                                    />
-                                                    <span className="font-mono text-[11px] uppercase">
-                                                        {extensionForAsset(selectedAsset)}
-                                                    </span>
-                                                </div>
-                                            )}
-                                        </div>
-
-                                        {/* Filename + Path */}
-                                        <div className="space-y-1">
-                                            <div className="break-all text-[14px] font-semibold text-ink">
-                                                {selectedAsset.filename}
-                                            </div>
-                                            <div className="flex items-center gap-1.5">
-                                                <code className="flex-1 truncate rounded-xs bg-subtle px-1.5 py-0.5 font-mono text-[11px] text-ink-secondary">
-                                                    {selectedAsset.path}
-                                                </code>
-                                                <button
-                                                    type="button"
-                                                    onClick={() =>
-                                                        void handleCopyPath(selectedAsset.path)
-                                                    }
-                                                    aria-label="Copy asset path"
-                                                    className="inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-xs text-ink-muted hover:bg-subtle hover:text-ink cursor-pointer"
-                                                >
-                                                    <Copy
-                                                        className="h-3 w-3"
-                                                        strokeWidth={1.75}
-                                                    />
-                                                </button>
-                                            </div>
-                                        </div>
-
-                                        {/* Technical specs */}
-                                        <dl className="grid grid-cols-2 gap-x-3 gap-y-2 rounded-md border border-border bg-subtle/40 p-3 text-[12px]">
-                                            <div>
-                                                <dt className="text-[11px] text-ink-muted">
-                                                    Dimensions
-                                                </dt>
-                                                <dd className="font-mono text-[12px] text-ink tabular-nums">
-                                                    {selectedAsset.dimensions ?? '—'}
-                                                </dd>
-                                            </div>
-                                            <div>
-                                                <dt className="text-[11px] text-ink-muted">
-                                                    File size
-                                                </dt>
-                                                <dd className="font-mono text-[12px] text-ink tabular-nums">
-                                                    {selectedAsset.sizeLabel}
-                                                </dd>
-                                            </div>
-                                            <div>
-                                                <dt className="text-[11px] text-ink-muted">
-                                                    MIME type
-                                                </dt>
-                                                <dd className="truncate font-mono text-[11.5px] text-ink">
-                                                    {selectedAsset.mimeType}
-                                                </dd>
-                                            </div>
-                                            <div>
-                                                <dt className="text-[11px] text-ink-muted">
-                                                    Focal point
-                                                </dt>
-                                                <dd className="font-mono text-[12px] text-ink tabular-nums">
-                                                    {selectedAsset.isImage
-                                                        ? formatFocalLabel(selectedAsset.focalPoint)
-                                                        : '—'}
-                                                </dd>
-                                            </div>
-                                        </dl>
-
-                                        {/* Inline Metadata Form */}
-                                        <form onSubmit={handleSaveInspectorMeta} className="space-y-3">
-                                            <div className="space-y-1.5">
-                                                <div className="flex items-center justify-between gap-2">
-                                                    <Label
-                                                        htmlFor="inspector-alt"
-                                                        className="text-[12px] font-medium text-ink"
-                                                    >
-                                                        Alt text
-                                                    </Label>
-                                                    {selectedAsset.isRaster &&
-                                                        aiAltTextReady &&
-                                                        props.permissions.canEdit && (
-                                                            <button
-                                                                type="button"
-                                                                disabled={generatingInlineAlt}
-                                                                data-testid="inspector-generate-alt-btn"
-                                                                onClick={() =>
-                                                                    void handleGenerateInlineAlt()
-                                                                }
-                                                                className="inline-flex items-center gap-1 rounded-xs px-1.5 py-0.5 text-[11px] font-medium text-ink-secondary transition-colors hover:bg-subtle hover:text-ink disabled:opacity-50 cursor-pointer"
-                                                            >
-                                                                {generatingInlineAlt ? (
-                                                                    <Loader2
-                                                                        className="h-3 w-3 animate-spin text-ai"
-                                                                        aria-hidden="true"
-                                                                    />
-                                                                ) : (
-                                                                    <AiIcon
-                                                                        className="h-3 w-3 text-ai"
-                                                                        strokeWidth={1.75}
-                                                                        aria-hidden="true"
-                                                                    />
-                                                                )}
-                                                                <span>
-                                                                    {generatingInlineAlt
-                                                                        ? 'Drafting…'
-                                                                        : 'Generate'}
-                                                                </span>
-                                                            </button>
-                                                        )}
-                                                </div>
-                                                <Input
-                                                    id="inspector-alt"
-                                                    value={inspectorAlt}
-                                                    onChange={(e) =>
-                                                        setInspectorAlt(e.target.value)
-                                                    }
-                                                    disabled={!props.permissions.canEdit}
-                                                    placeholder="Describe this asset for screen readers…"
-                                                    className="h-8 text-[12.5px]"
-                                                />
-                                                {selectedAsset.isImage && !inspectorAlt.trim() && (
-                                                    <p className="flex items-center gap-1 text-[11px] text-draft">
-                                                        <AlertTriangle className="h-3 w-3 shrink-0" />
-                                                        <span>
-                                                            Recommended for accessibility &amp; SEO
-                                                        </span>
-                                                    </p>
-                                                )}
-                                            </div>
-
-                                            <div className="space-y-1.5">
-                                                <Label
-                                                    htmlFor="inspector-caption"
-                                                    className="text-[12px] font-medium text-ink"
-                                                >
-                                                    Caption
-                                                </Label>
-                                                <Input
-                                                    id="inspector-caption"
-                                                    value={inspectorCaption}
-                                                    onChange={(e) =>
-                                                        setInspectorCaption(e.target.value)
-                                                    }
-                                                    disabled={!props.permissions.canEdit}
-                                                    placeholder="Optional figure caption…"
-                                                    className="h-8 text-[12.5px]"
-                                                />
-                                            </div>
-
-                                            <div className="space-y-1.5">
-                                                <Label
-                                                    htmlFor="inspector-credit"
-                                                    className="text-[12px] font-medium text-ink"
-                                                >
-                                                    Credit
-                                                </Label>
-                                                <Input
-                                                    id="inspector-credit"
-                                                    value={inspectorCredit}
-                                                    onChange={(e) =>
-                                                        setInspectorCredit(e.target.value)
-                                                    }
-                                                    disabled={!props.permissions.canEdit}
-                                                    placeholder="Photographer or source…"
-                                                    className="h-8 text-[12.5px]"
-                                                />
-                                            </div>
-
-                                            {props.permissions.canEdit && inspectorDirty && (
-                                                <Button
-                                                    type="submit"
-                                                    size="sm"
-                                                    disabled={savingMeta}
-                                                    className="w-full"
-                                                >
-                                                    {savingMeta ? 'Saving…' : 'Save metadata'}
-                                                </Button>
-                                            )}
-                                        </form>
-                                    </>
-                                )}
-
-                                {/* Used in Backlinks */}
-                                <div className="space-y-2 border-t border-border pt-3">
-                                    <div className="flex items-center justify-between text-[11px] font-semibold uppercase tracking-[0.06em] text-ink-muted">
-                                        <span>Used in</span>
-                                        <span className="tabular-nums">
-                                            {selectedAsset.backlinkCount}
-                                        </span>
-                                    </div>
-                                    {selectedAsset.backlinks.length === 0 ? (
-                                        <p className="text-[12px] text-ink-muted">
-                                            Not referenced by any entries, globals, or navigations.
-                                        </p>
-                                    ) : (
-                                        <ul className="space-y-1.5">
-                                            {selectedAsset.backlinks.map((link) => (
-                                                <li key={`${link.kind}-${link.id}`}>
-                                                    {link.url ? (
-                                                        <Link
-                                                            href={link.url}
-                                                            className="flex items-center justify-between gap-2 rounded-sm border border-border bg-subtle/40 px-2.5 py-2 text-[12px] transition-colors hover:border-border-strong hover:bg-subtle"
-                                                        >
-                                                            <div className="min-w-0">
-                                                                <div className="truncate font-medium text-ink">
-                                                                    {link.title}
-                                                                </div>
-                                                                <div className="truncate text-[11px] text-ink-muted">
-                                                                    {link.contextLabel}
-                                                                </div>
-                                                            </div>
-                                                            <div className="flex shrink-0 items-center gap-1.5">
-                                                                {link.status && (
-                                                                    <StatusChip
-                                                                        status={link.status}
-                                                                    />
-                                                                )}
-                                                                <ArrowUpRight className="h-3.5 w-3.5 text-ink-muted" />
-                                                            </div>
-                                                        </Link>
-                                                    ) : (
-                                                        <div className="rounded-sm border border-border bg-subtle/40 px-2.5 py-2 text-[12px]">
-                                                            <div className="truncate font-medium text-ink">
-                                                                {link.title}
-                                                            </div>
-                                                            <div className="truncate text-[11px] text-ink-muted">
-                                                                {link.contextLabel}
-                                                            </div>
-                                                        </div>
-                                                    )}
-                                                </li>
-                                            ))}
-                                        </ul>
-                                    )}
                                 </div>
-
-                                {/* Footer Actions */}
-                                <div className="mt-auto flex flex-wrap items-center gap-2 border-t border-border pt-3">
-                                    {props.permissions.canUpload && props.permissions.canEdit && (
-                                        <Button
-                                            type="button"
-                                            variant="outline"
-                                            size="sm"
-                                            onClick={() => replaceInputRef.current?.click()}
-                                            className="h-8 flex-1 gap-1.5 text-[12px]"
-                                        >
-                                            <RefreshCw className="h-3.5 w-3.5" strokeWidth={1.75} />
-                                            <span>Replace</span>
-                                        </Button>
-                                    )}
-                                    <Button
-                                        asChild
-                                        variant="outline"
-                                        size="sm"
-                                        className="h-8 flex-1 gap-1.5 text-[12px]"
-                                    >
-                                        <a href={selectedAsset.downloadUrl} download>
-                                            <Download className="h-3.5 w-3.5" strokeWidth={1.75} />
-                                            <span>Download</span>
-                                        </a>
-                                    </Button>
-                                    {props.permissions.canDelete && (
-                                        <Button
-                                            type="button"
-                                            variant="ghost"
-                                            size="sm"
-                                            onClick={() => {
-                                                setDeleteTarget(selectedAsset);
-                                                setDeleteBacklinks(selectedAsset.backlinks);
-                                            }}
-                                            aria-label={`Delete ${selectedAsset.filename}`}
-                                            className="h-8 w-8 px-0 text-ink-muted hover:bg-danger-soft hover:text-danger"
-                                        >
-                                            <Trash2 className="h-3.5 w-3.5" strokeWidth={1.75} />
-                                        </Button>
-                                    )}
-                                </div>
-                            </div>
+                            ) : (
+                                <AssetDetailsPanel
+                                    asset={selectedAsset}
+                                    variant="sidebar"
+                                    idPrefix="inspector"
+                                    canEdit={props.permissions.canEdit}
+                                    canUpload={props.permissions.canUpload}
+                                    canDelete={props.permissions.canDelete}
+                                    metaEndpoint={metaUrl}
+                                    aiAltTextReady={aiAltTextReady}
+                                    generatingInlineAlt={generatingInlineAlt}
+                                    onGenerateInlineAlt={(onDraft) =>
+                                        void handleGenerateInlineAlt(onDraft)
+                                    }
+                                    onCopyPath={(path) => void handleCopyPath(path)}
+                                    onOpenFocalPoint={(asset, opener) =>
+                                        openFocalDialog(asset, opener)
+                                    }
+                                    onOpenCrop={(asset, opener) => openCropDialog(asset, opener)}
+                                    onReplace={() => replaceInputRef.current?.click()}
+                                    onRequestDelete={(asset) => {
+                                        setDeleteTarget(asset);
+                                        setDeleteBacklinks(asset.backlinks);
+                                    }}
+                                    onSaved={(updated) => {
+                                        updateAssetInList(updated);
+                                        router.reload({ only: ['assets', 'summary'] });
+                                    }}
+                                />
+                            )
                         ) : (
                             <div className="flex flex-1 flex-col items-center justify-center p-6 text-center text-[12.5px] text-ink-muted">
                                 Select an asset to inspect metadata, focal point, and usage.
@@ -1975,6 +1638,39 @@ function AssetsIndexContent() {
                     </AlertDialogContent>
                 </AlertDialog>
             </StudioLayout>
+
+            <FocalPointDialog
+                open={Boolean(focalDialogAsset)}
+                onOpenChange={(open) => {
+                    if (!open) setFocalDialogAsset(null);
+                }}
+                asset={focalDialogAsset}
+                canEdit={props.permissions.canEdit}
+                metaEndpoint={metaUrl}
+                openerElement={focalDialogOpener}
+                onSaved={(updated) => {
+                    updateAssetInList(updated);
+                    router.reload({ only: ['assets', 'summary'] });
+                }}
+            />
+
+            <CropImageDialog
+                open={Boolean(cropDialogAsset)}
+                onOpenChange={(open) => {
+                    if (!open) setCropDialogAsset(null);
+                }}
+                asset={cropDialogAsset}
+                maxWidth={props.limits.maxWidth}
+                maxHeight={props.limits.maxHeight}
+                saveLabel="Save as new image"
+                cropEndpoint={cropUrl}
+                openerElement={cropDialogOpener}
+                onCropped={(created) => {
+                    updateAssetInList(created);
+                    setSelectedPath(created.path);
+                    router.reload({ only: ['assets', 'folders', 'summary', 'nav'] });
+                }}
+            />
 
             <GenerateAltTextDialog
                 open={altTextDialogOpen}

@@ -10,12 +10,38 @@ import {
     resolveCpPrefixFromDom,
 } from '@/lib/csrf';
 import type { AudioTranscriptSegmentDto } from '@/types/ai';
+import type { SharedUser } from '@/types/inertia';
 import type {
     AssetBacklink,
     AssetItemDto,
     AssetsIndexPayload,
+    CropRectFraction,
     FocalPointPercent,
 } from '@/types/media';
+
+/**
+ * Evaluates whether a signed-in CP user holds any of `requiredPermissions`, mirroring the
+ * backend's `User::permission_matches` wildcard rules (`*`, `assets.*`).
+ */
+export function userHasAnyPermission(
+    user: SharedUser | null | undefined,
+    requiredPermissions: readonly string[],
+): boolean {
+    if (!user) return false;
+    if (user.isSuperAdmin) return true;
+    const granted = user.permissions ?? [];
+    for (const perm of granted) {
+        if (perm === '*') return true;
+        for (const req of requiredPermissions) {
+            if (perm === req) return true;
+            if (perm.endsWith('.*')) {
+                const prefix = perm.slice(0, -1);
+                if (req.startsWith(prefix)) return true;
+            }
+        }
+    }
+    return false;
+}
 
 export interface FetchAssetsParams {
     assetsUrl?: string;
@@ -269,19 +295,19 @@ export async function updateAssetMeta({
     transcriptSegments,
     metaUrl = `${resolveCpPrefixFromDom()}/assets/meta`,
 }: UpdateAssetMetaInput): Promise<{ asset: AssetItemDto; message: string }> {
+    const payload: Record<string, unknown> = { path };
+    if (alt !== undefined) payload.alt = alt;
+    if (caption !== undefined) payload.caption = caption;
+    if (credit !== undefined) payload.credit = credit;
+    if (focalPoint !== undefined) payload.focalPoint = focalPoint;
+    if (transcript !== undefined) payload.transcript = transcript;
+    if (transcriptSegments !== undefined) payload.transcriptSegments = transcriptSegments;
+
     const resp = await cpFetch(metaUrl, {
         method: 'PUT',
         credentials: 'same-origin',
         headers: buildJsonHeaders(),
-        body: JSON.stringify({
-            path,
-            alt,
-            caption,
-            credit,
-            focalPoint,
-            transcript,
-            transcriptSegments,
-        }),
+        body: JSON.stringify(payload),
     });
     const body = (await resp.json().catch(() => ({}))) as {
         ok?: boolean;
@@ -378,4 +404,53 @@ export async function createAssetFolder({
         name: resolvedName,
         message: body.message || `Created folder "${resolvedName}".`,
     };
+}
+
+export interface CropAssetInput {
+    path: string;
+    crop: CropRectFraction;
+    outputWidth: number;
+    outputHeight: number;
+    filename: string;
+    cropUrl?: string;
+}
+
+export interface CropAssetResponse {
+    ok: boolean;
+    url: string;
+    path: string;
+    alt?: string | null;
+    thumbUrl?: string | null;
+    previewUrl?: string | null;
+    asset: AssetItemDto;
+    renamed?: boolean;
+}
+
+export async function cropAssetFile({
+    path,
+    crop,
+    outputWidth,
+    outputHeight,
+    filename,
+    cropUrl = `${resolveCpPrefixFromDom()}/assets/crop`,
+}: CropAssetInput): Promise<CropAssetResponse> {
+    const resp = await cpFetch(cropUrl, {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: buildJsonHeaders(),
+        body: JSON.stringify({
+            path,
+            crop,
+            outputWidth,
+            outputHeight,
+            filename,
+        }),
+    });
+    const body = (await resp.json().catch(() => ({}))) as Partial<CropAssetResponse> & {
+        message?: string;
+    };
+    if (!resp.ok || !body.asset) {
+        throw new Error(body.message || `Failed to crop image (${resp.status}).`);
+    }
+    return body as CropAssetResponse;
 }

@@ -476,10 +476,11 @@ describe('Assets index: rendering', () => {
         expect(tile(pdfAsset.path)).toHaveAttribute('aria-pressed', 'true');
         expect(tile(deskAsset.path)).toHaveAttribute('aria-pressed', 'false');
         const insp = inspector();
-        expect(within(insp).getByText('application/pdf')).toBeInTheDocument();
-        // Documents have no focal point entry points
+        expect(within(insp).getByText('PDF document')).toBeInTheDocument();
+        // Documents have no focal point or crop entry points
         expect(within(insp).getByText('PDF')).toBeInTheDocument();
-        expect(screen.queryByRole('button', { name: /edit focal point/i })).not.toBeInTheDocument();
+        expect(within(insp).queryByRole('button', { name: 'Focal point' })).not.toBeInTheDocument();
+        expect(within(insp).queryByRole('button', { name: 'Crop' })).not.toBeInTheDocument();
     });
 
     it('shows the inspector placeholder when there is nothing selected', () => {
@@ -509,7 +510,7 @@ describe('Assets index: selection and inspector', () => {
 
         const insp = inspector();
         expect(within(insp).getByText('logo.svg')).toBeInTheDocument();
-        expect(within(insp).getByText('image/svg+xml')).toBeInTheDocument();
+        expect(within(insp).getByText('SVG image')).toBeInTheDocument();
         expect(within(insp).getByLabelText('Alt text')).toHaveValue('');
         expect(within(insp).getByText('Recommended for accessibility & SEO')).toBeInTheDocument();
         expect(
@@ -524,9 +525,12 @@ describe('Assets index: selection and inspector', () => {
         const insp = inspector();
 
         expect(within(insp).getByRole('img')).toHaveAttribute('src', deskAsset.previewUrl);
-        expect(within(insp).getByText('1920 × 1280')).toBeInTheDocument();
-        expect(within(insp).getByText('340 KB')).toBeInTheDocument();
-        expect(within(insp).getByText('images/studio-desk.png')).toBeInTheDocument();
+        expect(within(insp).getByText(/1920 × 1280/)).toBeInTheDocument();
+        expect(within(insp).getByText(/340 KB/)).toBeInTheDocument();
+        expect(within(insp).getByText('PNG image')).toBeInTheDocument();
+        expect(within(insp).getByText('30% · 70%')).toBeInTheDocument();
+        expect(within(insp).getByRole('button', { name: 'Focal point' })).toBeInTheDocument();
+        expect(within(insp).getByRole('button', { name: 'Crop' })).toBeInTheDocument();
         expect(within(insp).getByLabelText('Alt text')).toHaveValue('Warm studio desk');
         expect(within(insp).getByLabelText('Caption')).toHaveValue('Lisbon studio');
         expect(within(insp).getByLabelText('Credit')).toHaveValue('Mei Lin Wong');
@@ -605,7 +609,7 @@ describe('Assets index: list view', () => {
         expect(within(pdfRow).getAllByText('—').length).toBeGreaterThanOrEqual(2);
 
         fireEvent.click(pdfRow);
-        expect(within(inspector()).getByText('application/pdf')).toBeInTheDocument();
+        expect(within(inspector()).getByText('PDF document')).toBeInTheDocument();
 
         fireEvent.click(screen.getByRole('button', { name: 'Grid view' }));
         expect(tile(pdfAsset.path)).toHaveAttribute('aria-pressed', 'true');
@@ -1035,7 +1039,6 @@ describe('Assets index: inline metadata editing', () => {
             alt: 'Desk with notebook',
             caption: 'Lisbon studio, 2026',
             credit: 'Photo: Mei Lin Wong',
-            focalPoint: { x: 30, y: 70 },
         });
         expect(router.reload).toHaveBeenCalledWith({ only: ['assets', 'summary'] });
         // Saved values become the new baseline → Save button disappears
@@ -1275,70 +1278,79 @@ describe('Assets index: permissions', () => {
     });
 });
 
-describe('Assets index: focal point editor entry points', () => {
-    it('opens the focal point slideout from the inspector header and saves through it', async () => {
+describe('Assets index: focal point and crop dialogs', () => {
+    it('opens the focal point dialog from the details sidebar and saves through it', async () => {
         const saved = { ...deskAsset, focalPoint: { x: 10, y: 20 }, focalPointNormalized: [0.1, 0.2] as [number, number] };
         globalThis.fetch = vi
             .fn()
             .mockResolvedValue(jsonResponse({ ok: true, asset: saved, message: 'Saved.' })) as unknown as typeof fetch;
 
         renderPage();
-        expect(within(inspector()).getByText('Focal 30% · 70%')).toBeInTheDocument();
+        expect(within(inspector()).getByText('30% · 70%')).toBeInTheDocument();
 
-        fireEvent.click(screen.getByRole('button', { name: /Edit focal point/ }));
-        await waitFor(() => expect(screen.getByTestId('focal-point-canvas')).toBeInTheDocument());
+        fireEvent.click(within(inspector()).getByRole('button', { name: 'Focal point' }));
+        const dialog = await screen.findByTestId('focal-point-dialog');
+        expect(within(dialog).getByTestId('focal-point-canvas')).toBeInTheDocument();
 
-        const slideout = screen.getByTestId('focal-point-canvas').closest('[role="dialog"]') as HTMLElement;
         await act(async () => {
-            fireEvent.click(within(slideout).getByRole('button', { name: /^Save/ }));
+            fireEvent.click(within(dialog).getByRole('button', { name: 'Save focal point' }));
         });
 
         await waitFor(() => expect(router.reload).toHaveBeenCalledWith({ only: ['assets', 'summary'] }));
-        // Page reflects the saved focal point
         await waitFor(() =>
-            // The modal slideout hides the page from the a11y tree, so query the DOM directly.
             expect(tile(deskAsset.path).querySelector('img')).toHaveStyle({ objectPosition: '10% 20%' }),
         );
     });
 
-    it('opens the slideout by double-clicking image tiles and rows, but not documents', async () => {
+    it('opens the focal point dialog by double-clicking raster tiles and rows, but not SVGs or documents', async () => {
         renderPage();
 
         fireEvent.doubleClick(tile(pdfAsset.path));
-        expect(screen.queryByTestId('focal-point-canvas')).toBeNull();
+        expect(screen.queryByTestId('focal-point-dialog')).toBeNull();
+
+        fireEvent.doubleClick(tile(logoAsset.path));
+        expect(screen.queryByTestId('focal-point-dialog')).toBeNull();
+
+        fireEvent.doubleClick(tile(deskAsset.path));
+        await waitFor(() => expect(screen.getByTestId('focal-point-dialog')).toBeInTheDocument());
+        fireEvent.click(screen.getByRole('button', { name: 'Close focal point dialog' }));
+        await waitFor(() => expect(screen.queryByTestId('focal-point-dialog')).toBeNull());
 
         fireEvent.click(screen.getByRole('button', { name: 'List view' }));
         fireEvent.doubleClick(row(pdfAsset.path));
-        expect(screen.queryByTestId('focal-point-canvas')).toBeNull();
+        expect(screen.queryByTestId('focal-point-dialog')).toBeNull();
 
-        fireEvent.doubleClick(row(logoAsset.path));
-        await waitFor(() => expect(screen.getByTestId('focal-point-canvas')).toBeInTheDocument());
+        fireEvent.doubleClick(row(deskAsset.path));
+        await waitFor(() => expect(screen.getByTestId('focal-point-dialog')).toBeInTheDocument());
     });
 
-    it('opens from the preview overlay and removes the asset when deleted from the slideout', async () => {
-        globalThis.fetch = vi.fn().mockResolvedValue(jsonResponse({ ok: true })) as unknown as typeof fetch;
+    it('opens the crop dialog from the details sidebar, selects the new image, and reloads list and counts', async () => {
+        const cropped = makeAsset({
+            path: 'images/studio-desk-1080x1350.png',
+            filename: 'studio-desk-1080x1350.png',
+            width: 1080,
+            height: 1350,
+            dimensions: '1080 × 1350',
+        });
+        globalThis.fetch = vi
+            .fn()
+            .mockResolvedValue(
+                jsonResponse({ ok: true, path: cropped.path, asset: cropped, renamed: false }, 201),
+            ) as unknown as typeof fetch;
+
         renderPage();
 
-        fireEvent.doubleClick(tile(deskAsset.path));
-        await waitFor(() => expect(screen.getByTestId('focal-point-canvas')).toBeInTheDocument());
-        fireEvent.click(screen.getByRole('button', { name: 'Close slideout' }));
-        await waitFor(() => expect(screen.queryByTestId('focal-point-canvas')).toBeNull());
+        fireEvent.click(within(inspector()).getByRole('button', { name: 'Crop' }));
+        const cropDialog = await screen.findByTestId('crop-image-dialog');
 
-        fireEvent.click(
-            screen.getByRole('button', { name: 'Open focal point editor for studio-desk.png' }),
-        );
-        await waitFor(() => expect(screen.getByTestId('focal-point-canvas')).toBeInTheDocument());
-
-        const slideout = screen.getByTestId('focal-point-canvas').closest('[role="dialog"]') as HTMLElement;
-        fireEvent.click(within(slideout).getByRole('button', { name: /^Delete$/ }));
-        const confirm = await screen.findByRole('alertdialog');
         await act(async () => {
-            fireEvent.click(within(confirm).getByRole('button', { name: 'Delete asset' }));
+            fireEvent.click(within(cropDialog).getByRole('button', { name: 'Save as new image' }));
         });
 
-        await waitFor(() => expect(queryTile(deskAsset.path)).toBeNull());
-        expect(router.reload).toHaveBeenCalledWith({ only: ['assets', 'folders', 'summary'] });
-        await waitFor(() => expect(screen.queryByTestId('focal-point-canvas')).toBeNull());
-        expect(tile(logoAsset.path)).toHaveAttribute('aria-pressed', 'true');
+        await waitFor(() => expect(screen.queryByTestId('crop-image-dialog')).toBeNull());
+        expect(tile(cropped.path)).toHaveAttribute('aria-pressed', 'true');
+        expect(router.reload).toHaveBeenCalledWith({
+            only: ['assets', 'folders', 'summary', 'nav'],
+        });
     });
 });
