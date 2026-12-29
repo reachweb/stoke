@@ -5,11 +5,14 @@ import {
     ArrowUpDown,
     ChevronDown,
     CircleDot,
+    Copy,
     FileText,
     Globe2,
+    Languages,
     LayoutTemplate,
     Link2,
     ListTree,
+    Loader2,
     Mail,
     MoreHorizontal,
     Pencil,
@@ -22,6 +25,7 @@ import {
     X,
 } from 'lucide-react';
 import { AiIcon } from '@/components/icons/AiIcon';
+import { toast } from 'sonner';
 import {
     DataTable,
     DataTableColumnsMenu,
@@ -51,7 +55,18 @@ import {
 } from '@/components/ui/dropdown-menu';
 import { Kbd } from '@/components/ui/kbd';
 import { StudioLayout } from '@/layouts/StudioLayout';
-import { resolveCpPrefixFromDom, sanitizeRelativeCpPrefix } from '@/lib/csrf';
+import { copyTextToClipboard } from '@/lib/clipboard';
+import {
+    buildJsonHeaders,
+    cpFetch,
+    resolveCpPrefixFromDom,
+    sanitizeRelativeCpPrefix,
+} from '@/lib/csrf';
+import {
+    buildFillSeoMcpPrompt,
+    buildTranslateLocalesMcpPrompt,
+    resolveSiteDisplayUrl,
+} from '@/lib/mcpPrompts';
 import { cn } from '@/lib/utils';
 import type {
     CollectionEntryRow,
@@ -118,6 +133,21 @@ export default function EntriesIndex({
     const [rowSelection, setRowSelection] = React.useState<RowSelectionState>({});
     const [columnVisibility, setColumnVisibility] = React.useState<ColumnVisibilityState>({});
     const [bulkPending, setBulkPending] = React.useState(false);
+    const [bulkAiBusy, setBulkAiBusy] = React.useState(false);
+    const mountedRef = React.useRef(true);
+
+    React.useEffect(() => {
+        mountedRef.current = true;
+        return () => {
+            mountedRef.current = false;
+        };
+    }, []);
+
+    const aiTextReady = Boolean(page.props.ai?.enabled && page.props.ai?.capabilities?.text);
+    const isMultiSite =
+        collection.sites.length > 0
+            ? collection.sites.length > 1
+            : (page.props.sites?.length ?? 0) > 1;
 
     // Delete confirmation state (`frame:vlfusm5nsn`)
     const [deleteTargets, setDeleteTargets] = React.useState<CollectionEntryRow[]>([]);
@@ -224,6 +254,216 @@ export default function EntriesIndex({
         setRemoveLinks(false);
         setDeleteTargets(targets);
     }, []);
+
+    const executeBulkAiSeo = React.useCallback(
+        async (targets: CollectionEntryRow[]) => {
+            if (targets.length === 0 || bulkAiBusy || !collection.permissions.canEdit) return;
+            setBulkAiBusy(true);
+            try {
+                const resp = await cpFetch(
+                    `${cpPrefix}/api/ai/entries/${encodeURIComponent(collection.handle)}/seo/bulk`,
+                    {
+                        method: 'POST',
+                        credentials: 'same-origin',
+                        headers: buildJsonHeaders(),
+                        body: JSON.stringify({
+                            entryIds: targets.map((t) => t.id),
+                            ...(filters.site ? { site: filters.site } : {}),
+                        }),
+                    },
+                    { cpPrefix },
+                );
+                if (!mountedRef.current) return;
+                const body = (await resp.json().catch(() => ({}))) as {
+                    ok?: boolean;
+                    workflowRunId?: string;
+                    alreadyRunning?: boolean;
+                    totalCount?: number;
+                    status?: 'queued' | 'empty' | string;
+                    inboxUrl?: string;
+                    message?: string;
+                };
+                if (!resp.ok || !body.ok) {
+                    toast.error(body.message || `Could not queue SEO metadata (${resp.status}).`);
+                    return;
+                }
+                const inboxUrl = body.inboxUrl || `${cpPrefix}/ai-inbox?tab=seo`;
+                const action = {
+                    label: 'Open Inbox',
+                    onClick: () => router.visit(inboxUrl),
+                };
+                if (body.status === 'empty' || body.totalCount === 0) {
+                    toast(body.message || 'No entries missing SEO metadata found in selection.');
+                } else if (body.alreadyRunning) {
+                    toast(
+                        body.message ||
+                            'A bulk SEO metadata batch for these entries is already running.',
+                        { action },
+                    );
+                } else {
+                    const count = body.totalCount ?? targets.length;
+                    toast.success(
+                        body.message ||
+                            `Queued SEO metadata generation for ${count} ${count === 1 ? 'entry' : 'entries'}.`,
+                        { action },
+                    );
+                }
+                setRowSelection({});
+                router.reload({ only: ['aiPendingCount'] });
+            } catch {
+                if (mountedRef.current) {
+                    toast.error('Network error while queueing bulk SEO metadata.');
+                }
+            } finally {
+                if (mountedRef.current) {
+                    setBulkAiBusy(false);
+                }
+            }
+        },
+        [bulkAiBusy, collection.handle, collection.permissions.canEdit, cpPrefix, filters.site],
+    );
+
+    const executeBulkAiTranslate = React.useCallback(
+        async (targets: CollectionEntryRow[]) => {
+            if (targets.length === 0 || bulkAiBusy || !collection.permissions.canEdit) return;
+            setBulkAiBusy(true);
+            try {
+                const resp = await cpFetch(
+                    `${cpPrefix}/api/ai/entries/${encodeURIComponent(collection.handle)}/translate/bulk`,
+                    {
+                        method: 'POST',
+                        credentials: 'same-origin',
+                        headers: buildJsonHeaders(),
+                        body: JSON.stringify({
+                            entryIds: targets.map((t) => t.id),
+                        }),
+                    },
+                    { cpPrefix },
+                );
+                if (!mountedRef.current) return;
+                const body = (await resp.json().catch(() => ({}))) as {
+                    ok?: boolean;
+                    queuedCount?: number;
+                    alreadyRunningCount?: number;
+                    skippedCount?: number;
+                    failedCount?: number;
+                    inboxUrl?: string;
+                    message?: string;
+                };
+                if (!resp.ok || !body.ok) {
+                    toast.error(body.message || `Could not queue locale drafts (${resp.status}).`);
+                    return;
+                }
+                const inboxUrl = body.inboxUrl || `${cpPrefix}/ai-inbox?tab=drafts`;
+                const action = {
+                    label: 'Open Inbox',
+                    onClick: () => router.visit(inboxUrl),
+                };
+                const queued = body.queuedCount ?? 0;
+                const alreadyRunning = body.alreadyRunningCount ?? 0;
+                const failed = body.failedCount ?? 0;
+                if (queued > 0) {
+                    toast.success(
+                        body.message ||
+                            `Queued ${queued} locale ${queued === 1 ? 'draft' : 'drafts'} in AI / MCP Inbox.`,
+                        { action },
+                    );
+                } else if (alreadyRunning > 0) {
+                    toast(
+                        body.message ||
+                            `${alreadyRunning} locale ${alreadyRunning === 1 ? 'translation is' : 'translations are'} already running.`,
+                        { action },
+                    );
+                } else if (failed > 0) {
+                    toast.error(
+                        body.message || `Could not queue locale drafts (${failed} failed).`,
+                    );
+                } else {
+                    toast(
+                        body.message ||
+                            'Selected entries already have drafts or translations for configured locales.',
+                    );
+                }
+                setRowSelection({});
+                router.reload({ only: ['aiPendingCount'] });
+            } catch {
+                if (mountedRef.current) {
+                    toast.error('Network error while queueing bulk translations.');
+                }
+            } finally {
+                if (mountedRef.current) {
+                    setBulkAiBusy(false);
+                }
+            }
+        },
+        [bulkAiBusy, collection.handle, collection.permissions.canEdit, cpPrefix],
+    );
+
+    const handleCopyBulkSeoPrompt = React.useCallback(
+        async (targets: CollectionEntryRow[]) => {
+            if (targets.length === 0) return;
+            const selectedSite =
+                page.props.sites?.find((s) => s.handle === filters.site) ?? page.props.activeSite;
+            const prompt = buildFillSeoMcpPrompt({
+                brandName: page.props.brand?.name || selectedSite?.name,
+                siteUrl: resolveSiteDisplayUrl(selectedSite),
+                collection: collection.handle,
+                entryId: targets.length === 1 ? targets[0].id : undefined,
+                entryIds: targets.length > 1 ? targets.map((t) => t.id) : undefined,
+                site: filters.site || undefined,
+            });
+            const copied = await copyTextToClipboard(prompt);
+            if (copied) {
+                toast.success('Copied SEO MCP prompt to clipboard.');
+            } else {
+                toast.error('Could not copy MCP prompt.');
+            }
+        },
+        [
+            collection.handle,
+            filters.site,
+            page.props.activeSite,
+            page.props.brand?.name,
+            page.props.sites,
+        ],
+    );
+
+    const handleCopyBulkTranslatePrompt = React.useCallback(
+        async (targets: CollectionEntryRow[]) => {
+            if (targets.length === 0) return;
+            const selectedSite =
+                page.props.sites?.find((s) => s.handle === filters.site) ?? page.props.activeSite;
+            const sourceSite = filters.site || page.props.activeSite?.handle || undefined;
+            const availableSites =
+                collection.sites.length > 0
+                    ? collection.sites.map((s) => s.handle)
+                    : (page.props.sites ?? []).map((s) => s.handle);
+            const targetSites = availableSites.filter((handle) => handle !== sourceSite);
+            const prompt = buildTranslateLocalesMcpPrompt({
+                brandName: page.props.brand?.name || selectedSite?.name,
+                siteUrl: resolveSiteDisplayUrl(selectedSite),
+                collection: collection.handle,
+                entryId: targets.length === 1 ? targets[0].id : undefined,
+                entryIds: targets.length > 1 ? targets.map((t) => t.id) : undefined,
+                sourceSite,
+                targetSites,
+            });
+            const copied = await copyTextToClipboard(prompt);
+            if (copied) {
+                toast.success('Copied translation MCP prompt to clipboard.');
+            } else {
+                toast.error('Could not copy MCP prompt.');
+            }
+        },
+        [
+            collection.handle,
+            collection.sites,
+            filters.site,
+            page.props.activeSite,
+            page.props.brand?.name,
+            page.props.sites,
+        ],
+    );
 
     // Aggregate deduplicated external backlinks across selected delete targets.
     const aggregatedBacklinks = React.useMemo<EntryBacklink[]>(() => {
@@ -960,7 +1200,7 @@ export default function EntriesIndex({
                                         <Button
                                             type="button"
                                             size="sm"
-                                            disabled={bulkPending}
+                                            disabled={bulkPending || bulkAiBusy}
                                             onClick={() => executeBulkAction('publish', selectedRows)}
                                             className="h-7 gap-1.5 border-transparent bg-white px-2.5 text-xs text-[var(--p-ink-900)] hover:border-transparent hover:bg-[var(--p-bone-100)]"
                                         >
@@ -971,13 +1211,126 @@ export default function EntriesIndex({
                                     {collection.permissions.canEdit && (
                                         <button
                                             type="button"
-                                            disabled={bulkPending}
+                                            disabled={bulkPending || bulkAiBusy}
                                             onClick={() => executeBulkAction('draft', selectedRows)}
                                             className="inline-flex h-7 items-center gap-1.5 rounded-sm px-2.5 text-xs font-medium text-floating-bar-ink transition-colors hover:bg-surface/10 disabled:opacity-50 cursor-pointer"
                                         >
                                             <FileText className="h-3.5 w-3.5 text-floating-bar-muted" aria-hidden="true" />
                                             <span>Move to Draft</span>
                                         </button>
+                                    )}
+                                    {collection.permissions.canEdit && (
+                                        <DropdownMenu>
+                                            <DropdownMenuTrigger asChild>
+                                                <button
+                                                    type="button"
+                                                    disabled={bulkPending || bulkAiBusy}
+                                                    data-testid="bulk-ai-menu-btn"
+                                                    className="inline-flex h-7 items-center gap-1 rounded-sm px-2.5 text-xs font-medium text-floating-bar-ink transition-colors hover:bg-surface/10 disabled:opacity-50 cursor-pointer"
+                                                >
+                                                    {bulkAiBusy ? (
+                                                        <Loader2
+                                                            className="h-3.5 w-3.5 animate-spin text-ai"
+                                                            aria-hidden="true"
+                                                        />
+                                                    ) : (
+                                                        <AiIcon
+                                                            className="h-3.5 w-3.5 text-ai"
+                                                            strokeWidth={1.75}
+                                                            aria-hidden="true"
+                                                        />
+                                                    )}
+                                                    <span>AI</span>
+                                                    <ChevronDown
+                                                        className="h-3 w-3 text-floating-bar-muted"
+                                                        aria-hidden="true"
+                                                    />
+                                                </button>
+                                            </DropdownMenuTrigger>
+                                            <DropdownMenuContent
+                                                side="top"
+                                                align="end"
+                                                className="w-56"
+                                            >
+                                                {aiTextReady ? (
+                                                    <>
+                                                        <DropdownMenuItem
+                                                            data-testid="bulk-ai-fill-seo-item"
+                                                            disabled={bulkAiBusy}
+                                                            onSelect={() =>
+                                                                void executeBulkAiSeo(selectedRows)
+                                                            }
+                                                            className="gap-2"
+                                                        >
+                                                            <AiIcon
+                                                                className="h-3.5 w-3.5 text-ai"
+                                                                strokeWidth={1.75}
+                                                                aria-hidden="true"
+                                                            />
+                                                            <span>Fill SEO metadata</span>
+                                                        </DropdownMenuItem>
+                                                        {isMultiSite && (
+                                                            <DropdownMenuItem
+                                                                data-testid="bulk-ai-translate-item"
+                                                                disabled={bulkAiBusy}
+                                                                onSelect={() =>
+                                                                    void executeBulkAiTranslate(
+                                                                        selectedRows,
+                                                                    )
+                                                                }
+                                                                className="gap-2"
+                                                            >
+                                                                <Languages
+                                                                    className="h-3.5 w-3.5 text-ai"
+                                                                    strokeWidth={1.75}
+                                                                    aria-hidden="true"
+                                                                />
+                                                                <span>Draft missing locales</span>
+                                                            </DropdownMenuItem>
+                                                        )}
+                                                    </>
+                                                ) : (
+                                                    <>
+                                                        <DropdownMenuItem
+                                                            data-testid="bulk-ai-copy-seo-prompt-item"
+                                                            onSelect={() =>
+                                                                void handleCopyBulkSeoPrompt(
+                                                                    selectedRows,
+                                                                )
+                                                            }
+                                                            className="gap-2"
+                                                        >
+                                                            <Copy
+                                                                className="h-3.5 w-3.5 text-ink-muted"
+                                                                strokeWidth={1.75}
+                                                                aria-hidden="true"
+                                                            />
+                                                            <span>Copy SEO MCP prompt</span>
+                                                        </DropdownMenuItem>
+                                                        {isMultiSite && (
+                                                            <DropdownMenuItem
+                                                                data-testid="bulk-ai-copy-translate-prompt-item"
+                                                                onSelect={() =>
+                                                                    void handleCopyBulkTranslatePrompt(
+                                                                        selectedRows,
+                                                                    )
+                                                                }
+                                                                className="gap-2"
+                                                            >
+                                                                <Copy
+                                                                    className="h-3.5 w-3.5 text-ink-muted"
+                                                                    strokeWidth={1.75}
+                                                                    aria-hidden="true"
+                                                                />
+                                                                <span>
+                                                                    Copy translation MCP prompt
+                                                                </span>
+                                                            </DropdownMenuItem>
+                                                        )}
+                                                    </>
+                                                )}
+                                            </DropdownMenuContent>
+                                        </DropdownMenu>
                                     )}
                                     {collection.permissions.canDelete && (
                                         <>
@@ -987,7 +1340,7 @@ export default function EntriesIndex({
                                             />
                                             <button
                                                 type="button"
-                                                disabled={bulkPending}
+                                                disabled={bulkPending || bulkAiBusy}
                                                 onClick={() => openDeleteConfirm(selectedRows)}
                                                 className="inline-flex h-7 items-center gap-1.5 rounded-sm px-2 text-xs font-medium text-floating-bar-danger transition-colors hover:bg-danger/15 disabled:opacity-50 cursor-pointer"
                                             >

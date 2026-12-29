@@ -7,6 +7,7 @@ import {
     ChevronDown,
     ChevronRight,
     Columns2,
+    Copy,
     Eye,
     FileClock,
     FileText,
@@ -124,7 +125,13 @@ import {
     createBlueprintAjvResolver,
     flattenFormErrors,
 } from '@/lib/blueprintResolver';
+import { copyTextToClipboard } from '@/lib/clipboard';
 import { buildCsrfHeaders, buildJsonHeaders, cpFetch } from '@/lib/csrf';
+import {
+    buildFillSeoMcpPrompt,
+    buildTranslateLocalesMcpPrompt,
+    resolveSiteDisplayUrl,
+} from '@/lib/mcpPrompts';
 import { precognitiveValidate } from '@/lib/precognition';
 import {
     applyBlockActionToList,
@@ -1987,6 +1994,45 @@ function EntryEditorWorkspace(props: EntryEditorPayload) {
     const canWrite =
         mode === 'create' ? collection.permissions.canCreate : collection.permissions.canEdit;
 
+    const handleCopyTranslateMcpPrompt = React.useCallback(async () => {
+        if (!entry.id) return;
+        const missingTargetSites = locales
+            .filter((loc) => !loc.entryId)
+            .map((loc) => loc.site);
+        const originLoc = locales.find((loc) => loc.isOrigin);
+        const prompt = buildTranslateLocalesMcpPrompt({
+            brandName: page.props.brand?.name || activeSite?.name,
+            siteUrl: resolveSiteDisplayUrl(activeSite),
+            entryId: originLoc?.entryId ?? entry.id,
+            collection: collection.handle,
+            sourceSite: originLoc?.entryId ? originLoc.site : entry.site,
+            targetSites: missingTargetSites,
+        });
+        const copied = await copyTextToClipboard(prompt);
+        if (copied) {
+            toast.success('Copied translation MCP prompt to clipboard.');
+        } else {
+            toast.error('Could not copy MCP prompt.');
+        }
+    }, [activeSite, collection.handle, entry.id, entry.site, locales, page.props.brand?.name]);
+
+    const handleCopySeoMcpPrompt = React.useCallback(async () => {
+        if (!entry.id) return;
+        const prompt = buildFillSeoMcpPrompt({
+            brandName: page.props.brand?.name || activeSite?.name,
+            siteUrl: resolveSiteDisplayUrl(activeSite),
+            entryId: entry.id,
+            collection: collection.handle,
+            site: entry.site,
+        });
+        const copied = await copyTextToClipboard(prompt);
+        if (copied) {
+            toast.success('Copied SEO MCP prompt to clipboard.');
+        } else {
+            toast.error('Could not copy MCP prompt.');
+        }
+    }, [activeSite, collection.handle, entry.id, entry.site, page.props.brand?.name]);
+
     const nonLocalizableHandlesSet = React.useMemo(() => {
         if (!props.localization?.isLocalized) {
             return new Set<string>();
@@ -2667,6 +2713,11 @@ function EntryEditorWorkspace(props: EntryEditorPayload) {
                         draftOnlyPolicy={aiConfig?.draftOnlyPolicy ?? true}
                         draftingMissingLocales={draftingMissingLocales}
                         onDraftMissingLocales={handleDraftMissingLocales}
+                        onCopyTranslateMcpPrompt={
+                            mode === 'edit' && entry.id && canWrite
+                                ? handleCopyTranslateMcpPrompt
+                                : undefined
+                        }
                     />
                 </div>
             )}
@@ -2857,6 +2908,11 @@ function EntryEditorWorkspace(props: EntryEditorPayload) {
                     draftOnlyPolicy={aiConfig?.draftOnlyPolicy ?? true}
                     draftingMissingLocales={draftingMissingLocales}
                     onDraftMissingLocales={handleDraftMissingLocales}
+                    onCopyTranslateMcpPrompt={
+                        mode === 'edit' && entry.id && canWrite
+                            ? handleCopyTranslateMcpPrompt
+                            : undefined
+                    }
                 />
             )}
 
@@ -2872,7 +2928,6 @@ function EntryEditorWorkspace(props: EntryEditorPayload) {
                     renderSectionHeader={(section) =>
                         !mainSections.some(isSeoSection) &&
                         sectionHasSeoFields(section) &&
-                        aiTextReady &&
                         mode === 'edit' &&
                         entry.id &&
                         canWrite ? (
@@ -2880,29 +2935,53 @@ function EntryEditorWorkspace(props: EntryEditorPayload) {
                                 <span className="text-[11px] font-semibold uppercase tracking-[0.06em] text-ink-muted">
                                     SEO metadata
                                 </span>
-                                <Button
-                                    type="button"
-                                    variant="outline"
-                                    size="sm"
-                                    disabled={fillingSeo || saving}
-                                    data-testid="ai-fill-seo-sidebar-btn"
-                                    onClick={() => void handleFillSeoMetadata()}
-                                    className="h-7 gap-1.5 px-2 text-[11.5px] font-medium"
-                                >
-                                    {fillingSeo ? (
-                                        <Loader2
-                                            className="h-3 w-3 animate-spin text-ai"
-                                            aria-hidden="true"
-                                        />
-                                    ) : (
+                                {aiTextReady ? (
+                                    <Button
+                                        type="button"
+                                        variant="outline"
+                                        size="sm"
+                                        disabled={fillingSeo || saving}
+                                        data-testid="ai-fill-seo-sidebar-btn"
+                                        onClick={() => void handleFillSeoMetadata()}
+                                        className="h-7 gap-1.5 px-2 text-[11.5px] font-medium"
+                                    >
+                                        {fillingSeo ? (
+                                            <Loader2
+                                                className="h-3 w-3 animate-spin text-ai"
+                                                aria-hidden="true"
+                                            />
+                                        ) : (
+                                            <AiIcon
+                                                className="h-3 w-3 text-ai"
+                                                strokeWidth={1.75}
+                                                aria-hidden="true"
+                                            />
+                                        )}
+                                        <span>{fillingSeo ? 'Filling…' : 'Fill SEO metadata'}</span>
+                                    </Button>
+                                ) : (
+                                    <Button
+                                        type="button"
+                                        variant="outline"
+                                        size="sm"
+                                        disabled={saving}
+                                        data-testid="copy-mcp-seo-prompt-btn"
+                                        onClick={() => void handleCopySeoMcpPrompt()}
+                                        className="h-7 gap-1.5 px-2 text-[11.5px] font-medium"
+                                    >
                                         <AiIcon
                                             className="h-3 w-3 text-ai"
                                             strokeWidth={1.75}
                                             aria-hidden="true"
                                         />
-                                    )}
-                                    <span>{fillingSeo ? 'Filling…' : 'Fill SEO metadata'}</span>
-                                </Button>
+                                        <span>Copy SEO MCP prompt</span>
+                                        <Copy
+                                            className="h-3 w-3 text-ink-muted"
+                                            strokeWidth={1.75}
+                                            aria-hidden="true"
+                                        />
+                                    </Button>
+                                )}
                             </div>
                         ) : null
                     }
@@ -3229,33 +3308,60 @@ function EntryEditorWorkspace(props: EntryEditorPayload) {
                                             it&apos;s shared.
                                         </p>
                                     </div>
-                                    {aiTextReady && mode === 'edit' && entry.id && canWrite && (
-                                        <Button
-                                            type="button"
-                                            variant="outline"
-                                            size="sm"
-                                            disabled={fillingSeo || saving}
-                                            data-testid="ai-fill-seo-btn"
-                                            onClick={() => void handleFillSeoMetadata()}
-                                            className="h-8 gap-1.5 text-[12.5px] font-medium"
-                                        >
-                                            {fillingSeo ? (
-                                                <Loader2
-                                                    className="h-3.5 w-3.5 animate-spin text-ai"
-                                                    aria-hidden="true"
-                                                />
-                                            ) : (
+                                    {mode === 'edit' &&
+                                        entry.id &&
+                                        canWrite &&
+                                        (aiTextReady ? (
+                                            <Button
+                                                type="button"
+                                                variant="outline"
+                                                size="sm"
+                                                disabled={fillingSeo || saving}
+                                                data-testid="ai-fill-seo-btn"
+                                                onClick={() => void handleFillSeoMetadata()}
+                                                className="h-8 gap-1.5 text-[12.5px] font-medium"
+                                            >
+                                                {fillingSeo ? (
+                                                    <Loader2
+                                                        className="h-3.5 w-3.5 animate-spin text-ai"
+                                                        aria-hidden="true"
+                                                    />
+                                                ) : (
+                                                    <AiIcon
+                                                        className="h-3.5 w-3.5 text-ai"
+                                                        strokeWidth={1.75}
+                                                        aria-hidden="true"
+                                                    />
+                                                )}
+                                                <span>
+                                                    {fillingSeo
+                                                        ? 'Filling SEO…'
+                                                        : 'Fill SEO metadata'}
+                                                </span>
+                                            </Button>
+                                        ) : sectionHasSeoFields(section) ? (
+                                            <Button
+                                                type="button"
+                                                variant="outline"
+                                                size="sm"
+                                                disabled={saving}
+                                                data-testid="copy-mcp-seo-prompt-btn"
+                                                onClick={() => void handleCopySeoMcpPrompt()}
+                                                className="h-8 gap-1.5 text-[12.5px] font-medium"
+                                            >
                                                 <AiIcon
                                                     className="h-3.5 w-3.5 text-ai"
                                                     strokeWidth={1.75}
                                                     aria-hidden="true"
                                                 />
-                                            )}
-                                            <span>
-                                                {fillingSeo ? 'Filling SEO…' : 'Fill SEO metadata'}
-                                            </span>
-                                        </Button>
-                                    )}
+                                                <span>Copy SEO MCP prompt</span>
+                                                <Copy
+                                                    className="h-3 w-3 text-ink-muted"
+                                                    strokeWidth={1.75}
+                                                    aria-hidden="true"
+                                                />
+                                            </Button>
+                                        ) : null)}
                                 </div>
                             ) : null
                         }

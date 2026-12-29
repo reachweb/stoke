@@ -2393,4 +2393,125 @@ describe('Entries/Edit.tsx Wave 6 AI surfaces', () => {
         expect(previewCard).toHaveTextContent('Edited Nested SEO Title');
         expect(previewCard).not.toHaveTextContent('Quiet tools for editorial work');
     });
+
+    it('renders zero-key Copy MCP prompt buttons for Localizations & SEO and uses coral bg-signal active section tab underline', async () => {
+        setupSharedProps(makeDisabledAiConfig());
+        const writeText = vi.fn().mockResolvedValue(undefined);
+        Object.defineProperty(navigator, 'clipboard', {
+            value: { writeText },
+            configurable: true,
+        });
+
+        const payload = makeEntryPayload();
+        renderWithTooltip(<EntriesEditPage {...payload} />);
+
+        // Active BlueprintSectionTabs underline uses coral `bg-signal`, never `bg-ink`
+        const contentTab = screen.getByRole('tab', { name: 'Content' });
+        const activeUnderline = contentTab.querySelector('span[aria-hidden="true"]');
+        expect(activeUnderline).toHaveClass('bg-signal');
+        expect(activeUnderline).not.toHaveClass('bg-ink');
+
+        // Zero-key LocalizationPanel renders Copy MCP translation prompt button
+        const translatePromptBtn = screen.getByTestId('copy-mcp-translate-prompt-btn');
+        expect(translatePromptBtn).toHaveTextContent('Copy MCP translation prompt');
+        fireEvent.click(translatePromptBtn);
+        await waitFor(() => {
+            expect(writeText).toHaveBeenCalledWith(
+                'On Fieldnotes (https://fieldnotes.dev), run the Stoke MCP prompt `translate_missing_locales` with entry_id="01JARTICLE0000000000000001", collection="articles", source_site="default", target_sites="fr", and save translated drafts via `upsert_entry`.',
+            );
+        });
+        expect(mocks.toastSuccess).toHaveBeenCalledWith(
+            'Copied translation MCP prompt to clipboard.',
+        );
+
+        // Zero-key SEO section header renders Copy SEO MCP prompt button
+        const seoTab = screen.getByRole('tab', { name: 'SEO' });
+        fireEvent.click(seoTab);
+        expect(seoTab.querySelector('span[aria-hidden="true"]')).toHaveClass('bg-signal');
+
+        const seoPromptBtn = screen.getByTestId('copy-mcp-seo-prompt-btn');
+        expect(seoPromptBtn).toHaveTextContent('Copy SEO MCP prompt');
+        fireEvent.click(seoPromptBtn);
+        await waitFor(() => {
+            expect(writeText).toHaveBeenLastCalledWith(
+                'On Fieldnotes (https://fieldnotes.dev), run the Stoke MCP prompt `fill_seo_metadata` with collection="articles", entry_id="01JARTICLE0000000000000001", site="default", and save updates via `upsert_entry`.',
+            );
+        });
+        expect(mocks.toastSuccess).toHaveBeenCalledWith('Copied SEO MCP prompt to clipboard.');
+    });
+
+    it('copies origin entryId and origin sourceSite when viewing a non-origin localization in Entries/Edit', async () => {
+        setupSharedProps(makeDisabledAiConfig());
+        const writeText = vi.fn().mockResolvedValue(undefined);
+        Object.defineProperty(navigator, 'clipboard', {
+            value: { writeText },
+            configurable: true,
+        });
+
+        const base = makeEntryPayload();
+        const nonOriginPayload: EntryEditorPayload = {
+            ...base,
+            entry: {
+                ...base.entry,
+                id: '01JFR000000000000000000002',
+                site: 'fr',
+                originId: '01JORIGIN00000000000000001',
+                slug: 'outils-calmes',
+            },
+            localization: {
+                isLocalized: true,
+                originEntryId: '01JORIGIN00000000000000001',
+                originSite: 'default',
+                originCode: 'EN',
+                originName: 'Fieldnotes Journal',
+                originEditUrl: '/cp/collections/articles/entries/01JORIGIN00000000000000001',
+                nonLocalizableFields: [],
+                outdatedFields: [],
+            },
+            locales: [
+                {
+                    site: 'default',
+                    name: 'Fieldnotes Journal',
+                    locale: 'en',
+                    code: 'EN',
+                    isOrigin: true,
+                    isCurrent: false,
+                    entryId: '01JORIGIN00000000000000001',
+                    status: 'published',
+                    editUrl: '/cp/collections/articles/entries/01JORIGIN00000000000000001',
+                },
+                {
+                    site: 'fr',
+                    name: 'Fieldnotes FR',
+                    locale: 'fr',
+                    code: 'FR',
+                    isOrigin: false,
+                    isCurrent: true,
+                    entryId: '01JFR000000000000000000002',
+                    status: 'draft',
+                    editUrl: '/cp/collections/articles/entries/01JFR000000000000000000002',
+                },
+                {
+                    site: 'de',
+                    name: 'Fieldnotes DE',
+                    locale: 'de',
+                    code: 'DE',
+                    isOrigin: false,
+                    isCurrent: false,
+                    entryId: null,
+                    status: null,
+                    editUrl: null,
+                },
+            ],
+        };
+
+        renderWithTooltip(<EntriesEditPage {...nonOriginPayload} />);
+
+        fireEvent.click(screen.getByTestId('copy-mcp-translate-prompt-btn'));
+        await waitFor(() => {
+            expect(writeText).toHaveBeenCalledWith(
+                'On Fieldnotes (https://fieldnotes.dev), run the Stoke MCP prompt `translate_missing_locales` with entry_id="01JORIGIN00000000000000001", collection="articles", source_site="default", target_sites="de", and save translated drafts via `upsert_entry`.',
+            );
+        });
+    });
 });

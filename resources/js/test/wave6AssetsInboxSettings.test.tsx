@@ -441,6 +441,13 @@ describe('Assets Wave 6 AI components', () => {
         expect(screen.queryByTestId('assets-generate-alt-btn')).not.toBeInTheDocument();
         expect(screen.queryByTestId('assets-generate-image-btn')).not.toBeInTheDocument();
         expect(screen.queryByTestId('inspector-generate-alt-btn')).not.toBeInTheDocument();
+
+        // Zero-API-key fallback exposes the quiet alt-text MCP prompt trigger opening zero-key dialog
+        const copyAltTrigger = screen.getByTestId('assets-copy-alt-mcp-prompt-btn');
+        expect(copyAltTrigger).toHaveTextContent('Copy alt-text MCP prompt');
+        fireEvent.click(copyAltTrigger);
+        expect(screen.getByTestId('alt-text-zero-key-notice')).toBeInTheDocument();
+        expect(screen.getByTestId('start-alt-text-workflow-btn')).toBeDisabled();
         unmount();
 
         mockPageProps = { ...baseSharedProps(true), ...basePayload };
@@ -461,6 +468,12 @@ describe('Assets Wave 6 AI components', () => {
         );
         expect(screen.getByTestId('assets-generate-image-btn')).toBeInTheDocument();
 
+        // Opening GenerateAltTextDialog from Assets/Index always shows `Tier: cheapest`
+        // matching `AssetAltTextAgent`'s `Model::Cheapest` even when global modelTier is balanced.
+        fireEvent.click(screen.getByTestId('assets-generate-alt-btn'));
+        expect(screen.getByTestId('generate-alt-text-dialog')).toHaveTextContent('Tier: cheapest');
+        fireEvent.click(screen.getByRole('button', { name: 'Cancel' }));
+
         // Inline alt text generate in right inspector
         fireEvent.click(screen.getByTestId('inspector-generate-alt-btn'));
         await waitFor(() => {
@@ -479,7 +492,7 @@ describe('Assets Wave 6 AI components', () => {
         );
     });
 
-    it('sends recursive flag for missing scope, omits it for selected scope, uses neutral toast on 0 staged, and shows Tier: cheapest', async () => {
+    it('sends recursive flag for missing scope, omits it for selected scope, uses neutral toast on 0 staged, and renders real modelTier', async () => {
         const fetchMock = vi.fn().mockImplementation(async () =>
             new Response(
                 JSON.stringify({
@@ -508,10 +521,10 @@ describe('Assets Wave 6 AI components', () => {
             />,
         );
 
-        // Info strip accurately reflects AssetAltTextAgent's cheapest tier
-        expect(screen.getByTestId('generate-alt-text-dialog')).toHaveTextContent('Tier: cheapest');
-        expect(screen.getByTestId('generate-alt-text-dialog')).not.toHaveTextContent(
-            'Tier: smartest',
+        // Info strip renders the real modelTier and durable 50-image workflow copy
+        expect(screen.getByTestId('generate-alt-text-dialog')).toHaveTextContent('Tier: smartest');
+        expect(screen.getByTestId('generate-alt-text-dialog')).toHaveTextContent(
+            'Up to 50 images per workflow',
         );
 
         fireEvent.click(screen.getByTestId('start-alt-text-workflow-btn'));
@@ -530,7 +543,7 @@ describe('Assets Wave 6 AI components', () => {
         });
         expect(mocks.toastSuccess).not.toHaveBeenCalled();
 
-        // Switch scope to selected -> recursive must not be sent
+        // Switch scope to selected -> description adapts cleanly and recursive must not be sent
         rerender(
             <GenerateAltTextDialog
                 open
@@ -545,6 +558,12 @@ describe('Assets Wave 6 AI components', () => {
             />,
         );
         fireEvent.click(screen.getByLabelText(/Selected assets/i));
+        expect(screen.getByTestId('generate-alt-text-dialog')).toHaveTextContent(
+            'Generate alt text for the selected image in stories',
+        );
+        expect(screen.getByTestId('generate-alt-text-dialog')).not.toHaveTextContent(
+            "don't have alt text yet",
+        );
         fireEvent.click(screen.getByTestId('start-alt-text-workflow-btn'));
         await waitFor(() => {
             expect(fetchMock).toHaveBeenCalledTimes(2);
@@ -559,6 +578,129 @@ describe('Assets Wave 6 AI components', () => {
             language: 'en',
         });
         expect(selectedBody).not.toHaveProperty('recursive');
+    });
+
+    it('handles durable 202 Accepted workflow dispatch, alreadyRunning deduplication, site-identified MCP prompt copy, and zero-key mode in GenerateAltTextDialog', async () => {
+        const writeText = vi.fn().mockResolvedValue(undefined);
+        Object.defineProperty(navigator, 'clipboard', {
+            value: { writeText },
+            configurable: true,
+        });
+
+        let callCount = 0;
+        const fetchMock = vi.fn(async () => {
+            callCount += 1;
+            if (callCount === 1) {
+                return new Response(
+                    JSON.stringify({
+                        ok: true,
+                        workflowRunId: 'wf_alt_202',
+                        alreadyRunning: false,
+                        totalCount: 14,
+                        status: 'queued',
+                        inboxUrl: '/cp/ai-inbox?tab=alt-text',
+                        message:
+                            'Queued alt-text generation for 14 images. Track progress and approve in AI / MCP Inbox.',
+                    }),
+                    { status: 202, headers: { 'Content-Type': 'application/json' } },
+                );
+            }
+            return new Response(
+                JSON.stringify({
+                    ok: true,
+                    workflowRunId: 'wf_alt_202',
+                    alreadyRunning: true,
+                    totalCount: 14,
+                    status: 'queued',
+                    inboxUrl: '/cp/ai-inbox?tab=alt-text',
+                    message: 'A bulk alt-text batch for these 14 images is already running.',
+                }),
+                { status: 200, headers: { 'Content-Type': 'application/json' } },
+            );
+        });
+        vi.stubGlobal('fetch', fetchMock);
+
+        const onStaged = vi.fn();
+        const onOpenChange = vi.fn();
+        const { rerender } = render(
+            <GenerateAltTextDialog
+                open
+                onOpenChange={onOpenChange}
+                cpPrefix="/cp"
+                folder="images/2026"
+                missingAltCount={14}
+                selectedAsset={makeRasterAsset({ path: 'images/2026/desk.jpg' })}
+                sites={[SITE_EN]}
+                modelTier="balanced"
+                brandName="Fieldnotes Journal"
+                siteUrl="https://fieldnotes.dev"
+                onStaged={onStaged}
+            />,
+        );
+
+        // Copy folder MCP prompt names the site and real `generate_alt_text` prompt
+        fireEvent.click(screen.getByTestId('copy-mcp-alt-prompt-btn'));
+        await waitFor(() => {
+            expect(writeText).toHaveBeenCalledWith(
+                'On Fieldnotes Journal (https://fieldnotes.dev), run the Stoke MCP prompt `generate_alt_text` with folder="images/2026", locale="en", and save each proposed alt text via `update_asset_meta`.',
+            );
+        });
+
+        // Start workflow handles 202 Accepted durable response with Inbox toast action
+        fireEvent.click(screen.getByTestId('start-alt-text-workflow-btn'));
+        await waitFor(() => {
+            expect(mocks.toastSuccess).toHaveBeenCalledWith(
+                'Queued alt-text generation for 14 images. Track progress and approve in AI / MCP Inbox.',
+                expect.objectContaining({
+                    action: expect.objectContaining({ label: 'Review in Inbox' }),
+                }),
+            );
+        });
+        const queuedCall = mocks.toastSuccess.mock.calls.find(
+            ([msg]) => typeof msg === 'string' && msg.includes('Queued alt-text generation'),
+        );
+        const action = (queuedCall?.[1] as { action?: { onClick: () => void } } | undefined)
+            ?.action;
+        action?.onClick();
+        expect(mocks.visit).toHaveBeenCalledWith('/cp/ai-inbox?tab=alt-text');
+        expect(onStaged).toHaveBeenCalledWith(14, '/cp/ai-inbox?tab=alt-text');
+
+        // Deduplicated alreadyRunning response uses neutral toast
+        fireEvent.click(screen.getByTestId('start-alt-text-workflow-btn'));
+        await waitFor(() => {
+            expect(mocks.toast).toHaveBeenCalledWith(
+                'A bulk alt-text batch for these 14 images is already running.',
+                expect.objectContaining({ action: expect.any(Object) }),
+            );
+        });
+
+        // Zero-key mode disables Start workflow and promotes Copy MCP prompt as primary action
+        rerender(
+            <GenerateAltTextDialog
+                open
+                onOpenChange={onOpenChange}
+                cpPrefix="/cp"
+                folder="images/2026"
+                missingAltCount={14}
+                selectedAsset={makeRasterAsset({ path: 'images/2026/desk.jpg' })}
+                sites={[SITE_EN]}
+                brandName="Fieldnotes Journal"
+                siteUrl="https://fieldnotes.dev"
+                aiAltTextEnabled={false}
+                onStaged={onStaged}
+            />,
+        );
+        expect(screen.getByTestId('alt-text-zero-key-notice')).toHaveTextContent(
+            'Settings → AI',
+        );
+        expect(screen.getByTestId('start-alt-text-workflow-btn')).toBeDisabled();
+        fireEvent.click(screen.getByLabelText(/Selected assets/i));
+        fireEvent.click(screen.getByTestId('copy-mcp-alt-prompt-btn'));
+        await waitFor(() => {
+            expect(writeText).toHaveBeenLastCalledWith(
+                'On Fieldnotes Journal (https://fieldnotes.dev), inspect the Stoke asset "images/2026/desk.jpg", write concise accessible alt text in locale "en", and save it using the Stoke MCP tool `update_asset_meta` with path="images/2026/desk.jpg".',
+            );
+        });
     });
 
     it('falls back to saving plain transcript without segments when PUT /cp/assets/meta returns 422', async () => {
@@ -1196,6 +1338,200 @@ describe('AiInbox/Index.tsx Wave 6 tabs, workflows, and source filter', () => {
                 'Approved 1 alt-text proposal (1 skipped for individual review).',
             );
         });
+    });
+
+    it('renders durable bulk_alt_text and bulk_seo progress bars, tabular-nums counts, mono metadata, and Cancel action', async () => {
+        const base = makeWave6InboxPayload();
+        const batchPayload: AiInboxPayload = {
+            ...base,
+            workflows: [
+                {
+                    runId: 'wf_bulk_alt_1',
+                    workflow: 'stoke.ai_bulk_alt_text',
+                    kind: 'bulk_alt_text',
+                    taskId: null,
+                    title: 'Bulk alt text · images/2026',
+                    subtitle: '8/14 images processed',
+                    status: 'running',
+                    awaitingApproval: false,
+                    pendingApprovals: [],
+                    canApprove: false,
+                    canReject: false,
+                    canCancel: true,
+                    decideUrl: null,
+                    cancelUrl: '/cp/ai/workflows/wf_bulk_alt_1/cancel',
+                    createdRelative: '18s ago',
+                    processedItems: 8,
+                    totalItems: 14,
+                    succeededItems: 8,
+                    failedItems: 0,
+                    model: 'gpt-4o-mini',
+                    totalTokens: 4200,
+                },
+                {
+                    runId: 'wf_bulk_seo_2',
+                    workflow: 'stoke.ai_bulk_seo',
+                    kind: 'bulk_seo',
+                    taskId: null,
+                    title: 'Bulk SEO metadata · Articles',
+                    subtitle: '12 entries queued',
+                    status: 'pending',
+                    awaitingApproval: false,
+                    pendingApprovals: [],
+                    canApprove: false,
+                    canReject: false,
+                    canCancel: true,
+                    decideUrl: null,
+                    cancelUrl: '/cp/ai/workflows/wf_bulk_seo_2/cancel',
+                    createdRelative: 'just now',
+                    processedItems: 0,
+                    totalItems: 12,
+                    succeededItems: 0,
+                    failedItems: 1,
+                    model: null,
+                    totalTokens: 0,
+                },
+            ],
+        };
+        mockPageProps = { ...baseSharedProps(true), ...batchPayload };
+        const fetchMock = vi.fn().mockResolvedValue(
+            new Response(JSON.stringify({ ok: true, message: 'Workflow cancelled.' }), {
+                status: 200,
+                headers: { 'Content-Type': 'application/json' },
+            }),
+        );
+        vi.stubGlobal('fetch', fetchMock);
+
+        renderWithTooltip(<AiInboxPage />);
+
+        const altRow = screen.getByTestId('workflow-row-wf_bulk_alt_1');
+        expect(altRow).toHaveTextContent('Bulk alt text · images/2026');
+        const altBar = screen.getByTestId('workflow-progress-bar-wf_bulk_alt_1');
+        expect(altBar).toHaveAttribute('role', 'progressbar');
+        expect(altBar).toHaveAttribute('aria-valuenow', '8');
+        expect(altBar).toHaveAttribute('aria-valuemax', '14');
+        expect(altBar.firstElementChild).toHaveStyle({ width: '57%' });
+        expect(altBar.firstElementChild).toHaveClass('bg-ai');
+        expect(screen.getByTestId('workflow-progress-count-wf_bulk_alt_1')).toHaveTextContent(
+            '8 / 14',
+        );
+        expect(screen.getByTestId('workflow-progress-meta-wf_bulk_alt_1')).toHaveTextContent(
+            'gpt-4o-mini · 4.2k tokens · 18s ago',
+        );
+
+        const seoRow = screen.getByTestId('workflow-row-wf_bulk_seo_2');
+        expect(seoRow).toHaveTextContent('Bulk SEO metadata · Articles');
+        expect(seoRow).toHaveTextContent('Queued');
+        expect(screen.getByTestId('workflow-progress-count-wf_bulk_seo_2')).toHaveTextContent(
+            '0 / 12',
+        );
+        expect(screen.getByTestId('workflow-progress-meta-wf_bulk_seo_2')).toHaveTextContent(
+            '1 failed · just now',
+        );
+
+        fireEvent.click(screen.getByTestId('cancel-workflow-wf_bulk_alt_1'));
+        await waitFor(() => {
+            expect(fetchMock).toHaveBeenCalledWith(
+                '/cp/ai/workflows/wf_bulk_alt_1/cancel',
+                expect.objectContaining({ method: 'POST' }),
+            );
+        });
+    });
+
+    it('renders failed/budget-exhausted batch workflows with error icon (not green checkmark) and polls every 2.5s for active batches', async () => {
+        vi.useFakeTimers();
+        try {
+            const base = makeWave6InboxPayload();
+            const payload: AiInboxPayload = {
+                ...base,
+                workflows: [
+                    {
+                        runId: 'wf_running_batch',
+                        workflow: 'stoke.ai_bulk_seo',
+                        kind: 'bulk_seo',
+                        taskId: null,
+                        title: 'Bulk SEO metadata · Articles',
+                        subtitle: '2/5 entries processed',
+                        status: 'running',
+                        awaitingApproval: false,
+                        pendingApprovals: [],
+                        canApprove: false,
+                        canReject: false,
+                        canCancel: true,
+                        decideUrl: null,
+                        cancelUrl: '/cp/ai/workflows/wf_running_batch/cancel',
+                        createdRelative: '5s ago',
+                        processedItems: 2,
+                        totalItems: 5,
+                        succeededItems: 2,
+                        failedItems: 0,
+                        model: 'gpt-4o-mini',
+                        totalTokens: 900,
+                    },
+                    {
+                        runId: 'wf_failed_batch',
+                        workflow: 'stoke.ai_bulk_alt_text',
+                        kind: 'bulk_alt_text',
+                        taskId: null,
+                        title: 'Bulk alt text · heroes',
+                        subtitle: '0/3 · daily token budget reached',
+                        status: 'failed',
+                        awaitingApproval: false,
+                        pendingApprovals: [],
+                        canApprove: false,
+                        canReject: false,
+                        canCancel: false,
+                        decideUrl: null,
+                        cancelUrl: '/cp/ai/workflows/wf_failed_batch/cancel',
+                        createdRelative: '1m ago',
+                    },
+                    {
+                        runId: 'wf_ok_batch',
+                        workflow: 'stoke.ai_bulk_seo',
+                        kind: 'bulk_seo',
+                        taskId: null,
+                        title: 'Bulk SEO metadata · Guides',
+                        subtitle: '3 proposals awaiting approval',
+                        status: 'completed',
+                        awaitingApproval: false,
+                        pendingApprovals: [],
+                        canApprove: false,
+                        canReject: false,
+                        canCancel: false,
+                        decideUrl: null,
+                        cancelUrl: '/cp/ai/workflows/wf_ok_batch/cancel',
+                        createdRelative: '2m ago',
+                    },
+                ],
+            };
+            mockPageProps = { ...baseSharedProps(true), ...payload };
+
+            renderWithTooltip(<AiInboxPage />);
+
+            expect(
+                screen.getByTestId('workflow-status-failed-wf_failed_batch'),
+            ).toBeInTheDocument();
+            expect(
+                screen.queryByTestId('workflow-status-completed-wf_failed_batch'),
+            ).not.toBeInTheDocument();
+            expect(
+                screen.getByTestId('workflow-status-completed-wf_ok_batch'),
+            ).toBeInTheDocument();
+
+            // 2.5s lightweight progress poll fires even without waiting for 4s offline fallback
+            vi.advanceTimersByTime(2500);
+            expect(mocks.reload).toHaveBeenCalledWith({
+                only: [
+                    'workflows',
+                    'altTextProposals',
+                    'seoProposals',
+                    'summary',
+                    'aiPendingCount',
+                ],
+            });
+        } finally {
+            vi.useRealTimers();
+        }
     });
 });
 

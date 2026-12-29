@@ -70,6 +70,7 @@ import {
     formatAssetBytes,
     isFocalPointSupported,
 } from '@/lib/focalPoint';
+import { resolveSiteDisplayUrl } from '@/lib/mcpPrompts';
 import { cn } from '@/lib/utils';
 import type { SharedPageProps, SharedSite } from '@/types/inertia';
 import type {
@@ -593,6 +594,12 @@ function AssetsIndexContent() {
     const missingRasterAltCount = summary.missingRasterAltCount ?? summary.missingAltCount;
     const isRecursive =
         props.filters.recursive ?? (!props.filters.folder || Boolean(props.filters.q));
+    const activeSiteUrl = resolveSiteDisplayUrl(props.activeSite ?? props.sites?.[0]);
+    const showZeroKeyAltPromptBtn =
+        !aiAltTextReady &&
+        props.permissions.canEdit &&
+        props.filters.mime !== 'audio' &&
+        missingRasterAltCount > 0;
     const activeUploadsCount = uploadQueue.filter(
         (i) => i.status === 'queued' || i.status === 'uploading',
     ).length;
@@ -824,6 +831,7 @@ function AssetsIndexContent() {
 
                             {/* Action Row (`frame:dcogwqss4l`, `frame:37uxvq40fm`, `frame:nrjqlojx8t`) */}
                             {(aiAltTextReady ||
+                                showZeroKeyAltPromptBtn ||
                                 aiImagesReady ||
                                 props.permissions.canCreateFolder ||
                                 props.permissions.canUpload) && (
@@ -852,6 +860,23 @@ function AssetsIndexContent() {
                                                 </span>
                                             </Button>
                                         )}
+                                    {showZeroKeyAltPromptBtn && (
+                                        <Button
+                                            type="button"
+                                            variant="outline"
+                                            size="sm"
+                                            data-testid="assets-copy-alt-mcp-prompt-btn"
+                                            onClick={() => setAltTextDialogOpen(true)}
+                                            className="h-8 gap-1.5 text-[12.5px]"
+                                        >
+                                            <AiIcon
+                                                className="h-3.5 w-3.5 text-ai"
+                                                strokeWidth={1.75}
+                                                aria-hidden="true"
+                                            />
+                                            <span>Copy alt-text MCP prompt</span>
+                                        </Button>
+                                    )}
                                     {props.permissions.canCreateFolder && (
                                         <Button
                                             type="button"
@@ -1681,7 +1706,10 @@ function AssetsIndexContent() {
                 missingAltCount={missingRasterAltCount}
                 selectedAsset={selectedAsset}
                 sites={props.sites ?? EMPTY_SITES}
-                modelTier={props.ai?.modelTier ?? 'cheapest'}
+                modelTier="cheapest"
+                brandName={props.brand?.name}
+                siteUrl={activeSiteUrl}
+                aiAltTextEnabled={aiAltTextReady}
                 onStaged={() => {
                     router.reload({ only: ['assets', 'summary', 'aiPendingCount'] });
                 }}

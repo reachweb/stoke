@@ -183,6 +183,15 @@ function proposalHasNonAltChanges(proposal: AiAltTextProposalDto): boolean {
     );
 }
 
+function formatCompactTokens(tokens: number): string {
+    if (tokens >= 1000) {
+        const k = tokens / 1000;
+        const formatted = k >= 100 ? Math.round(k).toString() : k.toFixed(1).replace(/\.0$/, '');
+        return `${formatted}k tokens`;
+    }
+    return `${tokens} ${tokens === 1 ? 'token' : 'tokens'}`;
+}
+
 function getInitialTab(
     pendingReviewsCount: number,
     altProposalsCount: number,
@@ -209,14 +218,18 @@ const EMPTY_WORKFLOWS: AiActiveWorkflowDto[] = [];
 const EMPTY_ALT_PROPOSALS: AiAltTextProposalDto[] = [];
 const EMPTY_SEO_PROPOSALS: AiSeoProposalDto[] = [];
 
-const LIVE_RELOAD_PROPS = [
-    'activity',
-    'reviews',
+const BATCH_PROGRESS_RELOAD_PROPS = [
     'workflows',
     'altTextProposals',
     'seoProposals',
     'summary',
     'aiPendingCount',
+];
+
+const LIVE_RELOAD_PROPS = [
+    'activity',
+    'reviews',
+    ...BATCH_PROGRESS_RELOAD_PROPS,
 ];
 
 /**
@@ -445,6 +458,26 @@ export default function AiInboxPage() {
             ),
         [workflows],
     );
+    const hasActiveBatchWorkflow = React.useMemo(
+        () =>
+            activeWorkflowRows.some(
+                (w) => w.kind === 'bulk_alt_text' || w.kind === 'bulk_seo',
+            ),
+        [activeWorkflowRows],
+    );
+
+    // Poll lightweight progress props every 2.5s while any batch alt-text or SEO workflow is
+    // active (even when Reverb is connected) so progress bars never lag 1 step behind `workflow_steps`.
+    React.useEffect(() => {
+        if (!hasActiveBatchWorkflow) return;
+        const timer = setInterval(() => {
+            if (mountedRef.current) {
+                router.reload({ only: BATCH_PROGRESS_RELOAD_PROPS });
+            }
+        }, 2500);
+        return () => clearInterval(timer);
+    }, [hasActiveBatchWorkflow]);
+
     const recentCompletedWorkflows = React.useMemo(
         () =>
             workflows
@@ -1013,6 +1046,114 @@ export default function AiInboxPage() {
                                 <div className="space-y-2.5">
                                     {activeWorkflowRows.map((wf) => {
                                         const isBusy = busyWorkflowRunId === wf.runId;
+                                        const isBatchProgress =
+                                            (wf.kind === 'bulk_alt_text' ||
+                                                wf.kind === 'bulk_seo') &&
+                                            wf.totalItems != null &&
+                                            wf.totalItems > 0;
+                                        const totalItems = wf.totalItems ?? 0;
+                                        const processedItems = isBatchProgress
+                                            ? Math.max(
+                                                  0,
+                                                  Math.min(wf.processedItems ?? 0, totalItems),
+                                              )
+                                            : 0;
+                                        const progressPercent =
+                                            isBatchProgress && totalItems > 0
+                                                ? Math.round((processedItems / totalItems) * 100)
+                                                : 0;
+
+                                        if (isBatchProgress) {
+                                            const metaParts: string[] = [];
+                                            if (wf.model) {
+                                                metaParts.push(wf.model);
+                                            }
+                                            if (wf.totalTokens != null && wf.totalTokens > 0) {
+                                                metaParts.push(
+                                                    formatCompactTokens(wf.totalTokens),
+                                                );
+                                            }
+                                            if (wf.failedItems != null && wf.failedItems > 0) {
+                                                metaParts.push(`${wf.failedItems} failed`);
+                                            }
+                                            if (metaParts.length === 0 && wf.subtitle) {
+                                                metaParts.push(wf.subtitle);
+                                            }
+                                            metaParts.push(wf.createdRelative);
+
+                                            return (
+                                                <div
+                                                    key={wf.runId}
+                                                    data-testid={`workflow-row-${wf.runId}`}
+                                                    className="flex flex-wrap items-center gap-x-3 gap-y-2 rounded-lg border border-border bg-canvas/50 px-3.5 py-2.5"
+                                                >
+                                                    <div className="flex min-w-0 items-center gap-2">
+                                                        <AiIcon
+                                                            className="h-4 w-4 shrink-0 text-ai"
+                                                            strokeWidth={1.75}
+                                                            aria-hidden="true"
+                                                        />
+                                                        <span className="truncate text-[13px] font-semibold text-ink">
+                                                            {wf.title}
+                                                        </span>
+                                                        {wf.status === 'pending' && (
+                                                            <span className="inline-flex shrink-0 items-center gap-1 rounded-xs border border-ai-border bg-ai-soft px-1.5 py-0.5 text-[10.5px] font-medium text-ai">
+                                                                Queued
+                                                            </span>
+                                                        )}
+                                                    </div>
+
+                                                    <div className="flex min-w-[160px] flex-1 items-center gap-2.5">
+                                                        <div
+                                                            role="progressbar"
+                                                            aria-label={wf.title}
+                                                            aria-valuemin={0}
+                                                            aria-valuemax={totalItems}
+                                                            aria-valuenow={processedItems}
+                                                            data-testid={`workflow-progress-bar-${wf.runId}`}
+                                                            className="h-1.5 min-w-[96px] flex-1 overflow-hidden rounded-full bg-subtle"
+                                                        >
+                                                            <div
+                                                                style={{
+                                                                    width: `${progressPercent}%`,
+                                                                }}
+                                                                className="h-full rounded-full bg-ai transition-all duration-300"
+                                                            />
+                                                        </div>
+                                                        <span
+                                                            data-testid={`workflow-progress-count-${wf.runId}`}
+                                                            className="shrink-0 font-mono text-[12px] font-medium text-ink tabular-nums"
+                                                        >
+                                                            {processedItems} / {totalItems}
+                                                        </span>
+                                                    </div>
+
+                                                    <span
+                                                        data-testid={`workflow-progress-meta-${wf.runId}`}
+                                                        className="truncate font-mono text-[11.5px] text-ink-muted tabular-nums"
+                                                    >
+                                                        {metaParts.join(' · ')}
+                                                    </span>
+
+                                                    {wf.canCancel && (
+                                                        <Button
+                                                            type="button"
+                                                            variant="ghost"
+                                                            size="sm"
+                                                            disabled={isBusy}
+                                                            data-testid={`cancel-workflow-${wf.runId}`}
+                                                            onClick={() =>
+                                                                void handleCancelWorkflow(wf)
+                                                            }
+                                                            className="h-7 shrink-0 px-2 text-[12px] text-ink-secondary hover:text-ink"
+                                                        >
+                                                            Cancel
+                                                        </Button>
+                                                    )}
+                                                </div>
+                                            );
+                                        }
+
                                         return (
                                             <div
                                                 key={wf.runId}
@@ -1249,18 +1390,24 @@ export default function AiInboxPage() {
                                     {recentCompletedWorkflows.map((wf) => (
                                         <div
                                             key={wf.runId}
+                                            data-testid={`workflow-recent-${wf.runId}`}
+                                            data-workflow-status={wf.status}
                                             className="flex flex-wrap items-center justify-between gap-2 py-1.5 text-[12px] text-ink-muted"
                                         >
                                             <div className="flex min-w-0 items-center gap-2">
                                                 {wf.status === 'completed' ? (
                                                     <CheckCircle2
+                                                        data-testid={`workflow-status-completed-${wf.runId}`}
                                                         className="h-3.5 w-3.5 shrink-0 text-published"
                                                         strokeWidth={1.75}
+                                                        aria-label="Completed"
                                                     />
                                                 ) : (
                                                     <XCircle
+                                                        data-testid={`workflow-status-failed-${wf.runId}`}
                                                         className="h-3.5 w-3.5 shrink-0 text-danger"
                                                         strokeWidth={1.75}
+                                                        aria-label="Failed"
                                                     />
                                                 )}
                                                 <span className="truncate font-medium text-ink-secondary">

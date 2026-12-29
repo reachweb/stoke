@@ -12,6 +12,7 @@ import {
     AlertTriangle,
     ArrowUpRight,
     CheckCircle2,
+    Copy,
     Diff,
     Globe2,
     Languages,
@@ -50,6 +51,8 @@ export interface LocalizationPanelProps {
     draftOnlyPolicy?: boolean;
     draftingMissingLocales?: boolean;
     onDraftMissingLocales?: () => void | Promise<void>;
+    /** Zero-API-key fallback copying a site-identified `translate_missing_locales` MCP prompt. */
+    onCopyTranslateMcpPrompt?: () => void | Promise<void>;
     className?: string;
 }
 
@@ -74,6 +77,7 @@ export function LocalizationPanel({
     draftOnlyPolicy = true,
     draftingMissingLocales = false,
     onDraftMissingLocales,
+    onCopyTranslateMcpPrompt,
     className,
 }: LocalizationPanelProps) {
     if (locales.length === 0) {
@@ -296,7 +300,7 @@ export function LocalizationPanel({
                 </div>
             )}
 
-            {/* AI Draft Missing Locales Trigger (`frame:gwlp7turlq`, `frame:y09kmyp1b6`) */}
+            {/* AI Draft Missing Locales Trigger (`frame:gwlp7turlq`, `frame:y09kmyp1b6`) or Zero-Key MCP Prompt */}
             {aiTranslateEnabled &&
                 canLocalize &&
                 missingCount > 0 &&
@@ -327,6 +331,26 @@ export function LocalizationPanel({
                                 ? 'Creates in-review drafts in AI / MCP Inbox'
                                 : 'Creates draft localizations in AI / MCP Inbox'}
                         </p>
+                    </div>
+                )}
+            {!aiTranslateEnabled &&
+                canLocalize &&
+                missingCount > 0 &&
+                onCopyTranslateMcpPrompt && (
+                    <div className="border-t border-border pt-2.5">
+                        <Button
+                            type="button"
+                            variant="outline"
+                            size="sm"
+                            disabled={Boolean(localizingSite)}
+                            data-testid="copy-mcp-translate-prompt-btn"
+                            onClick={() => void onCopyTranslateMcpPrompt()}
+                            className="h-8 w-full justify-center gap-1.5 text-[12px] font-medium"
+                        >
+                            <AiIcon className="h-3.5 w-3.5 text-ai" strokeWidth={1.75} aria-hidden="true" />
+                            <span>Copy MCP translation prompt</span>
+                            <Copy className="h-3 w-3 text-ink-muted" strokeWidth={1.75} aria-hidden="true" />
+                        </Button>
                     </div>
                 )}
         </div>
