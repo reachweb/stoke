@@ -31,11 +31,15 @@ use app::ai::agents::{GeneratedSeoMeta, SeoAssistantAgent, TranslatedEntryPatch,
 use app::ai::classify::pick_best_taxonomy_term;
 use app::ai::media::{AssetAltTextAgent, GeneratedAssetMeta};
 use app::compat::ai::record_daily_token_usage;
-use app::console::{AiAltTextCliReport, AiTranslateCliReport};
+use app::console::{AiAltTextCliReport, AiSeoFillCliReport, AiTranslateCliReport};
 use app::events::{EditorialReviewUpdated, EntrySaved};
-use app::models::{AuditLog, EditorialReview, Revision, Role, User};
+use app::models::{AiProposal, AuditLog, EditorialReview, Revision, Role, User};
 use app::state::AppState;
-use app::workflows::{AiTranslateEntryWorkflow, AiTranslateOutcome};
+use app::workflows::{
+    AI_BULK_ALT_TEXT_WORKFLOW_NAME, AI_BULK_SEO_WORKFLOW_NAME, AiBulkAltTextOutcome,
+    AiBulkAltTextWorkflow, AiBulkSeoMetaOutcome, AiBulkSeoMetaWorkflow, AiTranslateEntryWorkflow,
+    AiTranslateOutcome,
+};
 use laravel::Application;
 use laravel::ai::{
     self, Agent as _, ClassificationReply, GeneratedImage, Reply, TranscriptionSegment,
@@ -3776,6 +3780,1677 @@ async fn wave3_ai_translate_overwrite_crash_retry_preserves_baseline_and_reopens
             true_crash_retry.review_id, fresh_id,
             "true Step-2 crash retry (Step 1 saw pre-edit ETag != current ETag) must short-circuit idempotently"
         );
+
+        Ok(())
+    })
+    .await
+}
+
+// ---------------------------------------------------------------------------
+// Phase 10 Wave 2 (`T10.3` & `T10.4`): Durable Bulk Alt-Text & Bulk SEO
+// Workflows, Bulk Collection Translation, Cancel/Retry RBAC & `ai:seo-fill` CLI
+// ---------------------------------------------------------------------------
+
+#[laravel::test]
+async fn durable_bulk_alt_text_workflow_stages_proposals_isolates_failures_and_enforces_cancel_rbac()
+-> laravel::Result<()> {
+    use app::compat::workflow::{WorkflowController, WorkflowRunStatus};
+
+    let dir = build_wave3_workspace();
+    // Enable AI alt-text via config/stoke.yaml (without STOKE_AI_ALT_TEXT_ENABLED env var) so
+    // live toggling `cfg.ai.media.alt_text_enabled` takes effect immediately for retry testing.
+    fs::write(
+        dir.path().join("config/stoke.yaml"),
+        r##"
+brand:
+  name: Fieldnotes Journal
+  accent_hex: "#1B1B1F"
+  cp_prefix: /cp
+ai:
+  enabled: true
+  provider: openai
+  daily_token_budget: 5000
+  rate_limit_rpm: 300
+  media:
+    alt_text_enabled: true
+sites:
+  - handle: en
+    name: English
+    locale: en
+    url_prefix: /
+    url: https://fieldnotes.dev
+    default: true
+  - handle: fr
+    name: French
+    locale: fr
+    url_prefix: /fr
+    url: https://fieldnotes.dev
+    default: false
+    fallback_site: en
+media:
+  max_width: 2048
+  max_height: 2048
+  max_upload_bytes: 5242880
+"##,
+    )
+    .unwrap();
+    let app = wave3_app(
+        dir.path(),
+        &[
+            ("OPENAI_API_KEY", "sk-test-openai-wave10-secret"),
+            ("QUEUE_CONNECTION", "database"),
+            ("WORKFLOW_STORE", "database"),
+        ],
+    );
+
+    app.scope(async || {
+        let _broadcasts = broadcast::fake();
+        let state = laravel::resolve::<AppState>().await?;
+
+        let admin = create!(User {
+            name: "Batch Admin",
+            email: "batch-admin@fieldnotes.dev",
+            password: "Wave10Password2026!",
+            is_super_admin: true,
+        })
+        .await?;
+        let asset_editor_role = create!(Role {
+            handle: "asset_editor_w10",
+            title: "Asset Editor",
+            permissions: json!(["ai.view", "assets.view", "assets.edit"]),
+        })
+        .await?;
+        let asset_viewer_role = create!(Role {
+            handle: "asset_viewer_w10",
+            title: "Asset Viewer",
+            permissions: json!(["ai.view", "assets.view"]),
+        })
+        .await?;
+        let articles_only_role = create!(Role {
+            handle: "articles_only_w10",
+            title: "Articles Only",
+            permissions: json!(["ai.view", "entries.view:articles"]),
+        })
+        .await?;
+
+        let asset_editor = create!(User {
+            name: "Asset Editor",
+            email: "asset-editor-w10@fieldnotes.dev",
+            password: "Wave10Password2026!",
+        })
+        .await?;
+        let asset_viewer = create!(User {
+            name: "Asset Viewer",
+            email: "asset-viewer-w10@fieldnotes.dev",
+            password: "Wave10Password2026!",
+        })
+        .await?;
+        let articles_only = create!(User {
+            name: "Articles Only",
+            email: "articles-only-w10@fieldnotes.dev",
+            password: "Wave10Password2026!",
+        })
+        .await?;
+        assign_role(&asset_editor, &asset_editor_role).await?;
+        assign_role(&asset_viewer, &asset_viewer_role).await?;
+        assign_role(&articles_only, &articles_only_role).await?;
+
+        // 1. RBAC fail-closed: viewer without `assets.edit` gets 403.
+        app.post("/cp/api/ai/assets/alt-text/bulk")
+            .acting_as(&asset_viewer)
+            .header("accept", "application/json")
+            .json(json!({ "folder": "heroes", "scope": "missing" }))
+            .await
+            .assert_forbidden();
+
+        // 2. Dispatching durable bulk alt-text returns 202 Accepted and deduplicates on repeat.
+        let dispatch = app
+            .post("/cp/api/ai/assets/alt-text/bulk")
+            .acting_as(&asset_editor)
+            .header("accept", "application/json")
+            .json(json!({ "folder": "heroes", "scope": "missing" }))
+            .await;
+        assert_eq!(dispatch.status(), 202);
+        assert_no_store_headers(&dispatch);
+        let dispatch_json: Value = dispatch.json();
+        assert_eq!(dispatch_json["ok"], true);
+        assert_eq!(dispatch_json["alreadyRunning"], false);
+        assert_eq!(dispatch_json["totalCount"], 1);
+        assert_eq!(dispatch_json["status"], "queued");
+        assert_eq!(dispatch_json["inboxUrl"], "/cp/ai-inbox?tab=alt-text");
+        let run_id_str = dispatch_json["workflowRunId"]
+            .as_str()
+            .expect("workflowRunId")
+            .to_owned();
+
+        let duplicate = app
+            .post("/cp/api/ai/assets/alt-text/bulk")
+            .acting_as(&asset_editor)
+            .header("accept", "application/json")
+            .json(json!({ "folder": "heroes", "scope": "missing" }))
+            .await;
+        duplicate.assert_ok();
+        let dup_json: Value = duplicate.json();
+        assert_eq!(dup_json["alreadyRunning"], true);
+        assert_eq!(dup_json["workflowRunId"], run_id_str);
+
+        // 3. `/cp/ai-inbox` projects the queued bulk alt-text run to asset viewers/editors, hides it
+        //    from callers without `assets.view`, and cancel enforces fail-closed 404/403/200 RBAC.
+        let viewer_inbox: Value = app
+            .get("/cp/ai-inbox")
+            .acting_as(&asset_viewer)
+            .header("accept", "application/json")
+            .await
+            .json();
+        let queued_wf = viewer_inbox["workflows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|w| w["runId"] == run_id_str)
+            .expect("asset viewer sees active bulk alt-text workflow");
+        assert_eq!(queued_wf["workflow"], AI_BULK_ALT_TEXT_WORKFLOW_NAME);
+        assert_eq!(queued_wf["kind"], "bulk_alt_text");
+        assert_eq!(queued_wf["title"], "Bulk alt text · heroes");
+        assert_eq!(queued_wf["totalItems"], 1);
+        assert_eq!(queued_wf["processedItems"], 0);
+        assert_eq!(queued_wf["canCancel"], false);
+
+        let articles_only_inbox: Value = app
+            .get("/cp/ai-inbox")
+            .acting_as(&articles_only)
+            .header("accept", "application/json")
+            .await
+            .json();
+        assert!(
+            !articles_only_inbox["workflows"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|w| w["runId"] == run_id_str),
+            "caller lacking assets.view must not see bulk alt-text workflow"
+        );
+
+        // Non-enumeration 404 for caller lacking `assets.view`; 403 for `assets.view` lacking `assets.edit`.
+        app.post(format!("/cp/ai/workflows/{run_id_str}/cancel"))
+            .acting_as(&articles_only)
+            .header("accept", "application/json")
+            .json(json!({}))
+            .await
+            .assert_not_found();
+        app.post(format!("/cp/ai/workflows/{run_id_str}/cancel"))
+            .acting_as(&asset_viewer)
+            .header("accept", "application/json")
+            .json(json!({}))
+            .await
+            .assert_forbidden();
+
+        let cancel_ok = app
+            .post(format!("/cp/ai/workflows/{run_id_str}/cancel"))
+            .acting_as(&asset_editor)
+            .header("accept", "application/json")
+            .json(json!({}))
+            .await;
+        cancel_ok.assert_ok();
+        assert_eq!(cancel_ok.json()["cancelled"], true);
+        let parsed_run_id = run_id_str.parse::<workflow::RunId>().unwrap();
+        assert_eq!(
+            WorkflowController::status(parsed_run_id).await?,
+            Some(WorkflowRunStatus::Cancelled)
+        );
+
+        // 4. Execute `AiBulkAltTextWorkflow` with 1 valid raster asset + 1 missing asset:
+        //    stages proposal for the valid image, isolates the failure without aborting the batch,
+        //    records progress attributes, and leaves `.meta/forest-trail.png.yaml` untouched!
+        let _alt_fake = ai::fake()
+            .reply::<AssetAltTextAgent>(GeneratedAssetMeta {
+                alt: "Sunlit dirt trail winding between tall evergreens".to_owned(),
+                caption: Some("Early morning trail light".to_owned()),
+            })
+            .prevent_stray_prompts();
+
+        let run = app
+            .workflow(AiBulkAltTextWorkflow {
+                paths: vec![
+                    "heroes/forest-trail.png".to_owned(),
+                    "heroes/does-not-exist.png".to_owned(),
+                ],
+                folder: "heroes".to_owned(),
+                language: Some("en".to_owned()),
+                requested_by_user_id: admin.id,
+                requested_by_name: admin.name.clone(),
+            })
+            .await;
+        run.assert_completed()
+            .assert_step_ran("check_ai_ready")
+            .assert_step_ran("alt_item_0")
+            .assert_step_ran("alt_item_1")
+            .assert_step_ran("record_audit_summary");
+
+        let info = run.info().expect("workflow info");
+        let outcome: AiBulkAltTextOutcome = info.output()?.expect("bulk alt outcome");
+        assert_eq!(outcome.status, "partial");
+        assert_eq!(outcome.total_items, 2);
+        assert_eq!(outcome.processed_items, 2);
+        assert_eq!(outcome.succeeded_items, 1);
+        assert_eq!(outcome.failed_items, 1);
+        assert_eq!(outcome.proposal_ids.len(), 1);
+        assert_eq!(info.attributes().get("processed_items").map(String::as_str), Some("2"));
+        assert_eq!(info.attributes().get("succeeded_items").map(String::as_str), Some("1"));
+        assert_eq!(info.attributes().get("failed_items").map(String::as_str), Some("1"));
+        assert_eq!(info.attributes().get("status").map(String::as_str), Some("partial"));
+
+        // Verify `.meta/forest-trail.png.yaml` remained untouched while proposal waits in `ai_proposals`.
+        assert!(
+            state
+                .media_service
+                .get_meta("heroes/forest-trail.png")
+                .await
+                .unwrap()
+                .and_then(|m| m.alt)
+                .is_none(),
+            "durable bulk alt-text workflow must not write directly to sidecar YAML before approval"
+        );
+        let staged = AiProposal::find_or_fail(outcome.proposal_ids[0]).await?;
+        assert_eq!(staged.kind, "alt_text");
+        assert_eq!(staged.status, "pending");
+        assert_eq!(staged.target_key, "heroes/forest-trail.png");
+
+        // Verify completed batch progress counters appear in `/cp/ai-inbox` `workflows`.
+        let admin_inbox: Value = app
+            .get("/cp/ai-inbox")
+            .acting_as(&admin)
+            .header("accept", "application/json")
+            .await
+            .json();
+        let completed_wf = admin_inbox["workflows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|w| w["runId"] == info.id().to_string())
+            .expect("completed bulk alt-text workflow in inbox");
+        assert_eq!(completed_wf["processedItems"], 2);
+        assert_eq!(completed_wf["totalItems"], 2);
+        assert_eq!(completed_wf["succeededItems"], 1);
+        assert_eq!(completed_wf["failedItems"], 1);
+
+        // 5. Retry RBAC check: disable AI live -> workflow fails in `check_ai_ready` ->
+        //    re-enable AI -> unauthorized viewer gets 403, asset editor requeues cleanly!
+        state
+            .content_store
+            .update_config(|cfg| {
+                cfg.ai.media.alt_text_enabled = false;
+                Ok(())
+            })
+            .await
+            .expect("disable alt_text live");
+        let failed_run = app
+            .workflow(AiBulkAltTextWorkflow {
+                paths: vec!["heroes/forest-trail.png".to_owned()],
+                folder: "heroes".to_owned(),
+                language: None,
+                requested_by_user_id: admin.id,
+                requested_by_name: admin.name.clone(),
+            })
+            .await;
+        failed_run.assert_failed();
+        let failed_run_id = failed_run.info().unwrap().id();
+
+        state
+            .content_store
+            .update_config(|cfg| {
+                cfg.ai.media.alt_text_enabled = true;
+                Ok(())
+            })
+            .await
+            .expect("re-enable alt_text live");
+
+        app.post(format!("/cp/workflows/{failed_run_id}/retry"))
+            .acting_as(&asset_viewer)
+            .header("accept", "application/json")
+            .json(json!({}))
+            .await
+            .assert_forbidden();
+
+        let retry_ok = app
+            .post(format!("/cp/workflows/{failed_run_id}/retry"))
+            .acting_as(&asset_editor)
+            .header("accept", "application/json")
+            .json(json!({}))
+            .await;
+        retry_ok.assert_ok();
+        assert_eq!(retry_ok.json()["ok"], true);
+
+        // 6. Daily token budget exhaustion stops cleanly without calling the LLM (`budget_exhausted`).
+        record_daily_token_usage(5_000).await?;
+        let budget_run = app
+            .workflow(AiBulkAltTextWorkflow {
+                paths: vec!["heroes/forest-trail.png".to_owned()],
+                folder: "heroes".to_owned(),
+                language: None,
+                requested_by_user_id: admin.id,
+                requested_by_name: admin.name.clone(),
+            })
+            .await;
+        budget_run.assert_completed();
+        let budget_info = budget_run.info().unwrap();
+        let budget_outcome: AiBulkAltTextOutcome = budget_info.output()?.unwrap();
+        assert_eq!(budget_outcome.status, "budget_exhausted");
+        assert_eq!(budget_outcome.processed_items, 0);
+        assert_eq!(budget_outcome.succeeded_items, 0);
+        assert!(budget_outcome.stopped_reason.is_some());
+        assert_eq!(
+            budget_info.attributes().get("status").map(String::as_str),
+            Some("budget_exhausted")
+        );
+
+        // `/cp/ai-inbox` must surface `status: "failed"` (not `"completed"`) for a budget-exhausted batch.
+        let budget_inbox: Value = app
+            .get("/cp/ai-inbox")
+            .acting_as(&admin)
+            .header("accept", "application/json")
+            .await
+            .json();
+        let surfaced_budget = budget_inbox["workflows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|w| w["runId"] == budget_info.id().to_string())
+            .expect("budget_exhausted workflow present in inbox");
+        assert_eq!(surfaced_budget["status"], "failed");
+
+        Ok(())
+    })
+    .await
+}
+
+#[laravel::test]
+async fn durable_bulk_seo_bulk_translate_etag_conflict_and_cli_seo_fill() -> laravel::Result<()> {
+    use app::compat::workflow::{WorkflowController, WorkflowRunStatus};
+    use stoke_core::schema::CoercionOptions;
+    use stoke_core::store::UpsertEntryInput;
+
+    let dir = build_wave3_workspace();
+    // Declare optional `seo_title` and `seo_description` fields on the article Blueprint so
+    // approved SEO proposals pass strict unknown-field Blueprint validation cleanly.
+    let article_bp_path = dir.path().join("blueprints/collections/articles/article.yaml");
+    let mut article_bp = fs::read_to_string(&article_bp_path).unwrap();
+    article_bp.push_str(
+        r#"      - handle: seo_title
+        display: SEO Title
+        type: text
+        localizable: true
+      - handle: seo_description
+        display: SEO Description
+        type: textarea
+        localizable: true
+"#,
+    );
+    fs::write(&article_bp_path, article_bp).unwrap();
+
+    let mut envs = enabled_ai_envs();
+    envs.push(("QUEUE_CONNECTION", "database"));
+    envs.push(("WORKFLOW_STORE", "database"));
+    envs.push(("STOKE_AI_RATE_LIMIT_RPM", "500"));
+    let app = wave3_app(dir.path(), &envs);
+
+    app.scope(async || {
+        let _broadcasts = broadcast::fake();
+        let state = laravel::resolve::<AppState>().await?;
+
+        let admin = create!(User {
+            name: "SEO Admin",
+            email: "seo-admin@fieldnotes.dev",
+            password: "Wave10Password2026!",
+            is_super_admin: true,
+        })
+        .await?;
+        let articles_editor_role = create!(Role {
+            handle: "articles_editor_w10",
+            title: "Articles Editor",
+            permissions: json!(["ai.view", "entries.view:articles", "entries.edit:articles"]),
+        })
+        .await?;
+        let articles_viewer_role = create!(Role {
+            handle: "articles_viewer_w10",
+            title: "Articles Viewer",
+            permissions: json!(["ai.view", "entries.view:articles"]),
+        })
+        .await?;
+        let pages_viewer_role = create!(Role {
+            handle: "pages_viewer_w10",
+            title: "Pages Viewer",
+            permissions: json!(["ai.view", "entries.view:pages"]),
+        })
+        .await?;
+
+        let articles_editor = create!(User {
+            name: "Articles Editor",
+            email: "articles-editor-w10@fieldnotes.dev",
+            password: "Wave10Password2026!",
+        })
+        .await?;
+        let articles_viewer = create!(User {
+            name: "Articles Viewer",
+            email: "articles-viewer-w10@fieldnotes.dev",
+            password: "Wave10Password2026!",
+        })
+        .await?;
+        let pages_viewer = create!(User {
+            name: "Pages Viewer",
+            email: "pages-viewer-w10@fieldnotes.dev",
+            password: "Wave10Password2026!",
+        })
+        .await?;
+        assign_role(&articles_editor, &articles_editor_role).await?;
+        assign_role(&articles_viewer, &articles_viewer_role).await?;
+        assign_role(&pages_viewer, &pages_viewer_role).await?;
+
+        // 1. RBAC fail-closed on bulk SEO & bulk translate endpoints.
+        app.post("/cp/api/ai/entries/articles/seo/bulk")
+            .acting_as(&articles_viewer)
+            .header("accept", "application/json")
+            .json(json!({}))
+            .await
+            .assert_forbidden();
+        app.post("/cp/api/ai/entries/articles/translate/bulk")
+            .acting_as(&articles_viewer)
+            .header("accept", "application/json")
+            .json(json!({ "entryIds": [ARTICLE_ID] }))
+            .await
+            .assert_forbidden();
+
+        // Cross-collection entryId is rejected with 422.
+        app.post("/cp/api/ai/entries/articles/seo/bulk")
+            .acting_as(&articles_editor)
+            .header("accept", "application/json")
+            .json(json!({ "entryIds": [PAGE_ID] }))
+            .await
+            .assert_unprocessable();
+
+        // 2. Dispatch bulk SEO workflow -> 202 Accepted, deduplicated on second call, visible in
+        //    `/cp/ai-inbox` `workflows`, and fail-closed on cancel RBAC.
+        let seo_dispatch = app
+            .post("/cp/api/ai/entries/articles/seo/bulk")
+            .acting_as(&articles_editor)
+            .header("accept", "application/json")
+            .json(json!({ "site": "en", "onlyMissing": true }))
+            .await;
+        assert_eq!(seo_dispatch.status(), 202);
+        assert_no_store_headers(&seo_dispatch);
+        let seo_dispatch_json: Value = seo_dispatch.json();
+        assert_eq!(seo_dispatch_json["ok"], true);
+        assert_eq!(seo_dispatch_json["alreadyRunning"], false);
+        assert_eq!(seo_dispatch_json["totalCount"], 1);
+        assert_eq!(seo_dispatch_json["collection"], "articles");
+        assert_eq!(seo_dispatch_json["status"], "queued");
+        assert_eq!(seo_dispatch_json["inboxUrl"], "/cp/ai-inbox?tab=seo");
+        let seo_run_id = seo_dispatch_json["workflowRunId"]
+            .as_str()
+            .expect("seo workflowRunId")
+            .to_owned();
+
+        let seo_dup = app
+            .post("/cp/api/ai/entries/articles/seo/bulk")
+            .acting_as(&articles_editor)
+            .header("accept", "application/json")
+            .json(json!({ "site": "en", "onlyMissing": true }))
+            .await;
+        seo_dup.assert_ok();
+        assert_eq!(seo_dup.json()["alreadyRunning"], true);
+        assert_eq!(seo_dup.json()["workflowRunId"], seo_run_id);
+
+        let articles_viewer_inbox: Value = app
+            .get("/cp/ai-inbox")
+            .acting_as(&articles_viewer)
+            .header("accept", "application/json")
+            .await
+            .json();
+        let seo_wf = articles_viewer_inbox["workflows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|w| w["runId"] == seo_run_id)
+            .expect("articles viewer sees bulk SEO workflow");
+        assert_eq!(seo_wf["workflow"], AI_BULK_SEO_WORKFLOW_NAME);
+        assert_eq!(seo_wf["kind"], "bulk_seo");
+        assert_eq!(seo_wf["title"], "Bulk SEO metadata · Articles");
+        assert_eq!(seo_wf["totalItems"], 1);
+        assert_eq!(seo_wf["canCancel"], false);
+
+        // Pages viewer cannot enumerate or cancel an `articles` bulk SEO workflow (404).
+        app.post(format!("/cp/ai/workflows/{seo_run_id}/cancel"))
+            .acting_as(&pages_viewer)
+            .header("accept", "application/json")
+            .json(json!({}))
+            .await
+            .assert_not_found();
+        // Articles viewer lacks `entries.edit:articles` -> 403.
+        app.post(format!("/cp/ai/workflows/{seo_run_id}/cancel"))
+            .acting_as(&articles_viewer)
+            .header("accept", "application/json")
+            .json(json!({}))
+            .await
+            .assert_forbidden();
+        // Articles editor (owner) cancels cleanly -> 200.
+        let cancel_seo = app
+            .post(format!("/cp/ai/workflows/{seo_run_id}/cancel"))
+            .acting_as(&articles_editor)
+            .header("accept", "application/json")
+            .json(json!({}))
+            .await;
+        cancel_seo.assert_ok();
+        assert_eq!(cancel_seo.json()["cancelled"], true);
+        assert_eq!(
+            WorkflowController::status(seo_run_id.parse().unwrap()).await?,
+            Some(WorkflowRunStatus::Cancelled)
+        );
+
+        // 3. Execute `AiBulkSeoMetaWorkflow` -> stages proposal with `expectedEtag`, leaves live
+        //    `Published` entry 100% live and unmodified on disk, isolates missing entry failure!
+        let _seo_fake = ai::fake()
+            .reply::<SeoAssistantAgent>(GeneratedSeoMeta {
+                seo_title: "Flat-File Rust CMS Architecture Guide".to_owned(),
+                seo_description: "Discover how atomic Markdown and YAML flat-file stores deliver deterministic Git workflows in Rust.".to_owned(),
+                excerpt: "Atomic flat-file storage paired with SQL operational queues.".to_owned(),
+                suggested_keywords: vec!["rust".to_owned(), "flat-file cms".to_owned()],
+            })
+            .reply::<SeoAssistantAgent>(GeneratedSeoMeta {
+                seo_title: "Updated Flat-File Rust CMS Guide".to_owned(),
+                seo_description: "Updated meta description matching the latest saved entry ETag cleanly without drift.".to_owned(),
+                excerpt: "Updated excerpt.".to_owned(),
+                suggested_keywords: vec!["stoke".to_owned()],
+            })
+            .reply::<SeoAssistantAgent>(GeneratedSeoMeta {
+                seo_title: "CLI Dry-Run SEO Title for Article".to_owned(),
+                seo_description: "Headless CLI dry-run generated meta description with sufficient length to pass schema validation.".to_owned(),
+                excerpt: "CLI dry-run excerpt.".to_owned(),
+                suggested_keywords: vec!["cli".to_owned()],
+            })
+            .prevent_stray_prompts();
+
+        let original_article = state
+            .content_store
+            .load()
+            .entries_by_id
+            .get(ARTICLE_ID)
+            .cloned()
+            .expect("article exists");
+        assert_eq!(original_article.status, EntryStatus::Published);
+
+        let seo_run = app
+            .workflow(AiBulkSeoMetaWorkflow {
+                collection: "articles".to_owned(),
+                site: Some("en".to_owned()),
+                entry_ids: vec![ARTICLE_ID.to_owned(), "01JW3MISSING00000000000001".to_owned()],
+                requested_by_user_id: admin.id,
+                requested_by_name: admin.name.clone(),
+            })
+            .await;
+        seo_run
+            .assert_completed()
+            .assert_step_ran("check_ai_ready")
+            .assert_step_ran("seo_item_0")
+            .assert_step_ran("seo_item_1")
+            .assert_step_ran("record_audit_summary");
+
+        let seo_outcome: AiBulkSeoMetaOutcome =
+            seo_run.info().unwrap().output()?.expect("bulk seo outcome");
+        assert_eq!(seo_outcome.status, "partial");
+        assert_eq!(seo_outcome.total_items, 2);
+        assert_eq!(seo_outcome.processed_items, 2);
+        assert_eq!(seo_outcome.succeeded_items, 1);
+        assert_eq!(seo_outcome.failed_items, 1);
+        assert_eq!(seo_outcome.proposal_ids.len(), 1);
+        let stale_proposal_id = seo_outcome.proposal_ids[0];
+
+        // Live `Published` entry must remain untouched and live while proposal waits!
+        let still_live = state
+            .content_store
+            .load()
+            .entries_by_id
+            .get(ARTICLE_ID)
+            .cloned()
+            .unwrap();
+        assert_eq!(still_live.status, EntryStatus::Published);
+        assert_eq!(still_live.content_hash, original_article.content_hash);
+        assert!(!still_live.data.contains_key("seo_title"));
+
+        // 4. Modify the entry on disk so `content_hash` drifts -> approving stale proposal MUST
+        //    return 409 Conflict (`etag_mismatch`) without claiming the proposal!
+        let mut drifted_data = still_live.data.clone();
+        drifted_data.insert(
+            "summary".to_owned(),
+            FieldValue::String(
+                "Updated summary edited concurrently by a human after SEO staging.".to_owned(),
+            ),
+        );
+        let drifted = state
+            .content_store
+            .upsert_entry(UpsertEntryInput {
+                id: Some(still_live.id.clone()),
+                collection: still_live.collection.clone(),
+                blueprint: Some(still_live.blueprint.clone()),
+                site: Some(still_live.site.clone()),
+                origin_id: still_live.origin_id.clone(),
+                slug: still_live.slug.clone(),
+                status: EntryStatus::Published,
+                published_at: still_live.published_at,
+                updated_at: None,
+                updated_by: Some("Human Editor".to_owned()),
+                data: drifted_data,
+                body_markdown: still_live.body_markdown.clone(),
+                expected_etag: Some(still_live.content_hash.clone()),
+                coercion_options: CoercionOptions::default(),
+            })
+            .await
+            .expect("drift entry on disk");
+        assert_ne!(drifted.content_hash, original_article.content_hash);
+
+        let stale_approve = app
+            .post(format!("/cp/ai/proposals/{stale_proposal_id}/approve"))
+            .acting_as(&admin)
+            .header("accept", "application/json")
+            .json(json!({}))
+            .await;
+        stale_approve.assert_status(409);
+        assert_eq!(stale_approve.json()["error"], "etag_mismatch");
+        assert_eq!(
+            AiProposal::find_or_fail(stale_proposal_id).await?.status,
+            "pending",
+            "stale ETag rejection must leave proposal unclaimed"
+        );
+
+        // 5. Run `stoke ai:seo-fill --collection articles --dry-run --json` CLI BEFORE approving
+        //    (entry is still missing SEO fields) and verify dry-run JSON report & untouched disk!
+        let cli_out = app
+            .command("ai:seo-fill --collection articles --dry-run --json")
+            .await;
+        cli_out.assert_successful();
+        let cli_report: AiSeoFillCliReport =
+            serde_json::from_str(cli_out.output().trim()).expect("valid ai:seo-fill JSON report");
+        assert!(cli_report.ok);
+        assert!(cli_report.dry_run);
+        assert_eq!(cli_report.mode, "dry_run");
+        assert_eq!(cli_report.targeted, 1);
+        assert_eq!(cli_report.processed, 1);
+        assert_eq!(cli_report.applied, 0);
+        assert_eq!(cli_report.staged, 0);
+        assert_eq!(cli_report.items[0].entry_id, ARTICLE_ID);
+        assert!(cli_report.items[0].seo_title.is_some());
+
+        // `stoke ai:seo-fill --apply` refuses to mutate live Published entries under `draft_only_policy: true`
+        // BEFORE invoking the LLM.
+        let cli_apply_refused = app
+            .command("ai:seo-fill --collection articles --apply --json")
+            .await;
+        cli_apply_refused.assert_exit_code(1);
+        let cli_apply_report: AiSeoFillCliReport =
+            serde_json::from_str(cli_apply_refused.output().trim())
+                .expect("valid ai:seo-fill apply refusal JSON report");
+        assert!(!cli_apply_report.ok);
+        assert_eq!(cli_apply_report.applied, 0);
+        assert_eq!(cli_apply_report.failed, 1);
+        assert!(
+            cli_apply_report.items[0]
+                .error
+                .as_deref()
+                .is_some_and(|e| e.contains("draft_only_policy"))
+        );
+
+        // 6. Stage fresh SEO proposal matching current ETag -> approve updates frontmatter AND
+        //    preserves `Published` status!
+        let fresh_seo_run = app
+            .workflow(AiBulkSeoMetaWorkflow {
+                collection: "articles".to_owned(),
+                site: Some("en".to_owned()),
+                entry_ids: vec![ARTICLE_ID.to_owned()],
+                requested_by_user_id: admin.id,
+                requested_by_name: admin.name.clone(),
+            })
+            .await;
+        fresh_seo_run.assert_completed();
+        let fresh_outcome: AiBulkSeoMetaOutcome =
+            fresh_seo_run.info().unwrap().output()?.unwrap();
+        let fresh_proposal_id = fresh_outcome.proposal_ids[0];
+
+        let approve_ok = app
+            .post(format!("/cp/ai/proposals/{fresh_proposal_id}/approve"))
+            .acting_as(&admin)
+            .header("accept", "application/json")
+            .json(json!({}))
+            .await;
+        approve_ok.assert_ok();
+
+        let after_approve = state
+            .content_store
+            .load()
+            .entries_by_id
+            .get(ARTICLE_ID)
+            .cloned()
+            .unwrap();
+        assert_eq!(after_approve.status, EntryStatus::Published);
+        assert!(
+            matches!(
+                after_approve.data.get("seo_title"),
+                Some(FieldValue::String(s)) if !s.trim().is_empty()
+            ),
+            "approved SEO proposal must persist seo_title in frontmatter"
+        );
+        assert!(
+            matches!(
+                after_approve.data.get("seo_description"),
+                Some(FieldValue::String(s)) if !s.trim().is_empty()
+            ),
+            "approved SEO proposal must persist seo_description in frontmatter"
+        );
+
+        // 7. `POST /cp/api/ai/entries/articles/translate/bulk` queues missing `fr` locale with
+        //    202 Accepted and deduplicates on immediate repeat!
+        let tr_first = app
+            .post("/cp/api/ai/entries/articles/translate/bulk")
+            .acting_as(&articles_editor)
+            .header("accept", "application/json")
+            .json(json!({ "entryIds": [ARTICLE_ID] }))
+            .await;
+        assert_eq!(tr_first.status(), 202);
+        assert_no_store_headers(&tr_first);
+        let tr_first_json: Value = tr_first.json();
+        assert_eq!(tr_first_json["ok"], true);
+        assert_eq!(tr_first_json["queuedCount"], 1);
+        assert_eq!(tr_first_json["alreadyRunningCount"], 0);
+        assert_eq!(tr_first_json["failedCount"], 0);
+        assert_eq!(tr_first_json["inboxUrl"], "/cp/ai-inbox?tab=drafts");
+        assert_eq!(tr_first_json["runs"][0]["entryId"], ARTICLE_ID);
+        assert_eq!(tr_first_json["runs"][0]["targetSite"], "fr");
+        assert_eq!(tr_first_json["runs"][0]["alreadyRunning"], false);
+        let tr_run_id = tr_first_json["runs"][0]["workflowRunId"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+
+        let tr_dup = app
+            .post("/cp/api/ai/entries/articles/translate/bulk")
+            .acting_as(&articles_editor)
+            .header("accept", "application/json")
+            .json(json!({ "entryIds": [ARTICLE_ID] }))
+            .await;
+        tr_dup.assert_ok();
+        let tr_dup_json: Value = tr_dup.json();
+        assert_eq!(tr_dup_json["queuedCount"], 0);
+        assert_eq!(tr_dup_json["alreadyRunningCount"], 1);
+        assert_eq!(tr_dup_json["runs"][0]["workflowRunId"], tr_run_id);
+        assert_eq!(tr_dup_json["runs"][0]["alreadyRunning"], true);
+
+        Ok(())
+    })
+    .await
+}
+
+#[laravel::test]
+async fn wave2_review_revoked_owner_rbac_non_enumeration_bulk_rpm_and_unique_key_hardening()
+-> laravel::Result<()> {
+    use app::workflows::ScheduledPublishWorkflow;
+
+    let dir = build_wave3_workspace();
+    let article_bp_path = dir.path().join("blueprints/collections/articles/article.yaml");
+    let mut article_bp = fs::read_to_string(&article_bp_path).unwrap();
+    article_bp.push_str(
+        r#"      - handle: seo_title
+        display: SEO Title
+        type: text
+        localizable: true
+      - handle: seo_description
+        display: SEO Description
+        type: textarea
+        localizable: true
+"#,
+    );
+    fs::write(&article_bp_path, article_bp).unwrap();
+
+    fs::write(
+        dir.path().join("config/stoke.yaml"),
+        r##"
+brand:
+  name: Fieldnotes Journal
+  accent_hex: "#1B1B1F"
+  cp_prefix: /cp
+ai:
+  enabled: true
+  provider: openai
+  daily_token_budget: 50000
+  rate_limit_rpm: 500
+  media:
+    alt_text_enabled: true
+sites:
+  - handle: en
+    name: English
+    locale: en
+    url_prefix: /
+    url: https://fieldnotes.dev
+    default: true
+  - handle: fr
+    name: French
+    locale: fr
+    url_prefix: /fr
+    url: https://fieldnotes.dev
+    default: false
+    fallback_site: en
+media:
+  max_width: 2048
+  max_height: 2048
+  max_upload_bytes: 5242880
+"##,
+    )
+    .unwrap();
+
+    let app = wave3_app(
+        dir.path(),
+        &[
+            ("OPENAI_API_KEY", "sk-test-openai-wave2-review"),
+            ("QUEUE_CONNECTION", "database"),
+            ("WORKFLOW_STORE", "database"),
+        ],
+    );
+
+    app.scope(async || {
+        let broadcasts = broadcast::fake();
+        let state = laravel::resolve::<AppState>().await?;
+
+        let editor_role = create!(Role {
+            handle: "full_editor_rev",
+            title: "Full Editor",
+            permissions: json!([
+                "ai.view",
+                "assets.view",
+                "assets.edit",
+                "entries.view:articles",
+                "entries.edit:articles"
+            ]),
+        })
+        .await?;
+        let viewer_role = create!(Role {
+            handle: "viewer_only_rev",
+            title: "Viewer Only",
+            permissions: json!(["ai.view", "assets.view", "entries.view:articles"]),
+        })
+        .await?;
+        let ai_only_role = create!(Role {
+            handle: "ai_view_only_rev",
+            title: "AI View Only",
+            permissions: json!(["ai.view"]),
+        })
+        .await?;
+        let ai_admin_role = create!(Role {
+            handle: "ai_manage_only_rev",
+            title: "AI Admin Only",
+            permissions: json!(["ai.manage"]),
+        })
+        .await?;
+        let assets_view_no_inbox_role = create!(Role {
+            handle: "assets_view_no_inbox_rev",
+            title: "Assets View No Inbox",
+            permissions: json!(["assets.view", "entries.view:articles"]),
+        })
+        .await?;
+
+        let owner = create!(User {
+            name: "Revocable Owner",
+            email: "rev-owner@fieldnotes.dev",
+            password: "Wave2ReviewPassword!",
+        })
+        .await?;
+        let ai_admin = create!(User {
+            name: "AI Admin Only",
+            email: "ai-admin-only@fieldnotes.dev",
+            password: "Wave2ReviewPassword!",
+        })
+        .await?;
+        let no_inbox_viewer = create!(User {
+            name: "No Inbox Viewer",
+            email: "no-inbox-viewer@fieldnotes.dev",
+            password: "Wave2ReviewPassword!",
+        })
+        .await?;
+        let rpm_user = create!(User {
+            name: "RPM Tester",
+            email: "rpm-tester@fieldnotes.dev",
+            password: "Wave2ReviewPassword!",
+        })
+        .await?;
+
+        assign_role(&owner, &editor_role).await?;
+        assign_role(&ai_admin, &ai_admin_role).await?;
+        assign_role(&no_inbox_viewer, &assets_view_no_inbox_role).await?;
+        assign_role(&rpm_user, &editor_role).await?;
+
+        // 1. Hardened `.unique(...)` keys & spoofed folder label defense:
+        //    `scope: "selected"` ignores untrusted `payload.folder` and deduplicates across spoofed labels.
+        let sel_alt_1 = app
+            .post("/cp/api/ai/assets/alt-text/bulk")
+            .acting_as(&owner)
+            .header("accept", "application/json")
+            .json(json!({
+                "scope": "selected",
+                "folder": "spoofed-a",
+                "paths": ["heroes/forest-trail.png"]
+            }))
+            .await;
+        assert_eq!(sel_alt_1.status(), 202);
+        let sel_alt_1_json: Value = sel_alt_1.json();
+        assert_eq!(sel_alt_1_json["folder"], "heroes");
+        let active_alt_run_id = sel_alt_1_json["workflowRunId"].as_str().unwrap().to_owned();
+
+        let sel_alt_2 = app
+            .post("/cp/api/ai/assets/alt-text/bulk")
+            .acting_as(&owner)
+            .header("accept", "application/json")
+            .json(json!({
+                "scope": "selected",
+                "folder": "spoofed-b",
+                "paths": ["heroes/forest-trail.png"]
+            }))
+            .await;
+        sel_alt_2.assert_ok();
+        assert_eq!(sel_alt_2.json()["alreadyRunning"], true);
+        assert_eq!(sel_alt_2.json()["workflowRunId"], active_alt_run_id);
+
+        // `entry_seo_bulk` ignores optional `site` in `.unique(...)` key.
+        let seo_1 = app
+            .post("/cp/api/ai/entries/articles/seo/bulk")
+            .acting_as(&owner)
+            .header("accept", "application/json")
+            .json(json!({ "entryIds": [ARTICLE_ID] }))
+            .await;
+        assert_eq!(seo_1.status(), 202);
+        let active_seo_run_id = seo_1.json()["workflowRunId"].as_str().unwrap().to_owned();
+
+        let seo_2 = app
+            .post("/cp/api/ai/entries/articles/seo/bulk")
+            .acting_as(&owner)
+            .header("accept", "application/json")
+            .json(json!({ "entryIds": [ARTICLE_ID], "site": "en" }))
+            .await;
+        seo_2.assert_ok();
+        assert_eq!(seo_2.json()["alreadyRunning"], true);
+        assert_eq!(seo_2.json()["workflowRunId"], active_seo_run_id);
+
+        // Also queue an active translate run owned by `owner`.
+        let tr_active = app
+            .post("/cp/api/ai/entries/articles/translate/bulk")
+            .acting_as(&owner)
+            .header("accept", "application/json")
+            .json(json!({ "entryIds": [ARTICLE_ID] }))
+            .await;
+        assert_eq!(tr_active.status(), 202);
+        let active_tr_run_id = tr_active.json()["runs"][0]["workflowRunId"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+
+        // Create failed runs owned by `owner` (while AI is temporarily disabled) so we can test `retry_run`.
+        state
+            .content_store
+            .update_config(|cfg| {
+                cfg.ai.enabled = false;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        let failed_alt = app
+            .workflow(AiBulkAltTextWorkflow {
+                paths: vec!["heroes/forest-trail.png".to_owned()],
+                folder: "heroes".to_owned(),
+                language: None,
+                requested_by_user_id: owner.id,
+                requested_by_name: owner.name.clone(),
+            })
+            .await;
+        failed_alt.assert_failed();
+        let failed_alt_id = failed_alt.info().unwrap().id();
+
+        let failed_seo = app
+            .workflow(AiBulkSeoMetaWorkflow {
+                collection: "articles".to_owned(),
+                site: Some("en".to_owned()),
+                entry_ids: vec![ARTICLE_ID.to_owned()],
+                requested_by_user_id: owner.id,
+                requested_by_name: owner.name.clone(),
+            })
+            .await;
+        failed_seo.assert_failed();
+        let failed_seo_id = failed_seo.info().unwrap().id();
+
+        let failed_tr = app
+            .workflow(AiTranslateEntryWorkflow {
+                entry_id: ARTICLE_ID.to_owned(),
+                collection: "articles".to_owned(),
+                target_site: "fr".to_owned(),
+                requested_by_user_id: Some(owner.id),
+                requested_by_name: Some(owner.name.clone()),
+                overwrite_existing: false,
+            })
+            .await;
+        failed_tr.assert_failed();
+        let failed_tr_run_id = failed_tr.info().unwrap().id();
+
+        // Create a non-AI workflow run (`ScheduledPublishWorkflow`) for non-enumeration verification.
+        let non_ai_run_id = ScheduledPublishWorkflow {
+            entry_id: ARTICLE_ID.to_owned(),
+            collection: "articles".to_owned(),
+            site: "en".to_owned(),
+            publish_at_rfc3339: "2030-01-01T00:00:00Z".to_owned(),
+            schedule_nonce: "nonce-non-enum".to_owned(),
+        }
+        .start()
+        .attribute("entry_id", ARTICLE_ID)
+        .await?;
+
+        // Re-enable AI live.
+        state
+            .content_store
+            .update_config(|cfg| {
+                cfg.ai.enabled = true;
+                Ok(())
+            })
+            .await
+            .unwrap();
+
+        // 2. Downgrade `owner` from editor -> viewer (retains view + ai.view, loses edit):
+        //    must have `canCancel: false` in `/cp/ai-inbox` and receive 403 on cancel AND retry!
+        let uid = owner.id;
+        db::query!("DELETE FROM user_roles WHERE user_id = {uid}")
+            .delete()
+            .await?;
+        assign_role(&owner, &viewer_role).await?;
+
+        let viewer_inbox: Value = app
+            .get("/cp/ai-inbox")
+            .acting_as(&owner)
+            .header("accept", "application/json")
+            .await
+            .json();
+        let workflows_arr = viewer_inbox["workflows"].as_array().unwrap();
+        for run_id in [&active_alt_run_id, &active_seo_run_id, &active_tr_run_id] {
+            let wf = workflows_arr
+                .iter()
+                .find(|w| w["runId"] == run_id.as_str())
+                .unwrap_or_else(|| panic!("downgraded viewer should still view workflow {run_id}"));
+            assert_eq!(
+                wf["canCancel"], false,
+                "revoked-edit owner must have canCancel=false on {run_id}"
+            );
+            app.post(format!("/cp/ai/workflows/{run_id}/cancel"))
+                .acting_as(&owner)
+                .header("accept", "application/json")
+                .json(json!({}))
+                .await
+                .assert_forbidden();
+        }
+        for run_id in [failed_alt_id, failed_seo_id, failed_tr_run_id] {
+            app.post(format!("/cp/workflows/{run_id}/retry"))
+                .acting_as(&owner)
+                .header("accept", "application/json")
+                .json(json!({}))
+                .await
+                .assert_forbidden();
+        }
+
+        // 3. Strip ALL asset & collection permissions from `owner` (leaving only `ai.view`):
+        //    `/cp/ai-inbox` must hide all three workflows; cancel returns 404; retry returns 403.
+        db::query!("DELETE FROM user_roles WHERE user_id = {uid}")
+            .delete()
+            .await?;
+        assign_role(&owner, &ai_only_role).await?;
+
+        let stripped_inbox: Value = app
+            .get("/cp/ai-inbox")
+            .acting_as(&owner)
+            .header("accept", "application/json")
+            .await
+            .json();
+        for run_id in [&active_alt_run_id, &active_seo_run_id, &active_tr_run_id] {
+            assert!(
+                !stripped_inbox["workflows"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|w| w["runId"] == run_id.as_str()),
+                "fully revoked owner must not see {run_id} in /cp/ai-inbox"
+            );
+            app.post(format!("/cp/ai/workflows/{run_id}/cancel"))
+                .acting_as(&owner)
+                .header("accept", "application/json")
+                .json(json!({}))
+                .await
+                .assert_not_found();
+        }
+        for run_id in [failed_alt_id, failed_seo_id, failed_tr_run_id] {
+            app.post(format!("/cp/workflows/{run_id}/retry"))
+                .acting_as(&owner)
+                .header("accept", "application/json")
+                .json(json!({}))
+                .await
+                .assert_forbidden();
+        }
+
+        // 4. `retry_run` non-enumeration:
+        //    (a) `ai.manage`-only admin hitting non-AI run receives 404 (matching missing run).
+        app.post("/cp/workflows/00000000-0000-0000-0000-000000000000/retry")
+            .acting_as(&ai_admin)
+            .header("accept", "application/json")
+            .json(json!({}))
+            .await
+            .assert_not_found();
+        app.post(format!("/cp/workflows/{non_ai_run_id}/retry"))
+            .acting_as(&ai_admin)
+            .header("accept", "application/json")
+            .json(json!({}))
+            .await
+            .assert_not_found();
+
+        //    (b) Non-global caller lacking `AI_INBOX_VIEW_PERMISSIONS` receives uniform 403
+        //        `workflows.manage` identical to missing run (no workflow kind or collection leak).
+        let missing_403 = app
+            .post("/cp/workflows/00000000-0000-0000-0000-000000000000/retry")
+            .acting_as(&no_inbox_viewer)
+            .header("accept", "application/json")
+            .json(json!({}))
+            .await;
+        missing_403.assert_forbidden();
+        let missing_body = missing_403.text();
+
+        for run_id in [failed_alt_id, failed_seo_id, failed_tr_run_id] {
+            let resp = app
+                .post(format!("/cp/workflows/{run_id}/retry"))
+                .acting_as(&no_inbox_viewer)
+                .header("accept", "application/json")
+                .json(json!({}))
+                .await;
+            resp.assert_forbidden();
+            assert_eq!(
+                resp.text(),
+                missing_body,
+                "caller without AI_INBOX_VIEW_PERMISSIONS must get uniform workflows.manage 403 on {run_id}"
+            );
+        }
+
+        // 5. Shared `"ai.bulk"` RPM bucket scaled strictly by 50 (`rate_limit_rpm = 100` -> 2/min):
+        state
+            .content_store
+            .update_config(|cfg| {
+                cfg.ai.rate_limit_rpm = 100;
+                Ok(())
+            })
+            .await
+            .unwrap();
+
+        let b1 = app
+            .post("/cp/api/ai/entries/articles/seo/bulk")
+            .acting_as(&rpm_user)
+            .header("accept", "application/json")
+            .json(json!({ "entryIds": [ARTICLE_ID] }))
+            .await;
+        assert!(matches!(b1.status().as_u16(), 200 | 202));
+
+        let b2 = app
+            .post("/cp/api/ai/assets/alt-text/bulk")
+            .acting_as(&rpm_user)
+            .header("accept", "application/json")
+            .json(json!({ "scope": "selected", "paths": ["heroes/forest-trail.png"] }))
+            .await;
+        assert!(matches!(b2.status().as_u16(), 200 | 202));
+
+        let b3_translate = app
+            .post("/cp/api/ai/entries/articles/translate/bulk")
+            .acting_as(&rpm_user)
+            .header("accept", "application/json")
+            .json(json!({ "entryIds": [ARTICLE_ID] }))
+            .await;
+        b3_translate.assert_status(429);
+        assert!(
+            b3_translate
+                .json()["message"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("ai.bulk")
+        );
+
+        let b4_retry = app
+            .post(format!("/cp/workflows/{failed_alt_id}/retry"))
+            .acting_as(&rpm_user)
+            .header("accept", "application/json")
+            .json(json!({}))
+            .await;
+        b4_retry.assert_status(429);
+        assert!(
+            b4_retry
+                .json()["message"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("ai.bulk")
+        );
+
+        // 6. Terminal AI workflow completion dispatches `McpActionLogged` (`ai.workflow.finished`)
+        //    to `private-cp.ai.inbox`.
+        let _alt_fake = ai::fake()
+            .reply::<AssetAltTextAgent>(GeneratedAssetMeta {
+                alt: "Sunlit evergreen trail".to_owned(),
+                caption: None,
+            })
+            .prevent_stray_prompts();
+        let completed_run = app
+            .workflow(AiBulkAltTextWorkflow {
+                paths: vec!["heroes/forest-trail.png".to_owned()],
+                folder: "heroes".to_owned(),
+                language: None,
+                requested_by_user_id: rpm_user.id,
+                requested_by_name: rpm_user.name.clone(),
+            })
+            .await;
+        completed_run.assert_completed();
+
+        broadcasts.assert_broadcasted_where::<app::events::McpActionLogged>(|sent| {
+            sent.channels == vec!["private-cp.ai.inbox".to_owned()]
+                && sent.payload["actor_type"] == "ai_sdk"
+                && sent.payload["transport"] == "laravel_ai"
+                && sent.payload["action"] == "ai.workflow.finished"
+                && sent.payload["outcome"] == "completed"
+        });
+
+        Ok(())
+    })
+    .await
+}
+
+#[laravel::test]
+async fn wave2_review_blueprint_seo_field_detection_empty_entry_ids_and_failed_inbox_status()
+-> laravel::Result<()> {
+    let dir = build_wave3_workspace();
+    // Configure `pages` collection with ONLY `sites: [en]` and NO SEO fields in `page.yaml`.
+    fs::write(
+        dir.path().join("content/collections/pages/collection.yaml"),
+        "title: Pages\nroute: /{slug}\ntemplate: articles/show\ndefault_blueprint: collections/pages/page\nsites:\n  - en\n",
+    )
+    .unwrap();
+    // Configure `articles` with ONLY `seo_title` (no `seo_description`) to test single-slot detection.
+    let article_bp_path = dir.path().join("blueprints/collections/articles/article.yaml");
+    let mut article_bp = fs::read_to_string(&article_bp_path).unwrap();
+    article_bp.push_str(
+        r#"      - handle: seo_title
+        display: SEO Title
+        type: text
+        localizable: true
+"#,
+    );
+    fs::write(&article_bp_path, article_bp).unwrap();
+
+    let mut envs = enabled_ai_envs();
+    envs.push(("QUEUE_CONNECTION", "database"));
+    envs.push(("WORKFLOW_STORE", "database"));
+    envs.push(("STOKE_AI_RATE_LIMIT_RPM", "500"));
+    let app = wave3_app(dir.path(), &envs);
+
+    app.scope(async || {
+        let _broadcasts = broadcast::fake();
+        let admin = create!(User {
+            name: "SEO Guard Admin",
+            email: "seo-guard-admin@fieldnotes.dev",
+            password: "Wave2ReviewPassword!",
+            is_super_admin: true,
+        })
+        .await?;
+
+        // 1. Explicit empty `entryIds: []` returns 422 `invalid_input` (never scans collection).
+        let empty_ids = app
+            .post("/cp/api/ai/entries/articles/seo/bulk")
+            .acting_as(&admin)
+            .header("accept", "application/json")
+            .json(json!({ "entryIds": [] }))
+            .await;
+        empty_ids.assert_unprocessable();
+        assert_eq!(empty_ids.json()["error"], "invalid_input");
+
+        // 2. Site disabled for collection (`fr` on `pages`) returns 422 `invalid_site`.
+        let disabled_site = app
+            .post("/cp/api/ai/entries/pages/seo/bulk")
+            .acting_as(&admin)
+            .header("accept", "application/json")
+            .json(json!({ "site": "fr" }))
+            .await;
+        disabled_site.assert_unprocessable();
+        assert_eq!(disabled_site.json()["error"], "invalid_site");
+
+        // 3. Blueprint without SEO fields (`pages`):
+        //    - Explicit `entryIds: [PAGE_ID]` returns 422 `no_seo_fields`.
+        //    - Collection scan returns 200 `empty` without dispatching a workflow.
+        let no_seo_explicit = app
+            .post("/cp/api/ai/entries/pages/seo/bulk")
+            .acting_as(&admin)
+            .header("accept", "application/json")
+            .json(json!({ "entryIds": [PAGE_ID] }))
+            .await;
+        no_seo_explicit.assert_unprocessable();
+        assert_eq!(no_seo_explicit.json()["error"], "no_seo_fields");
+
+        let no_seo_scan = app
+            .post("/cp/api/ai/entries/pages/seo/bulk")
+            .acting_as(&admin)
+            .header("accept", "application/json")
+            .json(json!({}))
+            .await;
+        no_seo_scan.assert_ok();
+        assert_eq!(no_seo_scan.json()["status"], "empty");
+        assert_eq!(no_seo_scan.json()["totalCount"], 0);
+
+        // 4. Direct `AiBulkSeoMetaWorkflow` targeting `PAGE_ID` guards before calling the LLM
+        //    (strict `prevent_stray_prompts()` with ZERO replies queued) and `/cp/ai-inbox`
+        //    surfaces `status: "failed"` instead of `"completed"`.
+        let _no_llm_fake = ai::fake().prevent_stray_prompts();
+        let failed_seo_run = app
+            .workflow(AiBulkSeoMetaWorkflow {
+                collection: "pages".to_owned(),
+                site: Some("en".to_owned()),
+                entry_ids: vec![PAGE_ID.to_owned()],
+                requested_by_user_id: admin.id,
+                requested_by_name: admin.name.clone(),
+            })
+            .await;
+        failed_seo_run.assert_completed();
+        let run_info = failed_seo_run.info().unwrap();
+        let outcome: AiBulkSeoMetaOutcome = run_info.output()?.unwrap();
+        assert_eq!(outcome.status, "failed");
+        assert_eq!(outcome.failed_items, 1);
+        assert_eq!(outcome.succeeded_items, 0);
+
+        let inbox_json: Value = app
+            .get("/cp/ai-inbox")
+            .acting_as(&admin)
+            .header("accept", "application/json")
+            .await
+            .json();
+        let surfaced = inbox_json["workflows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|w| w["runId"] == run_info.id().to_string())
+            .expect("failed bulk SEO run present in inbox");
+        assert_eq!(surfaced["status"], "failed");
+
+        // 5. Blueprint declaring ONLY `seo_title`: once `seo_title` is populated, `onlyMissing`
+        //    scan recognizes the entry as complete (`status: "empty"`), never failing on undeclared
+        //    `seo_description`.
+        let state = laravel::resolve::<AppState>().await?;
+        let article = state
+            .content_store
+            .load()
+            .entries_by_id
+            .get(ARTICLE_ID)
+            .cloned()
+            .unwrap();
+        let mut data = article.data.clone();
+        data.insert(
+            "seo_title".to_owned(),
+            FieldValue::String("Already Written Human Title".to_owned()),
+        );
+        state
+            .content_store
+            .upsert_entry(stoke_core::store::UpsertEntryInput {
+                id: Some(article.id.clone()),
+                collection: article.collection.clone(),
+                blueprint: Some(article.blueprint.clone()),
+                site: Some(article.site.clone()),
+                origin_id: article.origin_id.clone(),
+                slug: article.slug.clone(),
+                status: article.status,
+                published_at: article.published_at,
+                updated_at: None,
+                updated_by: Some("Tester".to_owned()),
+                data,
+                body_markdown: article.body_markdown.clone(),
+                expected_etag: Some(article.content_hash.clone()),
+                coercion_options: stoke_core::schema::CoercionOptions::default(),
+            })
+            .await
+            .unwrap();
+
+        let single_slot_scan = app
+            .post("/cp/api/ai/entries/articles/seo/bulk")
+            .acting_as(&admin)
+            .header("accept", "application/json")
+            .json(json!({ "site": "en", "onlyMissing": true }))
+            .await;
+        single_slot_scan.assert_ok();
+        assert_eq!(single_slot_scan.json()["status"], "empty");
+
+        Ok(())
+    })
+    .await
+}
+
+#[laravel::test]
+async fn wave2_review_cli_seo_fill_draft_origin_live_child_partial_missing_and_unmigrated_db()
+-> laravel::Result<()> {
+    let dir = build_wave3_workspace();
+    let article_bp_path = dir.path().join("blueprints/collections/articles/article.yaml");
+    let mut article_bp = fs::read_to_string(&article_bp_path).unwrap();
+    article_bp.push_str(
+        r#"      - handle: seo_title
+        display: SEO Title
+        type: text
+        localizable: true
+      - handle: seo_description
+        display: SEO Description
+        type: textarea
+        localizable: true
+"#,
+    );
+    fs::write(&article_bp_path, article_bp).unwrap();
+
+    // Draft origin entry with a Published localized `fr` child (`origin_id` inheritance chain).
+    const DRAFT_ORIGIN_ID: &str = "01JW2DRAFTORIGIN0000000001";
+    const LIVE_FR_CHILD_ID: &str = "01JW2LIVEFRCHILD0000000002";
+    const DRAFT_PARTIAL_ID: &str = "01JW2DRAFTPARTIAL000000003";
+
+    fs::write(
+        dir.path()
+            .join("content/collections/articles/en/draft-origin.md"),
+        format!(
+            r#"---
+id: {DRAFT_ORIGIN_ID}
+blueprint: collections/articles/article
+slug: draft-origin
+status: draft
+title: Draft Origin With Live Translation
+summary: An origin entry currently in draft whose French localization is live.
+author_handle: ada
+---
+Draft origin body.
+"#
+        ),
+    )
+    .unwrap();
+    fs::write(
+        dir.path()
+            .join("content/collections/articles/fr/live-child.md"),
+        format!(
+            r#"---
+id: {LIVE_FR_CHILD_ID}
+blueprint: collections/articles/article
+origin_id: {DRAFT_ORIGIN_ID}
+slug: live-child
+status: published
+title: Traduction Francaise Publiee
+summary: Traduction publiee qui herite des champs de l'entree d'origine.
+author_handle: ada
+---
+Contenu publie en francais.
+"#
+        ),
+    )
+    .unwrap();
+    fs::write(
+        dir.path()
+            .join("content/collections/articles/en/draft-partial.md"),
+        format!(
+            r#"---
+id: {DRAFT_PARTIAL_ID}
+blueprint: collections/articles/article
+slug: draft-partial
+status: draft
+title: Draft Entry With Human SEO Title
+summary: Draft entry that already has a human-authored SEO title and only needs a description.
+author_handle: ada
+seo_title: Human-Authored SEO Title Keep Me
+---
+Draft partial body.
+"#
+        ),
+    )
+    .unwrap();
+
+    // Separate external workspace with NO operational DB for unmigrated `--stage-review` check.
+    let unmigrated_external = build_wave3_workspace();
+    let ext_bp_path = unmigrated_external
+        .path()
+        .join("blueprints/collections/articles/article.yaml");
+    let mut ext_bp = fs::read_to_string(&ext_bp_path).unwrap();
+    ext_bp.push_str(
+        r#"      - handle: seo_title
+        display: SEO Title
+        type: text
+      - handle: seo_description
+        display: SEO Description
+        type: textarea
+"#,
+    );
+    fs::write(&ext_bp_path, ext_bp).unwrap();
+
+    let app = wave3_app(dir.path(), &enabled_ai_envs());
+
+    app.scope(async || {
+        let _broadcasts = broadcast::fake();
+        let state = laravel::resolve::<AppState>().await?;
+
+        // 1. Draft origin with a live Published translation MUST be refused by `--apply` under
+        //    `draft_only_policy: true` BEFORE calling the LLM!
+        {
+            let _strict_no_llm = ai::fake().prevent_stray_prompts();
+            let cmd_str = format!(
+                "ai:seo-fill --collection articles --entry {DRAFT_ORIGIN_ID} --apply --json"
+            );
+            let refused = app.command(&cmd_str).await;
+            refused.assert_exit_code(1);
+            let report: AiSeoFillCliReport =
+                serde_json::from_str(refused.output().trim()).expect("refused JSON");
+            assert!(!report.ok);
+            assert_eq!(report.applied, 0);
+            assert_eq!(report.failed, 1);
+            assert!(
+                report.items[0]
+                    .error
+                    .as_deref()
+                    .is_some_and(|e| e.contains("draft_only_policy"))
+            );
+            let origin_after = state
+                .content_store
+                .load()
+                .entries_by_id
+                .get(DRAFT_ORIGIN_ID)
+                .cloned()
+                .unwrap();
+            assert!(!origin_after.data.contains_key("seo_title"));
+        }
+
+        // 2. Collection whose Blueprint declares NO SEO fields (`pages`) skips cleanly without LLM calls.
+        {
+            let _strict_no_llm = ai::fake().prevent_stray_prompts();
+            let pages_out = app
+                .command("ai:seo-fill --collection pages --dry-run --json")
+                .await;
+            pages_out.assert_successful();
+            let report: AiSeoFillCliReport =
+                serde_json::from_str(pages_out.output().trim()).expect("pages JSON");
+            assert!(report.ok);
+            assert_eq!(report.targeted, 0);
+            assert_eq!(report.processed, 0);
+        }
+
+        // 3. `--missing --apply` on a Draft entry with human-authored `seo_title` populates ONLY
+        //    the missing `seo_description` and preserves the human-authored `seo_title` verbatim!
+        {
+            let _seo_fake = ai::fake()
+                .reply::<SeoAssistantAgent>(GeneratedSeoMeta {
+                    seo_title: "AI Overwrite Title Should Not Be Written".to_owned(),
+                    seo_description: "Generated SEO description filling only the missing slot cleanly without touching the title.".to_owned(),
+                    excerpt: "Draft excerpt.".to_owned(),
+                    suggested_keywords: vec!["seo".to_owned()],
+                })
+                .prevent_stray_prompts();
+
+            let cmd_str = format!(
+                "ai:seo-fill --collection articles --entry {DRAFT_PARTIAL_ID} --missing --apply --json"
+            );
+            let partial_out = app.command(&cmd_str).await;
+            partial_out.assert_successful();
+            let report: AiSeoFillCliReport =
+                serde_json::from_str(partial_out.output().trim()).expect("partial JSON");
+            assert!(report.ok);
+            assert_eq!(report.applied, 1);
+
+            let updated = state
+                .content_store
+                .load()
+                .entries_by_id
+                .get(DRAFT_PARTIAL_ID)
+                .cloned()
+                .unwrap();
+            assert_eq!(
+                updated.data.get("seo_title"),
+                Some(&FieldValue::String(
+                    "Human-Authored SEO Title Keep Me".to_owned()
+                )),
+                "--missing --apply must never overwrite an existing human-authored seo_title"
+            );
+            assert_eq!(
+                updated.data.get("seo_description"),
+                Some(&FieldValue::String(
+                    "Generated SEO description filling only the missing slot cleanly without touching the title.".to_owned()
+                ))
+            );
+        }
+
+        // 4. `--stage-review` against an unmigrated external `--path` fails fast (exit 1) BEFORE
+        //    calling the LLM, AND same-workspace unmigrated DB (missing `ai_proposals`) also fails
+        //    fast (exit 1) BEFORE calling the LLM!
+        {
+            let _strict_no_llm = ai::fake().prevent_stray_prompts();
+            let ext_cmd = format!(
+                "ai:seo-fill --collection articles --stage-review --path {} --json",
+                unmigrated_external.path().display()
+            );
+            let ext_out = app.command(&ext_cmd).await;
+            ext_out.assert_exit_code(1);
+            let ext_report: AiSeoFillCliReport =
+                serde_json::from_str(ext_out.output().trim()).expect("ext error JSON");
+            assert!(!ext_report.ok);
+            assert!(ext_report.error.is_some());
+
+            // Drop `ai_proposals` in same-workspace DB and verify fail-fast before LLM call.
+            db::query!("DROP TABLE ai_proposals").statement().await?;
+            let same_ws_out = app
+                .command("ai:seo-fill --collection articles --stage-review --json")
+                .await;
+            same_ws_out.assert_exit_code(1);
+            let same_report: AiSeoFillCliReport =
+                serde_json::from_str(same_ws_out.output().trim()).expect("same-ws error JSON");
+            assert!(!same_report.ok);
+            assert!(
+                same_report
+                    .error
+                    .as_deref()
+                    .is_some_and(|e| e.contains("ai_proposals"))
+            );
+        }
 
         Ok(())
     })

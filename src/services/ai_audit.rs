@@ -19,11 +19,16 @@ use laravel::ai::events::{
 use laravel::ai::{StoppedBy, Usage};
 use laravel::event::{Dispatcher, Event};
 use laravel::model::create;
+use laravel::workflow::RunId;
+use laravel::workflow::events::{RunCancelled, RunCompleted, RunFailed};
 use serde_json::{Value, json};
 
 use crate::compat::ai::record_daily_token_usage;
 use crate::events::McpActionLogged;
 use crate::models::AuditLog;
+use crate::workflows::{
+    AI_BULK_ALT_TEXT_WORKFLOW_NAME, AI_BULK_SEO_WORKFLOW_NAME, AI_EDITORIAL_TASK_WORKFLOW_NAME,
+};
 
 /// Maximum length for sanitized labels (agent names, provider names, IDs) stored in `audit_logs`.
 const MAX_AUDIT_LABEL_CHARS: usize = 160;
@@ -31,7 +36,8 @@ const MAX_AUDIT_LABEL_CHARS: usize = 160;
 /// Maximum length for sanitized error descriptions stored in `audit_logs.diff_summary`.
 const MAX_AUDIT_ERROR_CHARS: usize = 512;
 
-/// Registers all `laravel::ai::events::*` audit & telemetry listeners on `events`.
+/// Registers all `laravel::ai::events::*` audit & telemetry listeners and terminal AI workflow
+/// completion Reverb broadcasters on `events`.
 pub fn register_ai_audit_listeners(events: &mut Dispatcher) {
     events.listen(on_step_completed);
     events.listen(on_step_failed);
@@ -45,6 +51,57 @@ pub fn register_ai_audit_listeners(events: &mut Dispatcher) {
     events.listen(on_transcription_generated);
     events.listen(on_embeddings_generated);
     events.listen(on_classified);
+    events.listen(on_workflow_run_completed);
+    events.listen(on_workflow_run_failed);
+    events.listen(on_workflow_run_cancelled);
+}
+
+fn is_stoke_ai_workflow(workflow: &str) -> bool {
+    matches!(
+        workflow,
+        AI_BULK_ALT_TEXT_WORKFLOW_NAME
+            | AI_BULK_SEO_WORKFLOW_NAME
+            | "stoke.ai_translate"
+            | AI_EDITORIAL_TASK_WORKFLOW_NAME
+    )
+}
+
+async fn broadcast_ai_workflow_finished(workflow: &str, run_id: RunId, outcome: &'static str) {
+    if !is_stoke_ai_workflow(workflow) {
+        return;
+    }
+    let inbox_event = McpActionLogged {
+        actor_type: "ai_sdk".to_owned(),
+        actor_id: None,
+        transport: Some("laravel_ai".to_owned()),
+        action: "ai.workflow.finished".to_owned(),
+        target_path: Some(format!("workflow:{run_id}")),
+        outcome: outcome.to_owned(),
+        duration_ms: None,
+        created_at: chrono::Utc::now().to_rfc3339(),
+    };
+    if let Err(err) = laravel::event::dispatch(inbox_event).await {
+        tracing::warn!(
+            target: "stoke::ai::audit",
+            workflow,
+            run_id = %run_id,
+            outcome,
+            error = %err,
+            "failed to broadcast AI workflow completion to private-cp.ai.inbox"
+        );
+    }
+}
+
+async fn on_workflow_run_completed(event: Event<RunCompleted>) {
+    broadcast_ai_workflow_finished(&event.workflow, event.run_id, "completed").await;
+}
+
+async fn on_workflow_run_failed(event: Event<RunFailed>) {
+    broadcast_ai_workflow_finished(&event.workflow, event.run_id, "failed").await;
+}
+
+async fn on_workflow_run_cancelled(event: Event<RunCancelled>) {
+    broadcast_ai_workflow_finished(&event.workflow, event.run_id, "cancelled").await;
 }
 
 fn sanitize_label(raw: &str) -> String {

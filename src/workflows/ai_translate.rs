@@ -34,7 +34,9 @@ use crate::ai::agents::{
 use crate::http::handlers::cp::entries::{broadcast_entry_saved, entry_display_title, status_slug};
 use crate::models::{AuditLog, EditorialReview, Revision};
 use crate::state::AppState;
-use crate::workflows::broadcast_review_updated;
+use crate::workflows::{
+    WORKFLOW_ATTR_MAX_CHARS, broadcast_review_updated, truncate_workflow_attr,
+};
 
 /// Deterministic completion outcome returned by [`AiTranslateEntryWorkflow`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -100,6 +102,18 @@ impl AiTranslateEntryWorkflow {
         run: &Run,
         state: Inject<AppState>,
     ) -> laravel::Result<AiTranslateOutcome> {
+        run.set_attribute(
+            "collection",
+            truncate_workflow_attr(&self.collection, WORKFLOW_ATTR_MAX_CHARS),
+        );
+        run.set_attribute(
+            "target_site",
+            truncate_workflow_attr(&self.target_site, WORKFLOW_ATTR_MAX_CHARS),
+        );
+        if let Some(uid) = self.requested_by_user_id {
+            run.set_attribute("owner_user_id", uid.to_string());
+        }
+
         let translated = run
             .step("translate_fields", async {
                 let graph = state.content_store.load();

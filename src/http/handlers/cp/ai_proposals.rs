@@ -13,6 +13,7 @@ use laravel::auth::Authenticated;
 use laravel::container::Inject;
 use laravel::db;
 use laravel::http::{Request, Response, StatusCode};
+use laravel::model::create;
 use laravel::routing::Params;
 use laravel::workflow::RunId;
 use serde::Deserialize;
@@ -35,17 +36,61 @@ use crate::http::handlers::cp::assets::{
 };
 use crate::http::handlers::cp::entries::{
     broadcast_entry_saved, entry_display_title, forbidden_response, format_relative_time,
-    load_user_roles, not_found_response, record_cp_audit, resolve_blueprint_dto,
-    resolve_blueprint_for_collection, roles_allow_any, roles_allow_permission, status_slug,
+    load_user_roles, not_found_response, record_cp_audit, resolve_blueprint_dto, roles_allow_any,
+    roles_allow_permission, status_slug,
 };
 use crate::http::handlers::cp::revisions::record_entry_revision_best_effort;
 use crate::http::handlers::cp::shared::extract_site_domain;
 use crate::http::handlers::cp::sites::sync_origin_entry_lineage;
 use crate::models::{AiProposal, Role, User};
 use crate::state::AppState;
-use crate::workflows::{AI_EDITORIAL_TASK_WORKFLOW_NAME, AI_TASK_ADMIN_PERMISSIONS};
+use crate::workflows::{
+    AI_BULK_ALT_TEXT_WORKFLOW_NAME, AI_BULK_SEO_WORKFLOW_NAME, AI_EDITORIAL_TASK_WORKFLOW_NAME,
+    AI_TASK_ADMIN_PERMISSIONS,
+};
 
 const MAX_PROPOSALS_PER_KIND: u64 = 100;
+
+/// Atomically supersedes prior pending proposals for `(kind, target_key)` and inserts a new
+/// pending [`AiProposal`] inside a single database transaction (`v0.5.0` retry-safe).
+///
+/// Shared across single-item CP AI actions (`ai_actions.rs`), durable bulk workflows
+/// (`ai_bulk_alt_text.rs`, `ai_bulk_seo.rs`), and headless CLI staging (`ai_seo_fill.rs`).
+pub(crate) async fn stage_ai_proposal(
+    kind: &'static str,
+    target_key: String,
+    collection: Option<String>,
+    site: Option<String>,
+    payload_str: String,
+    requested_by_user_id: Option<i64>,
+) -> laravel::Result<AiProposal> {
+    let now_ts = chrono_to_jiff(Utc::now()).unwrap_or_else(|_| laravel::now().timestamp());
+    db::transaction(async move |_tx| {
+        db::table("ai_proposals")
+            .filter(db::col("kind").eq(kind))
+            .filter(db::col("status").eq("pending"))
+            .filter(db::col("target_key").eq(target_key.as_str()))
+            .update(db::values! {
+                status: "rejected",
+                decided_at: now_ts,
+                updated_at: now_ts,
+            })
+            .await?;
+        create!(AiProposal {
+            kind,
+            status: "pending",
+            target_key,
+            collection,
+            site,
+            payload_json: payload_str,
+            requested_by_user_id: requested_by_user_id,
+            decided_by_user_id: None,
+            decided_at: None,
+        })
+        .await
+    })
+    .await
+}
 
 #[derive(Debug, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
@@ -101,7 +146,7 @@ pub(crate) fn user_can_view_assets(user: &User, roles: &[Role]) -> bool {
 
 /// Checks whether modifying `entry` touches a `Published` or `Scheduled` entry directly or via
 /// any live/scheduled localized translation inheriting from `entry.id` (`origin_id` chain).
-fn entry_requires_publish_permission(graph: &ContentGraph, entry: &Entry) -> bool {
+pub(crate) fn entry_requires_publish_permission(graph: &ContentGraph, entry: &Entry) -> bool {
     if matches!(entry.status, EntryStatus::Published | EntryStatus::Scheduled) {
         return true;
     }
@@ -109,11 +154,16 @@ fn entry_requires_publish_permission(graph: &ContentGraph, entry: &Entry) -> boo
         if !matches!(candidate.status, EntryStatus::Published | EntryStatus::Scheduled) {
             return false;
         }
+        let mut visited: HashSet<&str> = HashSet::new();
+        visited.insert(candidate.id.as_str());
         let mut cursor = candidate.origin_id.as_deref();
         let mut hops = 0usize;
         while let Some(origin_id) = cursor {
             if origin_id == entry.id {
                 return true;
+            }
+            if !visited.insert(origin_id) {
+                break;
             }
             hops += 1;
             if hops > 16 {
@@ -146,12 +196,12 @@ fn user_can_approve_seo_for_entry(
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-enum SeoFieldTarget {
+pub(crate) enum SeoFieldTarget {
     TopLevel(String),
     NestedGroup { group: String, subfield: String },
 }
 
-fn apply_seo_field_target(
+pub(crate) fn apply_seo_field_target(
     data: &mut indexmap::IndexMap<String, FieldValue>,
     target: SeoFieldTarget,
     value: String,
@@ -175,7 +225,7 @@ fn apply_seo_field_target(
     }
 }
 
-fn extract_nested_seo_group_str(
+pub(crate) fn extract_nested_seo_group_str(
     data: &indexmap::IndexMap<String, FieldValue>,
     keys: &[&str],
 ) -> Option<String> {
@@ -192,76 +242,136 @@ fn extract_nested_seo_group_str(
     None
 }
 
-fn resolve_entry_seo_field_handles(
+pub(crate) fn read_seo_field_target(
+    data: &indexmap::IndexMap<String, FieldValue>,
+    target: &SeoFieldTarget,
+) -> Option<String> {
+    match target {
+        SeoFieldTarget::TopLevel(handle) => match data.get(handle) {
+            Some(FieldValue::String(s)) if !s.trim().is_empty() => Some(s.trim().to_owned()),
+            _ => None,
+        },
+        SeoFieldTarget::NestedGroup { group, subfield } => match data.get(group) {
+            Some(FieldValue::Map(map)) => match map.get(subfield) {
+                Some(FieldValue::String(s)) if !s.trim().is_empty() => Some(s.trim().to_owned()),
+                _ => None,
+            },
+            _ => None,
+        },
+    }
+}
+
+/// Returns `true` when `entry` is missing any Blueprint-declared SEO meta title or description
+/// slot (returning `false` when the Blueprint declares neither slot).
+pub(crate) fn entry_is_missing_seo(graph: &ContentGraph, entry: &Entry) -> bool {
+    let (title_target, desc_target) = resolve_entry_seo_field_handles(graph, entry);
+    if title_target.is_none() && desc_target.is_none() {
+        return false;
+    }
+    let missing_title = title_target
+        .as_ref()
+        .is_some_and(|target| read_seo_field_target(&entry.data, target).is_none());
+    let missing_desc = desc_target
+        .as_ref()
+        .is_some_and(|target| read_seo_field_target(&entry.data, target).is_none());
+    missing_title || missing_desc
+}
+
+pub(crate) fn resolve_entry_seo_field_handles(
     graph: &ContentGraph,
     entry: &Entry,
 ) -> (Option<SeoFieldTarget>, Option<SeoFieldTarget>) {
-    let bp = graph
-        .collections
-        .get(&entry.collection)
-        .map(|col| resolve_blueprint_for_collection(graph, col, Some(&entry.blueprint)));
-    let fields = bp
-        .as_ref()
-        .map(|b| {
-            resolve_blueprint_dto(graph, b)
-                .sections
-                .into_iter()
-                .flat_map(|s| s.fields)
-                .collect::<Vec<_>>()
-        })
-        .unwrap_or_default();
+    let bp = graph.blueprint_for_entry(entry).or_else(|| {
+        graph
+            .collections
+            .get(&entry.collection)
+            .and_then(|col| col.default_blueprint.as_deref())
+            .and_then(|key| graph.resolve_collection_blueprint(key, &entry.collection))
+    });
 
-    let seo_group_subfields: Option<Vec<&str>> = fields
-        .iter()
-        .find(|f| f.handle == "seo" && f.field_type == "group")
-        .map(|g| g.fields.iter().map(|sf| sf.handle.as_str()).collect());
+    if let Some(bp) = bp {
+        let fields: Vec<_> = resolve_blueprint_dto(graph, bp)
+            .sections
+            .into_iter()
+            .flat_map(|s| s.fields)
+            .collect();
 
-    let pick = |top_candidates: &[&str], group_candidates: &[&str]| -> Option<SeoFieldTarget> {
-        // 1. Prefer an explicit top-level SEO field declared on the Blueprint.
-        for &c in top_candidates {
-            if fields.iter().any(|f| f.field_type != "group" && f.handle == c) {
-                return Some(SeoFieldTarget::TopLevel(c.to_owned()));
-            }
-        }
-        // 2. Detect a Blueprint-declared `seo` group field and match its subfields.
-        if let Some(ref subfields) = seo_group_subfields {
-            for &c in group_candidates {
-                if subfields.contains(&c) {
-                    return Some(SeoFieldTarget::NestedGroup {
-                        group: "seo".to_owned(),
-                        subfield: c.to_owned(),
-                    });
+        let seo_group_subfields: Option<Vec<&str>> = fields
+            .iter()
+            .find(|f| f.handle == "seo" && f.field_type == "group")
+            .map(|g| g.fields.iter().map(|sf| sf.handle.as_str()).collect());
+
+        let pick_declared =
+            |top_candidates: &[&str], group_candidates: &[&str]| -> Option<SeoFieldTarget> {
+                // 1. Prefer an explicit top-level SEO field declared on the Blueprint.
+                for &c in top_candidates {
+                    if fields.iter().any(|f| f.field_type != "group" && f.handle == c) {
+                        return Some(SeoFieldTarget::TopLevel(c.to_owned()));
+                    }
+                }
+                // 2. Detect a Blueprint-declared `seo` group field and match its subfields.
+                if let Some(ref subfields) = seo_group_subfields {
+                    for &c in group_candidates {
+                        if subfields.contains(&c) {
+                            return Some(SeoFieldTarget::NestedGroup {
+                                group: "seo".to_owned(),
+                                subfield: c.to_owned(),
+                            });
+                        }
+                    }
+                }
+                // Undeclared slot on a resolved Blueprint must return `None` so callers never
+                // write unknown keys that fail Blueprint validation.
+                None
+            };
+
+        return (
+            pick_declared(
+                &["seo_meta_title", "meta_title", "seo_title"],
+                &["seo_meta_title", "meta_title", "seo_title", "title"],
+            ),
+            pick_declared(
+                &["seo_meta_description", "meta_description", "seo_description"],
+                &[
+                    "seo_meta_description",
+                    "meta_description",
+                    "seo_description",
+                    "description",
+                ],
+            ),
+        );
+    }
+
+    // Schemaless fallback strictly when `bp.is_none()`: inspect existing frontmatter keys, then
+    // default canonical `seo_title` / `seo_description` top-level handles.
+    let pick_fallback =
+        |top_candidates: &[&str], group_candidates: &[&str]| -> Option<SeoFieldTarget> {
+            for &c in top_candidates {
+                if entry.data.contains_key(c) {
+                    return Some(SeoFieldTarget::TopLevel(c.to_owned()));
                 }
             }
-        }
-        // 3. Fall back to existing entry frontmatter keys (top-level or nested `seo` map).
-        for &c in top_candidates {
-            if entry.data.contains_key(c) {
-                return Some(SeoFieldTarget::TopLevel(c.to_owned()));
-            }
-        }
-        if let Some(FieldValue::Map(seo_map)) = entry.data.get("seo") {
-            for &c in group_candidates {
-                if seo_map.contains_key(c) {
-                    return Some(SeoFieldTarget::NestedGroup {
-                        group: "seo".to_owned(),
-                        subfield: c.to_owned(),
-                    });
+            if let Some(FieldValue::Map(seo_map)) = entry.data.get("seo") {
+                for &c in group_candidates {
+                    if seo_map.contains_key(c) {
+                        return Some(SeoFieldTarget::NestedGroup {
+                            group: "seo".to_owned(),
+                            subfield: c.to_owned(),
+                        });
+                    }
                 }
             }
-        }
-        // 4. Default canonical top-level fallback.
-        Some(SeoFieldTarget::TopLevel(
-            top_candidates[top_candidates.len() - 1].to_owned(),
-        ))
-    };
+            Some(SeoFieldTarget::TopLevel(
+                top_candidates[top_candidates.len() - 1].to_owned(),
+            ))
+        };
 
     (
-        pick(
+        pick_fallback(
             &["seo_meta_title", "meta_title", "seo_title"],
             &["seo_meta_title", "meta_title", "seo_title", "title"],
         ),
-        pick(
+        pick_fallback(
             &["seo_meta_description", "meta_description", "seo_description"],
             &[
                 "seo_meta_description",
@@ -1248,7 +1358,38 @@ pub async fn approve_proposal(
                 &format!("Entry '{}' no longer exists on disk.", proposal.target_key),
             ));
         };
-        Some((next_title, next_desc, existing))
+        let (title_target, desc_target) =
+            resolve_entry_seo_field_handles(&graph_snapshot, &existing);
+        if title_target.is_none() && desc_target.is_none() {
+            return Ok(json_no_store_strict(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                json!({
+                    "ok": false,
+                    "error": "no_seo_fields",
+                    "message": "Entry blueprint declares no SEO fields.",
+                }),
+            ));
+        }
+        let expected_etag = payload_val
+            .get("expectedEtag")
+            .or_else(|| payload_val.get("expected_etag"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        if let Some(ref expected) = expected_etag
+            && existing.content_hash != *expected
+        {
+            return Ok(json_no_store_strict(
+                StatusCode::CONFLICT,
+                json!({
+                    "ok": false,
+                    "error": "etag_mismatch",
+                    "message": "Entry was modified on disk since this SEO proposal was staged; please review or regenerate.",
+                }),
+            ));
+        }
+        Some((next_title, next_desc, existing, expected_etag))
     } else {
         None
     };
@@ -1289,7 +1430,8 @@ pub async fn approve_proposal(
             }
         }
         "seo_metadata" => {
-            let (next_title, next_desc, existing) = prevalidated_seo.expect("prevalidated seo");
+            let (next_title, next_desc, existing, expected_etag) =
+                prevalidated_seo.expect("prevalidated seo");
             let (title_target, desc_target) =
                 resolve_entry_seo_field_handles(&graph_snapshot, &existing);
             let mut next_data = existing.data.clone();
@@ -1319,7 +1461,9 @@ pub async fn approve_proposal(
                     updated_by: Some(user.name.clone()),
                     data: next_data,
                     body_markdown: existing.body_markdown.clone(),
-                    expected_etag: Some(existing.content_hash.clone()),
+                    expected_etag: Some(
+                        expected_etag.unwrap_or_else(|| existing.content_hash.clone()),
+                    ),
                     coercion_options: CoercionOptions::default(),
                 })
                 .await;
@@ -1788,12 +1932,22 @@ pub async fn approve_all_proposals(
 }
 
 /// `POST /cp/ai/workflows/{run_id}/cancel` — Cancels an active durable AI workflow
-/// (`stoke.ai_editorial_task` or `stoke.ai_translate`) for its owner or AI/super admin.
+/// (`stoke.ai_editorial_task`, `stoke.ai_translate`, `stoke.ai_bulk_alt_text`, or
+/// `stoke.ai_bulk_seo`) with fail-closed owner / AI-admin / asset / collection RBAC.
 pub async fn cancel_workflow(
     Params(raw_run_id): Params<String>,
     Authenticated(user): Authenticated<User>,
+    state: Inject<AppState>,
     request: Request,
 ) -> laravel::Result<Response> {
+    let cp_prefix = state
+        .content_store
+        .config()
+        .brand
+        .cp_prefix
+        .trim_end_matches('/')
+        .to_owned();
+
     let Ok(run_id) = raw_run_id.trim().parse::<RunId>() else {
         return Ok(not_found_response(&request, "Workflow run not found."));
     };
@@ -1802,7 +1956,11 @@ pub async fn cancel_workflow(
     };
 
     let wf_name = info.workflow();
-    if wf_name != AI_EDITORIAL_TASK_WORKFLOW_NAME && wf_name != "stoke.ai_translate" {
+    if wf_name != AI_EDITORIAL_TASK_WORKFLOW_NAME
+        && wf_name != "stoke.ai_translate"
+        && wf_name != AI_BULK_ALT_TEXT_WORKFLOW_NAME
+        && wf_name != AI_BULK_SEO_WORKFLOW_NAME
+    {
         return Ok(not_found_response(&request, "Workflow run not found."));
     }
 
@@ -1813,8 +1971,90 @@ pub async fn cancel_workflow(
         .attributes()
         .get("owner_user_id")
         .and_then(|s| s.parse::<i64>().ok());
-    if owner_id != Some(user.id) && !is_ai_admin {
-        return Ok(not_found_response(&request, "Workflow run not found."));
+    let is_owner = owner_id == Some(user.id);
+
+    match wf_name {
+        AI_EDITORIAL_TASK_WORKFLOW_NAME => {
+            if !is_owner && !is_ai_admin {
+                return Ok(not_found_response(&request, "Workflow run not found."));
+            }
+        }
+        AI_BULK_ALT_TEXT_WORKFLOW_NAME => {
+            if !is_ai_admin {
+                if !user_can_view_assets(&user, &roles) {
+                    return Ok(not_found_response(&request, "Workflow run not found."));
+                }
+                if !roles_allow_any(&user, &roles, &["assets.edit", "assets.manage"], None) {
+                    return Ok(forbidden_response(
+                        &user,
+                        &request,
+                        &cp_prefix,
+                        "assets.edit",
+                        None,
+                        "AI / MCP Inbox",
+                        "cancel bulk alt-text workflows",
+                        Some("ai-inbox"),
+                    )
+                    .await);
+                }
+            }
+        }
+        AI_BULK_SEO_WORKFLOW_NAME => {
+            if !is_ai_admin {
+                let Some(col) = info
+                    .attributes()
+                    .get("collection")
+                    .map(String::as_str)
+                    .filter(|c| !c.is_empty())
+                else {
+                    return Ok(not_found_response(&request, "Workflow run not found."));
+                };
+                if !user_can_view_collection(&user, &roles, col) {
+                    return Ok(not_found_response(&request, "Workflow run not found."));
+                }
+                if !roles_allow_permission(&user, &roles, "entries.edit", Some(col)) {
+                    return Ok(forbidden_response(
+                        &user,
+                        &request,
+                        &cp_prefix,
+                        "entries.edit",
+                        Some(col),
+                        "AI / MCP Inbox",
+                        "cancel bulk SEO workflows",
+                        Some("ai-inbox"),
+                    )
+                    .await);
+                }
+            }
+        }
+        _ => {
+            if !is_ai_admin {
+                let Some(col) = info
+                    .attributes()
+                    .get("collection")
+                    .map(String::as_str)
+                    .filter(|c| !c.is_empty())
+                else {
+                    return Ok(not_found_response(&request, "Workflow run not found."));
+                };
+                if !user_can_view_collection(&user, &roles, col) || !is_owner {
+                    return Ok(not_found_response(&request, "Workflow run not found."));
+                }
+                if !roles_allow_permission(&user, &roles, "entries.edit", Some(col)) {
+                    return Ok(forbidden_response(
+                        &user,
+                        &request,
+                        &cp_prefix,
+                        "entries.edit",
+                        Some(col),
+                        "AI / MCP Inbox",
+                        "cancel translation workflows",
+                        Some("ai-inbox"),
+                    )
+                    .await);
+                }
+            }
+        }
     }
 
     let cancelled = WorkflowController::cancel(run_id, "cancelled_in_ai_inbox").await?;

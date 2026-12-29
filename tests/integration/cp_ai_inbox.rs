@@ -2891,24 +2891,51 @@ async fn wave1_workflows_non_crowding_semantic_reindex_budget_and_ai_action_guar
         narrate_overwrite.assert_forbidden();
         assert_eq!(narrate_overwrite.json()["permission"], "assets.edit");
 
-        // 4. `asset_alt_text_bulk` returns `502` (`ok: false`) and does NOT broadcast
-        //    `ai.alt_text.staged` when all targets fail (`staged.is_empty() && failedCount > 0`).
-        let broadcasts_before_bulk = _broadcasts.broadcast_named("mcp.action").len();
+        // 4. `asset_alt_text_bulk` dispatches durable `AiBulkAltTextWorkflow` (`202 Accepted`),
+        //    isolates missing-asset failure cleanly with 0 staged proposals, and does NOT broadcast
+        //    `ai.alt_text.staged` (`awaiting_approval`) when all targets fail.
         let fail_bulk = app
             .post("/cp/api/ai/assets/alt-text/bulk")
             .acting_as(&admin)
             .header("accept", "application/json")
             .json(json!({ "paths": ["nonexistent/missing.png"], "scope": "selected" }))
             .await;
-        fail_bulk.assert_status(502);
+        fail_bulk.assert_status(202);
         let fail_bulk_json: Value = fail_bulk.json();
-        assert_eq!(fail_bulk_json["ok"], false);
-        assert_eq!(fail_bulk_json["stagedCount"], 0);
-        assert_eq!(fail_bulk_json["failedCount"], 1);
+        assert_eq!(fail_bulk_json["ok"], true);
+        assert_eq!(fail_bulk_json["totalCount"], 1);
+        assert_eq!(fail_bulk_json["status"], "queued");
+        let bulk_run_id = fail_bulk_json["workflowRunId"]
+            .as_str()
+            .expect("workflowRunId")
+            .parse::<laravel::workflow::RunId>()
+            .expect("valid run id");
+        let bulk_info = app::compat::workflow::WorkflowController::find(bulk_run_id)
+            .await?
+            .expect("bulk alt-text run recorded");
         assert_eq!(
-            _broadcasts.broadcast_named("mcp.action").len(),
-            broadcasts_before_bulk,
-            "failed bulk alt-text run with 0 staged proposals must not broadcast awaiting_approval"
+            bulk_info.attributes().get("succeeded_items").map(String::as_str),
+            Some("0")
+        );
+        assert_eq!(
+            bulk_info.attributes().get("failed_items").map(String::as_str),
+            Some("1")
+        );
+        assert!(
+            app::models::AiProposal::query()
+                .filter(app::models::AiProposal::kind.eq("alt_text"))
+                .filter(app::models::AiProposal::target_key.eq("nonexistent/missing.png"))
+                .first()
+                .await?
+                .is_none(),
+            "failed missing asset must not create an ai_proposals row"
+        );
+        assert!(
+            !_broadcasts
+                .broadcast_named("mcp.action")
+                .iter()
+                .any(|ev| ev.payload["action"] == "ai.alt_text.staged"),
+            "failed bulk alt-text run with 0 staged proposals must not broadcast ai.alt_text.staged"
         );
 
         // 5. `POST /cp/settings/reindex` (`semantic: true`):
@@ -4251,6 +4278,82 @@ async fn wave1_security_and_correctness_regressions_activity_rbac_and_safe_propo
             .unwrap()
             .unwrap();
         assert_eq!(cleared_meta.alt, None);
+
+        Ok(())
+    })
+    .await
+}
+
+#[laravel::test]
+async fn mcp_tokens_client_snippets_use_slugified_brand_key_and_preserve_stdio_key()
+-> laravel::Result<()> {
+    let dir = build_workspace(true);
+    let app = build_app(dir.path());
+
+    app.scope(async || {
+        let admin = create_super_admin().await?;
+
+        // 1. `GET /cp/settings/tokens` emits `stoke-fieldnotes-journal` for remote HTTP clients
+        //    while preserving `"stoke"` for project-local `stdio`.
+        let list_resp = app
+            .get("/cp/settings/tokens")
+            .acting_as(&admin)
+            .header("accept", "application/json")
+            .await;
+        list_resp.assert_ok();
+        let list_json: Value = list_resp.json();
+        let claude: Value = serde_json::from_str(
+            list_json["snippets"]["claudeCode"]
+                .as_str()
+                .expect("claudeCode snippet"),
+        )
+        .expect("valid claudeCode JSON");
+        let cursor: Value = serde_json::from_str(
+            list_json["snippets"]["cursor"]
+                .as_str()
+                .expect("cursor snippet"),
+        )
+        .expect("valid cursor JSON");
+        let stdio: Value = serde_json::from_str(
+            list_json["snippets"]["stdio"]
+                .as_str()
+                .expect("stdio snippet"),
+        )
+        .expect("valid stdio JSON");
+
+        assert!(claude["mcpServers"]["stoke-fieldnotes-journal"].is_object());
+        assert!(claude["mcpServers"].get("stoke").is_none());
+        assert!(cursor["mcpServers"]["stoke-fieldnotes-journal"].is_object());
+        assert!(cursor["mcpServers"].get("stoke").is_none());
+        assert!(stdio["mcpServers"]["stoke"].is_object());
+
+        // 2. `POST /cp/settings/tokens` reveal snippets match the exact same multi-project key.
+        let create_resp = app
+            .post("/cp/settings/tokens")
+            .acting_as(&admin)
+            .header("accept", "application/json")
+            .json(json!({
+                "name": "multi-project-bot",
+                "scopes": ["mcp:read"],
+                "draftOnly": true
+            }))
+            .await;
+        create_resp.assert_created();
+        let create_json: Value = create_resp.json();
+        let revealed_claude: Value = serde_json::from_str(
+            create_json["snippets"]["claudeCode"]
+                .as_str()
+                .expect("revealed claudeCode snippet"),
+        )
+        .expect("valid revealed claudeCode JSON");
+        let revealed_stdio: Value = serde_json::from_str(
+            create_json["snippets"]["stdio"]
+                .as_str()
+                .expect("revealed stdio snippet"),
+        )
+        .expect("valid revealed stdio JSON");
+        assert!(revealed_claude["mcpServers"]["stoke-fieldnotes-journal"].is_object());
+        assert!(revealed_stdio["mcpServers"]["stoke"].is_object());
 
         Ok(())
     })

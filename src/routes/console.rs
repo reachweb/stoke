@@ -1,11 +1,11 @@
-//! Console command registrations (`init`, `dev`, `validate`, `build`, `upgrade`, `mcp`, `git:status`, `git:sync`, `git:push`, `ai:status`, `ai:translate`, `ai:alt-text`, `search:reindex`, `maintenance:prune`, `token:create`, `token:revoke`, `skills:sync`, `user:create`, `user:role`, `stoke:*`).
+//! Console command registrations (`init`, `dev`, `validate`, `build`, `upgrade`, `mcp`, `git:status`, `git:sync`, `git:push`, `ai:status`, `ai:translate`, `ai:alt-text`, `ai:seo-fill`, `search:reindex`, `maintenance:prune`, `token:create`, `token:revoke`, `skills:sync`, `user:create`, `user:role`, `stoke:*`).
 
 use laravel::console::Commands;
 
 use crate::console::{
-    AiAltTextCommand, AiStatusCommand, AiTranslateCommand, BuildCommand, DevCommand,
-    GitPushCommand, GitStatusCommand, GitSyncCommand, HelpCommand, InitCommand, ListCommand,
-    MaintenancePruneCommand, McpCommand, SearchReindexCommand, SkillsSyncCommand,
+    AiAltTextCommand, AiSeoFillCommand, AiStatusCommand, AiTranslateCommand, BuildCommand,
+    DevCommand, GitPushCommand, GitStatusCommand, GitSyncCommand, HelpCommand, InitCommand,
+    ListCommand, MaintenancePruneCommand, McpCommand, SearchReindexCommand, SkillsSyncCommand,
     TokenCreateCommand, TokenRevokeCommand, UpgradeCommand, UserCreateCommand, UserRoleCommand,
     ValidateCommand,
 };
@@ -26,6 +26,7 @@ pub fn register(commands: &mut Commands) {
     commands.add::<AiStatusCommand>();
     commands.add::<AiTranslateCommand>();
     commands.add::<AiAltTextCommand>();
+    commands.add::<AiSeoFillCommand>();
     commands.add::<SearchReindexCommand>();
     commands.add::<MaintenancePruneCommand>();
     commands.add::<TokenCreateCommand>();
