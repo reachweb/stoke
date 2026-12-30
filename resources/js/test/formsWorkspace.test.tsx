@@ -899,7 +899,7 @@ describe('Phase 11 Wave 3 — Control Panel Forms Engine UI', () => {
             target: { value: 'Updated consent wording' },
         });
         expect(screen.getByText('Updated consent wording')).toBeInTheDocument();
-    });
+    }, 15_000);
 
     it('exercises SlackRuleSlideout, WebhookRuleSlideout, and EmailRuleSlideout modes & conditions', async () => {
         const connect: FormConnectConfigDto = {

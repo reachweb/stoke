@@ -59,12 +59,22 @@ const AI_INBOX_PERMISSIONS: &[&str] = &[
     "entries.publish",
 ];
 
-/// Permissions authorizing subscription to `private-cp.forms` and `private-cp.forms.{handle}`.
+/// Permissions authorizing subscription to `private-cp.forms`.
 const FORMS_ACCESS_PERMISSIONS: &[&str] = &[
     "forms.view",
     "forms.manage",
     "submissions.view",
     "submissions.manage",
+    "submissions.export",
+    "submissions.delete",
+];
+
+/// Permissions authorizing subscription to `private-cp.forms.{handle}` live submission updates.
+const FORM_SUBMISSIONS_CHANNEL_PERMISSIONS: &[&str] = &[
+    "submissions.view",
+    "submissions.manage",
+    "submissions.export",
+    "submissions.delete",
 ];
 
 /// Sanitized user payload exposed to co-editors on presence channels (`cp.entry.{collection}.{id}`).
@@ -271,7 +281,7 @@ async fn authorize_form_handle(
     Ok(roles_allow_any(
         &user,
         &roles,
-        FORMS_ACCESS_PERMISSIONS,
+        FORM_SUBMISSIONS_CHANNEL_PERMISSIONS,
         Some(&handle),
     ))
 }

@@ -363,6 +363,18 @@ export function StudioLayout({
                 icon: Inbox,
                 pillCount: (nav.formsUnreadCount ?? 0) > 0 ? nav.formsUnreadCount : undefined,
                 count: (nav.formsUnreadCount ?? 0) === 0 ? 0 : undefined,
+                locked:
+                    lockedSections.includes('forms') ||
+                    (Boolean(user) &&
+                        ![
+                            'forms.view',
+                            'forms.manage',
+                            'submissions.view',
+                            'submissions.manage',
+                            'submissions.export',
+                            'submissions.delete',
+                        ].some((perm) => hasPermission(user, perm))),
+                lockedTitle: 'Requires forms.view or submissions.view permission',
             },
             {
                 key: 'assets',
@@ -372,7 +384,7 @@ export function StudioLayout({
                 count: nav.assetsCount,
             },
         ],
-        [collectionsIndexUrl, cpPrefix, nav],
+        [collectionsIndexUrl, cpPrefix, lockedSections, nav, user],
     );
 
     const systemItems: NavItemDef[] = React.useMemo(

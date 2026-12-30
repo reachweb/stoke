@@ -803,11 +803,18 @@ fn validate_connect_config(connect: &ConnectConfig) -> Result<(), Vec<FieldError
             ));
         }
         let parsed = url::Url::parse(rule.url.trim());
-        if !parsed.as_ref().is_ok_and(|u| matches!(u.scheme(), "http" | "https")) {
-            errors.push(FieldError::new(
-                format!("{p}.url"),
-                "Webhook URL must be a valid http:// or https:// address.",
-            ));
+        match parsed {
+            Ok(u)
+                if matches!(u.scheme(), "http" | "https")
+                    && !rule.url.chars().any(char::is_control)
+                    && u.username().is_empty()
+                    && u.password().is_none() => {}
+            _ => {
+                errors.push(FieldError::new(
+                    format!("{p}.url"),
+                    "Webhook URL must be a clean http:// or https:// URL without embedded credentials.",
+                ));
+            }
         }
         if let Some(env_name) = rule
             .secret_env
@@ -1237,14 +1244,14 @@ pub async fn destroy(
     };
     let before_hash = graph.form_etags.get(&handle).cloned();
 
+    if let Err(err) = state.content_store.delete_form(&handle, None).await {
+        return Ok(store_conflict_or_error(err));
+    }
+
     let deleted_submissions =
         FormSubmissionService::delete_all_for_form(state.root_dir.as_ref(), &handle)
             .await
             .unwrap_or(0);
-
-    if let Err(err) = state.content_store.delete_form(&handle, None).await {
-        return Ok(store_conflict_or_error(err));
-    }
 
     record_cp_audit(
         &user,
