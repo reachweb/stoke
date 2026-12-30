@@ -766,11 +766,13 @@ impl FieldDefinition {
                 }
 
                 // 2. Check explicit `max_items` / `max_files` from config or validation rules.
-                let config_max = self
-                    .config
-                    .get("max_items")
-                    .or_else(|| self.config.get("max_files"))
-                    .and_then(Value::as_u64);
+                let config_max = match (
+                    self.config.get("max_items").and_then(Value::as_u64),
+                    self.config.get("max_files").and_then(Value::as_u64),
+                ) {
+                    (Some(a), Some(b)) => Some(a.min(b)),
+                    (a, b) => a.or(b),
+                };
                 let rule_max = self.validate.iter().find_map(|rule| match rule {
                     ValidationRule::MaxItems { value } => Some(*value as u64),
                     _ => None,
@@ -1339,7 +1341,7 @@ fn expand_layout_items_into(
                     source: current_source.to_owned(),
                 });
             }
-            BlueprintFieldEntry::Inline(field_def) => {
+            BlueprintFieldEntry::Inline(_) => {
                 let mut single = Vec::with_capacity(1);
                 expand_entries_into(
                     std::slice::from_ref(entry),
@@ -1357,7 +1359,6 @@ fn expand_layout_items_into(
                     seen_handles,
                     &mut single,
                 )?;
-                let _ = field_def;
                 for rf in single {
                     if enforce_form_safe {
                         validate_form_safe_field(scope_name, &rf.field, 0)?;
@@ -2162,11 +2163,35 @@ fn validate_form_safe_entries(
     Ok(())
 }
 
+/// Reserved field handles owned by Stoke's public Forms protocol (cannot be declared as
+/// user data fields inside `blueprints/forms/*.yaml`).
+pub const RESERVED_FORM_FIELD_HANDLES: [&str; 4] = [
+    "_stoke_form_sig",
+    "_stoke_redirect",
+    "altcha",
+    "_captcha_token",
+];
+
+/// Returns `true` if `handle` collides with Stoke's reserved public form protocol fields.
+#[must_use]
+pub fn is_reserved_form_field_handle(handle: &str) -> bool {
+    RESERVED_FORM_FIELD_HANDLES.contains(&handle) || handle.starts_with("_stoke_")
+}
+
 fn validate_form_safe_field(
     blueprint_key: &str,
     field: &FieldDefinition,
     nesting_depth: usize,
 ) -> Result<(), BlueprintError> {
+    if is_reserved_form_field_handle(&field.handle) {
+        return Err(BlueprintError::InvalidFieldConfig {
+            handle: field.handle.clone(),
+            message: format!(
+                "field handle '{}' is reserved by Stoke's form protocol in '{blueprint_key}'",
+                field.handle
+            ),
+        });
+    }
     if !field.field_type.is_form_safe() {
         return Err(BlueprintError::DisallowedFormFieldType {
             blueprint: blueprint_key.to_owned(),
@@ -2207,11 +2232,14 @@ pub fn is_valid_wall_clock_time(raw: &str) -> bool {
     hh <= 23 && mm <= 59 && ss <= 59
 }
 
-/// Validates a phone number string (optional leading `+`, 7–15 ASCII digits, standard separators, <= 32 chars).
+/// Validates a phone number string (optional leading `+`, 7–15 ASCII digits, standard separators, <= 32 chars, no control chars).
 #[must_use]
 pub fn is_valid_phone_number(raw: &str) -> bool {
+    if raw.len() > 32 || raw.chars().any(char::is_control) {
+        return false;
+    }
     let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed.len() > 32 {
+    if trimmed.is_empty() {
         return false;
     }
     let rest = trimmed.strip_prefix('+').unwrap_or(trimmed);
@@ -2257,11 +2285,24 @@ fn validate_field_definition(
     for rule in &field.validate {
         match rule {
             ValidationRule::Regex { pattern, .. } => {
-                if let Err(err) = regex::Regex::new(pattern) {
+                if let Err(err) = regex::RegexBuilder::new(pattern)
+                    .size_limit(1 << 20)
+                    .dfa_size_limit(1 << 20)
+                    .build()
+                {
                     return Err(BlueprintError::InvalidRegex {
                         handle: field.handle.clone(),
                         pattern: pattern.clone(),
                         message: err.to_string(),
+                    });
+                }
+            }
+            ValidationRule::Accepted => {
+                if field.field_type != FieldType::Toggle {
+                    return Err(BlueprintError::InvalidFieldConfig {
+                        handle: field.handle.clone(),
+                        message: "validation rule 'accepted' is only valid on 'toggle' fields"
+                            .to_owned(),
                     });
                 }
             }
@@ -2383,6 +2424,24 @@ fn validate_field_definition(
                     });
                 }
             }
+            if let (Some(min_t), Some(max_t)) = (
+                field.config.get("min_time").and_then(Value::as_str),
+                field.config.get("max_time").and_then(Value::as_str),
+            ) {
+                let norm = |t: &str| {
+                    if t.len() == 5 {
+                        format!("{t}:00")
+                    } else {
+                        t.to_owned()
+                    }
+                };
+                if norm(min_t) > norm(max_t) {
+                    return Err(BlueprintError::InvalidFieldConfig {
+                        handle: field.handle.clone(),
+                        message: format!("'min_time' ({min_t}) cannot be later than 'max_time' ({max_t})"),
+                    });
+                }
+            }
             if let Some(v) = field.config.get("step_minutes")
                 && !v.as_u64().is_some_and(|n| (1..=60).contains(&n))
             {
@@ -2410,6 +2469,26 @@ fn validate_field_definition(
                 };
                 max_items = Some(max_items.map_or(n, |prev| prev.min(n)));
             }
+            if let Some(v) = field.config.get("max_items") {
+                let Some(n) = v.as_u64().filter(|&n| (1..=20).contains(&n)) else {
+                    return Err(BlueprintError::InvalidFieldConfig {
+                        handle: field.handle.clone(),
+                        message: "'max_items' on file fields must be an integer between 1 and 20"
+                            .to_owned(),
+                    });
+                };
+                max_items = Some(max_items.map_or(n, |prev| prev.min(n)));
+            }
+            if let Some(v) = field.config.get("min_items") {
+                let Some(n) = v.as_u64().filter(|&n| n <= 20) else {
+                    return Err(BlueprintError::InvalidFieldConfig {
+                        handle: field.handle.clone(),
+                        message: "'min_items' on file fields must be an integer between 0 and 20"
+                            .to_owned(),
+                    });
+                };
+                min_items = Some(min_items.map_or(n, |prev| prev.max(n)));
+            }
             if let Some(v) = field.config.get("max_size_mb")
                 && !v.as_u64().is_some_and(|n| (1..=50).contains(&n))
             {
@@ -2417,6 +2496,25 @@ fn validate_field_definition(
                     handle: field.handle.clone(),
                     message: "'max_size_mb' must be an integer between 1 and 50".to_owned(),
                 });
+            }
+            for list_key in ["allowed_extensions", "allowed_mimes"] {
+                if let Some(v) = field.config.get(list_key) {
+                    let Some(arr) = v.as_array() else {
+                        return Err(BlueprintError::InvalidFieldConfig {
+                            handle: field.handle.clone(),
+                            message: format!("'{list_key}' must be an array of non-empty strings"),
+                        });
+                    };
+                    if !arr
+                        .iter()
+                        .all(|item| item.as_str().is_some_and(|s| !s.trim().is_empty()))
+                    {
+                        return Err(BlueprintError::InvalidFieldConfig {
+                            handle: field.handle.clone(),
+                            message: format!("'{list_key}' must contain only non-empty strings"),
+                        });
+                    }
+                }
             }
             if let Some(v) = field.config.get("storage_mode")
                 && !matches!(v.as_str(), Some("private" | "ephemeral_email_only"))

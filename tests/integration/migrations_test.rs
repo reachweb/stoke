@@ -147,12 +147,15 @@ async fn all_migrations_execute_cleanly_on_sqlite(_app: Application) -> laravel:
         "git_sync_runs_status_index",
         "git_sync_runs_created_at_index",
         "git_sync_runs_triggered_by_user_id_index",
-        "form_submissions_form_handle_index",
+        "form_submissions_user_id_index",
         "form_submissions_form_handle_status_id_index",
         "form_submissions_form_handle_entry_id_status_id_index",
+        "form_submissions_form_handle_created_at_index",
         "form_submission_files_submission_id_index",
+        "form_submission_files_ephemeral_idx",
         "form_deliveries_submission_id_id_index",
         "form_submission_notes_submission_id_id_index",
+        "form_submission_notes_user_id_index",
     ] {
         assert!(
             index_names.iter().any(|name| name == expected_index),

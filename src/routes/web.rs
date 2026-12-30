@@ -332,15 +332,10 @@ pub fn cp_routes_with_upload_limit(
                 route.put("/globals/{handle}", cp_globals::update);
 
                 // Forms Engine, Visual Form Builder, Connect, Settings & Live Submissions (`T11.6`–`T11.8`).
-                route
-                    .get("/forms", cp_forms::index)
-                    .middleware(
-                        RequirePermission::new("forms.view")
-                            .or_permissions(cp_forms::FORMS_VIEW_PERMISSIONS)
-                            .resource("Forms")
-                            .permission_label("view forms")
-                            .locked_section("forms"),
-                    );
+                // Handle-scoped RBAC is enforced inside `cp_forms::index` so users with scoped
+                // permissions like `forms.view:<handle>` or `submissions.view:<handle>` can list
+                // their permitted forms cleanly.
+                route.get("/forms", cp_forms::index);
                 route
                     .post("/forms", cp_forms::store)
                     .middleware(
@@ -352,7 +347,7 @@ pub fn cp_routes_with_upload_limit(
                 route
                     .middleware(
                         RequirePermission::new("forms.view")
-                            .or_permissions(cp_forms::FORMS_VIEW_PERMISSIONS)
+                            .or_permissions(cp_forms::FORMS_CONFIG_VIEW_PERMISSIONS)
                             .scope_param("handle")
                             .resource("Forms")
                             .permission_label("view forms")

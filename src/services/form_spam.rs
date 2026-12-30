@@ -13,13 +13,16 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use chrono::{DateTime, Utc};
 use hmac::{Hmac, KeyInit as _, Mac as _};
 use indexmap::IndexMap;
+use laravel::cache;
 use laravel::rate_limit::{self, Limit};
 use laravel::time::ToSpan;
 use reqwest::redirect::Policy;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value as JsonValue, json};
 use sha2::{Digest as _, Sha256};
-use stoke_core::models::{CaptchaProvider, FormConfig};
+use stoke_core::models::{
+    CaptchaProvider, FormConfig, is_valid_captcha_secret_key_env, is_valid_captcha_site_key_env,
+};
 use stoke_core::schema::FieldValue;
 use stoke_templates::{FormFlashState, FormTokenSigner};
 use subtle::ConstantTimeEq as _;
@@ -42,8 +45,15 @@ pub const FORM_TOKEN_FUTURE_SKEW_SECS: i64 = 5;
 /// Lifetime of a signed PRG flash cookie in seconds (60 seconds).
 pub const FORM_FLASH_TTL_SECS: i64 = 60;
 
-/// Maximum serialized JSON byte size for a PRG flash cookie before truncating `old` values.
-pub const MAX_FLASH_JSON_BYTES: usize = 3_200;
+/// Maximum serialized JSON byte size for a PRG flash cookie before truncating `old` values
+/// (2,800 bytes JSON -> <= 3,734 base64url + 44 sig + ~90 cookie attrs <= 3,868 < 4,096 browser cap).
+pub const MAX_FLASH_JSON_BYTES: usize = 2_800;
+
+/// Hard maximum encoded signed flash cookie value length (leaving headroom for cookie attributes).
+const MAX_SIGNED_FLASH_VALUE_BYTES: usize = 3_900;
+
+/// Maximum bytes read from a remote CAPTCHA verification response (64 KiB).
+const MAX_CAPTCHA_RESPONSE_BYTES: usize = 64 * 1024;
 
 /// Default Cloudflare Turnstile verification endpoint.
 pub const TURNSTILE_VERIFY_URL: &str = "https://challenges.cloudflare.com/turnstile/v0/siteverify";
@@ -56,6 +66,10 @@ const ALTCHA_REPLAY_TTL_SECS: i64 = 600;
 
 /// Default Altcha PoW maxnumber (fast in browser ~30ms, still meaningful cost against floods).
 const ALTCHA_MAX_NUMBER: u64 = 25_000;
+
+/// Capacity of the process-local replay fallback cache (evicts earliest-expiring entry when full,
+/// never silently failing open).
+const LOCAL_REPLAY_CACHE_CAP: usize = 16_384;
 
 // =============================================================================
 // Domain-Separated Key Derivation & Stateless HMAC Tokens
@@ -178,9 +192,68 @@ pub fn verify_form_token(
         form_handle: handle.to_owned(),
         entry_id,
         issued_at,
-        nonce: nonce.to_owned(),
+        nonce: nonce.to_ascii_lowercase(),
         elapsed_ms,
     })
+}
+
+/// Inserts a key into a bounded in-memory replay map, returning `false` if already present and
+/// unexpired. When full, evicts the earliest-expiring entry (never silently failing open).
+fn insert_local_replay_key(
+    cache_mutex: &Mutex<HashMap<String, i64>>,
+    normalized_key: String,
+    now_ts: i64,
+    exp_ts: i64,
+) -> bool {
+    let mut guard = cache_mutex.lock().unwrap_or_else(PoisonError::into_inner);
+    guard.retain(|_, exp| *exp > now_ts);
+    if guard.contains_key(&normalized_key) {
+        return false;
+    }
+    if guard.len() >= LOCAL_REPLAY_CACHE_CAP
+        && let Some(oldest_key) = guard
+            .iter()
+            .min_by_key(|(_, exp)| **exp)
+            .map(|(k, _)| k.clone())
+    {
+        guard.remove(&oldest_key);
+    }
+    guard.insert(normalized_key, exp_ts);
+    true
+}
+
+/// Claims a single-use replay key across distributed `laravel::cache` (falling back to bounded
+/// local memory if cache is uninitialized in standalone unit tests). Returns `true` iff this
+/// caller is the first to redeem `key`.
+async fn claim_single_use_key(
+    cache_key: &str,
+    ttl_secs: i64,
+    now_ts: i64,
+    local_fallback: &Mutex<HashMap<String, i64>>,
+) -> bool {
+    let bounded_ttl = ttl_secs.clamp(1, FORM_TOKEN_TTL_SECS);
+    // Check/record in distributed cache first when available (`cache::add` is atomic).
+    match cache::add(cache_key, true, bounded_ttl.seconds()).await {
+        Ok(inserted) => {
+            if !inserted {
+                return false;
+            }
+            // Mirror into local map for deterministic defense-in-depth within this process.
+            let _ = insert_local_replay_key(
+                local_fallback,
+                cache_key.to_owned(),
+                now_ts,
+                now_ts.saturating_add(bounded_ttl),
+            );
+            true
+        }
+        Err(_) => insert_local_replay_key(
+            local_fallback,
+            cache_key.to_owned(),
+            now_ts,
+            now_ts.saturating_add(bounded_ttl),
+        ),
+    }
 }
 
 // =============================================================================
@@ -194,7 +267,7 @@ struct SignedFlashEnvelope {
 }
 
 /// Serializes and HMAC-signs a [`FormFlashState`] for the 60-second `stoke_form_flash` cookie,
-/// truncating long `old` string values if needed so the cookie always stays below browser limits.
+/// guaranteeing the final encoded value stays strictly below browsers' 4,096-byte cookie ceiling.
 #[must_use]
 pub fn sign_flash_cookie(
     master_key: &[u8],
@@ -213,7 +286,6 @@ pub fn sign_flash_cookie(
     .ok()?;
 
     if payload.len() > MAX_FLASH_JSON_BYTES {
-        // First cap individual old string values to 256 chars.
         for val in flash.old.values_mut() {
             if let JsonValue::String(s) = val
                 && s.chars().count() > 256
@@ -229,7 +301,6 @@ pub fn sign_flash_cookie(
     }
 
     if payload.len() > MAX_FLASH_JSON_BYTES {
-        // If still oversized, drop `old` while preserving `status`, `message`, and `errors`.
         flash.old.clear();
         payload = serde_json::to_vec(&SignedFlashEnvelope {
             exp,
@@ -239,18 +310,37 @@ pub fn sign_flash_cookie(
     }
 
     if payload.len() > MAX_FLASH_JSON_BYTES {
-        // Final cap: keep top 10 field errors.
-        let truncated_errors: BTreeMap<String, Vec<String>> =
-            flash.errors.into_iter().take(10).collect();
+        let truncated_errors: BTreeMap<String, Vec<String>> = flash
+            .errors
+            .into_iter()
+            .take(10)
+            .map(|(k, msgs)| {
+                let capped = msgs
+                    .into_iter()
+                    .take(2)
+                    .map(|m| m.chars().take(160).collect())
+                    .collect();
+                (k, capped)
+            })
+            .collect();
         flash.errors = truncated_errors;
-        payload = serde_json::to_vec(&SignedFlashEnvelope { exp, flash }).ok()?;
+        payload = serde_json::to_vec(&SignedFlashEnvelope {
+            exp,
+            flash: flash.clone(),
+        })
+        .ok()?;
     }
 
-    Some(sign_domain_payload(
-        master_key,
-        b"stoke:form-flash:v1",
-        &payload,
-    ))
+    let mut signed = sign_domain_payload(master_key, b"stoke:form-flash:v1", &payload);
+    if signed.len() > MAX_SIGNED_FLASH_VALUE_BYTES {
+        // Hard safety floor: drop per-field errors and cap top-level message so browsers never drop the cookie.
+        flash.errors.clear();
+        flash.message = flash.message.chars().take(240).collect();
+        let minimal = serde_json::to_vec(&SignedFlashEnvelope { exp, flash }).ok()?;
+        signed = sign_domain_payload(master_key, b"stoke:form-flash:v1", &minimal);
+    }
+
+    Some(signed)
 }
 
 /// Verifies a signed `stoke_form_flash` cookie value in constant time and checks expiry.
@@ -311,24 +401,40 @@ pub struct AltchaSolution {
     pub signature: String,
 }
 
-/// Generates a signed Altcha SHA-256 PoW challenge using `secret_key`.
+/// Generates a signed Altcha SHA-256 PoW challenge using `secret_key` with disjoint random bytes
+/// for the public salt and secret PoW number, optionally bound to `form_handle`.
 #[must_use]
 pub fn generate_altcha_challenge(
     secret_key: &[u8],
     max_number: u64,
     now: DateTime<Utc>,
 ) -> Option<AltchaChallenge> {
+    generate_altcha_challenge_for_form(secret_key, None, max_number, now)
+}
+
+/// Generates a signed Altcha SHA-256 PoW challenge bound to an optional `form_handle`.
+#[must_use]
+pub fn generate_altcha_challenge_for_form(
+    secret_key: &[u8],
+    form_handle: Option<&str>,
+    max_number: u64,
+    now: DateTime<Utc>,
+) -> Option<AltchaChallenge> {
     if secret_key.is_empty() {
         return None;
     }
-    let mut rnd = [0u8; 16];
+    // 20 disjoint random bytes: [0..12] for public salt, [12..20] exclusively for secret_number.
+    let mut rnd = [0u8; 20];
     getrandom::fill(&mut rnd).ok()?;
     let salt_hex = hex::encode(&rnd[..12]);
     let exp = now.timestamp() + ALTCHA_REPLAY_TTL_SECS;
-    let salt = format!("{salt_hex}?expires={exp}");
+    let salt = match form_handle.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(handle) => format!("{salt_hex}?expires={exp}&form={handle}"),
+        None => format!("{salt_hex}?expires={exp}"),
+    };
 
     let n_raw = u64::from_le_bytes([
-        rnd[8], rnd[9], rnd[10], rnd[11], rnd[12], rnd[13], rnd[14], rnd[15],
+        rnd[12], rnd[13], rnd[14], rnd[15], rnd[16], rnd[17], rnd[18], rnd[19],
     ]);
     let secret_number = n_raw % (max_number.max(1) + 1);
 
@@ -362,14 +468,12 @@ pub fn compute_altcha_signature(secret_key: &[u8], challenge: &str) -> String {
     hex::encode(mac.finalize().into_bytes())
 }
 
-/// Verifies a Base64-encoded Altcha solution payload in constant time (algorithm, expiry,
-/// HMAC signature, SHA-256 proof-of-work, and single-use replay protection).
-pub fn verify_altcha_payload(
+fn validate_altcha_crypto(
     secret_key: &[u8],
     payload_b64: &str,
+    expected_form_handle: Option<&str>,
     now: DateTime<Utc>,
-    replay_cache: &Mutex<HashMap<String, i64>>,
-) -> Result<(), String> {
+) -> Result<(String, i64), String> {
     if secret_key.is_empty() {
         return Err("Altcha secret key is not configured".to_owned());
     }
@@ -388,23 +492,31 @@ pub fn verify_altcha_payload(
         return Err("unsupported Altcha algorithm".to_owned());
     }
 
-    // Check embedded expiry (`salt?expires=<unix>`).
+    // Check embedded expiry (`salt?expires=<unix>[&form=<handle>]`).
+    let mut expiry_ts = now.timestamp() + ALTCHA_REPLAY_TTL_SECS;
     if let Some((_, query)) = solution.salt.split_once('?') {
         for pair in query.split('&') {
-            if let Some((k, v)) = pair.split_once('=')
-                && k == "expires"
-            {
-                let exp = v
-                    .parse::<i64>()
-                    .map_err(|_| "invalid Altcha expiry".to_owned())?;
-                if now.timestamp() > exp {
-                    return Err("Altcha challenge has expired".to_owned());
+            if let Some((k, v)) = pair.split_once('=') {
+                if k == "expires" {
+                    let exp = v
+                        .parse::<i64>()
+                        .map_err(|_| "invalid Altcha expiry".to_owned())?;
+                    if now.timestamp() > exp {
+                        return Err("Altcha challenge has expired".to_owned());
+                    }
+                    expiry_ts = exp;
+                } else if k == "form"
+                    && let Some(expected) = expected_form_handle
+                    && v != expected
+                {
+                    return Err("Altcha challenge is bound to a different form".to_owned());
                 }
             }
         }
     }
 
-    let expected_sig = compute_altcha_signature(secret_key, &solution.challenge);
+    let challenge_lower = solution.challenge.to_ascii_lowercase();
+    let expected_sig = compute_altcha_signature(secret_key, &challenge_lower);
     if !bool::from(
         expected_sig
             .as_bytes()
@@ -414,25 +526,49 @@ pub fn verify_altcha_payload(
     }
 
     let expected_hash = compute_altcha_challenge_hash(&solution.salt, solution.number);
-    if !bool::from(
-        expected_hash
-            .as_bytes()
-            .ct_eq(solution.challenge.to_ascii_lowercase().as_bytes()),
-    ) {
+    if !bool::from(expected_hash.as_bytes().ct_eq(challenge_lower.as_bytes())) {
         return Err("Altcha proof-of-work verification failed".to_owned());
     }
 
-    // Single-use replay check.
-    let mut cache = replay_cache.lock().unwrap_or_else(PoisonError::into_inner);
+    Ok((challenge_lower, expiry_ts))
+}
+
+/// Verifies a Base64-encoded Altcha solution payload in constant time (algorithm, expiry,
+/// HMAC signature, SHA-256 proof-of-work, and case-normalized single-use replay protection).
+pub fn verify_altcha_payload(
+    secret_key: &[u8],
+    payload_b64: &str,
+    now: DateTime<Utc>,
+    replay_cache: &Mutex<HashMap<String, i64>>,
+) -> Result<(), String> {
+    let (challenge_lower, expiry_ts) = validate_altcha_crypto(secret_key, payload_b64, None, now)?;
     let now_ts = now.timestamp();
-    cache.retain(|_, exp| *exp > now_ts);
-    if cache.contains_key(&solution.challenge) {
+    if !insert_local_replay_key(
+        replay_cache,
+        challenge_lower,
+        now_ts,
+        expiry_ts.max(now_ts + 1),
+    ) {
         return Err("Altcha challenge has already been redeemed".to_owned());
     }
-    if cache.len() < 16_384 {
-        cache.insert(solution.challenge, now_ts + ALTCHA_REPLAY_TTL_SECS);
-    }
+    Ok(())
+}
 
+async fn verify_altcha_payload_distributed(
+    secret_key: &[u8],
+    payload_b64: &str,
+    form_handle: &str,
+    now: DateTime<Utc>,
+    replay_cache: &Mutex<HashMap<String, i64>>,
+) -> Result<(), String> {
+    let (challenge_lower, expiry_ts) =
+        validate_altcha_crypto(secret_key, payload_b64, Some(form_handle), now)?;
+    let now_ts = now.timestamp();
+    let ttl_secs = (expiry_ts - now_ts).clamp(1, ALTCHA_REPLAY_TTL_SECS);
+    let cache_key = format!("stoke:altcha:{challenge_lower}");
+    if !claim_single_use_key(&cache_key, ttl_secs, now_ts, replay_cache).await {
+        return Err("Altcha challenge has already been redeemed".to_owned());
+    }
     Ok(())
 }
 
@@ -465,19 +601,44 @@ impl FormTokenSigner for HmacFormTokenSigner {
     }
 
     fn resolve_captcha_site_key(&self, env_var: &str) -> Option<String> {
+        if !is_valid_captcha_site_key_env(env_var) {
+            return None;
+        }
         std::env::var(env_var)
             .ok()
             .map(|v| v.trim().to_owned())
             .filter(|v| !v.is_empty())
     }
 
-    fn generate_altcha_challenge_json(&self, _form_handle: &str) -> Option<String> {
-        let key = std::env::var("ALTCHA_HMAC_KEY")
-            .ok()
-            .filter(|v| !v.trim().is_empty())
-            .map(|v| v.into_bytes())
-            .unwrap_or_else(|| derive_domain_key(&self.signing_key, b"stoke:altcha:v1").to_vec());
-        let challenge = generate_altcha_challenge(&key, ALTCHA_MAX_NUMBER, Utc::now())?;
+    fn generate_altcha_challenge_json(
+        &self,
+        form_handle: &str,
+        secret_key_env: Option<&str>,
+    ) -> Option<String> {
+        let key = if let Some(env_name) = secret_key_env
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if !is_valid_captcha_secret_key_env(env_name) {
+                return None;
+            }
+            std::env::var(env_name)
+                .ok()
+                .map(|v| v.trim().to_owned())
+                .filter(|v| !v.is_empty())?
+                .into_bytes()
+        } else {
+            std::env::var("ALTCHA_HMAC_KEY")
+                .ok()
+                .map(|v| v.trim().to_owned())
+                .filter(|v| !v.is_empty())
+                .map(String::into_bytes)
+                .unwrap_or_else(|| derive_domain_key(&self.signing_key, b"stoke:altcha:v1").to_vec())
+        };
+        let now = crate::compat::workflow::jiff_to_chrono(laravel::now().timestamp())
+            .unwrap_or_else(|_| Utc::now());
+        let challenge =
+            generate_altcha_challenge_for_form(&key, Some(form_handle), ALTCHA_MAX_NUMBER, now)?;
         serde_json::to_string(&challenge).ok()
     }
 }
@@ -494,6 +655,7 @@ pub struct FormSpamConfig {
     pub allow_loopback_for_tests: bool,
     env_overrides: Arc<Mutex<HashMap<String, String>>>,
     altcha_replay_cache: Arc<Mutex<HashMap<String, i64>>>,
+    token_nonce_cache: Arc<Mutex<HashMap<String, i64>>>,
 }
 
 impl Default for FormSpamConfig {
@@ -504,6 +666,7 @@ impl Default for FormSpamConfig {
             allow_loopback_for_tests: false,
             env_overrides: Arc::new(Mutex::new(HashMap::new())),
             altcha_replay_cache: Arc::new(Mutex::new(HashMap::new())),
+            token_nonce_cache: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 }
@@ -538,9 +701,7 @@ impl FormSpamConfig {
             .insert(key.into(), value.into());
     }
 
-    /// Resolves a CAPTCHA secret or site key env var (test override first, then process env).
-    #[must_use]
-    pub fn get_env(&self, key: &str) -> Option<String> {
+    fn get_env_raw(&self, key: &str) -> Option<String> {
         if let Some(v) = self
             .env_overrides
             .lock()
@@ -555,6 +716,37 @@ impl FormSpamConfig {
             .filter(|v| !v.is_empty())
     }
 
+    /// Resolves an allowlisted public CAPTCHA site key env var (never arbitrary server secrets).
+    #[must_use]
+    pub fn get_captcha_site_key(&self, key: &str) -> Option<String> {
+        if !is_valid_captcha_site_key_env(key) {
+            return None;
+        }
+        self.get_env_raw(key)
+    }
+
+    /// Resolves an allowlisted CAPTCHA secret env var (never arbitrary server secrets).
+    #[must_use]
+    pub fn get_captcha_secret(&self, key: &str) -> Option<String> {
+        if !is_valid_captcha_secret_key_env(key) {
+            return None;
+        }
+        self.get_env_raw(key)
+    }
+
+    /// Claims a verified `_stoke_form_sig` nonce for single-use replay prevention.
+    /// Returns `true` iff this nonce has NOT been redeemed before.
+    pub async fn redeem_form_token_nonce(
+        &self,
+        token: &VerifiedFormToken,
+        now: DateTime<Utc>,
+    ) -> bool {
+        let now_ts = now.timestamp();
+        let remaining_ttl = (token.issued_at + FORM_TOKEN_TTL_SECS - now_ts).max(60);
+        let cache_key = format!("stoke:form:nonce:{}:{}", token.form_handle, token.nonce);
+        claim_single_use_key(&cache_key, remaining_ttl, now_ts, &self.token_nonce_cache).await
+    }
+
     /// Generates an Altcha challenge JSON object for `GET /forms/{handle}/token`.
     #[must_use]
     pub fn generate_altcha_for_form(
@@ -564,7 +756,7 @@ impl FormSpamConfig {
         now: DateTime<Utc>,
     ) -> Option<AltchaChallenge> {
         let key_bytes = self.resolve_altcha_secret(form, master_key)?;
-        generate_altcha_challenge(&key_bytes, ALTCHA_MAX_NUMBER, now)
+        generate_altcha_challenge_for_form(&key_bytes, Some(&form.handle), ALTCHA_MAX_NUMBER, now)
     }
 
     fn resolve_altcha_secret(&self, form: &FormConfig, master_key: &[u8]) -> Option<Vec<u8>> {
@@ -576,9 +768,9 @@ impl FormSpamConfig {
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
-            return self.get_env(env_name).map(String::into_bytes);
+            return self.get_captcha_secret(env_name).map(String::into_bytes);
         }
-        if let Some(v) = self.get_env("ALTCHA_HMAC_KEY") {
+        if let Some(v) = self.get_captcha_secret("ALTCHA_HMAC_KEY") {
             return Some(v.into_bytes());
         }
         (!master_key.is_empty())
@@ -612,48 +804,60 @@ pub struct SpamCheckInput<'a> {
     pub data: &'a IndexMap<String, FieldValue>,
     pub captcha_response: Option<&'a str>,
     pub master_signing_key: &'a [u8],
+    pub allowed_hostnames: &'a [String],
     pub now: DateTime<Utc>,
+    /// Set to `true` when Layer 3 rate limit was already checked earlier (before body buffering).
+    pub rate_limit_already_checked: bool,
 }
 
 /// 5-layer anti-spam guard (`R11.1 §4`).
 pub struct FormSpamGuard;
 
 impl FormSpamGuard {
+    /// Checks Layer 3 IPv6 `/64` per-form rate limit independently (allowing callers to fail fast
+    /// BEFORE buffering large multipart uploads).
+    pub async fn check_rate_limit(
+        form: &FormConfig,
+        rate_limit_bucket: &str,
+    ) -> Result<(), u64> {
+        let spam = &form.spam;
+        if spam.rate_limit_max == 0 || spam.rate_limit_window_minutes == 0 {
+            return Ok(());
+        }
+        let rl_key = format!("stoke:form:{}:{rate_limit_bucket}", form.handle);
+        let max_hits = spam.rate_limit_max;
+        let window = i64::from(spam.rate_limit_window_minutes).minutes();
+        let limit = Limit::per(max_hits, window);
+        match rate_limit::attempt(&rl_key, limit).await {
+            Ok(Err(_too_many)) => {
+                let retry_after = u64::from(spam.rate_limit_window_minutes).saturating_mul(60);
+                Err(retry_after.max(1))
+            }
+            Ok(Ok(_)) => Ok(()),
+            Err(err) => {
+                tracing::warn!(error = %err, form = %form.handle, "form rate limiter error; failing open to next spam layers");
+                Ok(())
+            }
+        }
+    }
+
     /// Evaluates Layers 1–5 in strict order:
     /// 1. Honeypot
     /// 2. Signed minimum fill-time
-    /// 3. IPv6 `/64` per-form rate limit
+    /// 3. IPv6 `/64` per-form rate limit (unless already enforced before body parsing)
     /// 4. Keyword / email / IP+CIDR blocklist
     /// 5. Pluggable CAPTCHA (Turnstile / hCaptcha / Altcha)
-    pub async fn evaluate(
-        cfg: &FormSpamConfig,
-        input: &SpamCheckInput<'_>,
-    ) -> SpamVerdict {
+    pub async fn evaluate(cfg: &FormSpamConfig, input: &SpamCheckInput<'_>) -> SpamVerdict {
         let spam = &input.form.spam;
         let mut quarantine_reasons: Vec<SpamReason> = Vec::new();
         let mut silent_fake_success = false;
 
         // Layer 3 runs BEFORE storing spam rows so floods cannot fill the DB.
-        if spam.rate_limit_max > 0 && spam.rate_limit_window_minutes > 0 {
-            let rl_key = format!(
-                "stoke:form:{}:{}",
-                input.form.handle, input.rate_limit_bucket
-            );
-            let max_hits = spam.rate_limit_max;
-            let window = i64::from(spam.rate_limit_window_minutes).minutes();
-            let limit = Limit::per(max_hits, window);
-            match rate_limit::attempt(&rl_key, limit).await {
-                Ok(Err(_too_many)) => {
-                    let retry_after = u64::from(spam.rate_limit_window_minutes).saturating_mul(60);
-                    return SpamVerdict::RateLimited {
-                        retry_after_secs: retry_after.max(1),
-                    };
-                }
-                Ok(Ok(_)) => {}
-                Err(err) => {
-                    tracing::warn!(error = %err, form = %input.form.handle, "form rate limiter error; failing open to next spam layers");
-                }
-            }
+        if !input.rate_limit_already_checked
+            && let Err(retry_after_secs) =
+                Self::check_rate_limit(input.form, input.rate_limit_bucket).await
+        {
+            return SpamVerdict::RateLimited { retry_after_secs };
         }
 
         // Layer 1: Honeypot
@@ -688,12 +892,15 @@ impl FormSpamGuard {
             quarantine_reasons.push(SpamReason::BlockedIp);
         }
 
-        if !spam.blocked_emails.is_empty() && data_matches_blocked_emails(input.data, &spam.blocked_emails) {
+        if !spam.blocked_emails.is_empty()
+            && data_matches_blocked_emails(input.data, &spam.blocked_emails)
+        {
             quarantine_reasons.push(SpamReason::BlockedEmail);
         }
 
         if !spam.blocked_keywords.is_empty()
-            && let Some(matched_kw) = data_matches_blocked_keywords(input.data, &spam.blocked_keywords)
+            && let Some(matched_kw) =
+                data_matches_blocked_keywords(input.data, &spam.blocked_keywords)
         {
             quarantine_reasons.push(SpamReason::BlockedKeyword {
                 keyword: matched_kw,
@@ -715,9 +922,13 @@ impl FormSpamGuard {
                 match verify_remote_captcha(
                     cfg,
                     &cfg.turnstile_verify_url,
-                    spam.captcha.secret_key_env.as_deref().unwrap_or("TURNSTILE_SECRET_KEY"),
+                    spam.captcha
+                        .secret_key_env
+                        .as_deref()
+                        .unwrap_or("TURNSTILE_SECRET_KEY"),
                     input.captcha_response,
                     input.exact_client_ip,
+                    input.allowed_hostnames,
                 )
                 .await
                 {
@@ -733,9 +944,13 @@ impl FormSpamGuard {
                 match verify_remote_captcha(
                     cfg,
                     &cfg.hcaptcha_verify_url,
-                    spam.captcha.secret_key_env.as_deref().unwrap_or("HCAPTCHA_SECRET_KEY"),
+                    spam.captcha
+                        .secret_key_env
+                        .as_deref()
+                        .unwrap_or("HCAPTCHA_SECRET_KEY"),
                     input.captcha_response,
                     input.exact_client_ip,
+                    input.allowed_hostnames,
                 )
                 .await
                 {
@@ -751,7 +966,14 @@ impl FormSpamGuard {
                 let secret = cfg.resolve_altcha_secret(input.form, input.master_signing_key);
                 let result = match (secret.as_deref(), input.captcha_response) {
                     (Some(sec), Some(payload)) => {
-                        verify_altcha_payload(sec, payload, input.now, &cfg.altcha_replay_cache)
+                        verify_altcha_payload_distributed(
+                            sec,
+                            payload,
+                            &input.form.handle,
+                            input.now,
+                            &cfg.altcha_replay_cache,
+                        )
+                        .await
                     }
                     (None, _) => Err("Altcha secret key is not configured".to_owned()),
                     (_, None) => Err("missing Altcha verification token".to_owned()),
@@ -790,16 +1012,35 @@ fn captcha_failure_verdict(
     }
 }
 
+async fn read_capped_response_bytes(
+    mut resp: reqwest::Response,
+    max_bytes: usize,
+) -> Result<Vec<u8>, String> {
+    let mut out = Vec::new();
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|err| format!("failed reading CAPTCHA response: {}", err.without_url()))?
+    {
+        if out.len().saturating_add(chunk.len()) > max_bytes {
+            return Err("CAPTCHA provider response exceeded size limit".to_owned());
+        }
+        out.extend_from_slice(&chunk);
+    }
+    Ok(out)
+}
+
 async fn verify_remote_captcha(
     cfg: &FormSpamConfig,
     verify_url: &str,
     secret_env_name: &str,
     token: Option<&str>,
     remote_ip: Option<&str>,
+    allowed_hostnames: &[String],
 ) -> Result<(), String> {
     let secret = cfg
-        .get_env(secret_env_name)
-        .ok_or_else(|| format!("missing secret env var '{secret_env_name}'"))?;
+        .get_captcha_secret(secret_env_name)
+        .ok_or_else(|| format!("missing or disallowed secret env var '{secret_env_name}'"))?;
     let response_token = token
         .map(str::trim)
         .filter(|s| !s.is_empty())
@@ -843,19 +1084,17 @@ async fn verify_remote_captcha(
         .body(encoded_form)
         .send()
         .await
-        .map_err(|err| format!("CAPTCHA request failed: {err}"))?;
+        .map_err(|err| format!("CAPTCHA request failed: {}", err.without_url()))?;
 
     if !resp.status().is_success() {
         return Err(format!("CAPTCHA provider returned HTTP {}", resp.status()));
     }
 
-    let body: JsonValue = resp
-        .json()
-        .await
+    let raw_bytes = read_capped_response_bytes(resp, MAX_CAPTCHA_RESPONSE_BYTES).await?;
+    let body: JsonValue = serde_json::from_slice(&raw_bytes)
         .map_err(|err| format!("invalid CAPTCHA JSON response: {err}"))?;
-    if body.get("success").and_then(JsonValue::as_bool) == Some(true) {
-        Ok(())
-    } else {
+
+    if body.get("success").and_then(JsonValue::as_bool) != Some(true) {
         let codes = body
             .get("error-codes")
             .and_then(JsonValue::as_array)
@@ -866,8 +1105,28 @@ async fn verify_remote_captcha(
                     .join(", ")
             })
             .unwrap_or_else(|| "rejected".to_owned());
-        Err(codes)
+        return Err(codes);
     }
+
+    // Validate provider-attested hostname against active site/request hostnames when present
+    // (skipped in loopback integration tests with mock endpoints).
+    if !cfg.allow_loopback_for_tests
+        && !allowed_hostnames.is_empty()
+        && let Some(returned_host) = body
+            .get("hostname")
+            .and_then(JsonValue::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    {
+        let matched = allowed_hostnames
+            .iter()
+            .any(|h| h.eq_ignore_ascii_case(returned_host));
+        if !matched {
+            return Err("CAPTCHA hostname mismatch".to_owned());
+        }
+    }
+
+    Ok(())
 }
 
 /// Checks if `client_ip` matches any exact IP or IPv4/IPv6 CIDR entry in `blocked_ips`.
@@ -926,6 +1185,36 @@ fn ip_in_cidr(ip: IpAddr, network: IpAddr, prefix: u8) -> bool {
     }
 }
 
+fn value_matches_blocked_emails(val: &FieldValue, lower_rules: &[String]) -> bool {
+    match val {
+        FieldValue::String(s) => {
+            let text = s.trim().to_ascii_lowercase();
+            if !text.contains('@') {
+                return false;
+            }
+            for rule in lower_rules {
+                if let Some(domain_pat) = rule.strip_prefix("*@") {
+                    if let Some((_, domain)) = text.rsplit_once('@')
+                        && domain == domain_pat
+                    {
+                        return true;
+                    }
+                } else if text == *rule {
+                    return true;
+                }
+            }
+            false
+        }
+        FieldValue::List(items) => items
+            .iter()
+            .any(|item| value_matches_blocked_emails(item, lower_rules)),
+        FieldValue::Map(map) => map
+            .values()
+            .any(|inner| value_matches_blocked_emails(inner, lower_rules)),
+        _ => false,
+    }
+}
+
 fn data_matches_blocked_emails(
     data: &IndexMap<String, FieldValue>,
     blocked_emails: &[String],
@@ -939,24 +1228,8 @@ fn data_matches_blocked_emails(
         return false;
     }
 
-    for val in data.values() {
-        let text = field_value_to_plain_text(val).trim().to_ascii_lowercase();
-        if !text.contains('@') {
-            continue;
-        }
-        for rule in &lower_rules {
-            if let Some(domain_pat) = rule.strip_prefix("*@") {
-                if let Some((_, domain)) = text.rsplit_once('@')
-                    && domain == domain_pat
-                {
-                    return true;
-                }
-            } else if text == *rule {
-                return true;
-            }
-        }
-    }
-    false
+    data.values()
+        .any(|val| value_matches_blocked_emails(val, &lower_rules))
 }
 
 fn data_matches_blocked_keywords(
@@ -995,7 +1268,7 @@ pub fn captcha_token_metadata(
                 .captcha
                 .site_key_env
                 .as_deref()
-                .and_then(|k| spam_cfg.get_env(k));
+                .and_then(|k| spam_cfg.get_captcha_site_key(k));
             json!({
                 "provider": "turnstile",
                 "site_key": site_key,
@@ -1007,7 +1280,7 @@ pub fn captcha_token_metadata(
                 .captcha
                 .site_key_env
                 .as_deref()
-                .and_then(|k| spam_cfg.get_env(k));
+                .and_then(|k| spam_cfg.get_captcha_site_key(k));
             json!({
                 "provider": "hcaptcha",
                 "site_key": site_key,
@@ -1060,6 +1333,7 @@ mod tests {
             old: BTreeMap::from([("name".to_owned(), json!("Clara"))]),
         };
         let signed = sign_flash_cookie(key, flash.clone(), now).expect("sign flash");
+        assert!(signed.len() <= MAX_SIGNED_FLASH_VALUE_BYTES);
         let parsed = verify_flash_cookie(key, &signed, now + chrono::Duration::seconds(10))
             .expect("verify flash");
         assert_eq!(parsed, flash);
@@ -1072,12 +1346,11 @@ mod tests {
     }
 
     #[test]
-    fn altcha_pow_verifies_valid_solution_and_blocks_replay() {
+    fn altcha_pow_verifies_valid_solution_and_blocks_case_variant_replay() {
         let secret = b"altcha-test-secret";
         let now = Utc::now();
         let challenge = generate_altcha_challenge(secret, 500, now).expect("challenge");
 
-        // Brute-force small test challenge (<= 500 iterations).
         let mut solved_number = None;
         for n in 0..=challenge.maxnumber {
             if compute_altcha_challenge_hash(&challenge.salt, n) == challenge.challenge {
@@ -1088,20 +1361,30 @@ mod tests {
         let number = solved_number.expect("must find solution");
 
         let solution = AltchaSolution {
-            algorithm: challenge.algorithm,
-            challenge: challenge.challenge,
+            algorithm: challenge.algorithm.clone(),
+            challenge: challenge.challenge.clone(),
             number,
-            salt: challenge.salt,
-            signature: challenge.signature,
+            salt: challenge.salt.clone(),
+            signature: challenge.signature.clone(),
         };
         let payload_b64 = base64::engine::general_purpose::STANDARD
             .encode(serde_json::to_vec(&solution).unwrap());
         let replay = Mutex::new(HashMap::new());
 
         assert!(verify_altcha_payload(secret, &payload_b64, now, &replay).is_ok());
-        // Replay must fail!
-        let replay_err = verify_altcha_payload(secret, &payload_b64, now, &replay)
-            .expect_err("replay must be blocked");
+
+        // Uppercase hex variant of the same challenge MUST also be blocked as replay!
+        let upper_solution = AltchaSolution {
+            algorithm: challenge.algorithm,
+            challenge: challenge.challenge.to_ascii_uppercase(),
+            number,
+            salt: challenge.salt,
+            signature: challenge.signature,
+        };
+        let upper_b64 = base64::engine::general_purpose::STANDARD
+            .encode(serde_json::to_vec(&upper_solution).unwrap());
+        let replay_err = verify_altcha_payload(secret, &upper_b64, now, &replay)
+            .expect_err("case-variant replay must be blocked");
         assert!(replay_err.contains("redeemed"));
     }
 
@@ -1117,5 +1400,19 @@ mod tests {
         assert!(!ip_matches_blocklist("198.51.101.1", &rules));
         assert!(ip_matches_blocklist("2001:db8:abcd:0001::9", &rules));
         assert!(!ip_matches_blocklist("2001:db8:ffff::1", &rules));
+    }
+
+    #[test]
+    fn captcha_env_getters_block_arbitrary_server_secrets() {
+        let cfg = FormSpamConfig::default();
+        cfg.set_env_override("APP_KEY", "base64:super-secret");
+        cfg.set_env_override("TURNSTILE_SITE_KEY", "1x00000000000000000000AA");
+        cfg.set_env_override("TURNSTILE_SECRET_KEY", "1x0000000000000000000000000000000AA");
+
+        assert!(cfg.get_captcha_site_key("APP_KEY").is_none());
+        assert!(cfg.get_captcha_site_key("TURNSTILE_SECRET_KEY").is_none());
+        assert!(cfg.get_captcha_secret("APP_KEY").is_none());
+        assert!(cfg.get_captcha_site_key("TURNSTILE_SITE_KEY").is_some());
+        assert!(cfg.get_captcha_secret("TURNSTILE_SECRET_KEY").is_some());
     }
 }

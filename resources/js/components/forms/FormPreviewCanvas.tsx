@@ -15,15 +15,22 @@ import {
     useSortable,
 } from '@dnd-kit/sortable';
 import { CSS } from '@dnd-kit/utilities';
-import { Copy, EyeOff, GripVertical, Star, Trash2, Upload } from 'lucide-react';
+import { Copy, EyeOff, GripVertical, Layers, Star, Trash2, Upload } from 'lucide-react';
 import { cn } from '@/lib/utils';
 import {
     isPresentationFieldEntry,
     type FormInlineFieldDto,
     type PresentationFieldEntryDto,
 } from '@/types/forms';
+import {
+    isImportFieldEntry,
+    type EditableFieldImportEntry,
+} from '@/types/schemaBuilder';
 
-export type BuilderCanvasItem = FormInlineFieldDto | PresentationFieldEntryDto;
+export type BuilderCanvasItem =
+    | FormInlineFieldDto
+    | PresentationFieldEntryDto
+    | EditableFieldImportEntry;
 
 export interface FormPreviewCanvasProps {
     items: BuilderCanvasItem[];
@@ -38,6 +45,9 @@ export interface FormPreviewCanvasProps {
 function itemKey(item: BuilderCanvasItem, index: number): string {
     if (isPresentationFieldEntry(item)) {
         return `pres:${item.id ?? index}:${index}`;
+    }
+    if (isImportFieldEntry(item)) {
+        return `import:${item.import}:${index}`;
     }
     return `field:${item.handle}:${index}`;
 }
@@ -81,9 +91,27 @@ function parseOptions(config?: Record<string, unknown>): string[] {
 }
 
 function PreviewFieldBody({ item }: { item: BuilderCanvasItem }) {
+    if (isImportFieldEntry(item)) {
+        return (
+            <div className="flex items-center gap-2 rounded-md border border-dashed border-border bg-subtle px-3 py-2 text-xs text-ink-secondary">
+                <Layers className="h-3.5 w-3.5 text-ink-muted" aria-hidden="true" />
+                <span>Imported fieldset</span>
+                <span className="font-mono text-[11px] text-ink">{item.import}</span>
+                {item.prefix && (
+                    <span className="font-mono text-[11px] text-ink-muted">
+                        ({item.prefix}*)
+                    </span>
+                )}
+            </div>
+        );
+    }
+
     if (isPresentationFieldEntry(item)) {
         if (item.presentation === 'divider') {
             return <hr className="my-2 border-t border-border" />;
+        }
+        if (item.presentation === 'spacer') {
+            return <div className="h-4" aria-hidden="true" />;
         }
         if (item.presentation === 'heading') {
             return (
@@ -104,7 +132,7 @@ function PreviewFieldBody({ item }: { item: BuilderCanvasItem }) {
     const placeholder = typeof cfg.placeholder === 'string' ? cfg.placeholder : '';
     const instructions = item.instructions ?? '';
 
-    if (cfg.hidden === true) {
+    if (cfg.input_type === 'hidden' || cfg.hidden === true) {
         return (
             <div className="flex items-center gap-2 rounded-md border border-dashed border-border bg-subtle px-3 py-2 text-xs text-ink-muted">
                 <EyeOff className="h-3.5 w-3.5" aria-hidden="true" />
@@ -116,9 +144,11 @@ function PreviewFieldBody({ item }: { item: BuilderCanvasItem }) {
 
     if (item.type === 'toggle') {
         const consentText =
-            typeof cfg.consent_text === 'string' && cfg.consent_text.trim().length > 0
-                ? cfg.consent_text
-                : item.instructions || 'I agree to the privacy policy.';
+            typeof cfg.consent_markdown === 'string' && cfg.consent_markdown.trim().length > 0
+                ? cfg.consent_markdown
+                : typeof cfg.consent_text === 'string' && cfg.consent_text.trim().length > 0
+                  ? cfg.consent_text
+                  : item.instructions || 'I agree to the privacy policy.';
         return (
             <div className="space-y-1.5">
                 <div className="text-[13px] font-medium text-ink">
@@ -260,7 +290,7 @@ function SortablePreviewField({
         transition,
     };
 
-    const width = item.width ?? 100;
+    const width = isImportFieldEntry(item) ? 100 : (item.width ?? 100);
 
     return (
         <div

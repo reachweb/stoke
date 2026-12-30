@@ -12,6 +12,7 @@ import {
     type BuilderCanvasItem,
 } from '@/components/forms/FormPreviewCanvas';
 import { FormWorkspaceHeader } from '@/components/forms/FormWorkspaceHeader';
+import { UnsavedChangesDialog } from '@/components/forms/UnsavedChangesDialog';
 import {
     Dialog,
     DialogContent,
@@ -20,6 +21,7 @@ import {
     DialogTitle,
 } from '@/components/ui/dialog';
 import { useSaveScope } from '@/hooks/useHotkeys';
+import { useUnsavedChangesGuard } from '@/hooks/useUnsavedChangesGuard';
 import { StudioLayout } from '@/layouts/StudioLayout';
 import { buildJsonHeaders, cpFetch, sanitizeRelativeCpPrefix } from '@/lib/csrf';
 import { cn } from '@/lib/utils';
@@ -29,6 +31,7 @@ import {
     type FormInlineFieldDto,
     type FormWorkspaceHeaderDto,
 } from '@/types/forms';
+import { isImportFieldEntry } from '@/types/schemaBuilder';
 import type { SharedPageProps } from '@/types/inertia';
 
 export interface FormBuilderProps {
@@ -79,7 +82,11 @@ export default function FormBuilder({
     const [previewLoading, setPreviewLoading] = React.useState(false);
 
     const allInlineFields: FormInlineFieldDto[] = React.useMemo(
-        () => items.filter((it): it is FormInlineFieldDto => !isPresentationFieldEntry(it)),
+        () =>
+            items.filter(
+                (it): it is FormInlineFieldDto =>
+                    !isPresentationFieldEntry(it) && !isImportFieldEntry(it),
+            ),
         [items],
     );
 
@@ -91,9 +98,10 @@ export default function FormBuilder({
                 {
                     key: blueprint.sections[0]?.key ?? 'main',
                     display: blueprint.sections[0]?.display ?? 'Fields',
-                    placement: 'main',
+                    placement: blueprint.sections[0]?.placement ?? 'main',
                     fields: items,
                 },
+                ...blueprint.sections.slice(1),
             ],
             expectedEtag: etag,
         }),
@@ -155,9 +163,17 @@ export default function FormBuilder({
         onSave: handleSave,
     });
 
+    const navGuard = useUnsavedChangesGuard(dirty);
+
     const handleAddTile = (tile: PaletteTileDef) => {
         const existing = new Set(
-            items.map((it) => (isPresentationFieldEntry(it) ? (it.id ?? '') : it.handle)),
+            items.map((it) =>
+                isPresentationFieldEntry(it)
+                    ? (it.id ?? '')
+                    : isImportFieldEntry(it)
+                      ? it.import
+                      : it.handle,
+            ),
         );
         const created = tile.createEntry(existing);
         setItems((prev) => {
@@ -172,10 +188,18 @@ export default function FormBuilder({
         const src = items[idx];
         if (!src) return;
         const existing = new Set(
-            items.map((it) => (isPresentationFieldEntry(it) ? (it.id ?? '') : it.handle)),
+            items.map((it) =>
+                isPresentationFieldEntry(it)
+                    ? (it.id ?? '')
+                    : isImportFieldEntry(it)
+                      ? it.import
+                      : it.handle,
+            ),
         );
         let cloned: BuilderCanvasItem;
-        if (isPresentationFieldEntry(src)) {
+        if (isImportFieldEntry(src)) {
+            cloned = { ...src };
+        } else if (isPresentationFieldEntry(src)) {
             let nextId = `${src.id ?? src.presentation}_copy`;
             let n = 2;
             while (existing.has(nextId)) {
@@ -340,6 +364,12 @@ export default function FormBuilder({
                     </pre>
                 </DialogContent>
             </Dialog>
+
+            <UnsavedChangesDialog
+                open={Boolean(navGuard.pendingNavUrl)}
+                onCancel={navGuard.cancelLeave}
+                onConfirmLeave={navGuard.confirmLeave}
+            />
         </StudioLayout>
     );
 }

@@ -1254,7 +1254,10 @@ fn validate_forms_and_template_refs(
         }
     }
 
-    // Scan templates/ for static `form("handle", ...)` / `form_open("handle", ...)` calls.
+    // Scan templates/ inside MiniJinja tags (`{{ ... }}`, `{% ... %}`) for static form helper calls
+    // (`form`, `form_open`, `form_fields`, `form_honeypot`, `form_errors`, `form_old`, `form_close`),
+    // skipping `{# ... #}` comments, `{% raw %}...{% endraw %}`, plain HTML/JS, and method calls
+    // like `obj.form(...)`.
     let templates_root = templates.templates_root();
     if !templates_root.is_dir() {
         return;
@@ -1268,23 +1271,69 @@ fn validate_forms_and_template_refs(
     walk_templates_for_lint(&canonical_root, &canonical_root, 0, &mut visited, &mut tpl_files);
     tpl_files.sort_by(|a, b| a.0.cmp(&b.0));
 
-    let Ok(re) = regex::Regex::new(r#"\b(?:form|form_open)\(\s*["']([a-z0-9_]+)["']"#) else {
+    let Ok(re) = regex::Regex::new(
+        r#"(?:^|[^A-Za-z0-9_.])(?:form|form_open|form_fields|form_honeypot|form_errors|form_old|form_close)\s*\(\s*(?:"([^"\r\n]+)"|'([^'\r\n]+)')"#,
+    ) else {
         return;
     };
 
     for (rel_name, abs_path) in tpl_files {
-        let Ok(raw) = std::fs::read_to_string(&abs_path) else {
+        let Ok(raw) = read_capped_utf8(&abs_path, MAX_TEMPLATE_SCAN_BYTES) else {
             continue;
         };
-        if raw.len() > MAX_TEMPLATE_SCAN_BYTES {
-            continue;
-        }
-        for (line_idx, line) in raw.lines().enumerate() {
-            for caps in re.captures_iter(line) {
-                if let Some(m) = caps.get(1) {
+        let sanitized = mask_comments_and_raw_blocks(&raw);
+        let bytes = sanitized.as_bytes();
+        let mut cursor = 0usize;
+        while cursor + 1 < bytes.len() {
+            let close_pair = if bytes[cursor] == b'{' && bytes[cursor + 1] == b'{' {
+                (b'}', b'}')
+            } else if bytes[cursor] == b'{' && bytes[cursor + 1] == b'%' {
+                (b'%', b'}')
+            } else {
+                cursor += 1;
+                continue;
+            };
+            let body_start = cursor + 2;
+            let mut end = body_start;
+            let mut in_quote: Option<u8> = None;
+            let mut escaped = false;
+            while end + 1 < bytes.len() {
+                let b = bytes[end];
+                if let Some(q) = in_quote {
+                    if escaped {
+                        escaped = false;
+                    } else if b == b'\\' {
+                        escaped = true;
+                    } else if b == q {
+                        in_quote = None;
+                    }
+                    end += 1;
+                    continue;
+                }
+                if b == b'"' || b == b'\'' {
+                    in_quote = Some(b);
+                    end += 1;
+                    continue;
+                }
+                if b == close_pair.0 && bytes[end + 1] == close_pair.1 {
+                    break;
+                }
+                end += 1;
+            }
+            if end + 1 >= bytes.len() {
+                break;
+            }
+            let tag_body = &sanitized[body_start..end];
+            for caps in re.captures_iter(tag_body) {
+                if let Some(m) = caps.get(1).or_else(|| caps.get(2)) {
                     let handle = m.as_str();
                     if !graph.forms.contains_key(handle) {
-                        let line_num = line_idx + 1;
+                        let abs_offset = body_start + m.start();
+                        let line_num = sanitized[..abs_offset]
+                            .bytes()
+                            .filter(|&b| b == b'\n')
+                            .count()
+                            + 1;
                         let file = format!("templates/{rel_name}");
                         diagnostics.push(ValidationDiagnostic {
                             severity: DiagnosticSeverity::Error,
@@ -1298,12 +1347,13 @@ fn validate_forms_and_template_refs(
                                 "Template '{rel_name}' line {line_num} references unknown form '{handle}'."
                             ),
                             fix_hint: format!(
-                                "Create 'content/forms/{handle}.yaml' or update the form() handle in '{file}'."
+                                "Create 'content/forms/{handle}.yaml' or update the form helper handle in '{file}'."
                             ),
                         });
                     }
                 }
             }
+            cursor = end + 2;
         }
     }
 }

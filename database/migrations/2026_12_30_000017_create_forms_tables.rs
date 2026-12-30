@@ -19,7 +19,7 @@ pub async fn migrate(tx: &mut Transaction<'_>) -> laravel::Result<()> {
             table.text("data_json");
             table.text("search_text").default("");
             table.string("ip_hash_or_addr").nullable();
-            table.string("user_agent").nullable();
+            table.text("user_agent").nullable();
             table
                 .foreign_id("user_id")
                 .nullable()
@@ -28,8 +28,8 @@ pub async fn migrate(tx: &mut Transaction<'_>) -> laravel::Result<()> {
             table.timestamp("connect_dispatched_at").nullable();
             table.timestamps();
 
-            table.index("form_handle");
             table.index("entry_id");
+            table.index("user_id");
             table.index(["form_handle", "status", "id"]);
             table.index(["form_handle", "entry_id", "status", "id"]);
             table.index(["form_handle", "created_at"]);
@@ -60,7 +60,9 @@ pub async fn migrate(tx: &mut Transaction<'_>) -> laravel::Result<()> {
 
             table.index("submission_id");
             table.index(["form_handle", "created_at"]);
-            table.index(["storage_mode", "deleted_at", "ephemeral_expires_at"]);
+            table
+                .index(["storage_mode", "deleted_at", "ephemeral_expires_at"])
+                .name("form_submission_files_ephemeral_idx");
         })
         .await?;
 
@@ -81,7 +83,7 @@ pub async fn migrate(tx: &mut Transaction<'_>) -> laravel::Result<()> {
             table.string("status").default("pending");
             table.integer("attempts").default(0);
             table.integer("http_status").nullable();
-            table.string("provider_message_id").nullable();
+            table.text("provider_message_id").nullable();
             table.text("error_message").nullable();
             table.string("idempotency_key").nullable().unique();
             table.timestamp("dispatched_at").use_current();
@@ -110,6 +112,7 @@ pub async fn migrate(tx: &mut Transaction<'_>) -> laravel::Result<()> {
             table.timestamps();
 
             table.index(["submission_id", "id"]);
+            table.index("user_id");
         })
         .await?;
 

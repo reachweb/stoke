@@ -1,20 +1,32 @@
 import * as React from 'react';
-import { ChevronDown, ChevronRight, Code2, Plus, X } from 'lucide-react';
+import { ChevronDown, ChevronRight, Code2, Layers, Plus, X } from 'lucide-react';
+import { toast } from 'sonner';
 import { FieldTypeIcon } from '@/components/fields/FieldTypeIcon';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import { Switch } from '@/components/ui/switch';
+import {
+    parseConditionToRows,
+    serializeSimpleConditionRow,
+    type SimpleConditionOp,
+} from '@/lib/conditionExpr';
 import { cn } from '@/lib/utils';
 import type { ValidationRuleDef } from '@/types/blueprint';
 import {
     isPresentationFieldEntry,
-    type ConditionExprDto,
     type FormInlineFieldDto,
     type PresentationFieldEntryDto,
 } from '@/types/forms';
+import {
+    isImportFieldEntry,
+    type EditableFieldImportEntry,
+} from '@/types/schemaBuilder';
 
-export type BuilderInspectorItem = FormInlineFieldDto | PresentationFieldEntryDto;
+export type BuilderInspectorItem =
+    | FormInlineFieldDto
+    | PresentationFieldEntryDto
+    | EditableFieldImportEntry;
 
 export interface FormFieldInspectorProps {
     item: BuilderInspectorItem | null;
@@ -27,70 +39,63 @@ export interface FormFieldInspectorProps {
 
 const QUICK_WIDTHS = [25, 50, 100] as const;
 
-const COMMON_RULES = ['email', 'url', 'phone', 'accepted', 'min_length', 'max_length', 'min', 'max'] as const;
+const COMMON_RULES = [
+    'email',
+    'url',
+    'phone',
+    'accepted',
+    'min_length:2',
+    'max_length:500',
+    'min:0',
+    'max:100',
+    'regex:^[A-Z]+$',
+] as const;
+
+const FLAG_RULES = new Set(['required', 'accepted', 'email', 'phone', 'url']);
+const NUMERIC_RULES = new Set(['min_length', 'max_length', 'min', 'max', 'min_items', 'max_items']);
 
 function parseRuleChipLabel(rule: ValidationRuleDef): string {
     if (typeof rule === 'string') return rule;
     const rec = rule as Record<string, unknown>;
     const name = String(rec.rule ?? '');
     if (rec.value !== undefined) return `${name}:${String(rec.value)}`;
+    if (typeof rec.pattern === 'string') return `${name}:${rec.pattern}`;
+    if (Array.isArray(rec.values)) return `${name}:${rec.values.map(String).join(',')}`;
+    if (Array.isArray(rec.types)) return `${name}:${rec.types.map(String).join(',')}`;
     return name;
 }
 
-function parseSimpleCondition(
-    cond: ConditionExprDto | null | undefined,
-): { field: string; operator: 'equals' | 'not_equals' | 'contains' | 'truthy' | 'empty'; value: string } | null {
-    if (!cond || typeof cond !== 'object') return null;
-    const rec = cond as Record<string, unknown>;
-    if (typeof rec.field !== 'string') return null;
-    if ('equals' in rec) {
-        return { field: rec.field, operator: 'equals', value: String(rec.equals ?? '') };
+function extractEditableOptions(raw: unknown): string[] {
+    if (Array.isArray(raw)) {
+        return raw.map((o) =>
+            typeof o === 'string'
+                ? o
+                : typeof o === 'object' && o !== null
+                  ? String(
+                        (o as Record<string, unknown>).value ??
+                            (o as Record<string, unknown>).label ??
+                            '',
+                    )
+                  : String(o),
+        );
     }
-    if ('not_equals' in rec) {
-        return { field: rec.field, operator: 'not_equals', value: String(rec.not_equals ?? '') };
+    if (raw && typeof raw === 'object') {
+        return Object.entries(raw as Record<string, unknown>).map(([k, v]) =>
+            typeof v === 'string' && v.trim() ? v : k,
+        );
     }
-    if ('contains' in rec) {
-        return { field: rec.field, operator: 'contains', value: String(rec.contains ?? '') };
-    }
-    if ('truthy' in rec) {
-        return { field: rec.field, operator: 'truthy', value: '' };
-    }
-    if ('empty' in rec) {
-        return { field: rec.field, operator: 'empty', value: '' };
-    }
-    return null;
+    return [];
 }
 
-function buildConditionExpr(
-    field: string,
-    operator: 'equals' | 'not_equals' | 'contains' | 'truthy' | 'empty',
-    rawValue: string,
-): ConditionExprDto | null {
-    if (!field) return null;
-    const coerced: unknown =
-        rawValue === 'true' ? true : rawValue === 'false' ? false : rawValue;
-    switch (operator) {
-        case 'equals':
-            return { field, equals: coerced };
-        case 'not_equals':
-            return { field, not_equals: coerced };
-        case 'contains':
-            return { field, contains: rawValue };
-        case 'truthy':
-            return { field, truthy: true };
-        case 'empty':
-            return { field, empty: true };
-    }
+function inspectorItemIdentity(item: BuilderInspectorItem | null): string {
+    if (!item) return 'none';
+    if (isPresentationFieldEntry(item)) return `pres:${item.id ?? item.presentation}`;
+    if (isImportFieldEntry(item)) return `import:${item.import}:${item.prefix ?? ''}`;
+    return `field:${item.handle}`;
 }
 
 /**
- * Right 336px field inspector matching Paraframe `F4` (light) & `F5` (dark):
- * - Header with FieldTypeIcon + Label + subtitle + close button
- * - Label, Handle, Width (`25`/`50`/`100`), Placeholder, Instructions, Required coral switch
- * - Validation rule chips + quick add
- * - Type-specific Easy Forms controls (options, display mode, file storage/limits, consent text)
- * - Collapsible `Conditional visibility` (`show_when`) builder
- * - Pinned bottom `<> View YAML / Schema` button
+ * Right 336px field inspector matching Paraframe `F4` (light) & `F5` (dark).
  */
 export function FormFieldInspector({
     item,
@@ -103,13 +108,15 @@ export function FormFieldInspector({
     const [ruleInput, setRuleInput] = React.useState('');
     const [condOpen, setCondOpen] = React.useState(false);
 
+    const itemKey = inspectorItemIdentity(item);
+
     React.useEffect(() => {
-        if (item && !isPresentationFieldEntry(item)) {
+        if (item && !isPresentationFieldEntry(item) && !isImportFieldEntry(item)) {
             setCondOpen(Boolean(item.show_when));
         } else {
             setCondOpen(false);
         }
-    }, [item && !isPresentationFieldEntry(item) ? item.handle : item?.presentation]);
+    }, [itemKey]);
 
     const footer = (
         <div className="border-t border-border p-3">
@@ -140,6 +147,56 @@ export function FormFieldInspector({
         );
     }
 
+    if (isImportFieldEntry(item)) {
+        return (
+            <aside
+                aria-label="Fieldset import inspector"
+                className="flex w-[336px] shrink-0 flex-col border-l border-border bg-surface"
+            >
+                <div className="flex h-12 shrink-0 items-center justify-between border-b border-border px-4">
+                    <div className="flex min-w-0 items-center gap-2">
+                        <Layers className="h-4 w-4 shrink-0 text-ink-muted" aria-hidden="true" />
+                        <span className="truncate text-[13px] font-semibold text-ink">
+                            {item.import}
+                        </span>
+                        <span className="shrink-0 text-[12px] text-ink-muted">fieldset</span>
+                    </div>
+                    <button
+                        type="button"
+                        onClick={onClose}
+                        aria-label="Close inspector"
+                        className="rounded p-1 text-ink-muted hover:bg-interactive-hover hover:text-ink"
+                    >
+                        <X className="h-4 w-4" />
+                    </button>
+                </div>
+                <div className="flex-1 space-y-4 overflow-y-auto p-4">
+                    <div className="space-y-1.5">
+                        <Label htmlFor="insp-import-prefix">Handle prefix (optional)</Label>
+                        <Input
+                            id="insp-import-prefix"
+                            disabled={readOnly}
+                            value={item.prefix ?? ''}
+                            onChange={(e) =>
+                                onChange({
+                                    ...item,
+                                    prefix: e.target.value.trim() || undefined,
+                                })
+                            }
+                            placeholder="e.g. billing_"
+                            className="font-mono text-[12.5px]"
+                        />
+                        <p className="text-xs text-ink-muted">
+                            Imported from reusable fieldset{' '}
+                            <code className="font-mono">{item.import}</code>.
+                        </p>
+                    </div>
+                </div>
+                {footer}
+            </aside>
+        );
+    }
+
     if (isPresentationFieldEntry(item)) {
         return (
             <aside
@@ -164,7 +221,7 @@ export function FormFieldInspector({
                 </div>
 
                 <div className="flex-1 space-y-4 overflow-y-auto p-4">
-                    {item.presentation !== 'divider' && (
+                    {item.presentation !== 'divider' && item.presentation !== 'spacer' && (
                         <div className="space-y-1.5">
                             <Label htmlFor="pres-text">Text</Label>
                             <Input
@@ -208,7 +265,10 @@ export function FormFieldInspector({
     const cfg = item.config ?? {};
     const rules = item.validate ?? [];
     const width = item.width ?? 100;
-    const parsedCond = parseSimpleCondition(item.show_when);
+    const parsedCondResult = parseConditionToRows(item.show_when);
+    const parsedCond = parsedCondResult.rows[0] ?? null;
+    const hasComplexCond =
+        parsedCondResult.preservedComplex || parsedCondResult.rows.length > 1;
     const otherFields = allFields.filter((f) => f.handle !== item.handle);
 
     const updateConfig = (patch: Record<string, unknown>) => {
@@ -221,16 +281,34 @@ export function FormFieldInspector({
     const addValidationRule = (raw: string) => {
         const trimmed = raw.trim();
         if (!trimmed) return;
-        const [ruleNameRaw, valPart] = trimmed.split(':');
-        const ruleName = ruleNameRaw.trim() as ValidationRuleDef['rule'];
-        const nextRule = (
-            valPart !== undefined
-                ? {
-                      rule: ruleName,
-                      value: Number.isNaN(Number(valPart)) ? valPart.trim() : Number(valPart),
-                  }
-                : { rule: ruleName }
-        ) as ValidationRuleDef;
+        const colonIdx = trimmed.indexOf(':');
+        const ruleName = (colonIdx >= 0 ? trimmed.slice(0, colonIdx) : trimmed)
+            .trim()
+            .toLowerCase();
+        const argRaw = colonIdx >= 0 ? trimmed.slice(colonIdx + 1).trim() : undefined;
+
+        let nextRule: ValidationRuleDef | null = null;
+        if (FLAG_RULES.has(ruleName)) {
+            nextRule = { rule: ruleName } as ValidationRuleDef;
+        } else if (NUMERIC_RULES.has(ruleName)) {
+            if (!argRaw || Number.isNaN(Number(argRaw)) || !Number.isFinite(Number(argRaw))) {
+                toast.error(`Rule "${ruleName}" requires a numeric value (e.g. ${ruleName}:10).`);
+                return;
+            }
+            nextRule = { rule: ruleName, value: Number(argRaw) } as ValidationRuleDef;
+        } else if (ruleName === 'regex') {
+            if (!argRaw) {
+                toast.error('Rule "regex" requires a pattern (e.g. regex:^[A-Z]+$).');
+                return;
+            }
+            nextRule = { rule: 'regex', pattern: argRaw };
+        } else {
+            toast.error(
+                `Unknown validation rule "${ruleName}". Try email, url, phone, accepted, min_length:N, max_length:N, min:N, max:N, or regex:PATTERN.`,
+            );
+            return;
+        }
+
         onChange({
             ...item,
             validate: [...rules, nextRule],
@@ -245,19 +323,13 @@ export function FormFieldInspector({
         });
     };
 
-    const optionsList: string[] = Array.isArray(cfg.options)
-        ? (cfg.options as unknown[]).map((o) =>
-              typeof o === 'string'
-                  ? o
-                  : typeof o === 'object' && o !== null
-                    ? String(
-                          (o as Record<string, unknown>).value ??
-                              (o as Record<string, unknown>).label ??
-                              '',
-                      )
-                    : String(o),
-          )
-        : [];
+    const optionsList = extractEditableOptions(cfg.options);
+    const consentValue =
+        typeof cfg.consent_markdown === 'string'
+            ? cfg.consent_markdown
+            : typeof cfg.consent_text === 'string'
+              ? cfg.consent_text
+              : '';
 
     return (
         <aside
@@ -274,9 +346,7 @@ export function FormFieldInspector({
                     <span className="truncate text-[13px] font-semibold text-ink">
                         {item.display || item.handle}
                     </span>
-                    <span className="shrink-0 text-[12px] text-ink-muted">
-                        {item.type} field
-                    </span>
+                    <span className="shrink-0 text-[12px] text-ink-muted">{item.type} field</span>
                 </div>
                 <button
                     type="button"
@@ -311,9 +381,7 @@ export function FormFieldInspector({
                         onChange={(e) =>
                             onChange({
                                 ...item,
-                                handle: e.target.value
-                                    .toLowerCase()
-                                    .replace(/[^a-z0-9_]/g, '_'),
+                                handle: e.target.value.toLowerCase().replace(/[^a-z0-9_]/g, '_'),
                             })
                         }
                     />
@@ -358,15 +426,26 @@ export function FormFieldInspector({
                     </div>
                 )}
 
-                {/* Consent checkbox copy */}
+                {/* Consent checkbox copy (`consent_markdown` canonical key) */}
                 {item.type === 'toggle' && (
                     <div className="space-y-1.5">
                         <Label htmlFor="insp-consent-text">Checkbox text</Label>
                         <Input
                             id="insp-consent-text"
                             disabled={readOnly}
-                            value={typeof cfg.consent_text === 'string' ? cfg.consent_text : ''}
-                            onChange={(e) => updateConfig({ consent_text: e.target.value })}
+                            value={consentValue}
+                            onChange={(e) => {
+                                const nextCfg = { ...cfg };
+                                delete nextCfg.consent_text;
+                                onChange({
+                                    ...item,
+                                    config: {
+                                        ...nextCfg,
+                                        display: 'consent',
+                                        consent_markdown: e.target.value,
+                                    },
+                                });
+                            }}
                             placeholder="I agree to the privacy policy."
                         />
                     </div>
@@ -512,7 +591,9 @@ export function FormFieldInspector({
                                 onChange={(e) => updateConfig({ storage_mode: e.target.value })}
                                 className="h-9 w-full rounded-md border border-border bg-surface px-2.5 text-[13px] text-ink"
                             >
-                                <option value="private">Private storage (attached to submission)</option>
+                                <option value="private">
+                                    Private storage (attached to submission)
+                                </option>
                                 <option value="ephemeral_email_only">
                                     Ephemeral email-only (auto-deleted after send)
                                 </option>
@@ -602,7 +683,27 @@ export function FormFieldInspector({
 
                     {condOpen && (
                         <div className="mt-2.5 space-y-2 rounded-lg border border-border bg-subtle/50 p-2.5">
-                            {otherFields.length === 0 ? (
+                            {hasComplexCond ? (
+                                <div className="flex items-center justify-between gap-2 text-xs text-ink-secondary">
+                                    <span>
+                                        Custom YAML condition preserved. Edit in YAML or clear to
+                                        replace with a simple rule.
+                                    </span>
+                                    {!readOnly && (
+                                        <Button
+                                            type="button"
+                                            variant="outline"
+                                            size="sm"
+                                            className="h-7 text-xs"
+                                            onClick={() =>
+                                                onChange({ ...item, show_when: null })
+                                            }
+                                        >
+                                            Clear
+                                        </Button>
+                                    )}
+                                </div>
+                            ) : otherFields.length === 0 ? (
                                 <p className="text-xs text-ink-muted">
                                     Add another field first to define a visibility condition.
                                 </p>
@@ -620,11 +721,12 @@ export function FormFieldInspector({
                                                 onChange({
                                                     ...item,
                                                     show_when: f
-                                                        ? buildConditionExpr(
-                                                              f,
-                                                              parsedCond?.operator ?? 'equals',
-                                                              parsedCond?.value ?? '',
-                                                          )
+                                                        ? serializeSimpleConditionRow({
+                                                              field: f,
+                                                              operator:
+                                                                  parsedCond?.operator ?? 'equals',
+                                                              value: parsedCond?.value ?? '',
+                                                          })
                                                         : null,
                                                 });
                                             }}
@@ -646,37 +748,44 @@ export function FormFieldInspector({
                                                 onChange={(e) =>
                                                     onChange({
                                                         ...item,
-                                                        show_when: buildConditionExpr(
-                                                            parsedCond.field,
-                                                            e.target.value as typeof parsedCond.operator,
-                                                            parsedCond.value,
-                                                        ),
+                                                        show_when: serializeSimpleConditionRow({
+                                                            field: parsedCond.field,
+                                                            operator: e.target
+                                                                .value as SimpleConditionOp,
+                                                            value: parsedCond.value,
+                                                        }),
                                                     })
                                                 }
                                                 className="h-8 rounded border border-border bg-surface px-2 text-xs text-ink"
                                             >
                                                 <option value="equals">equals</option>
                                                 <option value="not_equals">not equals</option>
-                                                <option value="contains">contains</option>
-                                                <option value="truthy">is checked</option>
-                                                <option value="empty">is empty</option>
+                                                <option value="in">in list</option>
+                                                <option value="truthy">is set</option>
+                                                <option value="falsy">is empty</option>
                                             </select>
                                             {parsedCond.operator !== 'truthy' &&
-                                                parsedCond.operator !== 'empty' && (
+                                                parsedCond.operator !== 'falsy' && (
                                                     <Input
                                                         disabled={readOnly}
                                                         value={parsedCond.value}
                                                         onChange={(e) =>
                                                             onChange({
                                                                 ...item,
-                                                                show_when: buildConditionExpr(
-                                                                    parsedCond.field,
-                                                                    parsedCond.operator,
-                                                                    e.target.value,
-                                                                ),
+                                                                show_when:
+                                                                    serializeSimpleConditionRow({
+                                                                        field: parsedCond.field,
+                                                                        operator:
+                                                                            parsedCond.operator,
+                                                                        value: e.target.value,
+                                                                    }),
                                                             })
                                                         }
-                                                        placeholder="Value"
+                                                        placeholder={
+                                                            parsedCond.operator === 'in'
+                                                                ? 'a, b'
+                                                                : 'Value'
+                                                        }
                                                         className="h-8 text-xs"
                                                     />
                                                 )}

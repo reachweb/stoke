@@ -11,6 +11,7 @@ import {
     X,
 } from 'lucide-react';
 import { toast } from 'sonner';
+import { FormSlideout } from '@/components/forms/FormSlideout';
 import { SubmissionDeliveryLog } from '@/components/forms/SubmissionDeliveryLog';
 import {
     AlertDialog,
@@ -112,13 +113,9 @@ function AnswerValue({ answer }: { answer: SubmissionAnswerDto }) {
 }
 
 /**
- * 560px Submission Detail slideout matching Paraframe `F11` (`frame:21q8ldvxyh`):
- * - Compact single-row header: mono ID, `↑ K` / `↓ J` nav, Status selector, `Mark spam` / `Not spam`, Delete, Close
- * - Ordered Answers (stars for ratings, emerald check for consent, chip for choices)
- * - Private Attachments cards with authenticated Download link
- * - Context metadata (Site, Page, IP, Submitted)
- * - Collapsible Deliveries receipt log with one-click Retry
- * - Internal editorial notes feed & quick composer
+ * 560px Submission Detail slideout matching Paraframe `F11` (`frame:21q8ldvxyh`), backed by
+ * Radix `Sheet` (`FormSlideout`) with `AbortController` race cancellation so rapid `J`/`K`
+ * navigation can never mutate or delete a stale submission.
  */
 export function SubmissionDetailSlideout({
     open,
@@ -135,37 +132,55 @@ export function SubmissionDetailSlideout({
     const [loading, setLoading] = React.useState(false);
     const [noteBody, setNoteBody] = React.useState('');
     const [savingNote, setSavingNote] = React.useState(false);
+    const [mutating, setMutating] = React.useState(false);
     const [deleteOpen, setDeleteOpen] = React.useState(false);
     const [deleting, setDeleting] = React.useState(false);
 
-    const loadDetail = React.useCallback(async () => {
-        if (!open || !submissionId) return;
-        setLoading(true);
-        try {
-            const resp = await cpFetch(
-                `${cpPrefix}/forms/${formHandle}/submissions/${submissionId}`,
-                { headers: { Accept: 'application/json' } },
-            );
-            if (!resp.ok) {
-                toast.error('Could not load submission.');
-                return;
+    const activeDetail = detail && detail.submissionId === submissionId ? detail : null;
+    const isSynced = Boolean(activeDetail && !loading);
+
+    const fetchDetail = React.useCallback(
+        async (targetId: string, signal?: AbortSignal) => {
+            setLoading(true);
+            try {
+                const resp = await cpFetch(
+                    `${cpPrefix}/forms/${formHandle}/submissions/${targetId}`,
+                    { headers: { Accept: 'application/json' }, signal },
+                );
+                if (signal?.aborted) return;
+                if (!resp.ok) {
+                    toast.error('Could not load submission.');
+                    return;
+                }
+                const data = (await resp.json()) as SubmissionDetailResponseDto;
+                if (signal?.aborted) return;
+                setDetail(data);
+            } catch (err) {
+                if ((err as { name?: string })?.name === 'AbortError' || signal?.aborted) return;
+                toast.error('Network error while loading submission.');
+            } finally {
+                if (!signal?.aborted) setLoading(false);
             }
-            const data = (await resp.json()) as SubmissionDetailResponseDto;
-            setDetail(data);
-        } catch {
-            toast.error('Network error while loading submission.');
-        } finally {
+        },
+        [cpPrefix, formHandle],
+    );
+
+    React.useEffect(() => {
+        setDetail(null);
+        setNoteBody('');
+        setDeleteOpen(false);
+        if (!open || !submissionId) {
             setLoading(false);
+            return;
         }
-    }, [cpPrefix, formHandle, open, submissionId]);
+        const controller = new AbortController();
+        void fetchDetail(submissionId, controller.signal);
+        return () => controller.abort();
+    }, [fetchDetail, open, submissionId]);
 
+    // `J` (next) / `K` (previous) keyboard navigation (`F11`). Ignored while delete dialog is open.
     React.useEffect(() => {
-        void loadDetail();
-    }, [loadDetail]);
-
-    // `J` (next) / `K` (previous) / `Escape` keyboard navigation (`F11`).
-    React.useEffect(() => {
-        if (!open) return;
+        if (!open || deleteOpen || deleting) return;
         const onKeyDown = (e: KeyboardEvent) => {
             const target = e.target as HTMLElement | null;
             const inInput =
@@ -174,30 +189,33 @@ export function SubmissionDetailSlideout({
                     target.tagName === 'TEXTAREA' ||
                     target.tagName === 'SELECT' ||
                     target.isContentEditable);
-            if (e.key === 'Escape') {
-                onClose();
-                return;
-            }
             if (inInput || e.metaKey || e.ctrlKey || e.altKey) return;
-            if (e.key.toLowerCase() === 'k' && detail?.prevSubmissionId) {
+            if (e.key.toLowerCase() === 'k' && activeDetail?.prevSubmissionId) {
                 e.preventDefault();
-                onNavigate(detail.prevSubmissionId);
-            } else if (e.key.toLowerCase() === 'j' && detail?.nextSubmissionId) {
+                onNavigate(activeDetail.prevSubmissionId);
+            } else if (e.key.toLowerCase() === 'j' && activeDetail?.nextSubmissionId) {
                 e.preventDefault();
-                onNavigate(detail.nextSubmissionId);
+                onNavigate(activeDetail.nextSubmissionId);
             }
         };
         window.addEventListener('keydown', onKeyDown);
         return () => window.removeEventListener('keydown', onKeyDown);
-    }, [detail?.nextSubmissionId, detail?.prevSubmissionId, onClose, onNavigate, open]);
-
-    if (!open || !submissionId) return null;
+    }, [
+        activeDetail?.nextSubmissionId,
+        activeDetail?.prevSubmissionId,
+        deleteOpen,
+        deleting,
+        onNavigate,
+        open,
+    ]);
 
     const handleStatusChange = async (nextStatus: string) => {
-        if (!canManage || !detail) return;
+        if (!canManage || !activeDetail || mutating) return;
+        const targetId = activeDetail.submissionId;
+        setMutating(true);
         try {
             const resp = await cpFetch(
-                `${cpPrefix}/forms/${formHandle}/submissions/${detail.submissionId}/status`,
+                `${cpPrefix}/forms/${formHandle}/submissions/${targetId}/status`,
                 {
                     method: 'PUT',
                     headers: buildJsonHeaders(),
@@ -208,18 +226,24 @@ export function SubmissionDetailSlideout({
                 toast.error('Could not update status.');
                 return;
             }
-            setDetail((prev) => (prev ? { ...prev, status: nextStatus } : prev));
+            setDetail((prev) =>
+                prev && prev.submissionId === targetId ? { ...prev, status: nextStatus } : prev,
+            );
             onMutated();
         } catch {
             toast.error('Network error while updating status.');
+        } finally {
+            setMutating(false);
         }
     };
 
     const handleRescue = async () => {
-        if (!canManage || !detail) return;
+        if (!canManage || !activeDetail || mutating) return;
+        const targetId = activeDetail.submissionId;
+        setMutating(true);
         try {
             const resp = await cpFetch(
-                `${cpPrefix}/forms/${formHandle}/submissions/${detail.submissionId}/rescue`,
+                `${cpPrefix}/forms/${formHandle}/submissions/${targetId}/rescue`,
                 {
                     method: 'POST',
                     headers: buildJsonHeaders(),
@@ -239,20 +263,25 @@ export function SubmissionDetailSlideout({
                     ? `Moved out of spam and queued ${data.dispatchedDeliveries} notification(s).`
                     : 'Moved out of spam.',
             );
-            await loadDetail();
+            if (submissionId === targetId) {
+                await fetchDetail(targetId);
+            }
             onMutated();
         } catch {
             toast.error('Network error while rescuing submission.');
+        } finally {
+            setMutating(false);
         }
     };
 
     const handleAddNote = async (e: React.FormEvent) => {
         e.preventDefault();
-        if (!canManage || !detail || !noteBody.trim() || savingNote) return;
+        if (!canManage || !activeDetail || !noteBody.trim() || savingNote) return;
+        const targetId = activeDetail.submissionId;
         setSavingNote(true);
         try {
             const resp = await cpFetch(
-                `${cpPrefix}/forms/${formHandle}/submissions/${detail.submissionId}/notes`,
+                `${cpPrefix}/forms/${formHandle}/submissions/${targetId}/notes`,
                 {
                     method: 'POST',
                     headers: buildJsonHeaders(),
@@ -268,7 +297,9 @@ export function SubmissionDetailSlideout({
                 return;
             }
             setDetail((prev) =>
-                prev ? { ...prev, notes: [...prev.notes, data.note!] } : prev,
+                prev && prev.submissionId === targetId
+                    ? { ...prev, notes: [...prev.notes, data.note!] }
+                    : prev,
             );
             setNoteBody('');
         } catch {
@@ -279,6 +310,8 @@ export function SubmissionDetailSlideout({
     };
 
     const handleRetryDelivery = async (deliveryId: string) => {
+        if (!activeDetail) return;
+        const targetId = activeDetail.submissionId;
         try {
             const resp = await cpFetch(
                 `${cpPrefix}/forms/${formHandle}/deliveries/${deliveryId}/retry`,
@@ -290,18 +323,21 @@ export function SubmissionDetailSlideout({
                 return;
             }
             toast.success('Delivery queued for retry.');
-            await loadDetail();
+            if (submissionId === targetId) {
+                await fetchDetail(targetId);
+            }
         } catch {
             toast.error('Network error while retrying delivery.');
         }
     };
 
     const handleConfirmDelete = async () => {
-        if (!detail) return;
+        if (!activeDetail || deleting) return;
+        const targetId = activeDetail.submissionId;
         setDeleting(true);
         try {
             const resp = await cpFetch(
-                `${cpPrefix}/forms/${formHandle}/submissions/${detail.submissionId}`,
+                `${cpPrefix}/forms/${formHandle}/submissions/${targetId}`,
                 { method: 'DELETE', headers: buildJsonHeaders() },
             );
             if (!resp.ok) {
@@ -319,32 +355,31 @@ export function SubmissionDetailSlideout({
         }
     };
 
+    const isOpen = open && Boolean(submissionId);
+
     return (
         <>
-            <div
-                className="fixed inset-0 z-50 flex justify-end bg-black/35"
-                onClick={onClose}
-                role="dialog"
-                aria-modal="true"
-                aria-label="Submission details"
+            <FormSlideout
+                open={isOpen}
+                onClose={onClose}
+                title="Submission details"
+                description="Inspect visitor answers, attachments, delivery log, and internal notes."
+                preventClose={deleteOpen || deleting}
             >
-                <div
-                    onClick={(e) => e.stopPropagation()}
-                    className="flex h-full w-full max-w-[560px] flex-col rounded-l-xl border-l border-border bg-surface shadow-2xl"
-                >
+                <div className="flex h-full flex-col">
                     {/* Header (`F11`) */}
                     <div className="flex h-13 shrink-0 items-center justify-between gap-2 border-b border-border px-4">
                         <div className="flex min-w-0 items-center gap-2">
                             <span className="truncate font-mono text-[12.5px] font-medium text-ink">
-                                {submissionId.slice(0, 14)}
+                                {submissionId?.slice(0, 14) ?? ''}
                             </span>
                             <div className="inline-flex items-center gap-1">
                                 <button
                                     type="button"
-                                    disabled={!detail?.prevSubmissionId}
+                                    disabled={!activeDetail?.prevSubmissionId || loading}
                                     onClick={() =>
-                                        detail?.prevSubmissionId &&
-                                        onNavigate(detail.prevSubmissionId)
+                                        activeDetail?.prevSubmissionId &&
+                                        onNavigate(activeDetail.prevSubmissionId)
                                     }
                                     aria-label="Previous submission (K)"
                                     className="inline-flex h-7 items-center gap-1 rounded border border-border bg-surface px-1.5 text-xs text-ink-secondary hover:bg-subtle disabled:opacity-40"
@@ -354,10 +389,10 @@ export function SubmissionDetailSlideout({
                                 </button>
                                 <button
                                     type="button"
-                                    disabled={!detail?.nextSubmissionId}
+                                    disabled={!activeDetail?.nextSubmissionId || loading}
                                     onClick={() =>
-                                        detail?.nextSubmissionId &&
-                                        onNavigate(detail.nextSubmissionId)
+                                        activeDetail?.nextSubmissionId &&
+                                        onNavigate(activeDetail.nextSubmissionId)
                                     }
                                     aria-label="Next submission (J)"
                                     className="inline-flex h-7 items-center gap-1 rounded border border-border bg-surface px-1.5 text-xs text-ink-secondary hover:bg-subtle disabled:opacity-40"
@@ -369,10 +404,11 @@ export function SubmissionDetailSlideout({
                         </div>
 
                         <div className="flex shrink-0 items-center gap-1.5">
-                            {detail && canManage && detail.status !== 'spam' && (
+                            {isSynced && activeDetail && canManage && activeDetail.status !== 'spam' && (
                                 <select
                                     aria-label="Submission status"
-                                    value={detail.status}
+                                    disabled={mutating}
+                                    value={activeDetail.status}
                                     onChange={(e) => void handleStatusChange(e.target.value)}
                                     className="h-7 rounded-md border border-border bg-surface px-2 text-xs font-medium capitalize text-ink"
                                 >
@@ -383,12 +419,15 @@ export function SubmissionDetailSlideout({
                                 </select>
                             )}
 
-                            {detail && canManage && (
-                                detail.status === 'spam' ? (
+                            {isSynced &&
+                                activeDetail &&
+                                canManage &&
+                                (activeDetail.status === 'spam' ? (
                                     <Button
                                         type="button"
                                         variant="outline"
                                         size="sm"
+                                        disabled={mutating}
                                         className="h-7 px-2.5 text-xs"
                                         onClick={() => void handleRescue()}
                                     >
@@ -399,20 +438,21 @@ export function SubmissionDetailSlideout({
                                         type="button"
                                         variant="outline"
                                         size="sm"
+                                        disabled={mutating}
                                         className="h-7 px-2.5 text-xs"
                                         onClick={() => void handleStatusChange('spam')}
                                     >
                                         Mark spam
                                     </Button>
-                                )
-                            )}
+                                ))}
 
-                            {detail && canDelete && (
+                            {isSynced && activeDetail && canDelete && (
                                 <button
                                     type="button"
+                                    disabled={deleting}
                                     onClick={() => setDeleteOpen(true)}
                                     aria-label="Delete submission"
-                                    className="grid h-7 w-7 place-items-center rounded text-danger hover:bg-danger-soft"
+                                    className="grid h-7 w-7 place-items-center rounded text-danger hover:bg-danger-soft disabled:opacity-40"
                                 >
                                     <Trash2 className="h-3.5 w-3.5" />
                                 </button>
@@ -431,18 +471,18 @@ export function SubmissionDetailSlideout({
 
                     {/* Body */}
                     <div className="flex-1 space-y-5 overflow-y-auto px-5 py-4">
-                        {loading && !detail ? (
+                        {loading || !activeDetail ? (
                             <div className="flex items-center justify-center py-16 text-sm text-ink-muted">
                                 <Loader2 className="mr-2 h-4 w-4 animate-spin" />
                                 Loading submission…
                             </div>
-                        ) : detail ? (
+                        ) : (
                             <>
                                 {/* Answers (`F11`) */}
                                 <section className="space-y-2.5">
                                     <h3 className="text-[12.5px] font-semibold text-ink">Answers</h3>
                                     <dl className="space-y-2.5">
-                                        {detail.answers.map((ans) => (
+                                        {activeDetail.answers.map((ans) => (
                                             <div
                                                 key={ans.handle}
                                                 className="grid grid-cols-[110px_1fr] items-start gap-3"
@@ -459,13 +499,13 @@ export function SubmissionDetailSlideout({
                                 </section>
 
                                 {/* Attachments (`F11`) */}
-                                {detail.attachments.length > 0 && (
+                                {activeDetail.attachments.length > 0 && (
                                     <section className="space-y-2 border-t border-border pt-4">
                                         <h3 className="text-[12.5px] font-semibold text-ink">
                                             Attachments
                                         </h3>
                                         <div className="space-y-2">
-                                            {detail.attachments.map((file) => (
+                                            {activeDetail.attachments.map((file) => (
                                                 <div
                                                     key={file.fileId}
                                                     className="flex items-center justify-between gap-3 rounded-lg border border-border bg-surface px-3.5 py-2.5"
@@ -509,19 +549,19 @@ export function SubmissionDetailSlideout({
                                         <div className="flex items-center gap-2">
                                             <dt className="w-16 shrink-0 text-ink-muted">Site</dt>
                                             <dd className="truncate text-ink">
-                                                {detail.context.site}
+                                                {activeDetail.context.site}
                                             </dd>
                                         </div>
                                         <div className="flex items-center gap-2">
                                             <dt className="w-16 shrink-0 text-ink-muted">Page</dt>
                                             <dd className="truncate font-mono text-ink">
-                                                {detail.context.originUri ?? '—'}
+                                                {activeDetail.context.originUri ?? '—'}
                                             </dd>
                                         </div>
                                         <div className="flex items-center gap-2">
                                             <dt className="w-16 shrink-0 text-ink-muted">IP</dt>
                                             <dd className="truncate font-mono text-ink-secondary">
-                                                {detail.context.ipDisplay ?? 'Not stored'}
+                                                {activeDetail.context.ipDisplay ?? 'Not stored'}
                                             </dd>
                                         </div>
                                         <div className="flex items-center gap-2">
@@ -529,16 +569,16 @@ export function SubmissionDetailSlideout({
                                                 Submitted
                                             </dt>
                                             <dd className="truncate font-mono text-ink-secondary">
-                                                {detail.context.submittedLabel}
+                                                {activeDetail.context.submittedLabel}
                                             </dd>
                                         </div>
-                                        {detail.context.entryTitle && (
+                                        {activeDetail.context.entryTitle && (
                                             <div className="col-span-2 flex items-center gap-2">
                                                 <dt className="w-16 shrink-0 text-ink-muted">
                                                     Entry
                                                 </dt>
                                                 <dd className="truncate text-ink">
-                                                    {detail.context.entryTitle}
+                                                    {activeDetail.context.entryTitle}
                                                 </dd>
                                             </div>
                                         )}
@@ -547,7 +587,7 @@ export function SubmissionDetailSlideout({
 
                                 {/* Deliveries (`F11`) */}
                                 <SubmissionDeliveryLog
-                                    deliveries={detail.deliveries}
+                                    deliveries={activeDetail.deliveries}
                                     onRetry={handleRetryDelivery}
                                 />
 
@@ -556,9 +596,9 @@ export function SubmissionDetailSlideout({
                                     <h3 className="text-[12.5px] font-semibold text-ink">
                                         Internal notes
                                     </h3>
-                                    {detail.notes.length > 0 && (
+                                    {activeDetail.notes.length > 0 && (
                                         <div className="space-y-3">
-                                            {detail.notes.map((n) => (
+                                            {activeDetail.notes.map((n) => (
                                                 <div key={n.id} className="flex items-start gap-2.5">
                                                     <span className="grid h-6 w-6 shrink-0 place-items-center rounded-full bg-subtle text-[10px] font-semibold text-ink-secondary">
                                                         {n.authorInitials}
@@ -602,25 +642,30 @@ export function SubmissionDetailSlideout({
                                     )}
                                 </section>
                             </>
-                        ) : null}
+                        )}
                     </div>
                 </div>
-            </div>
+            </FormSlideout>
 
-            <AlertDialog open={deleteOpen} onOpenChange={setDeleteOpen}>
+            <AlertDialog
+                open={deleteOpen}
+                onOpenChange={(next) => {
+                    if (!deleting) setDeleteOpen(next);
+                }}
+            >
                 <AlertDialogContent>
                     <AlertDialogHeader>
                         <AlertDialogTitle>Delete submission?</AlertDialogTitle>
                         <AlertDialogDescription>
                             This permanently deletes submission{' '}
-                            <code className="font-mono">{submissionId}</code> and any attached
-                            files.
+                            <code className="font-mono">{activeDetail?.submissionId}</code> and any
+                            attached files.
                         </AlertDialogDescription>
                     </AlertDialogHeader>
                     <AlertDialogFooter>
                         <AlertDialogCancel disabled={deleting}>Cancel</AlertDialogCancel>
                         <AlertDialogAction
-                            disabled={deleting}
+                            disabled={deleting || !activeDetail}
                             onClick={(e) => {
                                 e.preventDefault();
                                 void handleConfirmDelete();

@@ -312,6 +312,7 @@ impl FormsExportCommand {
             to: None,
             page: 1,
             per_page: 100_000,
+            offset: None,
             ids: None,
         };
         let format = self.format;
@@ -329,11 +330,15 @@ impl FormsExportCommand {
                 )
                 .await
                 .map_err(|e| e.to_string()),
-                FormExportFormat::Json => {
-                    FormSubmissionService::export_json(&form, query_params, redact_pii)
-                        .await
-                        .map_err(|e| e.to_string())
-                }
+                FormExportFormat::Json => FormSubmissionService::export_json_with_blueprint(
+                    &form,
+                    bp.as_deref(),
+                    Some(&graph_arc),
+                    query_params,
+                    redact_pii,
+                )
+                .await
+                .map_err(|e| e.to_string()),
             }
         })
         .await
@@ -346,18 +351,22 @@ impl FormsExportCommand {
         };
 
         if let Some(out_path) = self.output {
+            if let Ok(meta) = std::fs::symlink_metadata(&out_path)
+                && meta.file_type().is_symlink()
+            {
+                console.error(format!(
+                    "Refusing to write PII export through symlink '{}'.",
+                    out_path.display()
+                ));
+                return Ok(1);
+            }
             if let Some(parent) = out_path.parent()
                 && !parent.as_os_str().is_empty()
             {
                 std::fs::create_dir_all(parent)?;
             }
-            stoke_core::fs::atomic_write_string(&out_path, &rendered)
+            stoke_core::fs::atomic_write_string_private(&out_path, &rendered)
                 .map_err(|e| std::io::Error::other(e.to_string()))?;
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt as _;
-                let _ = std::fs::set_permissions(&out_path, std::fs::Permissions::from_mode(0o600));
-            }
             console.info(format!(
                 "Exported '{}' submissions to {}.",
                 self.handle,

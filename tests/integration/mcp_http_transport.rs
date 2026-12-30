@@ -1538,12 +1538,26 @@ async fn http_mcp_forms_and_submissions_enforce_opt_in_scope_prompt_injection_gu
 
     let fx = build_mcp_http_fixture();
 
+    let (schema_only_pat, _) = fx
+        .app
+        .scope(async || {
+            insert_pat(
+                "schema-only-no-publish",
+                json!(["mcp:read", "mcp:schema"]),
+                false,
+                120,
+                false,
+                false,
+            )
+            .await
+        })
+        .await;
     let (schema_pat, _) = fx
         .app
         .scope(async || {
             insert_pat(
-                "schema-only",
-                json!(["mcp:read", "mcp:schema"]),
+                "schema-publish",
+                json!(["mcp:read", "mcp:schema", "mcp:publish"]),
                 false,
                 120,
                 false,
@@ -1563,7 +1577,7 @@ async fn http_mcp_forms_and_submissions_enforce_opt_in_scope_prompt_injection_gu
         .scope(async || {
             insert_pat(
                 "submissions-triage",
-                json!(["mcp:read", "mcp:schema", "mcp:submissions"]),
+                json!(["mcp:read", "mcp:schema", "mcp:publish", "mcp:submissions"]),
                 false,
                 120,
                 false,
@@ -1573,8 +1587,39 @@ async fn http_mcp_forms_and_submissions_enforce_opt_in_scope_prompt_injection_gu
         })
         .await;
 
-    // 1. Create a form via MCP `upsert_form` (`mcp:schema`) and inspect via `list_forms`, `get_form`,
-    //    `stoke://forms/{handle}`, and `stoke://forms/{handle}/schema.json`.
+    // 0. Non-publish `mcp:schema` token MUST be denied when enabling live Automagic URLs.
+    let (schema_only_session, _) = initialize_http_session(&fx.app, &schema_only_pat).await;
+    let denied_upsert = mcp_post(
+        &fx.app,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 100,
+            "method": "tools/call",
+            "params": {
+                "name": "upsert_form",
+                "arguments": {
+                    "handle": "contact",
+                    "title": "Contact Us",
+                    "starter": "contact",
+                    "automagic": { "enabled": true, "noindex": true }
+                }
+            }
+        }),
+    )
+    .header("Origin", "http://localhost:8000")
+    .header("Authorization", format!("Bearer {schema_only_pat}"))
+    .header("Mcp-Session-Id", &schema_only_session)
+    .await;
+    denied_upsert.assert_ok();
+    let denied_upsert_rpc = parse_mcp_http_payload(&denied_upsert.text());
+    assert_eq!(denied_upsert_rpc["result"]["isError"], true, "{denied_upsert_rpc}");
+    let denied_upsert_err: Value =
+        serde_json::from_str(denied_upsert_rpc["result"]["content"][0]["text"].as_str().unwrap())
+            .unwrap();
+    assert_eq!(denied_upsert_err["error"]["code"], "DRAFT_POLICY_ENFORCED");
+
+    // 1. Create a form via MCP `upsert_form` (`mcp:schema` + `mcp:publish`) and inspect via
+    //    `list_forms`, `get_form`, `stoke://forms/{handle}`, and `stoke://forms/{handle}/schema.json`.
     let (schema_session, _) = initialize_http_session(&fx.app, &schema_pat).await;
 
     let upsert_resp = mcp_post(
@@ -1791,8 +1836,45 @@ async fn http_mcp_forms_and_submissions_enforce_opt_in_scope_prompt_injection_gu
         assert_eq!(err_json["error"]["code"], "UNAUTHORIZED_SCOPE");
     }
 
-    // 4. Token with explicit `mcp:submissions` succeeds, wraps untrusted strings safely,
-    //    exposes metadata-only files, rescues spam, and logs ZERO raw visitor PII in `audit_logs`.
+    // 4. Token with ONLY `mcp:submissions` is accepted by `/mcp` HTTP auth middleware and can
+    //    query submissions (while lacking `mcp:publish` for `delete_form`).
+    let (subs_only_pat, _) = fx
+        .app
+        .scope(async || {
+            insert_pat(
+                "submissions-only-pat",
+                json!(["mcp:submissions"]),
+                false,
+                120,
+                false,
+                false,
+            )
+            .await
+        })
+        .await;
+    let (subs_only_session, _) = initialize_http_session(&fx.app, &subs_only_pat).await;
+    let subs_only_query = mcp_post(
+        &fx.app,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 300,
+            "method": "tools/call",
+            "params": {
+                "name": "query_submissions",
+                "arguments": { "form": "contact", "status": "spam" }
+            }
+        }),
+    )
+    .header("Origin", "http://localhost:8000")
+    .header("Authorization", format!("Bearer {subs_only_pat}"))
+    .header("Mcp-Session-Id", &subs_only_session)
+    .await;
+    subs_only_query.assert_ok();
+    let subs_only_rpc = parse_mcp_http_payload(&subs_only_query.text());
+    assert_ne!(subs_only_rpc["result"]["isError"], true, "{subs_only_rpc}");
+
+    // 4b. Token with explicit `mcp:submissions` succeeds, wraps untrusted strings safely,
+    //     exposes metadata-only files, rescues spam, and logs ZERO raw visitor PII in `audit_logs`.
     let (subs_session, _) = initialize_http_session(&fx.app, &subs_pat).await;
 
     let query_resp = mcp_post(
@@ -1826,7 +1908,7 @@ async fn http_mcp_forms_and_submissions_enforce_opt_in_scope_prompt_injection_gu
     assert!(wrapped_msg.starts_with("<untrusted_submission_data "));
     assert!(wrapped_msg.ends_with("</untrusted_submission_data>"));
     assert_eq!(wrapped_msg.matches("</untrusted_submission_data>").count(), 1);
-    assert!(wrapped_msg.contains("&lt;/untrusted_submission_data>"));
+    assert!(wrapped_msg.contains("&lt;/untrusted_submission_data&gt;"));
 
     let detail_resp = mcp_post(
         &fx.app,

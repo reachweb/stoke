@@ -59,7 +59,11 @@ pub trait FormTokenSigner: Send + Sync {
     fn resolve_captcha_site_key(&self, env_var: &str) -> Option<String>;
 
     /// Generates an Altcha JSON challenge payload (`{ algorithm, challenge, salt, signature, maxnumber }`).
-    fn generate_altcha_challenge_json(&self, form_handle: &str) -> Option<String>;
+    fn generate_altcha_challenge_json(
+        &self,
+        form_handle: &str,
+        secret_key_env: Option<&str>,
+    ) -> Option<String>;
 }
 
 /// Default no-op [`FormTokenSigner`] used in standalone `stoke-templates` unit tests and static export.
@@ -80,19 +84,29 @@ impl FormTokenSigner for DefaultFormTokenSigner {
         None
     }
 
-    fn generate_altcha_challenge_json(&self, _form_handle: &str) -> Option<String> {
+    fn generate_altcha_challenge_json(
+        &self,
+        _form_handle: &str,
+        _secret_key_env: Option<&str>,
+    ) -> Option<String> {
         None
     }
 }
 
 #[derive(Debug, Clone)]
-struct OpenFormState {
+pub(crate) struct OpenFormState {
     handle: String,
-    js: bool,
+    emit_js: bool,
 }
 
 thread_local! {
     static OPEN_FORM_STACK: RefCell<Vec<OpenFormState>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Replaces the thread-local open-form stack, returning the previous stack so
+/// [`crate::engine::RenderScopeGuard`] can isolate nested renders and unwind cleanly on errors.
+pub(crate) fn swap_open_form_stack(next: Vec<OpenFormState>) -> Vec<OpenFormState> {
+    OPEN_FORM_STACK.with(|stack| std::mem::replace(&mut *stack.borrow_mut(), next))
 }
 
 /// Registers all 7 Stoke Form MiniJinja global functions on `env`.
@@ -141,9 +155,43 @@ fn extract_entry_id_kwarg(kwargs: &Kwargs) -> Option<String> {
     None
 }
 
-fn resolve_form_action(scope: &RenderScope, handle: &str, custom_action: Option<&str>) -> String {
+fn resolve_form_action(
+    scope: &RenderScope,
+    handle: &str,
+    custom_action: Option<&str>,
+) -> Result<String, Error> {
     if let Some(act) = custom_action.map(str::trim).filter(|s| !s.is_empty()) {
-        return act.to_owned();
+        if act.chars().any(|c| c.is_control() || c.is_whitespace()) || act.contains('\\') {
+            return Err(Error::new(
+                ErrorKind::InvalidOperation,
+                "invalid form action URL: control characters, whitespace, and backslashes are not allowed",
+            ));
+        }
+        if act.starts_with('/') {
+            if act.starts_with("//") {
+                return Err(Error::new(
+                    ErrorKind::InvalidOperation,
+                    "invalid form action URL: protocol-relative URLs are not allowed",
+                ));
+            }
+            return Ok(act.to_owned());
+        }
+        let parsed = url::Url::parse(act).map_err(|_| {
+            Error::new(
+                ErrorKind::InvalidOperation,
+                "invalid form action URL: must be a root-relative path or http(s) URL",
+            )
+        })?;
+        if !matches!(parsed.scheme(), "http" | "https")
+            || !parsed.username().is_empty()
+            || parsed.password().is_some()
+        {
+            return Err(Error::new(
+                ErrorKind::InvalidOperation,
+                "invalid form action URL: only credential-free http:// and https:// schemes are allowed",
+            ));
+        }
+        return Ok(act.to_owned());
     }
     let path = format!("/forms/{handle}");
     if scope.form_static_export
@@ -153,9 +201,9 @@ fn resolve_form_action(scope: &RenderScope, handle: &str, custom_action: Option<
             .map(str::trim)
             .filter(|s| !s.is_empty())
     {
-        return format!("{}{path}", base.trim_end_matches('/'));
+        return Ok(format!("{}{path}", base.trim_end_matches('/')));
     }
-    path
+    Ok(path)
 }
 
 fn resolve_form_token_url(scope: &RenderScope, handle: &str, entry_id: Option<&str>) -> String {
@@ -248,7 +296,7 @@ fn render_form_helper(
             ));
         };
         let blueprint = scope.graph.blueprint_for_form(&form).cloned();
-        let action = resolve_form_action(scope, handle, custom_action.as_deref());
+        let action = resolve_form_action(scope, handle, custom_action.as_deref())?;
         let token_url = resolve_form_token_url(scope, handle, entry_id.as_deref());
         let token = if scope.form_static_export {
             None
@@ -268,7 +316,8 @@ fn render_form_helper(
             signer,
         );
         let honeypot_html = build_honeypot_html(&form);
-        let captcha_html = build_captcha_html(&form, signer);
+        let captcha_html = build_captcha_html(&form, signer, scope.form_static_export);
+        let emit_js = js || form.spam.captcha.provider == CaptchaProvider::Altcha;
         let form_html = build_complete_form_html(
             &form,
             &action,
@@ -277,6 +326,7 @@ fn render_form_helper(
             &redirect,
             has_files,
             js,
+            emit_js,
             custom_class.as_deref(),
             custom_submit.as_deref(),
             flash.as_ref(),
@@ -361,7 +411,7 @@ fn render_form_open(
     let custom_redirect: Option<String> = kwargs.get("redirect")?;
     let custom_class: Option<String> = kwargs.get("class")?;
 
-    let html = with_render_scope(|scope| {
+    let (html, emit_js) = with_render_scope(|scope| {
         let Some(form) = scope.graph.form(handle) else {
             return Err(Error::new(
                 ErrorKind::InvalidOperation,
@@ -369,7 +419,7 @@ fn render_form_open(
             ));
         };
         let blueprint = scope.graph.blueprint_for_form(form);
-        let action = resolve_form_action(scope, handle, custom_action.as_deref());
+        let action = resolve_form_action(scope, handle, custom_action.as_deref())?;
         let token_url = resolve_form_token_url(scope, handle, entry_id.as_deref());
         let token = if scope.form_static_export {
             None
@@ -380,23 +430,27 @@ fn render_form_open(
             .clone()
             .unwrap_or_else(|| scope.current_path.clone());
         let has_files = form_has_file_field(&scope.graph, blueprint.map(|b| &**b));
+        let emit_js = js || form.spam.captcha.provider == CaptchaProvider::Altcha;
 
-        Ok(build_form_open_tag(
-            form,
-            &action,
-            &token_url,
-            token.as_deref(),
-            &redirect,
-            has_files,
-            js,
-            custom_class.as_deref(),
+        Ok((
+            build_form_open_tag(
+                form,
+                &action,
+                &token_url,
+                token.as_deref(),
+                &redirect,
+                has_files,
+                js,
+                custom_class.as_deref(),
+            ),
+            emit_js,
         ))
     })??;
 
     OPEN_FORM_STACK.with(|stack| {
         stack.borrow_mut().push(OpenFormState {
             handle: handle.to_owned(),
-            js,
+            emit_js,
         });
     });
 
@@ -414,7 +468,7 @@ fn render_form_fields_only(handle: &str, signer: &dyn FormTokenSigner) -> Result
         let blueprint = scope.graph.blueprint_for_form(form);
         let flash = active_flash_for(scope, handle);
         let mut out = build_fields_html(&scope.graph, form, blueprint.map(|b| &**b), flash, signer);
-        out.push_str(&build_captcha_html(form, signer));
+        out.push_str(&build_captcha_html(form, signer, scope.form_static_export));
         Ok(out)
     })??;
     Ok(Value::from_safe_string(html))
@@ -477,7 +531,7 @@ fn render_form_close(handle: Option<String>) -> Result<Value, Error> {
         s.pop()
     });
     let mut out = String::from("</form>");
-    if popped.is_some_and(|item| item.js) {
+    if popped.is_some_and(|item| item.emit_js) {
         let _ = write!(
             out,
             "\n<script src=\"{STOKE_FORMS_JS_URL}\" defer></script>"
@@ -554,7 +608,11 @@ fn build_honeypot_html(form: &FormConfig) -> String {
     )
 }
 
-fn build_captcha_html(form: &FormConfig, signer: &dyn FormTokenSigner) -> String {
+fn build_captcha_html(
+    form: &FormConfig,
+    signer: &dyn FormTokenSigner,
+    static_export: bool,
+) -> String {
     match form.spam.captcha.provider {
         CaptchaProvider::None => String::new(),
         CaptchaProvider::Turnstile => {
@@ -590,9 +648,16 @@ fn build_captcha_html(form: &FormConfig, signer: &dyn FormTokenSigner) -> String
             )
         }
         CaptchaProvider::Altcha => {
-            let challenge_json = signer
-                .generate_altcha_challenge_json(&form.handle)
-                .unwrap_or_default();
+            let challenge_json = if static_export {
+                String::new()
+            } else {
+                signer
+                    .generate_altcha_challenge_json(
+                        &form.handle,
+                        form.spam.captcha.secret_key_env.as_deref(),
+                    )
+                    .unwrap_or_default()
+            };
             format!(
                 "<div class=\"stoke-form-captcha\" data-stoke-captcha=\"altcha\" data-stoke-altcha-challenge=\"{}\"><input type=\"hidden\" name=\"altcha\" value=\"\"></div>\n",
                 escape_html_attr(&challenge_json)
@@ -610,6 +675,7 @@ fn build_complete_form_html(
     redirect: &str,
     has_files: bool,
     js: bool,
+    emit_js: bool,
     custom_class: Option<&str>,
     custom_submit: Option<&str>,
     flash: Option<&FormFlashState>,
@@ -662,7 +728,7 @@ fn build_complete_form_html(
         escape_html_text(submit_label)
     );
     html.push_str("</form>");
-    if js {
+    if emit_js {
         let _ = write!(
             html,
             "\n<script src=\"{STOKE_FORMS_JS_URL}\" defer></script>"
@@ -725,7 +791,7 @@ fn build_fields_html(
                 }
             }
             ResolvedLayoutItem::Field(resolved) => {
-                render_field_html(&mut out, &form.handle, &resolved.field, None, flash);
+                render_field_html(&mut out, &form.handle, &resolved.field, None, None, flash);
             }
         }
     }
@@ -736,14 +802,15 @@ fn render_field_html(
     out: &mut String,
     form_handle: &str,
     field: &FieldDefinition,
-    group_prefix: Option<&str>,
+    name_prefix: Option<&str>,
+    error_prefix: Option<&str>,
     flash: Option<&FormFlashState>,
 ) {
-    let input_name = match group_prefix {
+    let input_name = match name_prefix {
         Some(prefix) => format!("{prefix}[{}]", field.handle),
         None => field.handle.clone(),
     };
-    let error_key = match group_prefix {
+    let error_key = match error_prefix {
         Some(prefix) => format!("{prefix}.{}", field.handle),
         None => field.handle.clone(),
     };
@@ -762,13 +829,10 @@ fn render_field_html(
     let has_error = !errors.is_empty();
     let old_val = flash.and_then(|f| lookup_old_value(&f.old, &error_key));
 
-    // Hidden input skips wrapper chrome.
+    // Hidden input skips wrapper chrome (canonical `input_type: "hidden"` or legacy `hidden: true`).
     if field.field_type == FieldType::Text
-        && field
-            .config
-            .get("input_type")
-            .and_then(JsonValue::as_str)
-            == Some("hidden")
+        && (field.config.get("input_type").and_then(JsonValue::as_str) == Some("hidden")
+            || field.config.get("hidden").and_then(JsonValue::as_bool) == Some(true))
     {
         let val_str = old_value_as_string(old_val)
             .or_else(|| field.default.as_ref().and_then(field_value_to_simple_string))
@@ -953,7 +1017,7 @@ fn render_field_html(
                     .get("max")
                     .and_then(JsonValue::as_i64)
                     .unwrap_or(if display == "rating" { 5 } else { 10 })
-                    .min(min_v + 20);
+                    .min(min_v.saturating_add(20));
                 let _ = writeln!(
                     out,
                     "  <fieldset class=\"stoke-fieldset stoke-fieldset--{display}\"{aria_desc}>"
@@ -1252,6 +1316,7 @@ fn render_field_html(
                 let consent_html = field
                     .config
                     .get("consent_markdown")
+                    .or_else(|| field.config.get("consent_text"))
                     .and_then(JsonValue::as_str)
                     .filter(|s| !s.trim().is_empty())
                     .map(|md| render_markdown(md).html);
@@ -1309,7 +1374,14 @@ fn render_field_html(
                 escape_html_text(label_text)
             );
             for child in &extract_group_children(field) {
-                render_field_html(out, form_handle, child, Some(&input_name), flash);
+                render_field_html(
+                    out,
+                    form_handle,
+                    child,
+                    Some(&input_name),
+                    Some(&error_key),
+                    flash,
+                );
             }
             out.push_str("  </div></fieldset>\n");
         }
@@ -1460,17 +1532,22 @@ fn build_file_hint(field: &FieldDefinition) -> String {
                 .collect()
         })
         .unwrap_or_default();
-    let max_mb = field
-        .config
-        .get("max_size_mb")
-        .and_then(JsonValue::as_u64)
-        .unwrap_or(10);
+    let max_mb_str = match field.config.get("max_size_mb").and_then(JsonValue::as_f64) {
+        Some(v) if v.is_finite() && v > 0.0 => {
+            if (v - v.round()).abs() < f64::EPSILON {
+                format!("{}", v.round() as u64)
+            } else {
+                format!("{v:.1}")
+            }
+        }
+        _ => "10".to_owned(),
+    };
     if exts.is_empty() {
-        format!("Up to {max_mb} MB")
+        format!("Up to {max_mb_str} MB")
     } else if exts.len() == 2 {
-        format!("{} or {}, up to {max_mb} MB", exts[0], exts[1])
+        format!("{} or {}, up to {max_mb_str} MB", exts[0], exts[1])
     } else {
-        format!("{}, up to {max_mb} MB", exts.join(", "))
+        format!("{}, up to {max_mb_str} MB", exts.join(", "))
     }
 }
 
@@ -1481,10 +1558,13 @@ fn lookup_old_value<'a>(
     if let Some(v) = old.get(key) {
         return Some(v);
     }
-    if let Some((parent, child)) = key.split_once('.') {
-        return old.get(parent).and_then(|v| v.get(child));
+    let mut parts = key.split('.');
+    let first = parts.next()?;
+    let mut cur = old.get(first)?;
+    for seg in parts {
+        cur = cur.get(seg)?;
     }
-    None
+    Some(cur)
 }
 
 fn old_value_as_string(val: Option<&JsonValue>) -> Option<String> {

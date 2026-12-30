@@ -9,10 +9,13 @@ use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use indexmap::IndexMap;
+use laravel::context;
 use laravel::db;
+use laravel::event::{Dispatcher as EventDispatcher, Event};
 use laravel::mail::{self, Attachment, Message as MailMessage};
 use laravel::model::{create, update};
 use laravel::queue::Refused;
+use laravel::queue::events::{JobOutcome, JobProcessed};
 use laravel::slack::{Message as SlackMessage, Section as SlackSection};
 use minijinja::Value as MiniJinjaValue;
 use reqwest::redirect::Policy;
@@ -21,6 +24,7 @@ use serde_json::{Value as JsonValue, json};
 use stoke_core::augment::render_markdown;
 use stoke_core::models::{
     EmailBodyMode, FormConfig, FormEmailRule, FormSlackRule, FormWebhookRule,
+    is_allowed_email_template_path, is_valid_slack_webhook_env, is_valid_webhook_secret_env,
 };
 use stoke_core::schema::{Blueprint, ConditionContext, FieldValue, ResolvedField};
 use stoke_core::store::ContentGraph;
@@ -33,8 +37,10 @@ use crate::jobs::deliver_form_connect::{
     DeliverFormEmailJob, DeliverFormSlackJob, DeliverFormWebhookJob,
 };
 use crate::models::{FormDelivery, FormSubmission, FormSubmissionFile};
-use crate::services::form_submissions::{FormSubmissionService, field_value_to_plain_text};
-use crate::services::form_uploads::FormUploadService;
+use crate::services::form_submissions::{
+    FormSubmissionError, FormSubmissionService, field_value_to_plain_text,
+};
+use crate::services::form_uploads::{FormUploadError, FormUploadService};
 use crate::services::webhooks::{
     HEADER_WEBHOOK_DELIVERY, HEADER_WEBHOOK_EVENT, HEADER_WEBHOOK_SIGNATURE,
     HEADER_WEBHOOK_TIMESTAMP, ValidatedWebhookTarget, redact_webhook_url, sign_webhook_payload,
@@ -49,8 +55,25 @@ pub const HARD_MAX_CONNECT_ATTACHMENT_BYTES: u64 = 20 * 1024 * 1024;
 /// Maximum sanitized error length stored in `form_deliveries.error_message`.
 const MAX_CONNECT_ERROR_CHARS: usize = 512;
 
+/// Maximum response bytes read from Slack API / webhook endpoints (64 KiB).
+const MAX_SLACK_RESPONSE_BYTES: usize = 64 * 1024;
+
+/// Maximum error response bytes read from outgoing form webhook targets (8 KiB).
+const MAX_WEBHOOK_ERROR_RESPONSE_BYTES: usize = 8 * 1024;
+
+/// Overall timeout wrapping `pending.send(msg)` so a tarpitting SMTP relay fails cleanly inside
+/// the job strictly before `DeliverFormEmailJob`'s 60-second worker timeout.
+const EMAIL_SEND_OVERALL_TIMEOUT: Duration = Duration::from_secs(45);
+
 /// Default Slack Web API base URL for `channel` mode (`chat.postMessage`).
 pub const DEFAULT_SLACK_API_BASE_URL: &str = "https://slack.com";
+
+/// Per-job context key storing the active `form_deliveries.delivery_id` for `JobProcessed` cleanup.
+pub const CTX_FORM_DELIVERY_ID: &str = "stoke.form_connect.delivery_id";
+/// Per-job context key storing optional `submission_db_id` for ephemeral cleanup on job crash/timeout.
+pub const CTX_FORM_SUBMISSION_DB_ID: &str = "stoke.form_connect.submission_db_id";
+/// Per-job context key storing optional pass-through submission ID for ephemeral cleanup on crash/timeout.
+pub const CTX_FORM_PASSTHROUGH_SUB_ID: &str = "stoke.form_connect.passthrough_sub_id";
 
 /// Runtime configuration and test overrides for [`FormConnectService`].
 #[derive(Debug, Clone)]
@@ -96,9 +119,7 @@ impl FormConnectConfig {
             .insert(key.into(), value.into());
     }
 
-    /// Looks up a configured secret env var (checking test overrides first, then process env).
-    #[must_use]
-    pub fn get_env(&self, key: &str) -> Option<String> {
+    fn get_env_raw(&self, key: &str) -> Option<String> {
         if let Some(val) = self
             .env_overrides
             .lock()
@@ -111,6 +132,31 @@ impl FormConnectConfig {
             .ok()
             .map(|v| v.trim().to_owned())
             .filter(|v| !v.is_empty())
+    }
+
+    /// Resolves an allowlisted Slack incoming webhook URL env var (`STOKE_SLACK_*` / `SLACK_WEBHOOK_*`).
+    #[must_use]
+    pub fn get_slack_webhook_env(&self, key: &str) -> Option<String> {
+        if !is_valid_slack_webhook_env(key) {
+            return None;
+        }
+        self.get_env_raw(key)
+    }
+
+    /// Resolves the workspace `SLACK_BOT_TOKEN` env var strictly by its fixed name.
+    #[must_use]
+    pub fn get_slack_bot_token(&self) -> Option<String> {
+        self.get_env_raw("SLACK_BOT_TOKEN")
+    }
+
+    /// Resolves an allowlisted form webhook HMAC signing secret env var
+    /// (`STOKE_FORM_*_SECRET*` / `STOKE_WEBHOOK_*_SECRET*`).
+    #[must_use]
+    pub fn get_webhook_secret_env(&self, key: &str) -> Option<String> {
+        if !is_valid_webhook_secret_env(key) {
+            return None;
+        }
+        self.get_env_raw(key)
     }
 }
 
@@ -128,6 +174,10 @@ pub enum FormConnectError {
     /// Referenced form or Connect rule no longer exists.
     #[error("connect target not found: {0}")]
     NotFound(String),
+
+    /// Conflict / invalid state transition (e.g. retrying a delivery that is not `failed` or belongs to spam).
+    #[error("connect conflict: {0}")]
+    Conflict(String),
 
     /// Required `.env` secret was not configured.
     #[error("missing required environment variable '{0}'")]
@@ -447,9 +497,18 @@ pub fn render_form_email_bodies(
         EmailBodyMode::Summary => Ok(render_summary_bodies(form, blueprint, graph, snapshot)),
         EmailBodyMode::Markdown => {
             let raw_md = rule.markdown_body.as_deref().unwrap_or("");
-            let interpolated = interpolate_body_tokens(raw_md, form, snapshot);
-            let html = render_markdown(&interpolated).html;
-            Ok((html, interpolated))
+            // Render the author's trusted Markdown with opaque alphanumeric sentinels first,
+            // then substitute HTML-escaped visitor values into the sanitized HTML so untrusted
+            // visitor answers can NEVER inject `<img>` tracking pixels, phishing links, or HTML.
+            let (sentinel_md, replacements) =
+                interpolate_markdown_with_sentinels(raw_md, form, snapshot);
+            let mut html = render_markdown(&sentinel_md).html;
+            for (sentinel, raw_val) in &replacements {
+                let safe_html = escape_html(raw_val).replace('\n', "<br>");
+                html = html.replace(sentinel.as_str(), &safe_html);
+            }
+            let plain_text = interpolate_body_tokens(raw_md, form, snapshot);
+            Ok((html, plain_text))
         }
         EmailBodyMode::Template => {
             let template_name = rule
@@ -464,6 +523,11 @@ pub fn render_form_email_bodies(
                     ))
                 })?;
 
+            if !is_allowed_email_template_path(template_name) {
+                return Err(FormConnectError::Template(format!(
+                    "email template '{template_name}' must use an HTML-auto-escaped extension (.html, .htm, .jinja, .jinja2, .j2)"
+                )));
+            }
             validate_template_name(template_name)
                 .map_err(|err| FormConnectError::Template(err.to_string()))?;
 
@@ -529,12 +593,15 @@ pub fn build_slack_message(
     rule: &FormSlackRule,
     snapshot: &FormConnectSnapshot,
 ) -> SlackMessage {
-    let summary_text = rule
-        .message
-        .as_deref()
-        .filter(|s| !s.trim().is_empty())
-        .map(|tpl| interpolate_body_tokens(tpl, form, snapshot))
-        .unwrap_or_else(|| format!("New submission on {}", form.title));
+    let summary_text = truncate_chars(
+        &rule
+            .message
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .map(|tpl| interpolate_body_tokens(tpl, form, snapshot))
+            .unwrap_or_else(|| format!("New submission on {}", form.title)),
+        2_500,
+    );
 
     let mut message = SlackMessage::new(summary_text.clone())
         .header(truncate_chars(&format!("New {} submission", form.title), 140));
@@ -635,115 +702,125 @@ pub struct FormConnectService;
 impl FormConnectService {
     /// Dispatches all enabled Connect rules matching `send_when` for a persisted submission.
     ///
-    /// Uses deterministic `idempotency_key`s (`form:{submission_id}:{channel}:{rule_id}`) so
-    /// initial dispatch and spam-rescue dispatch can never fire the same rule twice.
+    /// Inserts ALL matching `form_deliveries` rows atomically in a single transaction BEFORE
+    /// enqueueing any queue jobs (preventing multi-email ephemeral cleanup races), uses
+    /// deterministic `idempotency_key`s (`form:{submission_id}:{channel}:{rule_id}`), and marks
+    /// individual dispatch errors as `"failed"` without aborting sibling rules.
     pub async fn dispatch_for_submission(
         form: &FormConfig,
         submission: &FormSubmission,
         data: &IndexMap<String, FieldValue>,
     ) -> Result<ConnectDispatchReport, FormConnectError> {
         let mut report = ConnectDispatchReport::default();
+        let mut planned: Vec<PlannedDelivery> = Vec::new();
 
-        // 1. Email rules
         for rule in &form.connect.emails {
             if !rule.enabled || !should_fire_rule(rule.send_when.as_ref(), data) {
                 report.skipped_rules += 1;
                 continue;
             }
-            let idem_key = format!("form:{}:email:{}", submission.submission_id, rule.id);
-            let target_summary = rule.to.join(", ");
-            if let Some(delivery) = Self::insert_delivery_if_absent(
-                Some(submission.id),
-                &form.handle,
-                "email",
-                &rule.id,
-                &rule.name,
-                &target_summary,
-                Some(idem_key),
-            )
-            .await?
-            {
-                let job = DeliverFormEmailJob {
-                    delivery_id: delivery.delivery_id.clone(),
-                    form_handle: form.handle.clone(),
-                    rule_id: rule.id.clone(),
-                    submission_db_id: Some(submission.id),
-                    passthrough: None,
-                };
-                let _job_id = job
-                    .dispatch()
-                    .await
-                    .map_err(|e| FormConnectError::Database(e.to_string()))?;
-                report.emails_queued += 1;
-                report.delivery_ids.push(delivery.delivery_id);
-            }
+            planned.push(PlannedDelivery {
+                channel: "email",
+                rule_id: rule.id.clone(),
+                rule_name: rule.name.clone(),
+                target_summary: rule.to.join(", "),
+                idempotency_key: Some(format!("form:{}:email:{}", submission.submission_id, rule.id)),
+            });
         }
-
-        // 2. Slack rules
         for rule in &form.connect.slack {
             if !rule.enabled || !should_fire_rule(rule.send_when.as_ref(), data) {
                 report.skipped_rules += 1;
                 continue;
             }
-            let idem_key = format!("form:{}:slack:{}", submission.submission_id, rule.id);
-            let target_summary = slack_target_summary(rule);
-            if let Some(delivery) = Self::insert_delivery_if_absent(
-                Some(submission.id),
-                &form.handle,
-                "slack",
-                &rule.id,
-                &rule.name,
-                &target_summary,
-                Some(idem_key),
-            )
-            .await?
-            {
-                let job = DeliverFormSlackJob {
-                    delivery_id: delivery.delivery_id.clone(),
-                    form_handle: form.handle.clone(),
-                    rule_id: rule.id.clone(),
-                    submission_db_id: Some(submission.id),
-                    passthrough: None,
-                };
-                let _job_id = job
-                    .dispatch()
-                    .await
-                    .map_err(|e| FormConnectError::Database(e.to_string()))?;
-                report.delivery_ids.push(delivery.delivery_id);
-            }
+            planned.push(PlannedDelivery {
+                channel: "slack",
+                rule_id: rule.id.clone(),
+                rule_name: rule.name.clone(),
+                target_summary: slack_target_summary(rule),
+                idempotency_key: Some(format!("form:{}:slack:{}", submission.submission_id, rule.id)),
+            });
         }
-
-        // 3. Form-scoped Webhook rules
         for rule in &form.connect.webhooks {
             if !rule.enabled || !should_fire_rule(rule.send_when.as_ref(), data) {
                 report.skipped_rules += 1;
                 continue;
             }
-            let idem_key = format!("form:{}:webhook:{}", submission.submission_id, rule.id);
-            let target_summary = redact_webhook_url(&rule.url);
-            if let Some(delivery) = Self::insert_delivery_if_absent(
-                Some(submission.id),
-                &form.handle,
-                "webhook",
-                &rule.id,
-                &rule.name,
-                &target_summary,
-                Some(idem_key),
-            )
-            .await?
-            {
-                let job = DeliverFormWebhookJob {
-                    delivery_id: delivery.delivery_id.clone(),
-                    form_handle: form.handle.clone(),
-                    rule_id: rule.id.clone(),
-                    submission_db_id: Some(submission.id),
-                    passthrough: None,
-                };
-                let _job_id = job
+            planned.push(PlannedDelivery {
+                channel: "webhook",
+                rule_id: rule.id.clone(),
+                rule_name: rule.name.clone(),
+                target_summary: redact_webhook_url(&rule.url),
+                idempotency_key: Some(format!(
+                    "form:{}:webhook:{}",
+                    submission.submission_id, rule.id
+                )),
+            });
+        }
+
+        let created =
+            Self::insert_deliveries_batch(Some(submission.id), &form.handle, planned).await?;
+        for delivery in created {
+            let dispatch_res = match delivery.channel.as_str() {
+                "email" => {
+                    let res = DeliverFormEmailJob {
+                        delivery_id: delivery.delivery_id.clone(),
+                        form_handle: form.handle.clone(),
+                        rule_id: delivery.rule_id.clone(),
+                        submission_db_id: Some(submission.id),
+                        passthrough: None,
+                    }
+                    .dispatch()
+                    .await;
+                    if res.is_ok() {
+                        report.emails_queued += 1;
+                    }
+                    res
+                }
+                "slack" => {
+                    DeliverFormSlackJob {
+                        delivery_id: delivery.delivery_id.clone(),
+                        form_handle: form.handle.clone(),
+                        rule_id: delivery.rule_id.clone(),
+                        submission_db_id: Some(submission.id),
+                        passthrough: None,
+                    }
                     .dispatch()
                     .await
-                    .map_err(|e| FormConnectError::Database(e.to_string()))?;
-                report.delivery_ids.push(delivery.delivery_id);
+                }
+                "webhook" => {
+                    DeliverFormWebhookJob {
+                        delivery_id: delivery.delivery_id.clone(),
+                        form_handle: form.handle.clone(),
+                        rule_id: delivery.rule_id.clone(),
+                        submission_db_id: Some(submission.id),
+                        passthrough: None,
+                    }
+                    .dispatch()
+                    .await
+                }
+                _ => continue,
+            };
+
+            match dispatch_res {
+                Ok(_) => report.delivery_ids.push(delivery.delivery_id),
+                Err(err) => {
+                    tracing::warn!(
+                        delivery_id = %delivery.delivery_id,
+                        channel = %delivery.channel,
+                        error = %err,
+                        "failed enqueueing Form Connect delivery job; marking delivery failed"
+                    );
+                    let _ = Self::record_delivery_outcome(
+                        &delivery.delivery_id,
+                        "failed",
+                        0,
+                        None,
+                        None,
+                        Some(format!("queue dispatch failed: {err}")),
+                        true,
+                    )
+                    .await;
+                }
             }
         }
 
@@ -751,106 +828,129 @@ impl FormConnectService {
     }
 
     /// Dispatches Connect rules for a `store: false` pass-through submission (no DB submission row).
+    ///
+    /// Inserts ALL matching `form_deliveries` rows atomically with `passthrough:{sub_id}:{channel}:{rule_id}`
+    /// correlation keys BEFORE dispatching jobs so multi-email ephemeral cleanup waits until every
+    /// sibling email settles.
     pub async fn dispatch_passthrough(
         form: &FormConfig,
         snapshot: FormConnectSnapshot,
     ) -> Result<ConnectDispatchReport, FormConnectError> {
         let mut report = ConnectDispatchReport::default();
+        let mut planned: Vec<PlannedDelivery> = Vec::new();
 
         for rule in &form.connect.emails {
             if !rule.enabled || !should_fire_rule(rule.send_when.as_ref(), &snapshot.data) {
                 report.skipped_rules += 1;
                 continue;
             }
-            let target_summary = rule.to.join(", ");
-            if let Some(delivery) = Self::insert_delivery_if_absent(
-                None,
-                &form.handle,
-                "email",
-                &rule.id,
-                &rule.name,
-                &target_summary,
-                None,
-            )
-            .await?
-            {
-                let job = DeliverFormEmailJob {
-                    delivery_id: delivery.delivery_id.clone(),
-                    form_handle: form.handle.clone(),
-                    rule_id: rule.id.clone(),
-                    submission_db_id: None,
-                    passthrough: Some(snapshot.clone()),
-                };
-                let _job_id = job
-                    .dispatch()
-                    .await
-                    .map_err(|e| FormConnectError::Database(e.to_string()))?;
-                report.emails_queued += 1;
-                report.delivery_ids.push(delivery.delivery_id);
-            }
+            planned.push(PlannedDelivery {
+                channel: "email",
+                rule_id: rule.id.clone(),
+                rule_name: rule.name.clone(),
+                target_summary: rule.to.join(", "),
+                idempotency_key: Some(format!(
+                    "passthrough:{}:email:{}",
+                    snapshot.submission_id, rule.id
+                )),
+            });
         }
-
         for rule in &form.connect.slack {
             if !rule.enabled || !should_fire_rule(rule.send_when.as_ref(), &snapshot.data) {
                 report.skipped_rules += 1;
                 continue;
             }
-            let target_summary = slack_target_summary(rule);
-            if let Some(delivery) = Self::insert_delivery_if_absent(
-                None,
-                &form.handle,
-                "slack",
-                &rule.id,
-                &rule.name,
-                &target_summary,
-                None,
-            )
-            .await?
-            {
-                let job = DeliverFormSlackJob {
-                    delivery_id: delivery.delivery_id.clone(),
-                    form_handle: form.handle.clone(),
-                    rule_id: rule.id.clone(),
-                    submission_db_id: None,
-                    passthrough: Some(snapshot.clone()),
-                };
-                let _job_id = job
-                    .dispatch()
-                    .await
-                    .map_err(|e| FormConnectError::Database(e.to_string()))?;
-                report.delivery_ids.push(delivery.delivery_id);
-            }
+            planned.push(PlannedDelivery {
+                channel: "slack",
+                rule_id: rule.id.clone(),
+                rule_name: rule.name.clone(),
+                target_summary: slack_target_summary(rule),
+                idempotency_key: Some(format!(
+                    "passthrough:{}:slack:{}",
+                    snapshot.submission_id, rule.id
+                )),
+            });
         }
-
         for rule in &form.connect.webhooks {
             if !rule.enabled || !should_fire_rule(rule.send_when.as_ref(), &snapshot.data) {
                 report.skipped_rules += 1;
                 continue;
             }
-            let target_summary = redact_webhook_url(&rule.url);
-            if let Some(delivery) = Self::insert_delivery_if_absent(
-                None,
-                &form.handle,
-                "webhook",
-                &rule.id,
-                &rule.name,
-                &target_summary,
-                None,
-            )
-            .await?
-            {
-                let job = DeliverFormWebhookJob {
-                    delivery_id: delivery.delivery_id.clone(),
-                    form_handle: form.handle.clone(),
-                    rule_id: rule.id.clone(),
-                    submission_db_id: None,
-                    passthrough: Some(snapshot.clone()),
-                };
-                let _job_id = job
+            planned.push(PlannedDelivery {
+                channel: "webhook",
+                rule_id: rule.id.clone(),
+                rule_name: rule.name.clone(),
+                target_summary: redact_webhook_url(&rule.url),
+                idempotency_key: Some(format!(
+                    "passthrough:{}:webhook:{}",
+                    snapshot.submission_id, rule.id
+                )),
+            });
+        }
+
+        let created = Self::insert_deliveries_batch(None, &form.handle, planned).await?;
+        for delivery in created {
+            let dispatch_res = match delivery.channel.as_str() {
+                "email" => {
+                    let res = DeliverFormEmailJob {
+                        delivery_id: delivery.delivery_id.clone(),
+                        form_handle: form.handle.clone(),
+                        rule_id: delivery.rule_id.clone(),
+                        submission_db_id: None,
+                        passthrough: Some(snapshot.clone()),
+                    }
+                    .dispatch()
+                    .await;
+                    if res.is_ok() {
+                        report.emails_queued += 1;
+                    }
+                    res
+                }
+                "slack" => {
+                    DeliverFormSlackJob {
+                        delivery_id: delivery.delivery_id.clone(),
+                        form_handle: form.handle.clone(),
+                        rule_id: delivery.rule_id.clone(),
+                        submission_db_id: None,
+                        passthrough: Some(snapshot.clone()),
+                    }
                     .dispatch()
                     .await
-                    .map_err(|e| FormConnectError::Database(e.to_string()))?;
-                report.delivery_ids.push(delivery.delivery_id);
+                }
+                "webhook" => {
+                    DeliverFormWebhookJob {
+                        delivery_id: delivery.delivery_id.clone(),
+                        form_handle: form.handle.clone(),
+                        rule_id: delivery.rule_id.clone(),
+                        submission_db_id: None,
+                        passthrough: Some(snapshot.clone()),
+                    }
+                    .dispatch()
+                    .await
+                }
+                _ => continue,
+            };
+
+            match dispatch_res {
+                Ok(_) => report.delivery_ids.push(delivery.delivery_id),
+                Err(err) => {
+                    tracing::warn!(
+                        delivery_id = %delivery.delivery_id,
+                        channel = %delivery.channel,
+                        error = %err,
+                        "failed enqueueing pass-through Form Connect delivery job; marking delivery failed"
+                    );
+                    let _ = Self::record_delivery_outcome(
+                        &delivery.delivery_id,
+                        "failed",
+                        0,
+                        None,
+                        None,
+                        Some(format!("queue dispatch failed: {err}")),
+                        true,
+                    )
+                    .await;
+                }
             }
         }
 
@@ -870,7 +970,12 @@ impl FormConnectService {
             dispatch_notifications,
         )
         .await
-        .map_err(|err| FormConnectError::Database(err.to_string()))?;
+        .map_err(|err| match err {
+            FormSubmissionError::NotFound { id } => {
+                FormConnectError::NotFound(format!("submission '{id}'"))
+            }
+            other => FormConnectError::Database(other.to_string()),
+        })?;
 
         if !outcome.should_dispatch_connect {
             return Ok((
@@ -889,44 +994,98 @@ impl FormConnectService {
         Ok((outcome.submission, report))
     }
 
-    /// Retries a single existing `form_deliveries` record by resetting it to `pending` and
-    /// enqueueing a fresh delivery job.
+    /// Retries a single failed `form_deliveries` record atomically under row lock, rejecting
+    /// retries of non-failed rows (`pending`/`delivered`) or currently quarantined spam submissions.
     pub async fn retry_delivery(
         form: &FormConfig,
         delivery_id: &str,
     ) -> Result<FormDelivery, FormConnectError> {
-        let existing = FormDelivery::query()
-            .filter(
-                FormDelivery::form_handle.eq(form.handle.as_str())
-                    & FormDelivery::delivery_id.eq(delivery_id),
-            )
-            .first()
-            .await
-            .map_err(|e| FormConnectError::Database(e.to_string()))?
-            .ok_or_else(|| FormConnectError::NotFound(format!("delivery '{delivery_id}'")))?;
+        let handle_owned = form.handle.clone();
+        let del_owned = delivery_id.to_owned();
+        let conflict_slot = Arc::new(Mutex::new(None::<FormConnectError>));
+        let conflict_tx = Arc::clone(&conflict_slot);
 
-        let Some(sub_db_id) = existing.submission_id else {
-            return Err(FormConnectError::NotFound(
-                "cannot retry delivery without a stored submission".to_owned(),
-            ));
-        };
+        let tx_res: Result<(FormDelivery, i64), laravel::Error> = db::transaction(async move |_tx| {
+            let Some(mut row) = FormDelivery::query()
+                .filter(
+                    FormDelivery::form_handle.eq(handle_owned.as_str())
+                        & FormDelivery::delivery_id.eq(del_owned.as_str()),
+                )
+                .lock_for_update()
+                .first()
+                .await?
+            else {
+                if let Ok(mut slot) = conflict_tx.lock() {
+                    *slot = Some(FormConnectError::NotFound(format!(
+                        "delivery '{del_owned}'"
+                    )));
+                }
+                return Err(laravel::Error::new(404, std::io::Error::other("not_found")));
+            };
 
-        let mut row = existing.clone();
-        let updated = db::transaction(async move |_tx| {
+            if row.status != "failed" {
+                if let Ok(mut slot) = conflict_tx.lock() {
+                    *slot = Some(FormConnectError::Conflict(format!(
+                        "delivery '{}' is '{}' and cannot be retried",
+                        row.delivery_id, row.status
+                    )));
+                }
+                return Err(laravel::Error::new(409, std::io::Error::other("conflict")));
+            }
+
+            let Some(sub_db_id) = row.submission_id else {
+                if let Ok(mut slot) = conflict_tx.lock() {
+                    *slot = Some(FormConnectError::NotFound(
+                        "cannot retry delivery without a stored submission".to_owned(),
+                    ));
+                }
+                return Err(laravel::Error::new(404, std::io::Error::other("not_found")));
+            };
+
+            let Some(sub) = FormSubmission::query()
+                .filter(
+                    FormSubmission::id.eq(sub_db_id)
+                        & FormSubmission::form_handle.eq(handle_owned.as_str()),
+                )
+                .first()
+                .await?
+            else {
+                if let Ok(mut slot) = conflict_tx.lock() {
+                    *slot = Some(FormConnectError::NotFound(format!(
+                        "submission id {sub_db_id}"
+                    )));
+                }
+                return Err(laravel::Error::new(404, std::io::Error::other("not_found")));
+            };
+
+            if sub.status == "spam" {
+                if let Ok(mut slot) = conflict_tx.lock() {
+                    *slot = Some(FormConnectError::Conflict(
+                        "cannot retry delivery for a quarantined spam submission".to_owned(),
+                    ));
+                }
+                return Err(laravel::Error::new(409, std::io::Error::other("spam")));
+            }
+
             update!(row {
                 status: "pending".to_owned(),
                 error_message: None::<String>,
                 completed_at: None,
             })
             .await?;
-            Ok(row)
+            Ok((row, sub_db_id))
         })
-        .await
-        .map_err(|e| FormConnectError::Database(e.to_string()))?;
+        .await;
 
-        match updated.channel.as_str() {
+        if let Some(custom_err) = conflict_slot.lock().ok().and_then(|mut g| g.take()) {
+            return Err(custom_err);
+        }
+        let (updated, sub_db_id) =
+            tx_res.map_err(|e| FormConnectError::Database(e.to_string()))?;
+
+        let dispatch_res = match updated.channel.as_str() {
             "email" => {
-                let _ = DeliverFormEmailJob {
+                DeliverFormEmailJob {
                     delivery_id: updated.delivery_id.clone(),
                     form_handle: form.handle.clone(),
                     rule_id: updated.rule_id.clone(),
@@ -935,10 +1094,9 @@ impl FormConnectService {
                 }
                 .dispatch()
                 .await
-                .map_err(|e| FormConnectError::Database(e.to_string()))?;
             }
             "slack" => {
-                let _ = DeliverFormSlackJob {
+                DeliverFormSlackJob {
                     delivery_id: updated.delivery_id.clone(),
                     form_handle: form.handle.clone(),
                     rule_id: updated.rule_id.clone(),
@@ -947,10 +1105,9 @@ impl FormConnectService {
                 }
                 .dispatch()
                 .await
-                .map_err(|e| FormConnectError::Database(e.to_string()))?;
             }
             "webhook" => {
-                let _ = DeliverFormWebhookJob {
+                DeliverFormWebhookJob {
                     delivery_id: updated.delivery_id.clone(),
                     form_handle: form.handle.clone(),
                     rule_id: updated.rule_id.clone(),
@@ -959,13 +1116,26 @@ impl FormConnectService {
                 }
                 .dispatch()
                 .await
-                .map_err(|e| FormConnectError::Database(e.to_string()))?;
             }
             other => {
                 return Err(FormConnectError::NotFound(format!(
                     "unknown delivery channel '{other}'"
                 )));
             }
+        };
+
+        if let Err(err) = dispatch_res {
+            let _ = Self::record_delivery_outcome(
+                &updated.delivery_id,
+                "failed",
+                updated.attempts,
+                None,
+                None,
+                Some(format!("queue dispatch failed: {err}")),
+                true,
+            )
+            .await;
+            return Err(FormConnectError::Database(err.to_string()));
         }
 
         Ok(updated)
@@ -1008,6 +1178,9 @@ impl FormConnectService {
                     .ok_or_else(|| FormConnectError::NotFound(format!("email rule '{rule_id}'")))?;
                 if let Some(addr) = override_to.map(str::trim).filter(|s| !s.is_empty()) {
                     rule.to = vec![addr.to_owned()];
+                    // Never send test emails to production CC/BCC recipients!
+                    rule.cc.clear();
+                    rule.bcc.clear();
                 }
                 rule.attach_files = false;
                 Self::execute_email_rule(state, &graph, form, &rule, &snapshot, &[]).await
@@ -1098,8 +1271,12 @@ impl FormConnectService {
                 if file.deleted_at.is_some() {
                     continue;
                 }
+                let remaining = max_total.saturating_sub(accumulated);
+                if remaining == 0 {
+                    break;
+                }
                 let size = u64::try_from(file.size_bytes.max(0)).unwrap_or(0);
-                if accumulated.saturating_add(size) > max_total {
+                if size > remaining {
                     tracing::warn!(
                         form = %form.handle,
                         rule = %rule.id,
@@ -1108,14 +1285,28 @@ impl FormConnectService {
                     );
                     continue;
                 }
-                let bytes = uploads
-                    .read_upload_bytes(file, max_total)
-                    .await
-                    .map_err(|err| FormConnectError::Delivery {
-                        message: format!("failed reading attachment '{}': {err}", file.original_name),
-                        http_status: None,
-                        permanent: false,
-                    })?;
+                let bytes = match uploads.read_upload_bytes(file, remaining).await {
+                    Ok(b) => b,
+                    Err(FormUploadError::FileTooLarge { .. }) => {
+                        tracing::warn!(
+                            form = %form.handle,
+                            rule = %rule.id,
+                            file_id = %file.file_id,
+                            "skipping form email attachment whose on-disk size exceeds remaining attachment budget"
+                        );
+                        continue;
+                    }
+                    Err(err) => {
+                        return Err(FormConnectError::Delivery {
+                            message: format!(
+                                "failed reading attachment '{}': {err}",
+                                file.original_name
+                            ),
+                            http_status: None,
+                            permanent: false,
+                        });
+                    }
+                };
                 accumulated = accumulated.saturating_add(bytes.len() as u64);
                 let attachment = Attachment::from_bytes(bytes, file.original_name.clone())
                     .content_type(file.mime_type.clone());
@@ -1134,14 +1325,27 @@ impl FormConnectService {
             pending = pending.mailer(mailer_name);
         }
 
-        let sent = pending.send(msg).await.map_err(|err| {
-            let permanent = err.is::<Refused>();
-            FormConnectError::Delivery {
-                message: err.to_string(),
+        let sent = tokio::time::timeout(EMAIL_SEND_OVERALL_TIMEOUT, pending.send(msg))
+            .await
+            .map_err(|_| FormConnectError::Delivery {
+                message: format!(
+                    "email delivery timed out after {}s",
+                    EMAIL_SEND_OVERALL_TIMEOUT.as_secs()
+                ),
                 http_status: None,
-                permanent,
-            }
-        })?;
+                permanent: false,
+            })?
+            .map_err(|err| {
+                let status = err.status().as_u16();
+                let permanent = err.is::<Refused>()
+                    || err.chain().any(|cause| cause.is::<Refused>())
+                    || ((400..500).contains(&status) && status != 408 && status != 409 && status != 429);
+                FormConnectError::Delivery {
+                    message: err.to_string(),
+                    http_status: None,
+                    permanent,
+                }
+            })?;
 
         Ok(ConnectExecutionOutcome {
             http_status: None,
@@ -1168,9 +1372,29 @@ impl FormConnectService {
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
+            if !is_valid_slack_webhook_env(env_name) {
+                return Err(FormConnectError::TargetRejected(format!(
+                    "disallowed Slack webhook env var '{env_name}'"
+                )));
+            }
             let url = connect_cfg
-                .get_env(env_name)
+                .get_slack_webhook_env(env_name)
                 .ok_or_else(|| FormConnectError::MissingSecretEnv(env_name.to_owned()))?;
+            if !connect_cfg.allow_loopback_for_tests {
+                let parsed = url::Url::parse(url.trim()).map_err(|_| {
+                    FormConnectError::TargetRejected("Slack webhook env value is not a valid URL".to_owned())
+                })?;
+                let host_ok = parsed.scheme() == "https"
+                    && matches!(
+                        parsed.host_str().map(|h| h.to_ascii_lowercase()).as_deref(),
+                        Some("hooks.slack.com" | "hooks.slack-gov.com")
+                    );
+                if !host_ok {
+                    return Err(FormConnectError::TargetRejected(
+                        "Slack incoming webhook URL must target https://hooks.slack.com/".to_owned(),
+                    ));
+                }
+            }
             (url, None)
         } else if let Some(channel) = rule
             .channel
@@ -1179,7 +1403,7 @@ impl FormConnectService {
             .filter(|s| !s.is_empty())
         {
             let bot_token = connect_cfg
-                .get_env("SLACK_BOT_TOKEN")
+                .get_slack_bot_token()
                 .ok_or_else(|| FormConnectError::MissingSecretEnv("SLACK_BOT_TOKEN".to_owned()))?;
             if let Some(obj) = payload.as_object_mut() {
                 obj.insert("channel".to_owned(), JsonValue::String(channel.to_owned()));
@@ -1208,19 +1432,22 @@ impl FormConnectService {
         }
 
         let resp = req.send().await.map_err(|err| FormConnectError::Delivery {
-            message: format!("Slack request failed: {err}"),
+            message: format!("Slack request failed: {}", err.without_url()),
             http_status: None,
             permanent: false,
         })?;
 
         let status = resp.status();
-        let body_text = resp.text().await.unwrap_or_default();
+        let body_text = read_capped_body_text(resp, MAX_SLACK_RESPONSE_BYTES).await;
         let status_code = status.as_u16();
 
         if !status.is_success() {
-            let permanent = status.is_client_error() && status_code != 429 && status_code != 408;
+            let permanent = status_code != 429 && status_code != 408 && status_code < 500;
             return Err(FormConnectError::Delivery {
-                message: format!("Slack returned HTTP {status_code}: {}", sanitize_error_message(&body_text)),
+                message: format!(
+                    "Slack returned HTTP {status_code}: {}",
+                    sanitize_error_message(&body_text)
+                ),
                 http_status: Some(status_code),
                 permanent,
             });
@@ -1317,8 +1544,13 @@ impl FormConnectService {
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
+            if !is_valid_webhook_secret_env(secret_env) {
+                return Err(FormConnectError::TargetRejected(format!(
+                    "disallowed webhook signing secret env var '{secret_env}'"
+                )));
+            }
             let secret = connect_cfg
-                .get_env(secret_env)
+                .get_webhook_secret_env(secret_env)
                 .ok_or_else(|| FormConnectError::MissingSecretEnv(secret_env.to_owned()))?;
             let sig = sign_webhook_payload(&secret, timestamp, &body_bytes);
             req = req.header(HEADER_WEBHOOK_SIGNATURE, sig);
@@ -1329,7 +1561,7 @@ impl FormConnectService {
             .send()
             .await
             .map_err(|err| FormConnectError::Delivery {
-                message: format!("webhook HTTP request failed: {err}"),
+                message: format!("webhook HTTP request failed: {}", err.without_url()),
                 http_status: None,
                 permanent: false,
             })?;
@@ -1337,8 +1569,8 @@ impl FormConnectService {
         let status = resp.status();
         let status_code = status.as_u16();
         if !status.is_success() {
-            let body_text = resp.text().await.unwrap_or_default();
-            let permanent = status.is_client_error() && status_code != 429 && status_code != 408;
+            let body_text = read_capped_body_text(resp, MAX_WEBHOOK_ERROR_RESPONSE_BYTES).await;
+            let permanent = status_code != 429 && status_code != 408 && status_code < 500;
             return Err(FormConnectError::Delivery {
                 message: format!(
                     "webhook returned HTTP {status_code}: {}",
@@ -1359,57 +1591,61 @@ impl FormConnectService {
     // Database Helpers (Transactional)
     // =========================================================================
 
-    async fn insert_delivery_if_absent(
+    async fn insert_deliveries_batch(
         submission_db_id: Option<i64>,
         form_handle: &str,
-        channel: &str,
-        rule_id: &str,
-        rule_name: &str,
-        target_summary: &str,
-        idempotency_key: Option<String>,
-    ) -> Result<Option<FormDelivery>, FormConnectError> {
+        planned: Vec<PlannedDelivery>,
+    ) -> Result<Vec<FormDelivery>, FormConnectError> {
+        if planned.is_empty() {
+            return Ok(Vec::new());
+        }
         let form_handle = form_handle.to_owned();
-        let channel = channel.to_owned();
-        let rule_id = rule_id.to_owned();
-        let rule_name = rule_name.to_owned();
-        let target_summary = truncate_chars(target_summary, 240);
-        let delivery_id = format!("del_{}", Ulid::generate());
         let now = laravel::now().timestamp();
 
-        db::transaction(async move |_tx| {
-            if let Some(ref key) = idempotency_key {
-                let exists = FormDelivery::query()
-                    .filter(FormDelivery::idempotency_key.eq(key.as_str()))
-                    .exists()
-                    .await?;
-                if exists {
-                    return Ok(None);
+        let tx_res: Result<Vec<FormDelivery>, laravel::Error> = db::transaction(async move |_tx| {
+            let mut inserted = Vec::with_capacity(planned.len());
+            for item in planned {
+                if let Some(ref key) = item.idempotency_key {
+                    let exists = FormDelivery::query()
+                        .filter(FormDelivery::idempotency_key.eq(key.as_str()))
+                        .exists()
+                        .await?;
+                    if exists {
+                        continue;
+                    }
                 }
+                let delivery_id = format!("del_{}", Ulid::generate());
+                let target_summary = truncate_chars(&item.target_summary, 240);
+                let created = create!(FormDelivery {
+                    delivery_id: delivery_id,
+                    submission_id: submission_db_id,
+                    form_handle: form_handle.clone(),
+                    channel: item.channel.to_owned(),
+                    rule_id: item.rule_id,
+                    rule_name: item.rule_name,
+                    target_summary: target_summary,
+                    status: "pending".to_owned(),
+                    attempts: 0,
+                    http_status: None::<i32>,
+                    provider_message_id: None::<String>,
+                    error_message: None::<String>,
+                    idempotency_key: item.idempotency_key,
+                    dispatched_at: now,
+                    completed_at: None,
+                })
+                .await?;
+                inserted.push(created);
             }
-
-            let created = create!(FormDelivery {
-                delivery_id: delivery_id,
-                submission_id: submission_db_id,
-                form_handle: form_handle,
-                channel: channel,
-                rule_id: rule_id,
-                rule_name: rule_name,
-                target_summary: target_summary,
-                status: "pending".to_owned(),
-                attempts: 0,
-                http_status: None::<i32>,
-                provider_message_id: None::<String>,
-                error_message: None::<String>,
-                idempotency_key: idempotency_key,
-                dispatched_at: now,
-                completed_at: None,
-            })
-            .await?;
-
-            Ok(Some(created))
+            Ok(inserted)
         })
-        .await
-        .map_err(|err| FormConnectError::Database(err.to_string()))
+        .await;
+
+        match tx_res {
+            Ok(rows) => Ok(rows),
+            // Concurrent spam-rescue idempotency collision: treat cleanly as already dispatched.
+            Err(err) if db::is_unique_violation(&err) => Ok(Vec::new()),
+            Err(err) => Err(FormConnectError::Database(err.to_string())),
+        }
     }
 
     /// Loads submission snapshot + linked files for a queued Connect job.
@@ -1456,7 +1692,11 @@ impl FormConnectService {
         let mut files = Vec::new();
         for fid in &snapshot.file_ids {
             if let Some(file) = FormSubmissionFile::query()
-                .filter(FormSubmissionFile::file_id.eq(fid.as_str()))
+                .filter(
+                    FormSubmissionFile::file_id.eq(fid.as_str())
+                        & FormSubmissionFile::form_handle.eq(snapshot.form_handle.as_str())
+                        & FormSubmissionFile::submission_id.is_null(),
+                )
                 .first()
                 .await
                 .map_err(|e| FormConnectError::Database(e.to_string()))?
@@ -1467,7 +1707,8 @@ impl FormConnectService {
         Ok((snapshot, files))
     }
 
-    /// Updates a `form_deliveries` row after a delivery attempt succeeds or fails.
+    /// Updates a `form_deliveries` row inside a locked SQL transaction, preventing terminal
+    /// `"delivered"` regressions and preserving monotonic attempt counts across retries.
     pub async fn record_delivery_outcome(
         delivery_id: &str,
         status: &str,
@@ -1477,23 +1718,27 @@ impl FormConnectService {
         error_message: Option<String>,
         settled: bool,
     ) -> Result<(), FormConnectError> {
-        let Some(mut row) = FormDelivery::query()
-            .filter(FormDelivery::delivery_id.eq(delivery_id))
-            .first()
-            .await
-            .map_err(|e| FormConnectError::Database(e.to_string()))?
-        else {
-            return Ok(());
-        };
-
+        let delivery_owned = delivery_id.to_owned();
         let status_owned = status.to_owned();
         let sanitized_err = error_message.map(|e| sanitize_error_message(&e));
         let completed_at = settled.then(|| laravel::now().timestamp());
 
         db::transaction(async move |_tx| {
+            let Some(mut row) = FormDelivery::query()
+                .filter(FormDelivery::delivery_id.eq(delivery_owned.as_str()))
+                .lock_for_update()
+                .first()
+                .await?
+            else {
+                return Ok(());
+            };
+            if row.status == "delivered" && status_owned != "delivered" {
+                return Ok(());
+            }
+            let next_attempts = row.attempts.saturating_add(1).max(attempts);
             update!(row {
                 status: status_owned,
-                attempts: attempts,
+                attempts: next_attempts,
                 http_status: http_status,
                 provider_message_id: provider_message_id,
                 error_message: sanitized_err,
@@ -1504,6 +1749,131 @@ impl FormConnectService {
         })
         .await
         .map_err(|e| FormConnectError::Database(e.to_string()))
+    }
+}
+
+struct PlannedDelivery {
+    channel: &'static str,
+    rule_id: String,
+    rule_name: String,
+    target_summary: String,
+    idempotency_key: Option<String>,
+}
+
+/// Replaces `{token}` placeholders with opaque per-call alphanumeric sentinels before running
+/// Markdown rendering so visitor input is never parsed as Markdown or raw HTML.
+fn interpolate_markdown_with_sentinels(
+    template: &str,
+    form: &FormConfig,
+    snapshot: &FormConnectSnapshot,
+) -> (String, Vec<(String, String)>) {
+    let prefix = format!("STOKEFORMTOK{}", Ulid::generate());
+    let mut out = String::with_capacity(template.len());
+    let mut replacements: Vec<(String, String)> = Vec::new();
+    let mut rest = template;
+    while let Some(open) = rest.find('{') {
+        out.push_str(&rest[..open]);
+        let after_open = &rest[open + 1..];
+        let Some(close) = after_open.find('}') else {
+            out.push('{');
+            out.push_str(after_open);
+            return (out, replacements);
+        };
+        let key = &after_open[..close];
+        if !key.is_empty()
+            && key
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.'))
+        {
+            if let Some(val) = lookup_token_value(key, form, snapshot) {
+                let sentinel = format!("{prefix}X{}X", replacements.len());
+                out.push_str(&sentinel);
+                replacements.push((sentinel, val));
+            }
+        } else {
+            out.push('{');
+            out.push_str(key);
+            out.push('}');
+        }
+        rest = &after_open[close + 1..];
+    }
+    out.push_str(rest);
+    (out, replacements)
+}
+
+async fn read_capped_body_text(mut resp: reqwest::Response, max_bytes: usize) -> String {
+    let mut buf = Vec::new();
+    while let Ok(Some(chunk)) = resp.chunk().await {
+        let take = max_bytes.saturating_sub(buf.len());
+        if take == 0 {
+            break;
+        }
+        let slice = &chunk[..chunk.len().min(take)];
+        buf.extend_from_slice(slice);
+        if buf.len() >= max_bytes {
+            break;
+        }
+    }
+    String::from_utf8_lossy(&buf).into_owned()
+}
+
+/// Registers a `JobProcessed` listener finalizing timed-out or panicked `DeliverForm*Job` rows
+/// so `form_deliveries` never wedges in `"pending"` (and ephemeral email uploads still settle).
+pub fn register_form_connect_job_listeners(events: &mut EventDispatcher) {
+    events.listen(on_form_connect_job_processed);
+}
+
+fn is_form_connect_job_name(name: &str) -> bool {
+    name.ends_with("DeliverFormEmailJob")
+        || name.ends_with("DeliverFormSlackJob")
+        || name.ends_with("DeliverFormWebhookJob")
+}
+
+async fn on_form_connect_job_processed(event: Event<JobProcessed>) {
+    if !is_form_connect_job_name(&event.job.name) {
+        return;
+    }
+    let Some(delivery_id) = context::get::<String>(CTX_FORM_DELIVERY_ID) else {
+        return;
+    };
+    if !matches!(event.outcome, JobOutcome::Failed) {
+        return;
+    }
+    let attempts = i32::try_from(event.job.attempt).unwrap_or(1);
+    let err_msg = event
+        .error
+        .as_ref()
+        .map(|e| sanitize_error_message(&e.to_string()))
+        .unwrap_or_else(|| "form connect delivery job failed or timed out".to_owned());
+
+    // Only finalize rows still stuck in `"pending"` (normal in-handler failures already marked `"failed"`).
+    if let Ok(Some(row)) = FormDelivery::query()
+        .filter(FormDelivery::delivery_id.eq(delivery_id.as_str()))
+        .first()
+        .await
+        && row.status == "pending"
+    {
+        let _ = FormConnectService::record_delivery_outcome(
+            &delivery_id,
+            "failed",
+            attempts,
+            None,
+            None,
+            Some(err_msg),
+            true,
+        )
+        .await;
+    }
+
+    if event.job.name.ends_with("DeliverFormEmailJob")
+        && let Ok(state) = laravel::resolve::<AppState>().await
+    {
+        let sub_db_id = context::get::<i64>(CTX_FORM_SUBMISSION_DB_ID);
+        let pt_sub_id = context::get::<String>(CTX_FORM_PASSTHROUGH_SUB_ID);
+        let uploads = FormUploadService::new(state.root_dir.as_ref());
+        let _ = uploads
+            .cleanup_ephemeral_if_settled_with_batch(sub_db_id, pt_sub_id.as_deref(), &[])
+            .await;
     }
 }
 

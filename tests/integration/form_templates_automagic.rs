@@ -231,14 +231,15 @@ async fn automagic_routes_states_and_embedded_forms_script_under_4kb_gzipped() {
     assert!(sched_page.text().contains("not open yet"));
 
     // 5. Embedded progressive script `/vendor/stoke-forms/forms.js` <= 4 KB gzipped!
+    //    Unversioned URL must use `must-revalidate` + `ETag` (never `immutable`!).
     let script = app.get("/vendor/stoke-forms/forms.js").await;
     script.assert_status(StatusCode::OK);
+    let cache_ctrl = script.header("cache-control").unwrap_or("");
     assert!(
-        script
-            .header("cache-control")
-            .unwrap_or("")
-            .contains("immutable")
+        cache_ctrl.contains("must-revalidate") && !cache_ctrl.contains("immutable"),
+        "unversioned forms.js must revalidate instead of immutable: {cache_ctrl}"
     );
+    assert!(script.header("etag").is_some());
     let raw_js = script.bytes();
     assert!(!raw_js.is_empty());
     let mut gz = GzEncoder::new(Vec::new(), Compression::default());

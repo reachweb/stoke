@@ -3778,6 +3778,32 @@ pub async fn tokens_store(
         request,
     } = validated;
 
+    // Privilege-escalation guard: minting a token with PII `mcp:submissions` scope requires
+    // super-admin or unscoped `submissions.view` / `submissions.manage` authority.
+    if canonical_scopes.iter().any(|s| s == "mcp:submissions") {
+        let roles = load_user_roles(&user).await;
+        if !user.is_super_admin
+            && !crate::http::handlers::cp::entries::roles_allow_any(
+                &user,
+                &roles,
+                &["submissions.view", "submissions.manage"],
+                None,
+            )
+        {
+            return Ok(forbidden_response(
+                &user,
+                &request,
+                &cp_prefix,
+                "submissions.view",
+                None,
+                "Submissions",
+                "mint MCP tokens with mcp:submissions access",
+                Some("settings"),
+            )
+            .await);
+        }
+    }
+
     let site_draft_only = resolve_live_draft_only_policy(&state).await;
     let effective_draft_only = draft_only || site_draft_only;
 

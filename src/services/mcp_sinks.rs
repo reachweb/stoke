@@ -686,15 +686,6 @@ impl FormSubmissionMcpSink for SqlFormSubmissionMcpSink {
             self.run_scoped(move || async move {
                 let limit = query.limit.clamp(1, 100);
                 let offset = query.offset;
-                let page_num = (offset / limit) + 1;
-                let intra_offset = offset % limit;
-
-                // Fetch enough rows when `offset` isn't page-aligned.
-                let fetch_per_page = if intra_offset == 0 {
-                    limit
-                } else {
-                    limit.saturating_add(intra_offset)
-                };
 
                 let res = FormSubmissionService::query_submissions(SubmissionQueryParams {
                     form_handle: query.form_handle,
@@ -703,27 +694,16 @@ impl FormSubmissionMcpSink for SqlFormSubmissionMcpSink {
                     search: query.search,
                     from: query.from,
                     to: query.to,
-                    page: if intra_offset == 0 { page_num } else { 1 },
-                    per_page: if intra_offset == 0 {
-                        fetch_per_page
-                    } else {
-                        offset.saturating_add(limit)
-                    },
+                    page: 1,
+                    per_page: limit,
+                    offset: Some(offset),
                     ids: None,
                 })
                 .await
                 .map_err(map_form_sub_err)?;
 
-                let items: Vec<McpSubmissionRecord> = if intra_offset == 0 {
-                    res.items.into_iter().map(map_list_item).collect()
-                } else {
-                    res.items
-                        .into_iter()
-                        .skip(offset)
-                        .take(limit)
-                        .map(map_list_item)
-                        .collect()
-                };
+                let items: Vec<McpSubmissionRecord> =
+                    res.items.into_iter().map(map_list_item).collect();
 
                 Ok(McpSubmissionPage {
                     items,

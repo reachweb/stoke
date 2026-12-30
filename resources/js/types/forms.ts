@@ -1,4 +1,4 @@
-import type { FieldType, ValidationRuleDef } from '@/types/blueprint';
+import type { ConditionExpr, FieldType, PresentationKind, ValidationRuleDef } from '@/types/blueprint';
 import type { EditableSectionDto } from '@/types/schemaBuilder';
 
 export type FormRuntimeStatus = 'open' | 'scheduled' | 'closed' | 'limit_reached';
@@ -66,26 +66,14 @@ export interface EditableFormBlueprintDto {
 }
 
 export interface PresentationFieldEntryDto {
-    presentation: 'heading' | 'divider' | 'paragraph';
+    presentation: PresentationKind;
     id?: string | null;
     text?: string | null;
     level?: number | null;
     width?: number;
-    show_when?: ConditionExprDto | null;
-    hide_when?: ConditionExprDto | null;
+    show_when?: ConditionExpr | null;
+    hide_when?: ConditionExpr | null;
 }
-
-export type ConditionExprDto =
-    | { all: ConditionExprDto[] }
-    | { any: ConditionExprDto[] }
-    | { not: ConditionExprDto }
-    | { field: string; equals: unknown }
-    | { field: string; not_equals: unknown }
-    | { field: string; contains: unknown }
-    | { field: string; in: unknown[] }
-    | { field: string; truthy: boolean }
-    | { field: string; empty: boolean }
-    | Record<string, unknown>;
 
 export interface FormInlineFieldDto {
     handle: string;
@@ -97,8 +85,8 @@ export interface FormInlineFieldDto {
     width?: number;
     default?: unknown;
     validate?: ValidationRuleDef[];
-    show_when?: ConditionExprDto | null;
-    hide_when?: ConditionExprDto | null;
+    show_when?: ConditionExpr | null;
+    hide_when?: ConditionExpr | null;
     config?: Record<string, unknown>;
 }
 
@@ -144,7 +132,7 @@ export interface FormEmailRuleDto {
     attach_files?: boolean;
     max_attachment_mb?: number;
     mailer?: string | null;
-    send_when?: ConditionExprDto | null;
+    send_when?: ConditionExpr | null;
 }
 
 export interface FormSlackRuleDto {
@@ -155,7 +143,7 @@ export interface FormSlackRuleDto {
     channel?: string | null;
     message?: string | null;
     include_fields?: boolean;
-    send_when?: ConditionExprDto | null;
+    send_when?: ConditionExpr | null;
 }
 
 export interface FormWebhookRuleDto {
@@ -165,7 +153,7 @@ export interface FormWebhookRuleDto {
     url: string;
     secret_env?: string | null;
     timeout_ms?: number;
-    send_when?: ConditionExprDto | null;
+    send_when?: ConditionExpr | null;
 }
 
 export interface FormConnectConfigDto {

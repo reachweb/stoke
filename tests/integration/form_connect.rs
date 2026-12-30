@@ -355,7 +355,7 @@ async fn slack_block_kit_webhooks_and_spam_rescue_idempotent_dispatch() {
         "STOKE_SLACK_TEST_WEBHOOK",
         format!("http://{addr}/slack-hook"),
     );
-    connect_cfg.set_env_override("STOKE_CRM_WEBHOOK_SECRET", "crm-secret-999");
+    connect_cfg.set_env_override("STOKE_FORM_CRM_WEBHOOK_SECRET", "crm-secret-999");
 
     let dir = TempDir::new().expect("temp dir");
     let app = build_connect_app(dir.path(), connect_cfg);
@@ -379,7 +379,7 @@ async fn slack_block_kit_webhooks_and_spam_rescue_idempotent_dispatch() {
             name: "CRM".to_owned(),
             enabled: true,
             url: format!("http://{addr}/crm-hook"),
-            secret_env: Some("STOKE_CRM_WEBHOOK_SECRET".to_owned()),
+            secret_env: Some("STOKE_FORM_CRM_WEBHOOK_SECRET".to_owned()),
             timeout_ms: 5000,
             send_when: None,
         });

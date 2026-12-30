@@ -1,20 +1,22 @@
 import * as React from 'react';
-import { Paperclip, X } from 'lucide-react';
+import { Paperclip } from 'lucide-react';
 import { FieldWrapper } from '@/components/fields/FieldWrapper';
 import type { FieldComponentProps } from '@/components/fields/types';
 import { cn } from '@/lib/utils';
 
 /**
- * `file` fieldtype component (`T11.1`): represents visitor-uploaded private/ephemeral file
- * references isolated from the CMS media asset library.
+ * `file` fieldtype component (`T11.1`): read-only metadata display for visitor-uploaded
+ * private/ephemeral file references isolated from the CMS media asset library.
+ *
+ * Visitor file uploads happen on public form endpoints (`POST /forms/{handle}`); this component
+ * intentionally renders as a read-only metadata summary inside Control Panel schema previews and
+ * submission views rather than an inert clickable upload zone.
  */
 export function FileField({
     field,
     name,
     id,
     value,
-    onChange,
-    onBlur,
     error,
     disabled,
 }: FieldComponentProps<string | string[] | null | undefined>) {
@@ -34,18 +36,17 @@ export function FileField({
             : 'Private storage';
 
     const items = React.useMemo(() => {
-        if (Array.isArray(value)) return value.filter((v): v is string => typeof v === 'string' && v.length > 0);
+        if (Array.isArray(value)) {
+            return value.filter((v): v is string => typeof v === 'string' && v.length > 0);
+        }
         if (typeof value === 'string' && value.length > 0) return [value];
         return [];
     }, [value]);
 
-    const removeAt = (idx: number) => {
-        const next = items.filter((_, i) => i !== idx);
-        onChange(isMultiple ? next : (next[0] ?? null));
-    };
-
     const hintParts = [
-        allowedExtensions.length > 0 ? allowedExtensions.map((e) => e.toUpperCase()).join(', ') : null,
+        allowedExtensions.length > 0
+            ? allowedExtensions.map((e) => e.toUpperCase()).join(', ')
+            : null,
         `up to ${maxSizeMb} MB`,
         storageMode,
     ].filter(Boolean);
@@ -61,20 +62,26 @@ export function FileField({
             instructions={field.instructions}
             error={error}
         >
-            <div
+            <output
                 id={id}
-                onBlur={onBlur}
+                aria-readonly="true"
                 className={cn(
-                    'rounded-sm border border-dashed bg-subtle/40 px-3.5 py-3 text-sm transition-colors',
+                    'block rounded-sm border border-dashed bg-subtle/40 px-3.5 py-3 text-sm',
                     error ? 'border-danger ring-3 ring-danger/15' : 'border-border-strong',
                     disabled && 'opacity-60',
                 )}
             >
                 <div className="flex items-center gap-2.5 text-ink-secondary">
-                    <Paperclip className="h-4 w-4 shrink-0 text-ink-muted" strokeWidth={1.75} aria-hidden="true" />
+                    <Paperclip
+                        className="h-4 w-4 shrink-0 text-ink-muted"
+                        strokeWidth={1.75}
+                        aria-hidden="true"
+                    />
                     <div className="min-w-0 flex-1">
                         <div className="text-[13px] font-medium text-ink">
-                            {isMultiple ? 'Drop files here or choose files' : 'Drop a file here or choose a file'}
+                            {isMultiple
+                                ? 'Visitor file upload (multiple files)'
+                                : 'Visitor file upload'}
                         </div>
                         <div className="text-xs text-ink-muted">{hintParts.join(' · ')}</div>
                     </div>
@@ -88,21 +95,11 @@ export function FileField({
                                 className="flex items-center justify-between gap-2 rounded-sm border border-border bg-surface px-2.5 py-1.5 text-xs"
                             >
                                 <span className="truncate font-mono text-ink">{item}</span>
-                                {!disabled && (
-                                    <button
-                                        type="button"
-                                        onClick={() => removeAt(idx)}
-                                        aria-label={`Remove ${item}`}
-                                        className="text-ink-muted hover:text-ink cursor-pointer"
-                                    >
-                                        <X className="h-3.5 w-3.5" aria-hidden="true" />
-                                    </button>
-                                )}
                             </li>
                         ))}
                     </ul>
                 )}
-            </div>
+            </output>
         </FieldWrapper>
     );
 }

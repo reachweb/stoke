@@ -1,6 +1,12 @@
 import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { isoToLocalDatetimeInput } from '@/components/forms/settings/LimitsSettingsCard';
 import { TooltipProvider } from '@/components/ui/tooltip';
+import {
+    parseConditionToRows,
+    serializeConditionRows,
+    summarizeConditionExpr,
+} from '@/lib/conditionExpr';
 import FormBuilder from '@/pages/Forms/Builder';
 import FormConnect from '@/pages/Forms/Connect';
 import FormsIndex from '@/pages/Forms/Index';
@@ -384,7 +390,7 @@ describe('Phase 11 Wave 3 — Control Panel Forms Engine UI', () => {
                     name: 'CRM',
                     enabled: true,
                     url: 'https://hooks.fieldnotes.dev/crm',
-                    secret_env: 'STOKE_CRM_SECRET',
+                    secret_env: 'STOKE_FORM_CRM_SECRET',
                     timeout_ms: 10000,
                 },
             ],
@@ -499,7 +505,7 @@ describe('Phase 11 Wave 3 — Control Panel Forms Engine UI', () => {
             <FormSettings
                 workspace={sampleWorkspace}
                 settings={settings}
-                captchaEnvStatus={{ TURNSTILE_SECRET_KEY: true }}
+                captchaEnvStatus={{ TURNSTILE_SITE_KEY: true, TURNSTILE_SECRET_KEY: true }}
                 publicBaseUrl="https://fieldnotes.dev"
                 embedSnippet='{{ form("contact") }}'
                 etag="sha256:s1"
@@ -508,7 +514,9 @@ describe('Phase 11 Wave 3 — Control Panel Forms Engine UI', () => {
         );
 
         expect(screen.getByText('Automagic standalone URL')).toBeInTheDocument();
-        expect(screen.getByText('TURNSTILE_SECRET_KEY configured')).toBeInTheDocument();
+        expect(
+            screen.getByText('TURNSTILE_SITE_KEY & TURNSTILE_SECRET_KEY configured'),
+        ).toBeInTheDocument();
 
         const blockInput = screen.getByPlaceholderText('Add another');
         fireEvent.change(blockInput, { target: { value: 'crypto' } });
@@ -886,8 +894,8 @@ describe('Phase 11 Wave 3 — Control Panel Forms Engine UI', () => {
         const condSelect = screen.getByDisplayValue('Always visible');
         fireEvent.change(condSelect, { target: { value: 'name' } });
         const condOp = screen.getByDisplayValue('equals');
-        fireEvent.change(condOp, { target: { value: 'contains' } });
-        fireEvent.change(screen.getByPlaceholderText('Value'), { target: { value: 'Studio' } });
+        fireEvent.change(condOp, { target: { value: 'in' } });
+        fireEvent.change(screen.getByPlaceholderText('a, b'), { target: { value: 'Studio, Press' } });
 
         // Duplicate & Delete selected field on canvas
         fireEvent.click(screen.getByRole('button', { name: 'Duplicate field' }));
@@ -913,7 +921,7 @@ describe('Phase 11 Wave 3 — Control Panel Forms Engine UI', () => {
                     body_mode: 'markdown',
                     markdown_body: 'Hello {name}',
                     attach_files: false,
-                    send_when: { field: 'topic', equals: 'Partnerships' },
+                    send_when: { equals: { field: 'topic', value: 'Partnerships' } },
                 },
             ],
             slack: [],
@@ -981,7 +989,7 @@ describe('Phase 11 Wave 3 — Control Panel Forms Engine UI', () => {
             target: { value: 'https://hooks.fieldnotes.dev/crm' },
         });
         fireEvent.change(screen.getByLabelText(/HMAC-SHA256 signing secret/i), {
-            target: { value: 'STOKE_CRM_SECRET' },
+            target: { value: 'STOKE_FORM_CRM_SECRET' },
         });
         fireEvent.click(screen.getByRole('button', { name: 'Save webhook' }));
         await waitFor(() => {
@@ -1215,6 +1223,107 @@ describe('Phase 11 Wave 3 — Control Panel Forms Engine UI', () => {
             expect(mockCpFetch).toHaveBeenCalledWith(
                 '/cp/forms/contact/submissions/sub_02',
                 expect.any(Object),
+            );
+        });
+    });
+
+    it('round-trips Rust externally-tagged ConditionExpr and preserves complex ASTs', () => {
+        const serialized = serializeConditionRows([
+            { field: 'topic', operator: 'equals', value: 'Partnerships' },
+            { field: 'consent', operator: 'truthy', value: '' },
+            { field: 'tag', operator: 'in', value: 'press, media' },
+            { field: 'notes', operator: 'falsy', value: '' },
+        ]);
+        expect(serialized).toEqual({
+            all: {
+                conditions: [
+                    { equals: { field: 'topic', value: 'Partnerships' } },
+                    { truthy: { field: 'consent' } },
+                    { in: { field: 'tag', values: ['press', 'media'] } },
+                    { not: { truthy: { field: 'notes' } } },
+                ],
+            },
+        });
+        const parsed = parseConditionToRows(serialized);
+        expect(parsed.preservedComplex).toBe(false);
+        expect(parsed.rows).toHaveLength(4);
+        expect(summarizeConditionExpr(serialized)).toBe(
+            'topic = Partnerships & consent is set & tag in [press, media] & notes is empty',
+        );
+
+        // Complex `any` AST is preserved instead of wiped to null
+        const complex = {
+            any: {
+                conditions: [
+                    { equals: { field: 'topic', value: 'Press' } },
+                    { equals: { field: 'topic', value: 'Partnerships' } },
+                ],
+            },
+        };
+        const parsedComplex = parseConditionToRows(complex);
+        expect(parsedComplex.preservedComplex).toBe(true);
+        expect(summarizeConditionExpr(complex)).toBe('topic = Press | topic = Partnerships');
+    });
+
+    it('gates bulk submission deletion behind AlertDialog confirmation and checks both CAPTCHA envs', async () => {
+        expect(isoToLocalDatetimeInput('2026-06-15T12:30:00.000Z')).toMatch(
+            /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}$/,
+        );
+        expect(isoToLocalDatetimeInput(null)).toBe('');
+
+        const columns: SubmissionColumnDto[] = [
+            { handle: 'name', label: 'Name', fieldType: 'text', displayKind: 'primary' },
+        ];
+        const inbox: SubmissionsInboxPayloadDto = {
+            total: 1,
+            page: 1,
+            perPage: 25,
+            totalPages: 1,
+            counts: { total: 1, unread: 1, read: 0, replied: 0, archived: 0, spam: 0 },
+            items: [
+                {
+                    submissionId: 'sub_del_1',
+                    status: 'unread',
+                    isUnread: true,
+                    site: 'default',
+                    entryId: null,
+                    entryTitle: null,
+                    originUri: '/contact',
+                    fileCount: 0,
+                    spamReasonLabels: [],
+                    cells: { name: 'Clara' },
+                    createdAt: '2026-12-29T14:00:00Z',
+                    createdRelative: '1m ago',
+                    createdTable: 'Dec 29',
+                },
+            ],
+        };
+
+        wrap(
+            <FormSubmissions
+                workspace={sampleWorkspace}
+                columns={columns}
+                inbox={inbox}
+                filters={{ tab: 'all', q: '', entryId: '', range: '90d' }}
+                entryOptions={[]}
+                spamRetentionDays={30}
+            />,
+        );
+
+        fireEvent.click(screen.getByRole('checkbox', { name: 'Select submission sub_del_1' }));
+        fireEvent.click(screen.getByRole('button', { name: /^Delete$/i }));
+        // Must NOT fire DELETE/bulk yet — confirmation dialog must appear first!
+        expect(mockCpFetch).not.toHaveBeenCalled();
+        expect(screen.getByText(/Delete 1 selected submission\?/i)).toBeInTheDocument();
+
+        fireEvent.click(screen.getByRole('button', { name: 'Delete selected' }));
+        await waitFor(() => {
+            expect(mockCpFetch).toHaveBeenCalledWith(
+                '/cp/forms/contact/submissions/bulk',
+                expect.objectContaining({
+                    method: 'POST',
+                    body: JSON.stringify({ action: 'delete', ids: ['sub_del_1'] }),
+                }),
             );
         });
     });

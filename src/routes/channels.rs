@@ -242,23 +242,18 @@ async fn authorize_git(Authenticated(user): Authenticated<User>) -> laravel::Res
     Ok(roles_allow_any(&user, &roles, GIT_VIEW_PERMISSIONS, None))
 }
 
-/// Authorizes `private-cp.forms` for authenticated Control Panel users permitted to view/manage
-/// at least one form or submission inbox (fail-closed).
+/// Authorizes `private-cp.forms` strictly for authenticated Control Panel users holding unscoped
+/// forms/submissions permissions (fail-closed, preventing cross-form metadata disclosure to
+/// single-form-scoped editors).
 async fn authorize_forms_global(
     Authenticated(user): Authenticated<User>,
-    state: Inject<AppState>,
+    _state: Inject<AppState>,
 ) -> laravel::Result<bool> {
     if user.is_super_admin {
         return Ok(true);
     }
     let roles = load_user_roles(&user).await?;
-    if roles_allow_any(&user, &roles, FORMS_ACCESS_PERMISSIONS, None) {
-        return Ok(true);
-    }
-    let form_handles: Vec<String> = state.content_store.load().forms.keys().cloned().collect();
-    Ok(form_handles
-        .iter()
-        .any(|handle| roles_allow_any(&user, &roles, FORMS_ACCESS_PERMISSIONS, Some(handle))))
+    Ok(roles_allow_any(&user, &roles, FORMS_ACCESS_PERMISSIONS, None))
 }
 
 /// Authorizes `private-cp.forms.{handle}` strictly when form `handle` exists and the user holds

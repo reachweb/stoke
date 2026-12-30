@@ -266,50 +266,11 @@ impl McpCallerContext {
     /// Checks whether this caller holds `scope`.
     ///
     /// Supports exact matches (`"mcp:write"`), global wildcard (`"*"`), and namespace wildcards
-    /// (`"mcp:*"` or `"mcp.*"`). Mirrors the exact malformed-scope guards in `src/models/mcp_token.rs`
-    /// (rejecting empty, whitespace-containing, or malformed segments such as `":*"`, `".*"`, or `"mcp::"`).
+    /// (`"mcp:*"` or `"mcp.*"`). Opt-in PII scope `mcp:submissions` is NEVER matched by namespace
+    /// wildcards (`mcp:*` / `mcp.*`).
     #[must_use]
     pub fn has_scope(&self, scope: &str) -> bool {
-        let requested = scope.trim();
-        if !is_valid_scope(requested) {
-            return false;
-        }
-
-        self.scopes.iter().any(|granted| {
-            let granted = granted.trim();
-            if granted.is_empty() {
-                return false;
-            }
-            if granted == "*" {
-                return true;
-            }
-            if let Some(prefix) = granted.strip_suffix(":*") {
-                if prefix.is_empty() || !is_valid_scope(prefix) {
-                    return false;
-                }
-                // Opt-in PII scope `mcp:submissions` MUST NEVER be matched by `mcp:*` wildcard.
-                if requested == McpScope::Submissions.as_str() {
-                    return false;
-                }
-                return requested
-                    .strip_prefix(prefix)
-                    .and_then(|rest| rest.strip_prefix(':'))
-                    .is_some_and(is_valid_scope);
-            }
-            if let Some(prefix) = granted.strip_suffix(".*") {
-                if prefix.is_empty() || !is_valid_scope(prefix) {
-                    return false;
-                }
-                if requested == McpScope::Submissions.as_str() {
-                    return false;
-                }
-                return requested
-                    .strip_prefix(prefix)
-                    .and_then(|rest| rest.strip_prefix('.'))
-                    .is_some_and(is_valid_scope);
-            }
-            is_valid_scope(granted) && granted == requested
-        })
+        scope_list_grants(self.scopes.iter().map(String::as_str), scope)
     }
 
     /// Returns `true` if the caller or active server policy enforces draft-only mutations.
@@ -360,6 +321,58 @@ impl McpCallerContext {
 
         Ok(())
     }
+}
+
+/// Shared scope-matching logic used by both [`McpCallerContext::has_scope`] and
+/// `src/models/mcp_token.rs::McpToken::has_scope`.
+///
+/// Supports exact matches (`"mcp:write"`), global wildcard (`"*"`), and namespace wildcards
+/// (`"mcp:*"` or `"mcp.*"`). Rejects empty, whitespace-containing, or malformed segments, and
+/// strictly prevents `mcp:submissions` (opt-in PII scope) from matching namespace wildcards.
+#[must_use]
+pub fn scope_list_grants<'a>(
+    granted_scopes: impl IntoIterator<Item = &'a str>,
+    scope: &str,
+) -> bool {
+    let requested = scope.trim();
+    if !is_valid_scope(requested) {
+        return false;
+    }
+
+    granted_scopes.into_iter().any(|granted| {
+        let granted = granted.trim();
+        if granted.is_empty() {
+            return false;
+        }
+        if granted == "*" {
+            return true;
+        }
+        if let Some(prefix) = granted.strip_suffix(":*") {
+            if prefix.is_empty() || !is_valid_scope(prefix) {
+                return false;
+            }
+            if requested == McpScope::Submissions.as_str() {
+                return false;
+            }
+            return requested
+                .strip_prefix(prefix)
+                .and_then(|rest| rest.strip_prefix(':'))
+                .is_some_and(is_valid_scope);
+        }
+        if let Some(prefix) = granted.strip_suffix(".*") {
+            if prefix.is_empty() || !is_valid_scope(prefix) {
+                return false;
+            }
+            if requested == McpScope::Submissions.as_str() {
+                return false;
+            }
+            return requested
+                .strip_prefix(prefix)
+                .and_then(|rest| rest.strip_prefix('.'))
+                .is_some_and(is_valid_scope);
+        }
+        is_valid_scope(granted) && granted == requested
+    })
 }
 
 fn is_valid_scope(scope: &str) -> bool {

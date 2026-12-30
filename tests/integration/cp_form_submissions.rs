@@ -401,3 +401,187 @@ async fn submissions_inbox_detail_notes_spam_rescue_private_download_and_exports
     })
     .await
 }
+
+#[tokio::test]
+async fn non_ascii_attachment_download_active_mime_and_large_export_over_200_rows_with_csv_pii_redaction()
+-> laravel::Result<()> {
+    let dir = build_workspace();
+    let app = app_for_workspace(&dir);
+
+    app.scope(async || {
+        let admin = create_admin().await?;
+        let state = laravel::resolve::<AppState>().await?;
+        let (form, mut bp) = FormStarterPreset::Contact.scaffold("contact", "Contact", true);
+        let attachment_field = FieldDefinition {
+            handle: "attachment".to_owned(),
+            display: "Attachment".to_owned(),
+            field_type: FieldType::File,
+            instructions: None,
+            required: false,
+            localizable: false,
+            width: 100,
+            default: None,
+            validate: vec![],
+            show_when: None,
+            hide_when: None,
+            config: IndexMap::from([
+                ("max_files".to_owned(), json!(1)),
+                ("max_size_mb".to_owned(), json!(5)),
+                ("allowed_extensions".to_owned(), json!(["pdf"])),
+                ("allowed_mimes".to_owned(), json!(["application/pdf"])),
+            ]),
+        };
+        bp.sections
+            .get_mut("main")
+            .unwrap()
+            .fields
+            .push(BlueprintFieldEntry::Inline(attachment_field.clone()));
+        let (form_arc, _, _) = state.content_store.create_form(form, bp).await.unwrap();
+
+        // 1. Non-ASCII UTF-8 filename preserves `Content-Disposition: attachment; ... filename*=UTF-8''...`
+        //    and active MIME types stored in DB are coerced to `application/octet-stream`.
+        let uploads = FormUploadService::new(state.root_dir.as_ref());
+        let stored_utf8 = uploads
+            .store_upload(
+                "contact",
+                &attachment_field,
+                "résumé_履歴書.pdf",
+                b"%PDF-1.4\n%utf8-test\n",
+                None,
+            )
+            .await
+            .unwrap();
+        let sub_with_file = FormSubmissionService::create_submission(CreateSubmissionInput {
+            form: &form_arc,
+            site: "default".to_owned(),
+            entry_id: None,
+            origin_uri: Some("/contact?token=secret123".to_owned()),
+            is_spam: false,
+            spam_reasons: vec![],
+            data: IndexMap::from([
+                ("name".to_owned(), FieldValue::String("Kenji Sato".to_owned())),
+                (
+                    "email".to_owned(),
+                    FieldValue::String("kenji@example.jp".to_owned()),
+                ),
+                (
+                    "message".to_owned(),
+                    FieldValue::String("Call me at +1 415-555-0199 from 203.0.113.88 on 2026-12-30".to_owned()),
+                ),
+                (
+                    "attachment".to_owned(),
+                    FieldValue::String(stored_utf8.record.file_id.clone()),
+                ),
+            ]),
+            client_ip: Some("203.0.113.88".to_owned()),
+            ip_hash_key: state.signing_key(),
+            user_agent: None,
+            user_id: None,
+            file_ids: vec![stored_utf8.record.file_id.clone()],
+            mark_connect_dispatched: true,
+        })
+        .await
+        .unwrap();
+
+        let dl_utf8 = app
+            .get(format!(
+                "/cp/forms/contact/submissions/{}/files/{}",
+                sub_with_file.submission_id, stored_utf8.record.file_id
+            ))
+            .acting_as(&admin)
+            .await;
+        dl_utf8.assert_ok();
+        let cd = dl_utf8.header("content-disposition").unwrap_or("");
+        assert!(
+            cd.starts_with("attachment;") && cd.contains("filename*=UTF-8''"),
+            "non-ASCII filename must keep RFC 6266 attachment + RFC 5987 filename*: {cd}"
+        );
+        assert_eq!(dl_utf8.header("x-content-type-options"), Some("nosniff"));
+
+        // Force DB `mime_type` to an active type (`text/html`) to confirm fail-closed coercion!
+        let fid = stored_utf8.record.file_id.clone();
+        db::query!("UPDATE form_submission_files SET mime_type = 'text/html' WHERE file_id = {fid}")
+            .update()
+            .await?;
+        let dl_coerced = app
+            .get(format!(
+                "/cp/forms/contact/submissions/{}/files/{}",
+                sub_with_file.submission_id, stored_utf8.record.file_id
+            ))
+            .acting_as(&admin)
+            .await;
+        dl_coerced.assert_ok();
+        assert_eq!(
+            dl_coerced.header("content-type"),
+            Some("application/octet-stream")
+        );
+
+        // 2. Seed 204 additional submissions (205 total) to verify exports stream past the old 200-row cap!
+        for i in 0..204 {
+            FormSubmissionService::create_submission(CreateSubmissionInput {
+                form: &form_arc,
+                site: "default".to_owned(),
+                entry_id: None,
+                origin_uri: Some("/contact".to_owned()),
+                is_spam: false,
+                spam_reasons: vec![],
+                data: IndexMap::from([
+                    ("name".to_owned(), FieldValue::String(format!("Visitor {i}"))),
+                    (
+                        "email".to_owned(),
+                        FieldValue::String(format!("visitor{i}@example.com")),
+                    ),
+                    (
+                        "message".to_owned(),
+                        FieldValue::String(format!("Submission number {i}")),
+                    ),
+                ]),
+                client_ip: None,
+                ip_hash_key: state.signing_key(),
+                user_agent: None,
+                user_id: None,
+                file_ids: vec![],
+                mark_connect_dispatched: true,
+            })
+            .await
+            .unwrap();
+        }
+
+        let csv_full = app
+            .get("/cp/forms/contact/submissions/export.csv")
+            .acting_as(&admin)
+            .await;
+        csv_full.assert_ok();
+        let csv_full_text = csv_full.text();
+        let csv_lines: Vec<&str> = csv_full_text
+            .lines()
+            .filter(|l| !l.trim().is_empty())
+            .collect();
+        assert_eq!(csv_lines.len(), 206, "header + all 205 submissions must export");
+
+        let json_full: Value = app
+            .get("/cp/forms/contact/submissions/export.json")
+            .acting_as(&admin)
+            .await
+            .json();
+        assert_eq!(json_full["total"], json!(205));
+        assert_eq!(json_full["submissions"].as_array().unwrap().len(), 205);
+
+        // 3. CSV `?redact_pii=true` redacts emails, phone numbers, IPv4s, and origin query strings
+        //    while preserving ISO dates (`2026-12-30`).
+        let csv_redacted = app
+            .get("/cp/forms/contact/submissions/export.csv?redact_pii=true")
+            .acting_as(&admin)
+            .await;
+        csv_redacted.assert_ok();
+        let redacted_text = csv_redacted.text();
+        assert!(!redacted_text.contains("kenji@example.jp"));
+        assert!(!redacted_text.contains("415-555-0199"));
+        assert!(!redacted_text.contains("203.0.113.88"));
+        assert!(!redacted_text.contains("token=secret123"));
+        assert!(redacted_text.contains("2026-12-30"));
+
+        Ok(())
+    })
+    .await
+}

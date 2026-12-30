@@ -18,7 +18,7 @@ use chrono::{DateTime, Duration, Utc};
 use laravel::axum::body::{Body, HttpBody as _, to_bytes};
 use laravel::axum::http as axum_http;
 use laravel::http::header::{
-    CACHE_CONTROL, CONTENT_DISPOSITION, CONTENT_LENGTH, CONTENT_TYPE, COOKIE, ETAG, HeaderName,
+    CACHE_CONTROL, CONTENT_DISPOSITION, CONTENT_LENGTH, CONTENT_TYPE, ETAG, HeaderName,
     HeaderValue, SET_COOKIE, X_CONTENT_TYPE_OPTIONS,
 };
 use laravel::http::{IntoResponse, Method, Middleware, Next, Request, Response, StatusCode};
@@ -750,11 +750,11 @@ impl Middleware for StaticHtmlCacheMiddleware {
         // Strict safety bypass: non-GET, ANY query string (including ?preview_token=...),
         // requests carrying a one-shot signed form flash cookie (`stoke_form_flash=`),
         // or reserved/non-HTML paths NEVER hit or populate the cache.
-        let has_form_flash_cookie = request.headers().get_all(COOKIE).iter().any(|val| {
-            val.to_str()
-                .ok()
-                .is_some_and(|raw| raw.contains("stoke_form_flash="))
-        });
+        let has_form_flash_cookie = crate::services::form_spam::extract_raw_cookie(
+            request.headers(),
+            crate::services::form_spam::FORM_FLASH_COOKIE_NAME,
+        )
+        .is_some();
         if method != Method::GET
             || has_query
             || has_form_flash_cookie

@@ -456,6 +456,12 @@ where
                     | "stoke:build"
                     | "mcp"
                     | "stoke:mcp"
+                    | "forms:list"
+                    | "stoke:forms:list"
+                    | "forms:export"
+                    | "stoke:forms:export"
+                    | "forms:prune"
+                    | "stoke:forms:prune"
                     | "upgrade"
                     | "stoke:upgrade"
                     | "skills:sync"
@@ -626,6 +632,7 @@ where
 {
     let mut subcommand: Option<String> = None;
     let mut has_json = false;
+    let mut has_output = false;
 
     for raw in args.into_iter().skip(1) {
         let Some(arg) = raw.as_ref().to_str() else {
@@ -654,6 +661,13 @@ where
         if arg == "--json" {
             has_json = true;
         }
+        if matches!(arg, "-o" | "--output") || arg.starts_with("--output=") || arg.starts_with("-o=") {
+            has_output = true;
+        }
+    }
+
+    if matches!(subcommand.as_deref(), Some("forms:export" | "stoke:forms:export")) && !has_output {
+        return true;
     }
 
     has_json
@@ -670,6 +684,10 @@ where
                     | "stoke:ai:translate"
                     | "build"
                     | "stoke:build"
+                    | "forms:list"
+                    | "stoke:forms:list"
+                    | "forms:prune"
+                    | "stoke:forms:prune"
                     | "git:push"
                     | "stoke:git:push"
                     | "git:status"

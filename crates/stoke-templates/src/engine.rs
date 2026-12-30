@@ -170,12 +170,17 @@ thread_local! {
 
 struct RenderScopeGuard {
     previous: Option<RenderScope>,
+    previous_open_forms: Vec<crate::forms::OpenFormState>,
 }
 
 impl RenderScopeGuard {
     fn enter(scope: RenderScope) -> Self {
         let previous = ACTIVE_RENDER_SCOPE.with(|slot| slot.borrow_mut().replace(scope));
-        Self { previous }
+        let previous_open_forms = crate::forms::swap_open_form_stack(Vec::new());
+        Self {
+            previous,
+            previous_open_forms,
+        }
     }
 }
 
@@ -185,6 +190,8 @@ impl Drop for RenderScopeGuard {
         ACTIVE_RENDER_SCOPE.with(|slot| {
             *slot.borrow_mut() = prev;
         });
+        let prev_forms = std::mem::take(&mut self.previous_open_forms);
+        let _ = crate::forms::swap_open_form_stack(prev_forms);
     }
 }
 
@@ -668,9 +675,9 @@ impl TemplateEngine {
             let guard = self.env.read().map_err(|_| TemplateError::LockPoisoned)?;
             Arc::clone(&guard)
         };
-        env.render_str(source, ctx)
+        env.render_named_str("<inline>.html", source, ctx)
             .map_err(|err| TemplateError::Render {
-                template: "<inline>".to_owned(),
+                template: "<inline>.html".to_owned(),
                 source: err,
             })
     }

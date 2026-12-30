@@ -4,11 +4,15 @@
 //! Queue payloads store only IDs (never SMTP passwords, Slack webhook URLs, or raw file bytes).
 //! Attachments are loaded from private storage at execution time, and `ephemeral_email_only`
 //! uploads are cleaned up immediately once all email jobs for a submission settle.
+//! Permanent failures call `attempt.fail(...)` and return `Ok(())` so workers do not burn
+//! retries on 4xx/5xx SMTP rejections, SSRF blocks, or missing secrets.
 
 use laravel::container::Inject;
-use laravel::queue::{Attempt, Refused};
+use laravel::context;
+use laravel::queue::Attempt;
 
 use crate::services::form_connect::{
+    CTX_FORM_DELIVERY_ID, CTX_FORM_PASSTHROUGH_SUB_ID, CTX_FORM_SUBMISSION_DB_ID,
     FormConnectConfig, FormConnectError, FormConnectService, FormConnectSnapshot,
 };
 use crate::services::form_uploads::FormUploadService;
@@ -36,12 +40,20 @@ impl DeliverFormEmailJob {
         state: Inject<AppState>,
         attempt: &Attempt,
     ) -> laravel::Result<()> {
+        context::add(CTX_FORM_DELIVERY_ID, self.delivery_id.clone());
+        if let Some(sub_id) = self.submission_db_id {
+            context::add(CTX_FORM_SUBMISSION_DB_ID, sub_id);
+        }
+        if let Some(ref pt) = self.passthrough {
+            context::add(CTX_FORM_PASSTHROUGH_SUB_ID, pt.submission_id.clone());
+        }
+
         let attempt_num = i32::try_from(attempt.number()).unwrap_or(1);
         let is_final_try = attempt.number() >= 3;
 
         let graph = state.content_store.load();
         let Some(form) = graph.form(&self.form_handle).cloned() else {
-            let _ = FormConnectService::record_delivery_outcome(
+            record_outcome_logged(
                 &self.delivery_id,
                 "failed",
                 attempt_num,
@@ -57,7 +69,7 @@ impl DeliverFormEmailJob {
         };
 
         let Some(rule) = form.connect.emails.iter().find(|r| r.id == self.rule_id).cloned() else {
-            let _ = FormConnectService::record_delivery_outcome(
+            record_outcome_logged(
                 &self.delivery_id,
                 "failed",
                 attempt_num,
@@ -80,13 +92,14 @@ impl DeliverFormEmailJob {
         {
             Ok(ctx) => ctx,
             Err(err) => {
-                let _ = FormConnectService::record_delivery_outcome(
+                let msg = err.to_string();
+                record_outcome_logged(
                     &self.delivery_id,
                     "failed",
                     attempt_num,
                     None,
                     None,
-                    Some(err.to_string()),
+                    Some(msg.clone()),
                     true,
                 )
                 .await;
@@ -96,7 +109,8 @@ impl DeliverFormEmailJob {
                     self.passthrough.as_ref(),
                 )
                 .await;
-                return Err(laravel::Error::new(404, Refused::new(err.to_string())));
+                attempt.fail(std::io::Error::other(msg));
+                return Ok(());
             }
         };
 
@@ -104,7 +118,7 @@ impl DeliverFormEmailJob {
             .await
         {
             Ok(outcome) => {
-                let _ = FormConnectService::record_delivery_outcome(
+                record_outcome_logged(
                     &self.delivery_id,
                     "delivered",
                     attempt_num,
@@ -120,22 +134,24 @@ impl DeliverFormEmailJob {
             Err(err) => {
                 let permanent = is_permanent_connect_error(&err) || is_final_try;
                 let status = if permanent { "failed" } else { "pending" };
-                let _ = FormConnectService::record_delivery_outcome(
+                let msg = err.to_string();
+                record_outcome_logged(
                     &self.delivery_id,
                     status,
                     attempt_num,
                     extract_http_status(&err),
                     None,
-                    Some(err.to_string()),
+                    Some(msg.clone()),
                     permanent,
                 )
                 .await;
                 if permanent {
                     cleanup_ephemeral_after_email(&state, self.submission_db_id, Some(&snapshot))
                         .await;
-                    Err(laravel::Error::new(422, Refused::new(err.to_string())))
+                    attempt.fail(std::io::Error::other(msg));
+                    Ok(())
                 } else {
-                    Err(laravel::Error::new(503, std::io::Error::other(err.to_string())))
+                    Err(laravel::Error::new(503, std::io::Error::other(msg)))
                 }
             }
         }
@@ -165,12 +181,14 @@ impl DeliverFormSlackJob {
         connect_cfg: Inject<FormConnectConfig>,
         attempt: &Attempt,
     ) -> laravel::Result<()> {
+        context::add(CTX_FORM_DELIVERY_ID, self.delivery_id.clone());
+
         let attempt_num = i32::try_from(attempt.number()).unwrap_or(1);
         let is_final_try = attempt.number() >= 3;
 
         let graph = state.content_store.load();
         let Some(form) = graph.form(&self.form_handle).cloned() else {
-            let _ = FormConnectService::record_delivery_outcome(
+            record_outcome_logged(
                 &self.delivery_id,
                 "failed",
                 attempt_num,
@@ -184,7 +202,7 @@ impl DeliverFormSlackJob {
         };
 
         let Some(rule) = form.connect.slack.iter().find(|r| r.id == self.rule_id).cloned() else {
-            let _ = FormConnectService::record_delivery_outcome(
+            record_outcome_logged(
                 &self.delivery_id,
                 "failed",
                 attempt_num,
@@ -205,17 +223,19 @@ impl DeliverFormSlackJob {
         {
             Ok(ctx) => ctx,
             Err(err) => {
-                let _ = FormConnectService::record_delivery_outcome(
+                let msg = err.to_string();
+                record_outcome_logged(
                     &self.delivery_id,
                     "failed",
                     attempt_num,
                     None,
                     None,
-                    Some(err.to_string()),
+                    Some(msg.clone()),
                     true,
                 )
                 .await;
-                return Err(laravel::Error::new(404, Refused::new(err.to_string())));
+                attempt.fail(std::io::Error::other(msg));
+                return Ok(());
             }
         };
 
@@ -223,7 +243,7 @@ impl DeliverFormSlackJob {
             .await
         {
             Ok(outcome) => {
-                let _ = FormConnectService::record_delivery_outcome(
+                record_outcome_logged(
                     &self.delivery_id,
                     "delivered",
                     attempt_num,
@@ -238,20 +258,22 @@ impl DeliverFormSlackJob {
             Err(err) => {
                 let permanent = is_permanent_connect_error(&err) || is_final_try;
                 let status = if permanent { "failed" } else { "pending" };
-                let _ = FormConnectService::record_delivery_outcome(
+                let msg = err.to_string();
+                record_outcome_logged(
                     &self.delivery_id,
                     status,
                     attempt_num,
                     extract_http_status(&err),
                     None,
-                    Some(err.to_string()),
+                    Some(msg.clone()),
                     permanent,
                 )
                 .await;
                 if permanent {
-                    Err(laravel::Error::new(422, Refused::new(err.to_string())))
+                    attempt.fail(std::io::Error::other(msg));
+                    Ok(())
                 } else {
-                    Err(laravel::Error::new(503, std::io::Error::other(err.to_string())))
+                    Err(laravel::Error::new(503, std::io::Error::other(msg)))
                 }
             }
         }
@@ -281,12 +303,14 @@ impl DeliverFormWebhookJob {
         connect_cfg: Inject<FormConnectConfig>,
         attempt: &Attempt,
     ) -> laravel::Result<()> {
+        context::add(CTX_FORM_DELIVERY_ID, self.delivery_id.clone());
+
         let attempt_num = i32::try_from(attempt.number()).unwrap_or(1);
         let is_final_try = attempt.number() >= 3;
 
         let graph = state.content_store.load();
         let Some(form) = graph.form(&self.form_handle).cloned() else {
-            let _ = FormConnectService::record_delivery_outcome(
+            record_outcome_logged(
                 &self.delivery_id,
                 "failed",
                 attempt_num,
@@ -306,7 +330,7 @@ impl DeliverFormWebhookJob {
             .find(|r| r.id == self.rule_id)
             .cloned()
         else {
-            let _ = FormConnectService::record_delivery_outcome(
+            record_outcome_logged(
                 &self.delivery_id,
                 "failed",
                 attempt_num,
@@ -327,17 +351,19 @@ impl DeliverFormWebhookJob {
         {
             Ok(ctx) => ctx,
             Err(err) => {
-                let _ = FormConnectService::record_delivery_outcome(
+                let msg = err.to_string();
+                record_outcome_logged(
                     &self.delivery_id,
                     "failed",
                     attempt_num,
                     None,
                     None,
-                    Some(err.to_string()),
+                    Some(msg.clone()),
                     true,
                 )
                 .await;
-                return Err(laravel::Error::new(404, Refused::new(err.to_string())));
+                attempt.fail(std::io::Error::other(msg));
+                return Ok(());
             }
         };
 
@@ -352,7 +378,7 @@ impl DeliverFormWebhookJob {
         .await
         {
             Ok(outcome) => {
-                let _ = FormConnectService::record_delivery_outcome(
+                record_outcome_logged(
                     &self.delivery_id,
                     "delivered",
                     attempt_num,
@@ -367,20 +393,22 @@ impl DeliverFormWebhookJob {
             Err(err) => {
                 let permanent = is_permanent_connect_error(&err) || is_final_try;
                 let status = if permanent { "failed" } else { "pending" };
-                let _ = FormConnectService::record_delivery_outcome(
+                let msg = err.to_string();
+                record_outcome_logged(
                     &self.delivery_id,
                     status,
                     attempt_num,
                     extract_http_status(&err),
                     None,
-                    Some(err.to_string()),
+                    Some(msg.clone()),
                     permanent,
                 )
                 .await;
                 if permanent {
-                    Err(laravel::Error::new(422, Refused::new(err.to_string())))
+                    attempt.fail(std::io::Error::other(msg));
+                    Ok(())
                 } else {
-                    Err(laravel::Error::new(503, std::io::Error::other(err.to_string())))
+                    Err(laravel::Error::new(503, std::io::Error::other(msg)))
                 }
             }
         }
@@ -394,7 +422,8 @@ fn is_permanent_connect_error(err: &FormConnectError) -> bool {
         | FormConnectError::NotFound(_)
         | FormConnectError::MissingSecretEnv(_)
         | FormConnectError::Template(_)
-        | FormConnectError::TargetRejected(_) => true,
+        | FormConnectError::TargetRejected(_)
+        | FormConnectError::Conflict(_) => true,
         FormConnectError::Delivery { permanent, .. } => *permanent,
         FormConnectError::Database(_) => false,
     }
@@ -407,6 +436,35 @@ fn extract_http_status(err: &FormConnectError) -> Option<i32> {
     }
 }
 
+async fn record_outcome_logged(
+    delivery_id: &str,
+    status: &str,
+    attempts: i32,
+    http_status: Option<i32>,
+    provider_message_id: Option<String>,
+    error_message: Option<String>,
+    settled: bool,
+) {
+    if let Err(err) = FormConnectService::record_delivery_outcome(
+        delivery_id,
+        status,
+        attempts,
+        http_status,
+        provider_message_id,
+        error_message,
+        settled,
+    )
+    .await
+    {
+        tracing::warn!(
+            delivery_id = %delivery_id,
+            status = %status,
+            error = %err,
+            "failed persisting form_deliveries outcome"
+        );
+    }
+}
+
 async fn cleanup_ephemeral_after_email(
     state: &AppState,
     submission_db_id: Option<i64>,
@@ -414,8 +472,13 @@ async fn cleanup_ephemeral_after_email(
 ) {
     let uploads = FormUploadService::new(state.root_dir.as_ref());
     let file_ids: &[String] = snapshot.map_or(&[], |s| s.file_ids.as_slice());
+    let pt_sub_id = if submission_db_id.is_none() {
+        snapshot.map(|s| s.submission_id.as_str())
+    } else {
+        None
+    };
     if let Err(err) = uploads
-        .cleanup_ephemeral_if_settled(submission_db_id, file_ids)
+        .cleanup_ephemeral_if_settled_with_batch(submission_db_id, pt_sub_id, file_ids)
         .await
     {
         tracing::warn!(error = %err, "failed cleaning up ephemeral form email uploads");

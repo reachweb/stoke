@@ -3240,8 +3240,8 @@ title: Contact Page
     captcha_form.spam.min_fill_seconds = 0;
     captcha_form.spam.captcha = CaptchaConfig {
         provider: CaptchaProvider::Turnstile,
-        site_key_env: Some("STOKE_TEST_UNSET_TURNSTILE_SITE".to_owned()),
-        secret_key_env: Some("STOKE_TEST_UNSET_TURNSTILE_SECRET".to_owned()),
+        site_key_env: Some("TURNSTILE_SITE_KEY_UNSET".to_owned()),
+        secret_key_env: Some("TURNSTILE_SECRET_KEY_UNSET".to_owned()),
         quarantine_on_failure: false,
     };
     write_file(
@@ -3542,9 +3542,9 @@ title: Contact Page
         app::http::net::ip_rate_limit_bucket("2001:db8:cafe:2::1".parse().unwrap()),
         "2001:db8:cafe:2::/64"
     );
-    let other_token =
-        sign_form_token(&signing_key, "other_form", None, old_ts).expect("sign other token");
     for idx in 0..3 {
+        let other_token =
+            sign_form_token(&signing_key, "other_form", None, old_ts).expect("sign other token");
         let resp = app
             .post("/api/v1/forms/other_form")
             .header("Origin", "http://localhost")

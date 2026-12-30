@@ -795,7 +795,7 @@ async fn entry_scoped_caps_closed_schedule_and_multipart_uploads_enforced() {
         .unwrap()
         .to_owned();
 
-    // Event A first RSVP succeeds; second RSVP hits per-entry cap (410 Gone); Event B still succeeds!
+    // Event A first RSVP succeeds; second RSVP (with fresh token) hits per-entry cap (410 Gone); Event B still succeeds!
     app.post("/api/v1/forms/rsvp")
         .json(json!({
             "_stoke_form_sig": tok_a,
@@ -807,9 +807,17 @@ async fn entry_scoped_caps_closed_schedule_and_multipart_uploads_enforced() {
         .await
         .assert_status(StatusCode::OK);
 
+    let tok_a_2 = app
+        .get("/forms/rsvp/token?entry_id=ent_ev_a")
+        .await
+        .json()["token"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
     app.post("/api/v1/forms/rsvp")
         .json(json!({
-            "_stoke_form_sig": tok_a,
+            "_stoke_form_sig": tok_a_2,
             "name": "Bob",
             "email": "bob@example.com",
             "attending": "yes",
@@ -907,4 +915,131 @@ async fn entry_scoped_caps_closed_schedule_and_multipart_uploads_enforced() {
     })
     .await
     .unwrap();
+}
+
+#[tokio::test]
+async fn single_use_form_token_replay_rejected_and_expired_cookie_session_rejected() {
+    use app::models::User;
+    use laravel::crypt::{Cipher, Encrypter};
+    use laravel::model::create;
+
+    const COOKIE_TEST_APP_KEY: &str = "base64:dGVzdC1zdG9rZS1wdWJsaWMtZm9ybXMta2V5LTMyYnQ=";
+    let dir = TempDir::new().expect("temp dir");
+    setup_contact_site(dir.path());
+    let app = app::app::configure_with_root(dir.path())
+        .for_testing(env!("CARGO_MANIFEST_DIR"))
+        .with_envs([
+            ("APP_ENV", "testing"),
+            ("APP_KEY", COOKIE_TEST_APP_KEY),
+            ("APP_URL", "http://localhost"),
+            ("DB_CONNECTION", "sqlite"),
+            ("DATABASE_URL", "sqlite::memory:"),
+            ("CACHE_STORE", "memory"),
+            ("QUEUE_CONNECTION", "sync"),
+            ("MAIL_MAILER", "log"),
+            ("SESSION_DRIVER", "cookie"),
+        ])
+        .create();
+    app.command("migrate --force").await.assert_successful();
+
+    let (signing_key, user_id, cookie_name, encrypter_key_bytes): (Vec<u8>, i64, String, Vec<u8>) =
+        app.scope(async || -> laravel::Result<(Vec<u8>, i64, String, Vec<u8>)> {
+            let state = laravel::resolve::<AppState>().await?;
+            let (mut contact, contact_bp) =
+                FormStarterPreset::Contact.scaffold("contact", "Contact", true);
+            contact.spam.min_fill_seconds = 0;
+            let _ = state.content_store.create_form(contact, contact_bp).await.unwrap();
+
+            let (mut members, members_bp) =
+                FormStarterPreset::Contact.scaffold("members", "Members Only", true);
+            members.spam.min_fill_seconds = 0;
+            members.require_login = true;
+            let _ = state.content_store.create_form(members, members_bp).await.unwrap();
+
+            let user = create!(User {
+                name: "Member One",
+                email: "member@example.com",
+                password: "MemberPassword2026!",
+                is_super_admin: false,
+            })
+            .await?;
+
+            let cfg = laravel::config();
+            let raw_key = base64::engine::general_purpose::STANDARD
+                .decode(COOKIE_TEST_APP_KEY.trim_start_matches("base64:"))
+                .expect("decode APP_KEY");
+            Ok((
+                state.signing_key().to_vec(),
+                user.id,
+                cfg.session.cookie.clone(),
+                raw_key,
+            ))
+        })
+        .await
+        .unwrap();
+
+    // 1. Single-use `_stoke_form_sig` nonce: first valid submission succeeds, replay returns 422.
+    let single_tok =
+        sign_form_token(&signing_key, "contact", None, Utc::now() - Duration::seconds(10))
+            .expect("sign token");
+
+    app.post("/api/v1/forms/contact")
+        .json(json!({
+            "_stoke_form_sig": single_tok,
+            "name": "Alice",
+            "email": "alice@example.com",
+            "topic": "General inquiry",
+            "message": "First submission with this token",
+            "consent": true
+        }))
+        .await
+        .assert_status(StatusCode::OK);
+
+    let replay = app
+        .post("/api/v1/forms/contact")
+        .json(json!({
+            "_stoke_form_sig": single_tok,
+            "name": "Alice Replay",
+            "email": "alice@example.com",
+            "topic": "General inquiry",
+            "message": "Replaying the same token must fail",
+            "consent": true
+        }))
+        .await;
+    replay.assert_status(StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(replay.json()["error"], json!("invalid_token"));
+
+    // 2. `require_login: true` with `SESSION_DRIVER=cookie`: expired cookie payload -> 401,
+    //    valid unexpired cookie payload -> 200.
+    let enc = Encrypter::new(&encrypter_key_bytes, Cipher::Aes256Cbc).expect("encrypter");
+    // Build the exact HMAC-SHA1 cookie-name binding prefix (`laravel-rust-http` EncryptCookies v2)
+    // using an authenticated session cookie format with past vs future `expires`.
+    let make_cookie = |expires_secs: i64| -> String {
+        let payload = json!({
+            "expires": expires_secs,
+            "data": {
+                "_auth": { "web": { "id": user_id } }
+            }
+        });
+        let prefix = app::http::handlers::forms::laravel_cookie_prefix_hex_for_test(
+            &cookie_name,
+            &encrypter_key_bytes,
+        );
+        let encrypted = enc
+            .encrypt_string(&format!("{prefix}|{payload}"))
+            .expect("encrypt session cookie");
+        format!("{cookie_name}={encrypted}")
+    };
+
+    let expired_cookie = make_cookie((Utc::now() - Duration::seconds(120)).timestamp());
+    app.get("/forms/members/token")
+        .header("Cookie", &expired_cookie)
+        .await
+        .assert_status(StatusCode::UNAUTHORIZED);
+
+    let fresh_cookie = make_cookie((Utc::now() + Duration::seconds(3600)).timestamp());
+    app.get("/forms/members/token")
+        .header("Cookie", &fresh_cookie)
+        .await
+        .assert_status(StatusCode::OK);
 }

@@ -376,7 +376,7 @@ async fn connect_tab_test_send_and_settings_tab_secret_hygiene() -> laravel::Res
                         "name": "CRM",
                         "enabled": true,
                         "url": "https://hooks.fieldnotes.dev/crm",
-                        "secret_env": "STOKE_CRM_SECRET",
+                        "secret_env": "STOKE_FORM_CRM_SECRET",
                         "timeout_ms": 8000
                     }]
                 }
@@ -431,6 +431,246 @@ async fn connect_tab_test_send_and_settings_tab_secret_hygiene() -> laravel::Res
             save_settings.json()["settings"]["automagic"]["title"],
             json!("Get in touch")
         );
+
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn forms_rbac_scoping_env_allowlists_delete_guard_and_mcp_submissions_pat_gate()
+-> laravel::Result<()> {
+    use app::services::form_submissions::{CreateSubmissionInput, FormSubmissionService};
+    use app::state::AppState;
+    use indexmap::IndexMap;
+    use stoke_core::schema::FieldValue;
+
+    let dir = build_workspace();
+    let app = app_for_workspace(&dir);
+
+    app.scope(async || {
+        let admin = create_admin().await?;
+        let contact_viewer = create_user_with_perms(
+            "Chloe Config",
+            "chloe@fieldnotes.dev",
+            "contact_forms_viewer",
+            json!(["forms.view:contact"]),
+        )
+        .await?;
+        let subs_only = create_user_with_perms(
+            "Sam Submissions",
+            "sam@fieldnotes.dev",
+            "contact_subs_only",
+            json!(["submissions.view:contact"]),
+        )
+        .await?;
+        let forms_deleter = create_user_with_perms(
+            "Delia Deleter",
+            "delia@fieldnotes.dev",
+            "forms_deleter_no_subs",
+            json!(["forms.manage"]),
+        )
+        .await?;
+        let token_admin_no_subs = create_user_with_perms(
+            "Toby Tokens",
+            "toby@fieldnotes.dev",
+            "tokens_only",
+            json!(["mcp.manage"]),
+        )
+        .await?;
+
+        // Create two forms (`contact` and `newsletter`) and store 1 submission on `contact`.
+        app.post("/cp/forms")
+            .header("Accept", "application/json")
+            .json(json!({ "title": "Contact", "handle": "contact", "starter": "contact", "store": true }))
+            .acting_as(&admin)
+            .await
+            .assert_status(StatusCode::CREATED);
+        app.post("/cp/forms")
+            .header("Accept", "application/json")
+            .json(json!({ "title": "Newsletter", "handle": "newsletter", "starter": "newsletter_signup", "store": true }))
+            .acting_as(&admin)
+            .await
+            .assert_status(StatusCode::CREATED);
+
+        let state = laravel::resolve::<AppState>().await?;
+        let graph = state.content_store.load();
+        let contact_form = graph.form("contact").expect("contact form").clone();
+        FormSubmissionService::create_submission(CreateSubmissionInput {
+            form: &contact_form,
+            site: "default".to_owned(),
+            entry_id: None,
+            origin_uri: Some("/contact".to_owned()),
+            is_spam: false,
+            spam_reasons: vec![],
+            data: IndexMap::from([
+                ("name".to_owned(), FieldValue::String("Ada".to_owned())),
+                ("email".to_owned(), FieldValue::String("ada@example.com".to_owned())),
+            ]),
+            client_ip: None,
+            ip_hash_key: state.signing_key(),
+            user_agent: None,
+            user_id: None,
+            file_ids: vec![],
+            mark_connect_dispatched: true,
+        })
+        .await
+        .expect("seed contact submission");
+
+        // 1. Handle-scoped `forms.view:contact` sees ONLY `contact`, with zeroed submission counts,
+        //    can open `/cp/forms/contact/builder`, and gets 403 on `/cp/forms/newsletter/builder`.
+        let scoped_idx: Value = app
+            .get("/cp/forms")
+            .header("Accept", "application/json")
+            .acting_as(&contact_viewer)
+            .await
+            .json();
+        let scoped_forms = scoped_idx["forms"].as_array().unwrap();
+        assert_eq!(scoped_forms.len(), 1);
+        assert_eq!(scoped_forms[0]["handle"], json!("contact"));
+        assert_eq!(scoped_forms[0]["submissionsCount"], json!(0));
+        assert_eq!(scoped_forms[0]["unreadCount"], json!(0));
+
+        app.get("/cp/forms/contact/builder")
+            .header("Accept", "application/json")
+            .acting_as(&contact_viewer)
+            .await
+            .assert_ok();
+        app.get("/cp/forms/newsletter/builder")
+            .header("Accept", "application/json")
+            .acting_as(&contact_viewer)
+            .await
+            .assert_status(StatusCode::FORBIDDEN);
+
+        // 2. `submissions.view:contact`-only user sees `contact` on `/cp/forms` (with count=1),
+        //    can read submissions, but gets 403 on config tabs (`/builder`, `/connect`, `/settings`).
+        let subs_idx: Value = app
+            .get("/cp/forms")
+            .header("Accept", "application/json")
+            .acting_as(&subs_only)
+            .await
+            .json();
+        assert_eq!(subs_idx["forms"].as_array().unwrap().len(), 1);
+        assert_eq!(subs_idx["forms"][0]["submissionsCount"], json!(1));
+
+        for cfg_path in [
+            "/cp/forms/contact/builder",
+            "/cp/forms/contact/connect",
+            "/cp/forms/contact/settings",
+        ] {
+            app.get(cfg_path)
+                .header("Accept", "application/json")
+                .acting_as(&subs_only)
+                .await
+                .assert_status(StatusCode::FORBIDDEN);
+        }
+
+        // 3. `forms.delete` WITHOUT `submissions.delete` cannot delete a form with stored rows.
+        app.delete("/cp/forms/contact")
+            .header("Accept", "application/json")
+            .acting_as(&forms_deleter)
+            .await
+            .assert_status(StatusCode::FORBIDDEN);
+
+        // 4. Env-var allowlist rejection on Connect (`DATABASE_URL` / `APP_KEY`) and Settings CAPTCHA.
+        let connect_etag = app
+            .get("/cp/forms/contact/connect")
+            .header("Accept", "application/json")
+            .acting_as(&admin)
+            .await
+            .json()["etag"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+
+        app.put("/cp/forms/contact/connect")
+            .header("Accept", "application/json")
+            .json(json!({
+                "expectedEtag": connect_etag,
+                "connect": {
+                    "emails": [],
+                    "slack": [{
+                        "id": "sl_bad",
+                        "name": "Bad env",
+                        "enabled": true,
+                        "webhook_env": "DATABASE_URL"
+                    }],
+                    "webhooks": []
+                }
+            }))
+            .acting_as(&admin)
+            .await
+            .assert_status(StatusCode::UNPROCESSABLE_ENTITY);
+
+        app.put("/cp/forms/contact/connect")
+            .header("Accept", "application/json")
+            .json(json!({
+                "expectedEtag": connect_etag,
+                "connect": {
+                    "emails": [],
+                    "slack": [],
+                    "webhooks": [{
+                        "id": "wh_bad",
+                        "name": "Bad secret env",
+                        "enabled": true,
+                        "url": "https://hooks.fieldnotes.dev/crm",
+                        "secret_env": "APP_KEY",
+                        "timeout_ms": 5000
+                    }]
+                }
+            }))
+            .acting_as(&admin)
+            .await
+            .assert_status(StatusCode::UNPROCESSABLE_ENTITY);
+
+        let settings_resp: Value = app
+            .get("/cp/forms/contact/settings")
+            .header("Accept", "application/json")
+            .acting_as(&admin)
+            .await
+            .json();
+        let settings_etag = settings_resp["etag"].as_str().unwrap().to_owned();
+        let mut bad_settings = settings_resp["settings"].clone();
+        bad_settings["spam"]["captcha"] = json!({
+            "provider": "turnstile",
+            "site_key_env": "APP_KEY",
+            "secret_key_env": "DATABASE_URL",
+            "quarantine_on_failure": false
+        });
+        app.put("/cp/forms/contact/settings")
+            .header("Accept", "application/json")
+            .json(json!({
+                "expectedEtag": settings_etag,
+                "settings": bad_settings
+            }))
+            .acting_as(&admin)
+            .await
+            .assert_status(StatusCode::UNPROCESSABLE_ENTITY);
+
+        // 5. Minting a PAT with `mcp:submissions` requires super-admin or unscoped submissions permission.
+        app.post("/cp/settings/tokens")
+            .header("Accept", "application/json")
+            .json(json!({
+                "name": "escalated-token",
+                "scopes": ["mcp:read", "mcp:submissions"],
+                "draftOnly": false,
+                "rateLimitRpm": 60
+            }))
+            .acting_as(&token_admin_no_subs)
+            .await
+            .assert_status(StatusCode::FORBIDDEN);
+
+        app.post("/cp/settings/tokens")
+            .header("Accept", "application/json")
+            .json(json!({
+                "name": "admin-subs-token",
+                "scopes": ["mcp:submissions"],
+                "draftOnly": false,
+                "rateLimitRpm": 60
+            }))
+            .acting_as(&admin)
+            .await
+            .assert_status(StatusCode::CREATED);
 
         Ok(())
     })

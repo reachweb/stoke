@@ -212,7 +212,7 @@ WantedBy=multi-user.target
 For scheduled publishing, editorial workflows, outgoing webhooks, background AI indexing, or queued Git automation, run a worker unit alongside `stoke.service`:
 
 ```ini
-ExecStart=/srv/stoke/bin/stoke queue:work --queue=default,workflows,webhooks,ai,git
+ExecStart=/srv/stoke/bin/stoke queue:work --queue=default,workflows,webhooks,mail,ai,git
 ```
 
 To run the daily `maintenance:prune` schedule (pruning expired `draft_autosaves`, old `webhook_deliveries`, `audit_logs`, `agent_conversations`, and `git_sync_runs` per `STOKE_PRUNE_*_DAYS`), either run `stoke schedule:work` as a sidecar unit or invoke `stoke schedule:run` every minute via cron or a systemd timer:
@@ -445,7 +445,7 @@ What `stoke build --static` does:
 
 Point `config/webhooks.yaml` (`entry.published`, `entry.updated`, `entry.deleted`) from a private CP instance at your CI deploy hook (Cloudflare Pages Deploy Hook, Netlify Build Hook, or GitHub Actions `repository_dispatch`) so publishes run `stoke validate --strict && stoke build --static --clean --out dist --base-url https://example.com`.
 
-- Run a queue worker polling `default`, `workflows`, `webhooks`, `ai`, and `git` (`stoke queue:work --queue=default,workflows,webhooks,ai,git` or `docker compose --profile worker up -d`) so `DeliverWebhookJob`, `DeliverDeployWebhookJob`, background AI jobs, and `GitSyncJob` / `GitManualPushJob` all drain cleanly.
+- Run a queue worker polling `default`, `mail`, `workflows`, `webhooks`, `ai`, and `git` (`stoke queue:work --queue=default,workflows,webhooks,mail,ai,git` or `docker compose --profile worker up -d`) so `DeliverFormEmailJob`, `DeliverWebhookJob`, `DeliverDeployWebhookJob`, background AI jobs, and `GitSyncJob` / `GitManualPushJob` all drain cleanly.
 - Set `coalesce_seconds` (e.g. `30`–`300`) on deploy hooks in `config/webhooks.yaml` to batch rapid multi-entry editorial or MCP edits into one deploy trigger, scheduling a follow-up rebuild if another edit arrives mid-delivery.
 
 ## 6. Git automation & GitHub push
@@ -457,7 +457,7 @@ Stoke supports both manual Control Panel pushes (`/cp/git`) and queued, debounce
 In production (`QUEUE_CONNECTION=database`), include `mail` and `git` in your queue worker subscription:
 
 ```bash
-stoke queue:work --queue=default,mail,workflows,webhooks,ai,git
+stoke queue:work --queue=default,workflows,webhooks,mail,ai,git
 ```
 
 Locally, pass `--worker` to `stoke dev`:
@@ -522,5 +522,5 @@ All credentials and webhook secrets live strictly in `.env` — `content/forms/*
 
 ### Queue workers & retention pruning
 
-- **Queue subscription:** Run `stoke queue:work --queue=default,mail,workflows,webhooks,ai,git` so `DeliverFormEmailJob`, `DeliverFormSlackJob`, and `DeliverFormWebhookJob` execute asynchronously with retries, delivery receipts, and automatic cleanup of `ephemeral_email_only` attachments once all email jobs settle.
+- **Queue subscription:** Run `stoke queue:work --queue=default,workflows,webhooks,mail,ai,git` so `DeliverFormEmailJob`, `DeliverFormSlackJob`, and `DeliverFormWebhookJob` execute asynchronously with retries, delivery receipts, and automatic cleanup of `ephemeral_email_only` attachments once all email jobs settle.
 - **CLI operations:** Inspect forms with `stoke forms:list [--json]`, export formula-safe submissions with `stoke forms:export <handle> --format csv|json [--redact-pii]`, and prune expired submissions/spam/ephemeral uploads with `stoke forms:prune [--form <handle>] [--dry-run]` (also executed daily by `stoke maintenance:prune`).

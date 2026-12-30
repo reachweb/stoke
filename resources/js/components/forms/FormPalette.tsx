@@ -128,7 +128,7 @@ export const FORM_PALETTE_TILES: readonly PaletteTileDef[] = [
             type: 'text',
             width: 100,
             required: false,
-            config: { hidden: true },
+            config: { input_type: 'hidden' },
         }),
     },
     // Choice & survey
@@ -223,7 +223,8 @@ export const FORM_PALETTE_TILES: readonly PaletteTileDef[] = [
             required: true,
             validate: [{ rule: 'accepted' }],
             config: {
-                consent_text: 'I agree to the privacy policy.',
+                display: 'consent',
+                consent_markdown: 'I agree to the privacy policy.',
             },
         }),
     },

@@ -115,7 +115,7 @@ pub struct DevCommand {
     #[arg(long)]
     pub reverb: bool,
 
-    /// Also start a local queue worker (`stoke queue:work --queue=default,workflows,webhooks,ai,git`).
+    /// Also start a local queue worker (`stoke queue:work --queue=default,workflows,webhooks,mail,ai,git`).
     #[arg(long)]
     pub worker: bool,
 
@@ -302,15 +302,15 @@ impl DevCommand {
             }
         }
 
-        // 2b. Optionally spawn `stoke queue:work --queue=default,workflows,webhooks,ai,git`.
+        // 2b. Optionally spawn `stoke queue:work --queue=default,workflows,webhooks,mail,ai,git`.
         if self.worker {
             console.info(
-                "Starting local queue worker (`stoke queue:work --queue=default,workflows,webhooks,ai,git`)...",
+                "Starting local queue worker (`stoke queue:work --queue=default,workflows,webhooks,mail,ai,git`)...",
             );
             let mut worker_cmd = Command::new(&current_exe);
             worker_cmd
                 .current_dir(&workspace_root)
-                .args(["queue:work", "--queue=default,workflows,webhooks,ai,git"])
+                .args(["queue:work", "--queue=default,workflows,webhooks,mail,ai,git"])
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped())
                 .kill_on_drop(true);

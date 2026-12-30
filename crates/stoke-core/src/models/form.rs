@@ -37,7 +37,7 @@ pub const DEFAULT_FORM_MAIL_ATTACHMENT_MAX_MB: u8 = 10;
 /// Maximum permitted per-rule mail attachment cap (20 MiB).
 pub const MAX_FORM_MAIL_ATTACHMENT_MAX_MB: u8 = 20;
 
-/// Validates an environment variable reference name (`^[A-Z][A-Z0-9_]{1,63}$`).
+/// Validates a generic uppercase environment variable reference name (`^[A-Z][A-Z0-9_]{1,63}$`).
 ///
 /// Rejects raw secrets, URLs, whitespace, lowercase tokens, or punctuation so credentials can
 /// never be accidentally committed inside `content/forms/*.yaml`.
@@ -51,6 +51,147 @@ pub fn is_valid_env_var_name(name: &str) -> bool {
         && bytes[1..]
             .iter()
             .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || *b == b'_')
+}
+
+/// Validates a public CAPTCHA site-key env var name (`spam.captcha.site_key_env`).
+///
+/// Strictly restricts lookup to CAPTCHA site-key prefixes so a form manager can never point
+/// `site_key_env` at sensitive server secrets such as `APP_KEY`, `DATABASE_URL`, or API keys.
+#[must_use]
+pub fn is_valid_captcha_site_key_env(name: &str) -> bool {
+    let trimmed = name.trim();
+    if !is_valid_env_var_name(trimmed) {
+        return false;
+    }
+    if trimmed.contains("SECRET")
+        || trimmed.contains("TOKEN")
+        || trimmed.contains("PASSWORD")
+        || trimmed.contains("PRIVATE")
+        || trimmed.contains("HMAC")
+    {
+        return false;
+    }
+    trimmed == "TURNSTILE_SITE_KEY"
+        || trimmed.starts_with("TURNSTILE_SITE_KEY_")
+        || trimmed == "HCAPTCHA_SITE_KEY"
+        || trimmed.starts_with("HCAPTCHA_SITE_KEY_")
+        || trimmed == "STOKE_CAPTCHA_SITE_KEY"
+        || (trimmed.starts_with("STOKE_CAPTCHA_") && trimmed.ends_with("_SITE_KEY"))
+}
+
+/// Validates a CAPTCHA verification secret env var name (`spam.captcha.secret_key_env`).
+#[must_use]
+pub fn is_valid_captcha_secret_key_env(name: &str) -> bool {
+    let trimmed = name.trim();
+    if !is_valid_env_var_name(trimmed) {
+        return false;
+    }
+    trimmed == "TURNSTILE_SECRET_KEY"
+        || trimmed.starts_with("TURNSTILE_SECRET_KEY_")
+        || trimmed == "HCAPTCHA_SECRET_KEY"
+        || trimmed.starts_with("HCAPTCHA_SECRET_KEY_")
+        || trimmed == "ALTCHA_HMAC_KEY"
+        || trimmed.starts_with("ALTCHA_HMAC_KEY_")
+        || (trimmed.starts_with("STOKE_CAPTCHA_")
+            && (trimmed.ends_with("_SECRET") || trimmed.ends_with("_SECRET_KEY")))
+}
+
+/// Validates a Slack incoming webhook env var name (`connect.slack[*].webhook_env`).
+#[must_use]
+pub fn is_valid_slack_webhook_env(name: &str) -> bool {
+    let trimmed = name.trim();
+    is_valid_env_var_name(trimmed)
+        && (trimmed.starts_with("STOKE_SLACK_") || trimmed.starts_with("SLACK_WEBHOOK_"))
+}
+
+/// Validates a form webhook HMAC signing secret env var name (`connect.webhooks[*].secret_env`).
+#[must_use]
+pub fn is_valid_webhook_secret_env(name: &str) -> bool {
+    let trimmed = name.trim();
+    is_valid_env_var_name(trimmed)
+        && (trimmed.starts_with("STOKE_FORM_") || trimmed.starts_with("STOKE_WEBHOOK_"))
+        && (trimmed.ends_with("_SECRET")
+            || trimmed.ends_with("_SECRET_KEY")
+            || trimmed.ends_with("_SIGNING_SECRET"))
+}
+
+/// Validates that an email template path is safe, relative, and uses an HTML-auto-escaped
+/// extension (`.html`, `.htm`, `.jinja`, `.jinja2`, `.j2`) so `text/html` mail bodies can never
+/// render unescaped `.txt` or `.json` templates.
+#[must_use]
+pub fn is_allowed_email_template_path(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.starts_with('/')
+        || trimmed.contains("..")
+        || trimmed.contains('\\')
+        || trimmed.chars().any(char::is_control)
+    {
+        return false;
+    }
+    let ext = Path::new(trimmed)
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase());
+    matches!(
+        ext.as_deref(),
+        Some("html" | "htm" | "jinja" | "jinja2" | "j2")
+    )
+}
+
+/// Save-time SSRF validation for form Connect webhook URLs shared across Control Panel and MCP.
+///
+/// Rejects non-HTTP(S) schemes, embedded credentials, control characters, port `0`, local/internal
+/// hostnames (`localhost`, `.localhost`, `.local`, `.internal`), and any IP literal blocked by
+/// [`crate::net::is_blocked_ip`].
+pub fn validate_form_webhook_url_ssrf(raw: &str, allow_loopback: bool) -> Result<(), String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
+        return Err("webhook URL must be a valid http(s):// URL without control characters".to_owned());
+    }
+    let parsed = url::Url::parse(trimmed)
+        .map_err(|_| "webhook URL must be a valid http(s):// URL".to_owned())?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err("webhook URL must use http:// or https://".to_owned());
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err("webhook URL must not include embedded credentials".to_owned());
+    }
+    if parsed.port() == Some(0) {
+        return Err("webhook URL cannot target port 0".to_owned());
+    }
+    let Some(host) = parsed.host() else {
+        return Err("webhook URL must include a host".to_owned());
+    };
+    match host {
+        url::Host::Ipv4(v4) => {
+            if crate::net::is_blocked_ip(std::net::IpAddr::V4(v4), allow_loopback) {
+                return Err(format!("webhook host '{v4}' resolves to a private or reserved IP"));
+            }
+        }
+        url::Host::Ipv6(v6) => {
+            if crate::net::is_blocked_ip(std::net::IpAddr::V6(v6), allow_loopback) {
+                return Err(format!("webhook host '[{v6}]' resolves to a private or reserved IP"));
+            }
+        }
+        url::Host::Domain(domain) => {
+            let lower = domain.trim_end_matches('.').to_ascii_lowercase();
+            if lower.is_empty() {
+                return Err("webhook URL host cannot be empty".to_owned());
+            }
+            if !allow_loopback
+                && (lower == "localhost"
+                    || lower.ends_with(".localhost")
+                    || lower.ends_with(".local")
+                    || lower.ends_with(".internal"))
+            {
+                return Err(format!(
+                    "webhook host '{domain}' targets a local or internal domain"
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Validates a form's Automagic standalone redirect target (relative `/path` or `http(s)://...`).
@@ -638,8 +779,16 @@ impl FormConfig {
     }
 
     /// Parses and validates a [`FormConfig`] from a YAML 1.2 string.
+    ///
+    /// Always runs full validation (requiring a valid non-empty `handle`).
     pub fn from_yaml_str(yaml: &str) -> Result<Self, ModelError> {
-        Self::from_yaml_str_with_path(yaml, None)
+        let mut cfg = Self::from_yaml_str_with_path(yaml, None)?;
+        validate_form_handle(&cfg.handle)?;
+        if cfg.blueprint.trim().is_empty() {
+            cfg.blueprint = format!("forms/{}", cfg.handle);
+        }
+        cfg.validate()?;
+        Ok(cfg)
     }
 
     fn from_yaml_str_with_path(yaml: &str, path: Option<&Path>) -> Result<Self, ModelError> {
@@ -678,13 +827,25 @@ impl FormConfig {
         })?;
 
         let mut cfg = Self::from_yaml_str_with_path(&yaml, Some(safe_path.as_path()))?;
-        if cfg.handle.is_empty()
-            && let Some(stem) = safe_path
-                .relative()
-                .file_stem()
-                .and_then(|s| s.to_str())
+        let stem = safe_path
+            .relative()
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .map(str::to_owned);
+        if cfg.handle.is_empty() {
+            if let Some(stem) = stem {
+                cfg.handle = stem;
+            }
+        } else if let Some(stem) = stem
+            && cfg.handle != stem
         {
-            cfg.handle = stem.to_owned();
+            return Err(ModelError::InvalidField {
+                field: "handle",
+                message: format!(
+                    "form handle '{}' does not match filename stem '{}'",
+                    cfg.handle, stem
+                ),
+            });
         }
         validate_form_handle(&cfg.handle)?;
         if cfg.blueprint.trim().is_empty() {
@@ -697,7 +858,11 @@ impl FormConfig {
     /// Serializes this [`FormConfig`] into canonical deterministic YAML 1.2 (zero-byte round-trip).
     pub fn to_yaml_string(&self) -> Result<String, ModelError> {
         self.validate()?;
-        let mut out = serde_saphyr::to_string(self).map_err(|err| ModelError::InvalidField {
+        let mut out = serde_saphyr::to_string_with_options(
+            self,
+            crate::codec::frontmatter_serializer_options(),
+        )
+        .map_err(|err| ModelError::InvalidField {
             field: "root",
             message: format!("failed to serialize form config to YAML: {err}"),
         })?;
@@ -859,22 +1024,22 @@ impl FormConfig {
             });
         }
         if let Some(env_name) = self.spam.captcha.site_key_env.as_deref()
-            && !is_valid_env_var_name(env_name)
+            && !is_valid_captcha_site_key_env(env_name)
         {
             return Err(ModelError::InvalidField {
                 field: "spam.captcha.site_key_env",
                 message: format!(
-                    "site_key_env '{env_name}' must be an environment variable name matching ^[A-Z][A-Z0-9_]{{1,63}}$ (never a raw key)"
+                    "site_key_env '{env_name}' must be an allowed CAPTCHA site-key env var (TURNSTILE_SITE_KEY*, HCAPTCHA_SITE_KEY*, or STOKE_CAPTCHA_*_SITE_KEY)"
                 ),
             });
         }
         if let Some(env_name) = self.spam.captcha.secret_key_env.as_deref()
-            && !is_valid_env_var_name(env_name)
+            && !is_valid_captcha_secret_key_env(env_name)
         {
             return Err(ModelError::InvalidField {
                 field: "spam.captcha.secret_key_env",
                 message: format!(
-                    "secret_key_env '{env_name}' must be an environment variable name matching ^[A-Z][A-Z0-9_]{{1,63}}$ (never a raw secret)"
+                    "secret_key_env '{env_name}' must be an allowed CAPTCHA secret env var (TURNSTILE_SECRET_KEY*, HCAPTCHA_SECRET_KEY*, ALTCHA_HMAC_KEY*, or STOKE_CAPTCHA_*_SECRET[_KEY])"
                 ),
             });
         }
@@ -883,16 +1048,25 @@ impl FormConfig {
         let mut email_ids = HashSet::new();
         for rule in &self.connect.emails {
             validate_snake_handle("email rule", &rule.id)?;
+            if rule.id.len() > MAX_FORM_HANDLE_LEN {
+                return Err(ModelError::InvalidField {
+                    field: "connect.emails.id",
+                    message: format!("email rule id '{}' exceeds {MAX_FORM_HANDLE_LEN} characters", rule.id),
+                });
+            }
             if !email_ids.insert(rule.id.as_str()) {
                 return Err(ModelError::InvalidField {
                     field: "connect.emails",
                     message: format!("duplicate email rule id '{}'", rule.id),
                 });
             }
-            if rule.name.trim().is_empty() {
+            if rule.name.trim().is_empty() || rule.name.chars().count() > MAX_FORM_TITLE_CHARS {
                 return Err(ModelError::InvalidField {
                     field: "connect.emails.name",
-                    message: format!("email rule '{}' requires a non-empty name", rule.id),
+                    message: format!(
+                        "email rule '{}' name must be 1..={MAX_FORM_TITLE_CHARS} characters",
+                        rule.id
+                    ),
                 });
             }
             if rule.to.is_empty() {
@@ -938,16 +1112,12 @@ impl FormConfig {
                 });
             }
             if let Some(tpl) = rule.template.as_deref()
-                && (tpl.trim().is_empty()
-                    || tpl.contains("..")
-                    || tpl.starts_with('/')
-                    || tpl.contains('\\')
-                    || tpl.chars().any(char::is_control))
+                && !is_allowed_email_template_path(tpl)
             {
                 return Err(ModelError::InvalidField {
                     field: "connect.emails.template",
                     message: format!(
-                        "email rule '{}' template must be a safe relative path",
+                        "email rule '{}' template must be a safe relative HTML template path (.html, .htm, .jinja, .jinja2, .j2)",
                         rule.id
                     ),
                 });
@@ -966,16 +1136,25 @@ impl FormConfig {
         let mut slack_ids = HashSet::new();
         for rule in &self.connect.slack {
             validate_snake_handle("slack rule", &rule.id)?;
+            if rule.id.len() > MAX_FORM_HANDLE_LEN {
+                return Err(ModelError::InvalidField {
+                    field: "connect.slack.id",
+                    message: format!("slack rule id '{}' exceeds {MAX_FORM_HANDLE_LEN} characters", rule.id),
+                });
+            }
             if !slack_ids.insert(rule.id.as_str()) {
                 return Err(ModelError::InvalidField {
                     field: "connect.slack",
                     message: format!("duplicate slack rule id '{}'", rule.id),
                 });
             }
-            if rule.name.trim().is_empty() {
+            if rule.name.trim().is_empty() || rule.name.chars().count() > MAX_FORM_TITLE_CHARS {
                 return Err(ModelError::InvalidField {
                     field: "connect.slack.name",
-                    message: format!("slack rule '{}' requires a non-empty name", rule.id),
+                    message: format!(
+                        "slack rule '{}' name must be 1..={MAX_FORM_TITLE_CHARS} characters",
+                        rule.id
+                    ),
                 });
             }
             if rule.webhook_env.is_none()
@@ -1001,12 +1180,12 @@ impl FormConfig {
                 });
             }
             if let Some(env_name) = rule.webhook_env.as_deref()
-                && !is_valid_env_var_name(env_name)
+                && !is_valid_slack_webhook_env(env_name)
             {
                 return Err(ModelError::InvalidField {
                     field: "connect.slack.webhook_env",
                     message: format!(
-                        "webhook_env '{env_name}' must be an environment variable name matching ^[A-Z][A-Z0-9_]{{1,63}}$ (never a raw Slack webhook URL)"
+                        "webhook_env '{env_name}' must be an allowed Slack webhook env var (STOKE_SLACK_* or SLACK_WEBHOOK_*)"
                     ),
                 });
             }
@@ -1015,16 +1194,34 @@ impl FormConfig {
         let mut webhook_ids = HashSet::new();
         for rule in &self.connect.webhooks {
             validate_snake_handle("webhook rule", &rule.id)?;
+            if rule.id.len() > MAX_FORM_HANDLE_LEN {
+                return Err(ModelError::InvalidField {
+                    field: "connect.webhooks.id",
+                    message: format!("webhook rule id '{}' exceeds {MAX_FORM_HANDLE_LEN} characters", rule.id),
+                });
+            }
             if !webhook_ids.insert(rule.id.as_str()) {
                 return Err(ModelError::InvalidField {
                     field: "connect.webhooks",
                     message: format!("duplicate webhook rule id '{}'", rule.id),
                 });
             }
-            if rule.name.trim().is_empty() {
+            if rule.name.trim().is_empty() || rule.name.chars().count() > MAX_FORM_TITLE_CHARS {
                 return Err(ModelError::InvalidField {
                     field: "connect.webhooks.name",
-                    message: format!("webhook rule '{}' requires a non-empty name", rule.id),
+                    message: format!(
+                        "webhook rule '{}' name must be 1..={MAX_FORM_TITLE_CHARS} characters",
+                        rule.id
+                    ),
+                });
+            }
+            if has_header_control_chars(&rule.url) {
+                return Err(ModelError::InvalidField {
+                    field: "connect.webhooks.url",
+                    message: format!(
+                        "webhook rule '{}' URL cannot contain control characters",
+                        rule.id
+                    ),
                 });
             }
             let Ok(parsed) = url::Url::parse(rule.url.trim()) else {
@@ -1037,22 +1234,23 @@ impl FormConfig {
                 || !parsed.has_host()
                 || !parsed.username().is_empty()
                 || parsed.password().is_some()
+                || parsed.port() == Some(0)
             {
                 return Err(ModelError::InvalidField {
                     field: "connect.webhooks.url",
                     message: format!(
-                        "webhook rule '{}' URL must use http(s):// without embedded credentials",
+                        "webhook rule '{}' URL must use http(s):// without embedded credentials or port 0",
                         rule.id
                     ),
                 });
             }
             if let Some(env_name) = rule.secret_env.as_deref()
-                && !is_valid_env_var_name(env_name)
+                && !is_valid_webhook_secret_env(env_name)
             {
                 return Err(ModelError::InvalidField {
                     field: "connect.webhooks.secret_env",
                     message: format!(
-                        "secret_env '{env_name}' must be an environment variable name matching ^[A-Z][A-Z0-9_]{{1,63}}$ (never a raw secret)"
+                        "secret_env '{env_name}' must be an allowed webhook secret env var (STOKE_FORM_*_SECRET[_KEY] or STOKE_WEBHOOK_*_SECRET[_KEY])"
                     ),
                 });
             }
@@ -1068,9 +1266,12 @@ impl FormConfig {
     }
 }
 
-/// Validates a form handle (`^[a-z0-9_]+$`, 1..=64 chars).
+/// Validates a form handle (`^[a-z0-9][a-z0-9_]{0,63}$`, rejecting reserved handles like `_ephemeral`, `new`, `token`).
 pub fn validate_form_handle(handle: &str) -> Result<(), ModelError> {
-    if handle.len() > MAX_FORM_HANDLE_LEN {
+    if handle.len() > MAX_FORM_HANDLE_LEN
+        || handle.starts_with('_')
+        || matches!(handle, "_ephemeral" | "new" | "token")
+    {
         return Err(ModelError::InvalidHandle {
             kind: "form",
             value: handle.to_owned(),

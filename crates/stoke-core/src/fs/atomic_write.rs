@@ -141,6 +141,15 @@ pub fn atomic_write_bytes(path: &Path, bytes: &[u8]) -> Result<AtomicWriteResult
     atomic_write_inner(path, bytes, false, |file, data| file.write_all(data))
 }
 
+/// Atomically writes raw bytes to `path` with owner-only (`0o600`) permissions on Unix,
+/// suitable for private visitor uploads and exported PII files.
+pub fn atomic_write_bytes_private(
+    path: &Path,
+    bytes: &[u8],
+) -> Result<AtomicWriteResult, AtomicWriteError> {
+    atomic_write_inner(path, bytes, true, |file, data| file.write_all(data))
+}
+
 #[cfg(unix)]
 fn apply_target_permissions(
     file: &File,

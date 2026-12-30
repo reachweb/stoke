@@ -115,51 +115,11 @@ impl McpToken {
 
     /// Check whether this token carries the requested `scope`.
     ///
-    /// Supports exact matches (`"content:write"`), global wildcard (`"*"`), and namespace
-    /// wildcards (`"content:*"` or `"content.*"`). Rejects empty, whitespace-containing, or
-    /// malformed scope segments (such as `":*"`, `".*"`, or `"content::"`).
+    /// Delegates to [`stoke_mcp::auth::scope_list_grants`] so HTTP PAT auth and MCP caller scope
+    /// checks share a single source of truth (including excluding `mcp:submissions` from `mcp:*`).
     #[must_use]
     pub fn has_scope(&self, scope: &str) -> bool {
-        let requested = scope.trim();
-        if !is_valid_scope(requested) {
-            return false;
-        }
-
-        self.scopes_iter().any(|granted| {
-            let granted = granted.trim();
-            if granted.is_empty() {
-                return false;
-            }
-            if granted == "*" {
-                return true;
-            }
-            if let Some(prefix) = granted.strip_suffix(":*") {
-                if prefix.is_empty() || !is_valid_scope(prefix) {
-                    return false;
-                }
-                // Opt-in PII scope `mcp:submissions` MUST NEVER be matched by `mcp:*` wildcard.
-                if requested == "mcp:submissions" {
-                    return false;
-                }
-                return requested
-                    .strip_prefix(prefix)
-                    .and_then(|rest| rest.strip_prefix(':'))
-                    .is_some_and(is_valid_scope);
-            }
-            if let Some(prefix) = granted.strip_suffix(".*") {
-                if prefix.is_empty() || !is_valid_scope(prefix) {
-                    return false;
-                }
-                if requested == "mcp:submissions" {
-                    return false;
-                }
-                return requested
-                    .strip_prefix(prefix)
-                    .and_then(|rest| rest.strip_prefix('.'))
-                    .is_some_and(is_valid_scope);
-            }
-            is_valid_scope(granted) && granted == requested
-        })
+        stoke_mcp::auth::scope_list_grants(self.scopes_iter(), scope)
     }
 
     /// Check whether this token is neither revoked nor expired as of `laravel::now()`.
@@ -177,12 +137,4 @@ impl McpToken {
 
         self.expires_at.is_none_or(|expires_at| expires_at > now)
     }
-}
-
-fn is_valid_scope(scope: &str) -> bool {
-    !scope.is_empty()
-        && !scope.chars().any(char::is_whitespace)
-        && scope.split(':').all(|colon_part| {
-            !colon_part.is_empty() && colon_part.split('.').all(|dot_part| !dot_part.is_empty())
-        })
 }

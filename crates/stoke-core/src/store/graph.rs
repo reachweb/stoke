@@ -1638,8 +1638,8 @@ impl ContentGraph {
                         ),
                     });
                 }
-                Some(bp) => {
-                    if let Err(err) = bp.resolve_fields(&self.fieldsets, &self.blocks) {
+                Some(bp) => match bp.resolve_fields(&self.fieldsets, &self.blocks) {
+                    Err(err) => {
                         issues.push(ValidationDiagnostic {
                             severity: DiagnosticSeverity::Error,
                             category: DiagnosticCategory::Schema,
@@ -1653,7 +1653,29 @@ impl ContentGraph {
                                 .to_owned(),
                         });
                     }
-                }
+                    Ok(resolved) => {
+                        if form.spam.honeypot_enabled
+                            && resolved
+                                .iter()
+                                .any(|rf| rf.field.handle == form.spam.honeypot_field)
+                        {
+                            issues.push(ValidationDiagnostic {
+                                severity: DiagnosticSeverity::Error,
+                                category: DiagnosticCategory::Schema,
+                                file,
+                                field_path: Some("spam.honeypot_field".to_owned()),
+                                rule: "honeypot_field_collision".to_owned(),
+                                expected: "Honeypot field handle distinct from blueprint field handles".to_owned(),
+                                actual: form.spam.honeypot_field.clone(),
+                                message: format!(
+                                    "Form '{handle}' honeypot field '{}' collides with a data field in blueprint '{bp_key}'.",
+                                    form.spam.honeypot_field
+                                ),
+                                fix_hint: "Rename spam.honeypot_field (e.g. '_hp_website') or rename the conflicting blueprint field.".to_owned(),
+                            });
+                        }
+                    }
+                },
             }
         }
     }

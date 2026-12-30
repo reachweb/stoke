@@ -730,7 +730,7 @@ fn field_type_catalog() -> Vec<FieldTypeCatalogItemDto> {
         FieldTypeCatalogItemDto {
             value: "file".to_owned(),
             label: "File Upload".to_owned(),
-            group: "Media & Relations".to_owned(),
+            group: "Media".to_owned(),
             description: "Private or ephemeral visitor file upload".to_owned(),
         },
         FieldTypeCatalogItemDto {
@@ -1527,6 +1527,7 @@ pub async fn index(
     let mut blueprints: Vec<BlueprintListRowDto> = graph
         .blueprints
         .values()
+        .filter(|bp| bp.namespace != "forms")
         .map(|bp| {
             let (category, group_label) = group_label_for_namespace(&graph, &bp.namespace);
             let resolved_count = bp

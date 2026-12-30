@@ -65,6 +65,7 @@ import type { FieldType } from '@/types/blueprint';
 import type { SharedPageProps } from '@/types/inertia';
 import {
     isImportFieldEntry,
+    isSchemaPresentationEntry,
     type BlueprintEditPayload,
     type EditableBlueprintFieldEntry,
     type EditableInlineFieldEntry,
@@ -172,7 +173,7 @@ function collectAllHandles(sections: EditableSectionDto[]): Set<string> {
     const out = new Set<string>();
     for (const sec of sections) {
         for (const entry of sec.fields) {
-            if (!isImportFieldEntry(entry)) {
+            if (!isImportFieldEntry(entry) && !isSchemaPresentationEntry(entry)) {
                 out.add(entry.handle);
             }
         }
@@ -260,6 +261,64 @@ function SortableFieldTile({
         transform: CSS.Transform.toString(transform),
         transition,
     };
+
+    if (isSchemaPresentationEntry(entry)) {
+        return (
+            <div ref={setNodeRef} style={style} className="col-span-12">
+                <div
+                    role="button"
+                    tabIndex={0}
+                    data-builder-tile={`presentation:${entry.presentation}`}
+                    onClick={onSelect}
+                    onKeyDown={(e) => {
+                        if (e.key === 'Enter' || e.key === ' ') {
+                            e.preventDefault();
+                            onSelect();
+                        }
+                    }}
+                    className={cn(
+                        'flex items-center gap-2.5 rounded-md border border-dashed px-3 py-2.5 transition-all cursor-pointer',
+                        selected
+                            ? 'border-signal-strong bg-row-selected ring-2 ring-signal/20'
+                            : 'border-border-strong bg-subtle/40 hover:border-border-focus',
+                        isDragging && 'opacity-70 shadow-md',
+                    )}
+                >
+                    <button
+                        type="button"
+                        aria-label={`Reorder ${entry.presentation}`}
+                        onClick={(e) => e.stopPropagation()}
+                        className="inline-flex h-6 w-5 shrink-0 cursor-grab items-center justify-center rounded-xs text-ink-muted hover:text-ink"
+                        {...attributes}
+                        {...listeners}
+                    >
+                        <GripVertical className="h-3.5 w-3.5" />
+                    </button>
+                    <div className="min-w-0 flex-1">
+                        <div className="flex items-center gap-2">
+                            <span className="text-[12.5px] font-semibold capitalize text-ink">
+                                {entry.presentation}
+                            </span>
+                            {entry.text && (
+                                <span className="truncate text-xs text-ink-muted">{entry.text}</span>
+                            )}
+                        </div>
+                    </div>
+                    <button
+                        type="button"
+                        aria-label={`Remove ${entry.presentation}`}
+                        onClick={(e) => {
+                            e.stopPropagation();
+                            onRemove();
+                        }}
+                        className="inline-flex h-6 w-6 items-center justify-center rounded-xs text-ink-muted hover:bg-danger-soft hover:text-danger cursor-pointer"
+                    >
+                        <Trash2 className="h-3.5 w-3.5" />
+                    </button>
+                </div>
+            </div>
+        );
+    }
 
     if (isImportFieldEntry(entry)) {
         return (
@@ -912,7 +971,12 @@ export default function BlueprintEditPage() {
         if (!selection) return [];
         return (
             doc.sections[selection.sectionIndex]?.fields
-                .filter((e, idx): e is EditableInlineFieldEntry => !isImportFieldEntry(e) && idx !== selection.fieldIndex)
+                .filter(
+                    (e, idx): e is EditableInlineFieldEntry =>
+                        !isImportFieldEntry(e) &&
+                        !isSchemaPresentationEntry(e) &&
+                        idx !== selection.fieldIndex,
+                )
                 .map((e) => ({ handle: e.handle, display: e.display })) ?? []
         );
     }, [doc.sections, selection]);
@@ -1470,7 +1534,9 @@ export default function BlueprintEditPage() {
                                     {selectedEntry
                                         ? isImportFieldEntry(selectedEntry)
                                             ? 'Fieldset Import'
-                                            : 'Field Config'
+                                            : isSchemaPresentationEntry(selectedEntry)
+                                              ? 'Layout Item'
+                                              : 'Field Config'
                                         : 'Inspector'}
                                 </span>
                                 {selection && selectedEntry && (
@@ -1495,6 +1561,17 @@ export default function BlueprintEditPage() {
                                     <div className="flex h-full flex-col items-center justify-center text-center text-[12.5px] text-ink-muted">
                                         Select a field tile or fieldset import to configure its
                                         handle, width, validation, and conditions.
+                                    </div>
+                                ) : isSchemaPresentationEntry(selectedEntry) ? (
+                                    <div className="space-y-3 text-xs text-ink-secondary">
+                                        <div className="font-medium capitalize text-ink">
+                                            {selectedEntry.presentation}
+                                        </div>
+                                        {selectedEntry.text && <p>{selectedEntry.text}</p>}
+                                        <p className="text-ink-muted">
+                                            Presentation layout items are configured in YAML or the
+                                            Form Builder.
+                                        </p>
                                     </div>
                                 ) : isImportFieldEntry(selectedEntry) ? (
                                     <div className="space-y-4">
@@ -1566,7 +1643,8 @@ export default function BlueprintEditPage() {
                                         siblingHandles={siblingHandles}
                                         onChange={(patch) =>
                                             updateSelectedEntry((cur) =>
-                                                !isImportFieldEntry(cur)
+                                                !isImportFieldEntry(cur) &&
+                                                !isSchemaPresentationEntry(cur)
                                                     ? { ...cur, ...patch }
                                                     : cur,
                                             )

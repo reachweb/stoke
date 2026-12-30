@@ -40,8 +40,8 @@ const URL_PATTERN: &str = "^(https?://.+|/.*)$";
 /// Canonical 24-hour wall-clock time regex pattern (`HH:MM` or `HH:MM:SS`).
 const TIME_PATTERN: &str = "^([01][0-9]|2[0-3]):[0-5][0-9](:[0-5][0-9])?$";
 
-/// Canonical international/local phone regex pattern (7–32 chars, optional leading `+`).
-const PHONE_PATTERN: &str = "^\\+?[0-9\\s\\-().]{7,32}$";
+/// Canonical international/local phone regex pattern (7–32 chars, optional leading `+`, no newlines/control chars).
+const PHONE_PATTERN: &str = "^\\+?[0-9 \\-().]{7,31}$";
 
 /// Optional graph-level hints passed into [`compile_blueprint_to_json_schema`].
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -246,18 +246,20 @@ fn extract_rules(field: &FieldDefinition) -> Result<ExtractedRules, BlueprintErr
     let mut min_num: Option<f64> = None;
     let mut max_num: Option<f64> = None;
     let mut min_items = field.config.get("min_items").and_then(Value::as_u64);
-    let mut max_items = field
-        .config
-        .get("max_items")
-        .or_else(|| field.config.get("max_files"))
-        .and_then(Value::as_u64);
+    let mut max_items = match (
+        field.config.get("max_items").and_then(Value::as_u64),
+        field.config.get("max_files").and_then(Value::as_u64),
+    ) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, b) => a.or(b),
+    };
     let mut has_email = false;
     let mut has_phone = false;
     let mut has_url = false;
     let mut has_accepted = false;
     let mut has_unique = false;
     let mut regex_rules = Vec::new();
-    let mut allowed_mime_types = Vec::new();
+    let mut allowed_mime_types = extract_string_list(field.config.get("allowed_mimes"));
     let mut rule_allowed_values: Option<Vec<String>> = None;
 
     for rule in &field.validate {
@@ -1729,12 +1731,32 @@ fn generate_example_field_value(
         }
 
         FieldType::Time => {
-            let seed = field
+            let normalize_hms = |t: &str| {
+                if t.len() == 5 {
+                    format!("{t}:00")
+                } else {
+                    t.to_owned()
+                }
+            };
+            let min_t = field
                 .config
                 .get("min_time")
                 .and_then(Value::as_str)
-                .filter(|t| is_valid_wall_clock_time(t))
-                .unwrap_or("09:00");
+                .filter(|t| is_valid_wall_clock_time(t));
+            let max_t = field
+                .config
+                .get("max_time")
+                .and_then(Value::as_str)
+                .filter(|t| is_valid_wall_clock_time(t));
+            let seed = if let Some(min_v) = min_t {
+                min_v
+            } else if let Some(max_v) = max_t
+                && normalize_hms("09:00") > normalize_hms(max_v)
+            {
+                max_v
+            } else {
+                "09:00"
+            };
             Ok(Value::String(seed.to_owned()))
         }
 
@@ -2068,7 +2090,32 @@ fn is_default_compatible_with_field(
             })
         }),
         FieldType::Date => val.is_string(),
-        FieldType::Time => val.as_str().is_some_and(is_valid_wall_clock_time),
+        FieldType::Time => val.as_str().is_some_and(|s| {
+            if !is_valid_wall_clock_time(s) {
+                return false;
+            }
+            let norm = |t: &str| {
+                if t.len() == 5 {
+                    format!("{t}:00")
+                } else {
+                    t.to_owned()
+                }
+            };
+            let s_norm = norm(s);
+            if let Some(min_t) = field.config.get("min_time").and_then(Value::as_str)
+                && is_valid_wall_clock_time(min_t)
+                && s_norm < norm(min_t)
+            {
+                return false;
+            }
+            if let Some(max_t) = field.config.get("max_time").and_then(Value::as_str)
+                && is_valid_wall_clock_time(max_t)
+                && s_norm > norm(max_t)
+            {
+                return false;
+            }
+            true
+        }),
         FieldType::Asset | FieldType::File | FieldType::Entries | FieldType::Terms => {
             if field.is_multiple() {
                 val.as_array()

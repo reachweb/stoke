@@ -268,15 +268,15 @@ async fn read_form_yaml_resource(
     let form = graph.forms.get(handle).ok_or_else(|| {
         ErrorData::resource_not_found(format!("Form '{handle}' not found."), None)
     })?;
-    let fallback_yaml = form.to_yaml_string().ok();
-    let disk_rel = format!("content/forms/{handle}.yaml");
-    let yaml_text = match read_capped_safe_utf8(server.content_store().root(), &disk_rel).await {
-        Ok(Some(raw)) => raw,
-        Ok(None) => fallback_yaml.ok_or_else(|| {
-            ErrorData::resource_not_found(format!("Form config file '{disk_rel}' not found."), None)
-        })?,
-        Err(err) => return Err(err),
-    };
+    // Redact webhook URL paths/queries/credentials so `mcp:read` callers cannot harvest
+    // secret webhook endpoints embedded in `content/forms/{handle}.yaml`.
+    let redacted = crate::tools::forms::redact_form_for_mcp_read(form);
+    let yaml_text = redacted.to_yaml_string().map_err(|err| {
+        ErrorData::internal_error(
+            format!("Failed to serialize form '{handle}' as YAML: {err}"),
+            None,
+        )
+    })?;
 
     Ok(ReadResourceResult::new(vec![
         ResourceContents::text(yaml_text, full_uri).with_mime_type("application/yaml"),

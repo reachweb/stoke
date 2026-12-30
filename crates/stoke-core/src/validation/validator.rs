@@ -2,7 +2,7 @@
 //! cross-graph referential hooks.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::{Arc, LazyLock};
+use std::sync::{Arc, LazyLock, Mutex};
 
 use chrono::{DateTime, NaiveDate, SecondsFormat};
 use indexmap::IndexMap;
@@ -33,6 +33,30 @@ static SLUG_REGEX: LazyLock<Regex> =
 static COLOR_REGEX: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"^#([0-9a-fA-F]{3}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$").expect("valid color regex")
 });
+
+/// Bounded cache of compiled user Blueprint regex patterns (prevents repeated NFA compilation
+/// on public form submission / Precognition traffic while bounding memory to 512 entries).
+static COMPILED_REGEX_CACHE: LazyLock<Mutex<HashMap<String, Regex>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+fn compile_cached_regex(pattern: &str) -> Result<Regex, regex::Error> {
+    if let Ok(guard) = COMPILED_REGEX_CACHE.lock()
+        && let Some(re) = guard.get(pattern)
+    {
+        return Ok(re.clone());
+    }
+    let compiled = RegexBuilder::new(pattern)
+        .size_limit(1 << 20)
+        .dfa_size_limit(1 << 20)
+        .build()?;
+    if let Ok(mut guard) = COMPILED_REGEX_CACHE.lock() {
+        if guard.len() >= 512 {
+            guard.clear();
+        }
+        guard.insert(pattern.to_owned(), compiled.clone());
+    }
+    Ok(compiled)
+}
 
 /// Asset metadata returned by [`ReferentialLookup::asset_info`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -316,6 +340,15 @@ fn validate_value_at_depth(
     }
 
     // 3. Required empty-value check on matching scalar/container types.
+    if has_accepted && !matches!(val, FieldValue::Bool(true)) {
+        diagnostics.push(accepted_error(
+            &ctx.file,
+            field_path,
+            summarize_field_value(val),
+        ));
+        return;
+    }
+
     if is_required && is_required_value_empty(field, val) {
         diagnostics.push(required_error(
             &ctx.file,
@@ -538,11 +571,7 @@ fn validate_string_rules(
                     diagnostics.push(max_length_error(&ctx.file, field_path, *value, char_len, s));
                 }
             }
-            ValidationRule::Regex { pattern, message } => match RegexBuilder::new(pattern)
-                .size_limit(1 << 20)
-                .dfa_size_limit(1 << 20)
-                .build()
-            {
+            ValidationRule::Regex { pattern, message } => match compile_cached_regex(pattern) {
                 Ok(re) => {
                     if !re.is_match(s) {
                         diagnostics.push(regex_error(
@@ -739,6 +768,7 @@ fn validate_time_field(
     {
         diagnostics.push(time_range_error(&ctx.file, field_path, "max_time", max_t, s));
     }
+    validate_string_rules(s, field, field_path, true, ctx, diagnostics);
     check_unique_in_collection(field, val, field_path, ctx, diagnostics);
 }
 
@@ -867,7 +897,16 @@ fn validate_date_field(
                 false
             }
             FieldValue::String(s) => {
-                if parse_strict_iso_date(s).is_some() {
+                let is_range_mode =
+                    field.config.get("mode").and_then(Value::as_str) == Some("range");
+                if is_range_mode
+                    && let Some((start_s, end_s)) = s.split_once("..")
+                    && let (Some(start_d), Some(end_d)) =
+                        (parse_strict_iso_date(start_s), parse_strict_iso_date(end_s))
+                    && start_d <= end_d
+                {
+                    true
+                } else if parse_strict_iso_date(s).is_some() {
                     true
                 } else {
                     diagnostics.push(date_format_error(&ctx.file, field_path, false, s));
@@ -1883,12 +1922,21 @@ fn validate_item_bounds(
         .get("min_items")
         .and_then(Value::as_u64)
         .and_then(|v| usize::try_from(v).ok());
-    let mut max_bound: Option<usize> = field
-        .config
-        .get("max_items")
-        .or_else(|| field.config.get("max_files"))
-        .and_then(Value::as_u64)
-        .and_then(|v| usize::try_from(v).ok());
+    let mut max_bound: Option<usize> = match (
+        field
+            .config
+            .get("max_items")
+            .and_then(Value::as_u64)
+            .and_then(|v| usize::try_from(v).ok()),
+        field
+            .config
+            .get("max_files")
+            .and_then(Value::as_u64)
+            .and_then(|v| usize::try_from(v).ok()),
+    ) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, b) => a.or(b),
+    };
 
     for rule in &field.validate {
         match rule {

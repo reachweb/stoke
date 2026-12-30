@@ -1286,7 +1286,7 @@ mod tests {
             ("delete_form", false, true, false, false),
             ("query_submissions", true, false, true, false),
             ("get_submission", true, false, true, false),
-            ("triage_submission", false, false, false, false),
+            ("triage_submission", false, false, false, true),
             ("summarize_form_submissions", true, false, true, false),
             ("scaffold_template", false, false, false, false),
             ("validate_project", true, false, true, false),

@@ -39,7 +39,7 @@ use crate::http::handlers::cp::assets::{
     PUBLIC_ASSET_CACHE_CONTROL, RawAssetLookup, RawAssetServeOptions, has_hidden_path_segment,
     serve_raw_asset,
 };
-use crate::http::handlers::forms::append_clear_flash_cookie;
+use crate::http::handlers::forms::{append_clear_flash_cookie, is_https_request};
 use crate::http::handlers::http_utils::{
     extract_host, if_none_match_matches, percent_decode_utf8,
 };
@@ -832,18 +832,9 @@ fn render_matched_response(
             CACHE_CONTROL,
             HeaderValue::from_static("private, no-store"),
         );
-        let is_https = request
-            .headers()
-            .get("x-forwarded-proto")
-            .and_then(|v| v.to_str().ok())
-            .is_some_and(|p| p.trim().eq_ignore_ascii_case("https"))
-            || laravel::config()
-                .app
-                .url
-                .trim()
-                .to_ascii_lowercase()
-                .starts_with("https://");
-        append_clear_flash_cookie(headers, is_https);
+        if !is_head {
+            append_clear_flash_cookie(headers, is_https_request(request));
+        }
     } else {
         headers.insert(
             CACHE_CONTROL,

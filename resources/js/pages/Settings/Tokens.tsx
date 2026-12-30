@@ -844,7 +844,7 @@ export default function SettingsTokensPage() {
                                                     {scope.isSubmissions && (
                                                         <span
                                                             data-testid="mcp-submissions-pii-warning"
-                                                            className="inline-flex items-center gap-1 rounded border border-warning-border bg-warning-soft px-1.5 py-0.5 text-[11px] font-medium text-status-draft"
+                                                            className="inline-flex items-center gap-1 rounded border border-warning-border bg-warning-soft px-1.5 py-0.5 text-[11px] font-medium text-draft"
                                                         >
                                                             <AlertTriangle className="h-3 w-3 shrink-0" />
                                                             <span>

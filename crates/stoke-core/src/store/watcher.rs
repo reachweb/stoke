@@ -696,6 +696,12 @@ fn collect_startup_baseline(
             baseline.insert(rel, tree.content_hash.clone());
         }
     }
+    for (handle, etag) in &graph.form_etags {
+        baseline.insert(
+            PathBuf::from(format!("content/forms/{handle}.yaml")),
+            etag.clone(),
+        );
+    }
 
     // Hash small config, collection/taxonomy manifests, and schema YAML files.
     let mut small_files = vec![PathBuf::from("config/stoke.yaml")];

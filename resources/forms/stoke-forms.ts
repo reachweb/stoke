@@ -1,5 +1,5 @@
-// Stoke Forms — Opt-in progressive enhancement (< 4 KB gzipped, zero dependencies).
-// Adds: static-export token hydration, live show_when/hide_when conditions, Precognition
+// Stoke Forms — Opt-in progressive enhancement (<= 4 KB gzipped, zero dependencies).
+// Adds: fresh token/Altcha hydration, live show_when/hide_when conditions, Precognition
 // blur validation, file dropzone previews, international phone country codes, Altcha PoW,
 // and progressive AJAX submit while staying 100% functional without JavaScript.
 
@@ -18,65 +18,127 @@ const PHONE_CODES: ReadonlyArray<readonly [string, string]> = [
     ['JP', '+81'],
 ];
 
+const CONTROL_SELECTOR = 'input:not([type="hidden"]),textarea,select:not(.stoke-phone-cc)';
+
 function isTruthy(v: unknown): boolean {
     if (v === null || v === undefined || v === false || v === '') return false;
     if (Array.isArray(v)) return v.length > 0;
+    if (typeof v === 'object') return Object.keys(v as Record<string, unknown>).length > 0;
     return true;
 }
 
-function evalCond(c: Cond | null, vals: Record<string, unknown>): boolean {
+function getPath(vals: Record<string, unknown>, rawPath: string): unknown {
+    const path = rawPath.startsWith('root.') ? rawPath.slice(5) : rawPath;
+    if (Object.prototype.hasOwnProperty.call(vals, path)) return vals[path];
+    let cur: unknown = vals;
+    for (const seg of path.split('.')) {
+        if (!cur || typeof cur !== 'object' || Array.isArray(cur)) return undefined;
+        cur = (cur as Record<string, unknown>)[seg];
+    }
+    return cur;
+}
+
+function eqVal(a: unknown, b: unknown): boolean {
+    if (a === b) return true;
+    if (a === null || a === undefined || b === null || b === undefined) return false;
+    return String(a) === String(b);
+}
+
+function evalCond(c: Cond | null | undefined, vals: Record<string, unknown>): boolean {
     if (!c || typeof c !== 'object') return true;
     const eq = c.equals as { field: string; value: unknown } | undefined;
-    if (eq) return vals[eq.field] === eq.value || String(vals[eq.field] ?? '') === String(eq.value ?? '');
+    if (eq) return eqVal(getPath(vals, eq.field), eq.value);
     const neq = c.not_equals as { field: string; value: unknown } | undefined;
-    if (neq) return vals[neq.field] !== neq.value && String(vals[neq.field] ?? '') !== String(neq.value ?? '');
+    if (neq) return !eqVal(getPath(vals, neq.field), neq.value);
     const inc = c.in as { field: string; values: unknown[] } | undefined;
     if (inc) {
-        const cur = vals[inc.field];
+        const cur = getPath(vals, inc.field);
         const list = Array.isArray(cur) ? cur : [cur];
-        return list.some((x) => inc.values.some((v) => v === x || String(v) === String(x)));
+        return list.some((x) => inc.values.some((v) => eqVal(x, v)));
     }
-    if (typeof c.truthy === 'string') return isTruthy(vals[c.truthy]);
-    if (typeof c.falsy === 'string') return !isTruthy(vals[c.falsy]);
-    if (Array.isArray(c.all)) return (c.all as Cond[]).every((sub) => evalCond(sub, vals));
-    if (Array.isArray(c.any)) return (c.any as Cond[]).some((sub) => evalCond(sub, vals));
+    if (c.truthy !== undefined) {
+        const f = typeof c.truthy === 'string' ? c.truthy : (c.truthy as { field?: string })?.field;
+        return f ? isTruthy(getPath(vals, f)) : true;
+    }
+    if (typeof c.falsy === 'string') return !isTruthy(getPath(vals, c.falsy));
+    if (c.not && typeof c.not === 'object') return !evalCond(c.not as Cond, vals);
+    const allList = Array.isArray(c.all)
+        ? (c.all as Cond[])
+        : (c.all as { conditions?: Cond[] } | undefined)?.conditions;
+    if (Array.isArray(allList)) return allList.every((sub) => evalCond(sub, vals));
+    const anyList = Array.isArray(c.any)
+        ? (c.any as Cond[])
+        : (c.any as { conditions?: Cond[] } | undefined)?.conditions;
+    if (Array.isArray(anyList)) return anyList.some((sub) => evalCond(sub, vals));
     return true;
+}
+
+function nameToDotPath(raw: string): string {
+    return raw.replace(/\[\]$/, '').replace(/\[([^\]]+)\]/g, '.$1');
+}
+
+function setNested(root: Record<string, unknown>, dotPath: string, value: unknown, asArray: boolean): void {
+    const parts = dotPath.split('.').filter(Boolean);
+    if (!parts.length) return;
+    let cur = root;
+    for (let i = 0; i < parts.length - 1; i++) {
+        const k = parts[i];
+        if (k === '__proto__' || k === 'constructor' || k === 'prototype') return;
+        const next = cur[k];
+        if (!next || typeof next !== 'object' || Array.isArray(next)) cur[k] = {};
+        cur = cur[k] as Record<string, unknown>;
+    }
+    const leaf = parts[parts.length - 1];
+    if (leaf === '__proto__' || leaf === 'constructor' || leaf === 'prototype') return;
+    if (asArray) {
+        const arr = Array.isArray(cur[leaf]) ? (cur[leaf] as unknown[]) : [];
+        arr.push(value);
+        cur[leaf] = arr;
+    } else {
+        cur[leaf] = value;
+    }
 }
 
 function collectValues(form: HTMLFormElement): Record<string, unknown> {
     const out: Record<string, unknown> = {};
     const fd = new FormData(form);
     for (const [rawKey, rawVal] of fd.entries()) {
+        const isArr = rawKey.endsWith('[]');
+        const path = nameToDotPath(rawKey);
         if (rawVal instanceof File) {
-            if (rawVal.name) out[rawKey.replace(/\[\]$/, '')] = rawVal.name;
+            if (rawVal.name) setNested(out, path, rawVal.name, isArr);
             continue;
         }
-        const k = rawKey.replace(/\[\]$/, '');
-        if (rawKey.endsWith('[]')) {
-            const arr = Array.isArray(out[k]) ? (out[k] as string[]) : [];
-            arr.push(rawVal);
-            out[k] = arr;
-        } else {
-            out[k] = rawVal;
-        }
+        setNested(out, path, rawVal, isArr);
     }
     form.querySelectorAll<HTMLInputElement>('input[type="checkbox"]').forEach((cb) => {
-        if (!cb.name.endsWith('[]')) out[cb.name] = cb.checked;
+        if (!cb.disabled && cb.name && !cb.name.endsWith('[]')) {
+            setNested(out, nameToDotPath(cb.name), cb.checked, false);
+        }
     });
     return out;
+}
+
+function toggleDescribedBy(el: HTMLElement | null, id: string, add: boolean): void {
+    if (!el || !id) return;
+    const tokens = (el.getAttribute('aria-describedby') || '').split(/\s+/).filter(Boolean);
+    const next = add ? (tokens.includes(id) ? tokens : [...tokens, id]) : tokens.filter((t) => t !== id);
+    if (next.length) el.setAttribute('aria-describedby', next.join(' '));
+    else el.removeAttribute('aria-describedby');
 }
 
 function setFieldError(form: HTMLFormElement, field: string, msg: string | null): void {
     const wrap = form.querySelector<HTMLElement>(`[data-stoke-field="${CSS.escape(field)}"]`);
     if (!wrap) return;
     const errEl = wrap.querySelector<HTMLElement>('.stoke-field-error');
-    const input = wrap.querySelector<HTMLElement>('input, textarea, select');
+    const input = wrap.querySelector<HTMLElement>(CONTROL_SELECTOR);
     if (msg) {
         wrap.classList.add('stoke-field--error');
         input?.setAttribute('aria-invalid', 'true');
         if (errEl) {
             errEl.textContent = msg;
             errEl.hidden = false;
+            toggleDescribedBy(input, errEl.id, true);
         }
     } else {
         wrap.classList.remove('stoke-field--error');
@@ -84,6 +146,7 @@ function setFieldError(form: HTMLFormElement, field: string, msg: string | null)
         if (errEl) {
             errEl.textContent = '';
             errEl.hidden = true;
+            toggleDescribedBy(input, errEl.id, false);
         }
     }
 }
@@ -103,12 +166,29 @@ function setBanner(form: HTMLFormElement, kind: 'success' | 'error' | null, msg:
     banner.hidden = false;
 }
 
-async function solveAltcha(container: HTMLElement): Promise<void> {
+function safeRedirectUrl(raw: string | null | undefined): string | null {
+    if (!raw || /[\x00-\x1f\x7f]/.test(raw)) return null;
+    try {
+        const u = new URL(raw, window.location.origin);
+        return u.protocol === 'http:' || u.protocol === 'https:' ? u.href : null;
+    } catch {
+        return null;
+    }
+}
+
+async function solveAltcha(container: HTMLElement, force = false): Promise<void> {
     const raw = container.dataset.stokeAltchaChallenge;
     const hidden = container.querySelector<HTMLInputElement>('input[name="altcha"]');
-    if (!raw || !hidden || hidden.value || !crypto?.subtle) return;
+    if (!raw || !hidden || (!force && hidden.value) || !crypto?.subtle) return;
+    hidden.value = '';
     try {
-        const ch = JSON.parse(raw) as { algorithm: string; challenge: string; maxnumber: number; salt: string; signature: string };
+        const ch = JSON.parse(raw) as {
+            algorithm: string;
+            challenge: string;
+            maxnumber: number;
+            salt: string;
+            signature: string;
+        };
         const enc = new TextEncoder();
         for (let n = 0; n <= (ch.maxnumber || 25000); n++) {
             const buf = await crypto.subtle.digest('SHA-256', enc.encode(ch.salt + String(n)));
@@ -127,28 +207,33 @@ function enhanceForm(form: HTMLFormElement): void {
     if (form.dataset.stokeEnhanced === '1') return;
     form.dataset.stokeEnhanced = '1';
 
-    // 1. Lazy token hydration (for static-exported / edge-cached pages).
     const sigInput = form.querySelector<HTMLInputElement>('input[name="_stoke_form_sig"]');
+    const altEl = form.querySelector<HTMLElement>('[data-stoke-captcha="altcha"]');
     const tokenUrl = form.dataset.stokeTokenUrl;
-    if (sigInput && !sigInput.value && tokenUrl) {
-        fetch(tokenUrl, { headers: { Accept: 'application/json' }, credentials: 'same-origin' })
+
+    // 1. Always hydrate fresh single-use token + Altcha challenge from /token (static-cached & static-exported safe).
+    const hydrateToken = (): Promise<void> => {
+        if (!tokenUrl) return Promise.resolve();
+        return fetch(tokenUrl, { headers: { Accept: 'application/json' }, credentials: 'same-origin' })
             .then((r) => (r.ok ? r.json() : null))
             .then((data: { token?: string; captcha?: { altcha_challenge?: unknown } } | null) => {
-                if (data?.token) sigInput.value = data.token;
-                const altEl = form.querySelector<HTMLElement>('[data-stoke-captcha="altcha"]');
+                if (sigInput && data?.token) sigInput.value = data.token;
                 if (altEl && data?.captcha?.altcha_challenge) {
                     altEl.dataset.stokeAltchaChallenge = JSON.stringify(data.captcha.altcha_challenge);
-                    void solveAltcha(altEl);
+                    return solveAltcha(altEl, true);
                 }
             })
-            .catch(() => {});
-    }
+            .catch(() => {
+                if (altEl?.dataset.stokeAltchaChallenge) return solveAltcha(altEl);
+            });
+    };
+    let tokenReady: Promise<void> = tokenUrl
+        ? hydrateToken()
+        : altEl?.dataset.stokeAltchaChallenge
+          ? solveAltcha(altEl)
+          : Promise.resolve();
 
-    // 2. Solve embedded Altcha challenge proactively if present.
-    const altEl = form.querySelector<HTMLElement>('[data-stoke-captcha="altcha"]');
-    if (altEl?.dataset.stokeAltchaChallenge) void solveAltcha(altEl);
-
-    // 3. Live show_when / hide_when conditions.
+    // 2. Live show_when / hide_when conditions.
     const syncConditions = (): void => {
         const vals = collectValues(form);
         form.querySelectorAll<HTMLElement>('[data-stoke-show-when], [data-stoke-hide-when]').forEach((el) => {
@@ -169,7 +254,7 @@ function enhanceForm(form: HTMLFormElement): void {
     form.addEventListener('input', syncConditions);
     form.addEventListener('change', syncConditions);
 
-    // 4. File dropzone filename preview.
+    // 3. File dropzone filename preview.
     form.querySelectorAll<HTMLElement>('[data-stoke-dropzone="true"]').forEach((zone) => {
         const inp = zone.querySelector<HTMLInputElement>('input[type="file"]');
         const sub = zone.querySelector<HTMLElement>('.stoke-dropzone-sub');
@@ -180,7 +265,7 @@ function enhanceForm(form: HTMLFormElement): void {
         });
     });
 
-    // 5. Optional international phone country-code selector.
+    // 4. Optional international phone country-code selector.
     form.querySelectorAll<HTMLInputElement>('input[data-stoke-phone="true"]').forEach((inp) => {
         const def = (inp.dataset.defaultCountry || 'US').toUpperCase();
         const sel = document.createElement('select');
@@ -199,15 +284,29 @@ function enhanceForm(form: HTMLFormElement): void {
         inp.parentElement?.insertBefore(sel, inp);
     });
 
-    // 6. Precognition blur validation (`Precognition: true`).
+    // 5. Precognition blur validation (`Precognition: true`) with per-field cancellation.
+    const precogAborts = new Map<string, AbortController>();
+    const abortFieldPrecog = (field: string): void => {
+        precogAborts.get(field)?.abort();
+        precogAborts.delete(field);
+    };
+    form.addEventListener('input', (ev) => {
+        const t = ev.target;
+        if (t instanceof HTMLInputElement || t instanceof HTMLTextAreaElement || t instanceof HTMLSelectElement) {
+            if (t.name) abortFieldPrecog(nameToDotPath(t.name));
+        }
+    });
     form.addEventListener(
         'blur',
         (ev) => {
+            if (form.dataset.stokeFormJs !== 'true') return;
             const target = ev.target;
             if (!(target instanceof HTMLInputElement || target instanceof HTMLTextAreaElement || target instanceof HTMLSelectElement)) return;
             if (!target.name || target.type === 'hidden' || target.type === 'file') return;
-            const fieldName = target.name.replace(/\[\]$/, '');
-            const payload = collectValues(form);
+            const fieldName = nameToDotPath(target.name);
+            abortFieldPrecog(fieldName);
+            const ac = new AbortController();
+            precogAborts.set(fieldName, ac);
             fetch(form.action, {
                 method: 'POST',
                 headers: {
@@ -216,31 +315,42 @@ function enhanceForm(form: HTMLFormElement): void {
                     Precognition: 'true',
                     'Precognition-Validate-Only': fieldName,
                 },
-                body: JSON.stringify(payload),
+                body: JSON.stringify(collectValues(form)),
                 credentials: 'same-origin',
+                signal: ac.signal,
             })
                 .then(async (r) => {
+                    if (ac.signal.aborted) return;
                     if (r.status === 204) {
                         setFieldError(form, fieldName, null);
                     } else if (r.status === 422) {
                         const body = (await r.json()) as { errors?: Record<string, string[]> };
-                        setFieldError(form, fieldName, body.errors?.[fieldName]?.[0] ?? null);
+                        if (!ac.signal.aborted) setFieldError(form, fieldName, body.errors?.[fieldName]?.[0] ?? null);
                     }
                 })
-                .catch(() => {});
+                .catch(() => {})
+                .finally(() => {
+                    if (precogAborts.get(fieldName) === ac) precogAborts.delete(fieldName);
+                });
         },
         true,
     );
 
-    // 7. Progressive AJAX submit.
+    // 6. Progressive AJAX submit with double-submit lock & focus management.
+    let submitting = false;
     form.addEventListener('submit', async (ev) => {
         if (form.dataset.stokeFormJs !== 'true') return;
         ev.preventDefault();
-        const btn = form.querySelector<HTMLButtonElement>('button[type="submit"]');
-        if (btn) btn.disabled = true;
+        if (submitting) return;
+        submitting = true;
+        for (const ac of precogAborts.values()) ac.abort();
+        precogAborts.clear();
+        const btns = Array.from(form.querySelectorAll<HTMLButtonElement | HTMLInputElement>('button[type="submit"],input[type="submit"]'));
+        btns.forEach((b) => (b.disabled = true));
         setBanner(form, null, '');
 
         try {
+            await tokenReady;
             if (altEl?.dataset.stokeAltchaChallenge) await solveAltcha(altEl);
             const hasFiles = form.enctype === 'multipart/form-data';
             const body: BodyInit = hasFiles
@@ -268,13 +378,18 @@ function enhanceForm(form: HTMLFormElement): void {
             });
 
             if (res.ok && data.ok) {
-                if (data.redirect_url) {
-                    window.location.assign(data.redirect_url);
+                const targetUrl = safeRedirectUrl(data.redirect_url);
+                if (targetUrl) {
+                    window.location.assign(targetUrl);
                     return;
                 }
                 form.reset();
+                form.querySelectorAll<HTMLElement>('.stoke-dropzone-sub').forEach((s) => {
+                    s.textContent = 'or drop it here';
+                });
                 syncConditions();
                 setBanner(form, 'success', data.message || 'Submission received.');
+                tokenReady = hydrateToken();
             } else {
                 if (data.errors) {
                     for (const [field, msgs] of Object.entries(data.errors)) {
@@ -282,11 +397,24 @@ function enhanceForm(form: HTMLFormElement): void {
                     }
                 }
                 setBanner(form, 'error', data.message || 'Please check the form and try again.');
+                const firstInvalid = form.querySelector<HTMLElement>(
+                    '.stoke-field--error input:not([type="hidden"]),.stoke-field--error textarea,.stoke-field--error select:not(.stoke-phone-cc)',
+                );
+                if (firstInvalid) {
+                    firstInvalid.focus();
+                } else {
+                    const banner = form.querySelector<HTMLElement>('.stoke-form-banner');
+                    if (banner) {
+                        banner.tabIndex = -1;
+                        banner.focus();
+                    }
+                }
             }
         } catch {
             setBanner(form, 'error', 'Network error while submitting. Please try again.');
         } finally {
-            if (btn) btn.disabled = false;
+            submitting = false;
+            btns.forEach((b) => (b.disabled = false));
         }
     });
 }

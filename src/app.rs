@@ -45,7 +45,7 @@ use crate::models::User;
 use crate::routes;
 use crate::services::ai_audit::register_ai_audit_listeners;
 use crate::services::auth_audit::register_auth_audit_listeners;
-use crate::services::form_connect::FormConnectConfig;
+use crate::services::form_connect::{FormConnectConfig, register_form_connect_job_listeners};
 use crate::services::form_spam::FormSpamConfig;
 use crate::services::git_automation::{
     GitAutomationService, register_git_job_listeners, spawn_in_process_git_worker,
@@ -772,6 +772,7 @@ pub fn configure_with_root(root_dir: impl Into<PathBuf>) -> ApplicationBuilder {
             register_auth_audit_listeners(events);
             register_git_job_listeners(events);
             register_webhook_job_listeners(events);
+            register_form_connect_job_listeners(events);
         })
         .with_providers(move |providers| {
             providers.add(StokeCoreProvider::new(
@@ -824,7 +825,7 @@ pub fn configure_with_root(root_dir: impl Into<PathBuf>) -> ApplicationBuilder {
                     routes::web::cp_routes_with_upload_limit(route, &cp_prefix, max_upload_bytes)
                 })
                 .channels(routes::channels::routes)
-                .api(routes::api::routes)
+                .api(move |route| routes::api::routes_with_upload_limit(route, max_upload_bytes))
                 .health("/up");
         })
         .with_errors(move |errors, _| {
