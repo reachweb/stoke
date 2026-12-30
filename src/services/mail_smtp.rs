@@ -7,6 +7,7 @@ use lettre::transport::smtp::client::{Tls, TlsParameters};
 use lettre::{AsyncSmtpTransport, AsyncTransport, Tokio1Executor};
 use laravel::mail::{Email, SentMessage, Transport};
 use laravel::queue::Refused;
+use tokio::sync::OnceCell;
 
 use crate::compat::mail::{SmtpEncryption, SmtpMailerSettings};
 
@@ -14,14 +15,19 @@ use crate::compat::mail::{SmtpEncryption, SmtpMailerSettings};
 ///
 /// Uses `Email::to_mime()` so RFC 5322 headers, `multipart/alternative` HTML+text bodies,
 /// attachments, and BCC envelope secrecy match `laravel::mail` identically.
+///
+/// Validates host and TLS parameters eagerly in [`Self::from_settings`], while initializing the
+/// underlying Tokio-backed `lettre` connection pool lazily inside `async fn send` so constructing
+/// the transport outside a Tokio reactor never panics.
 pub struct LettreSmtpTransport {
-    transport: AsyncSmtpTransport<Tokio1Executor>,
+    settings: SmtpMailerSettings,
+    host: String,
+    transport: OnceCell<AsyncSmtpTransport<Tokio1Executor>>,
 }
 
 impl LettreSmtpTransport {
-    /// Builds a pooled pure-Rust SMTP transport from [`SmtpMailerSettings`].
-    ///
-    /// Fails cleanly when `MAIL_HOST` is missing or TLS/relay setup is invalid.
+    /// Validates [`SmtpMailerSettings`] (host and TLS config) and creates a pooled pure-Rust SMTP
+    /// transport. Fails cleanly when `MAIL_HOST` is missing or TLS setup is invalid.
     pub fn from_settings(settings: SmtpMailerSettings) -> laravel::Result<Self> {
         let host = settings
             .host
@@ -33,50 +39,77 @@ impl LettreSmtpTransport {
                     500,
                     Refused::new("SMTP mailer is not configured: set MAIL_HOST in .env"),
                 )
-            })?;
+            })?
+            .to_owned();
 
         if rustls::crypto::CryptoProvider::get_default().is_none() {
             let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         }
 
-        let mut builder = match settings.encryption {
-            SmtpEncryption::StartTls => {
-                let tls_params = TlsParameters::new(host.to_owned()).map_err(|err| {
-                    laravel::Error::new(
-                        500,
-                        Refused::new(format!("SMTP STARTTLS configuration error: {err}")),
-                    )
-                })?;
-                AsyncSmtpTransport::<Tokio1Executor>::builder_dangerous(host)
-                    .port(settings.port)
-                    .tls(Tls::Required(tls_params))
-            }
-            SmtpEncryption::Tls => {
-                let tls_params = TlsParameters::new(host.to_owned()).map_err(|err| {
-                    laravel::Error::new(
-                        500,
-                        Refused::new(format!("SMTP TLS configuration error: {err}")),
-                    )
-                })?;
-                AsyncSmtpTransport::<Tokio1Executor>::builder_dangerous(host)
-                    .port(settings.port)
-                    .tls(Tls::Wrapper(tls_params))
-            }
-            SmtpEncryption::None => {
-                AsyncSmtpTransport::<Tokio1Executor>::builder_dangerous(host)
-                    .port(settings.port)
-                    .tls(Tls::None)
-            }
-        }
-        .timeout(Some(settings.timeout()));
-
-        if let (Some(username), Some(password)) = (settings.username, settings.password) {
-            builder = builder.credentials(Credentials::new(username, password));
+        // Validate TLS domain/parameters eagerly so configuration mistakes fail fast.
+        if matches!(
+            settings.encryption,
+            SmtpEncryption::StartTls | SmtpEncryption::Tls
+        ) {
+            let _ = TlsParameters::new(host.clone()).map_err(|err| {
+                laravel::Error::new(
+                    500,
+                    Refused::new(format!("SMTP TLS configuration error: {err}")),
+                )
+            })?;
         }
 
         Ok(Self {
-            transport: builder.build(),
+            settings,
+            host,
+            transport: OnceCell::new(),
         })
+    }
+
+    async fn get_or_build_transport(&self) -> laravel::Result<&AsyncSmtpTransport<Tokio1Executor>> {
+        self.transport
+            .get_or_try_init(|| async {
+                let mut builder = match self.settings.encryption {
+                    SmtpEncryption::StartTls => {
+                        let tls_params = TlsParameters::new(self.host.clone()).map_err(|err| {
+                            laravel::Error::new(
+                                500,
+                                Refused::new(format!("SMTP STARTTLS configuration error: {err}")),
+                            )
+                        })?;
+                        AsyncSmtpTransport::<Tokio1Executor>::builder_dangerous(&self.host)
+                            .port(self.settings.port)
+                            .tls(Tls::Required(tls_params))
+                    }
+                    SmtpEncryption::Tls => {
+                        let tls_params = TlsParameters::new(self.host.clone()).map_err(|err| {
+                            laravel::Error::new(
+                                500,
+                                Refused::new(format!("SMTP TLS configuration error: {err}")),
+                            )
+                        })?;
+                        AsyncSmtpTransport::<Tokio1Executor>::builder_dangerous(&self.host)
+                            .port(self.settings.port)
+                            .tls(Tls::Wrapper(tls_params))
+                    }
+                    SmtpEncryption::None => {
+                        AsyncSmtpTransport::<Tokio1Executor>::builder_dangerous(&self.host)
+                            .port(self.settings.port)
+                            .tls(Tls::None)
+                    }
+                }
+                .timeout(Some(self.settings.timeout()));
+
+                if let (Some(username), Some(password)) = (
+                    self.settings.username.clone(),
+                    self.settings.password.clone(),
+                ) {
+                    builder = builder.credentials(Credentials::new(username, password));
+                }
+
+                Ok(builder.build())
+            })
+            .await
     }
 }
 
@@ -128,8 +161,9 @@ impl Transport for LettreSmtpTransport {
     async fn send(&self, email: &Email) -> laravel::Result<SentMessage> {
         let envelope = build_smtp_envelope(email)?;
         let mime = email.to_mime().await?;
+        let transport = self.get_or_build_transport().await?;
 
-        match self.transport.send_raw(&envelope, &mime).await {
+        match transport.send_raw(&envelope, &mime).await {
             Ok(response) => {
                 let provider_id = response
                     .message()
@@ -171,7 +205,7 @@ mod tests {
     }
 
     #[test]
-    fn builds_transport_for_all_three_encryption_modes() {
+    fn constructs_outside_tokio_runtime_for_all_three_encryption_modes() {
         for mode in [
             SmtpEncryption::StartTls,
             SmtpEncryption::Tls,
@@ -186,6 +220,26 @@ mod tests {
                 timeout_secs: 10,
             };
             assert!(LettreSmtpTransport::from_settings(settings).is_ok());
+        }
+    }
+
+    #[tokio::test]
+    async fn initializes_pooled_transport_inside_tokio_runtime() {
+        for mode in [
+            SmtpEncryption::StartTls,
+            SmtpEncryption::Tls,
+            SmtpEncryption::None,
+        ] {
+            let settings = SmtpMailerSettings {
+                host: Some("smtp.example.com".to_owned()),
+                port: mode.default_port(),
+                username: Some("user".to_owned()),
+                password: Some("pass".to_owned()),
+                encryption: mode,
+                timeout_secs: 10,
+            };
+            let smtp = LettreSmtpTransport::from_settings(settings).unwrap();
+            assert!(smtp.get_or_build_transport().await.is_ok());
         }
     }
 }

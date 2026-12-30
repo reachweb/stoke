@@ -331,7 +331,7 @@ async fn blueprint_builder_round_trips_yaml_reloads_store_and_enforces_reserved_
         edit_json.assert_ok();
         let edit_body: Value = edit_json.json();
         let etag = edit_body["schema"]["etag"].as_str().expect("etag").to_owned();
-        assert_eq!(edit_body["fieldTypes"].as_array().unwrap().len(), 18);
+        assert_eq!(edit_body["fieldTypes"].as_array().unwrap().len(), 20);
 
         // 3. POST /cp/blueprints/preview validates & compiles YAML + JSON Schema without writing disk
         let preview_resp = app

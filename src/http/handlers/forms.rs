@@ -30,6 +30,7 @@ use laravel::http::{IntoResponse, Json, Request, Response, StatusCode};
 use laravel::routing::Params;
 use minijinja::Value as MiniJinjaValue;
 use serde_json::{Map as JsonMap, Value as JsonValue, json};
+use subtle::ConstantTimeEq as _;
 use stoke_core::config::SiteConfig;
 use stoke_core::models::{FormConfig, FormRuntimeStatus};
 use stoke_core::schema::{
@@ -1190,6 +1191,10 @@ async fn handle_submission(
                 );
             }
             Err(err) => {
+                let upload_svc = FormUploadService::new(state.root_dir.as_ref());
+                for rec in &upload_records {
+                    let _ = upload_svc.delete_upload_file(rec).await;
+                }
                 tracing::error!(error = %err, form = %form.handle, "failed to store form submission");
                 return error_response(
                     wants_json,
@@ -1264,8 +1269,18 @@ async fn handle_submission(
                 data: coerced_data,
                 file_ids: stored_file_ids.clone(),
             };
-            if let Err(err) = FormConnectService::dispatch_passthrough(&form, snap).await {
-                tracing::warn!(error = %err, form = %form.handle, "failed dispatching passthrough Connect deliveries");
+            let emails_queued = match FormConnectService::dispatch_passthrough(&form, snap).await {
+                Ok(report) => report.emails_queued,
+                Err(err) => {
+                    tracing::warn!(error = %err, form = %form.handle, "failed dispatching passthrough Connect deliveries");
+                    0
+                }
+            };
+            if emails_queued == 0 && !upload_records.is_empty() {
+                let upload_svc = FormUploadService::new(state.root_dir.as_ref());
+                for rec in &upload_records {
+                    let _ = upload_svc.delete_upload_file(rec).await;
+                }
             }
             let _ = webhooks
                 .enqueue_event(
@@ -1506,7 +1521,10 @@ fn parse_multipart_parts(
     while search_from + delim_bytes.len() <= body.len() {
         if let Some(rel) = find_subsequence(&body[search_from..], delim_bytes) {
             let pos = search_from + rel;
-            positions.push(pos);
+            let line_anchored = pos == 0 || body[pos - 1] == b'\n';
+            if line_anchored {
+                positions.push(pos);
+            }
             search_from = pos + delim_bytes.len();
         } else {
             break;
@@ -1566,7 +1584,7 @@ fn parse_multipart_parts(
 
         if let Some(fname) = filename {
             let clean_name = raw_name.strip_suffix("[]").unwrap_or(&raw_name).to_owned();
-            if !fname.trim().is_empty() && !value_bytes.is_empty() {
+            if !fname.trim().is_empty() {
                 files.push(RawUploadedPart {
                     field_handle: clean_name,
                     filename: fname,
@@ -2141,9 +2159,12 @@ fn sanitize_same_origin_redirect(
             .trim_end_matches(']')
             .eq_ignore_ascii_case(&req_host_only)
     {
-        let path = parsed.path();
-        if is_safe_relative_path(path) {
-            return Some(path.to_owned());
+        let candidate = match parsed.query() {
+            Some(q) if !q.is_empty() => format!("{}?{q}", parsed.path()),
+            _ => parsed.path().to_owned(),
+        };
+        if is_safe_relative_path(&candidate) {
+            return Some(candidate);
         }
     }
 
@@ -2159,6 +2180,9 @@ fn is_safe_relative_path(raw: &str) -> bool {
 
 fn is_safe_configured_redirect_url(raw: &str) -> bool {
     let trimmed = raw.trim();
+    if trimmed.chars().any(char::is_control) {
+        return false;
+    }
     if is_safe_relative_path(trimmed) {
         return true;
     }
@@ -2167,6 +2191,10 @@ fn is_safe_configured_redirect_url(raw: &str) -> bool {
 
 /// Read-only lookup of an authenticated user ID from an existing encrypted Laravel session cookie
 /// WITHOUT starting a session or emitting any `Set-Cookie` header to anonymous visitors.
+///
+/// Cryptographically verifies `laravel-rust`'s `HMAC-SHA1(key, cookie_name || "v2")|` cookie-name
+/// binding prefix across all configured encrypter keys so an encrypted cookie minted under another
+/// name can never spoof a session ID.
 async fn resolve_authenticated_user_id_readonly(request: &Request) -> Option<i64> {
     let config = laravel::config();
     let cookie_name = config.session.cookie.as_str();
@@ -2176,9 +2204,16 @@ async fn resolve_authenticated_user_id_readonly(request: &Request) -> Option<i64
         .map(|(_, v)| v.into_owned())
         .unwrap_or(raw_cookie);
 
-    // Decrypt using Laravel's configured encrypter (`<hmac_sha1_hex>|<plaintext>`).
-    let decrypted = laravel::crypt::decrypt_string(&decoded_cookie).ok()?;
-    let (_, value) = decrypted.split_once('|')?;
+    let encrypter = request.encrypter().ok()?;
+    let decrypted = encrypter.decrypt_string(&decoded_cookie).ok()?;
+    let (prefix_hex, value) = decrypted.split_once('|')?;
+    let expected_match = encrypter.keys().any(|key| {
+        let expected = laravel_cookie_prefix_hex(cookie_name, key);
+        bool::from(prefix_hex.as_bytes().ct_eq(expected.as_bytes()))
+    });
+    if !expected_match {
+        return None;
+    }
 
     match config.session.driver {
         SessionDriver::Database => {
@@ -2391,4 +2426,189 @@ fn is_published_public_entry(graph: &ContentGraph, entry_id: &str, now: DateTime
 fn current_utc() -> DateTime<Utc> {
     crate::compat::workflow::jiff_to_chrono(laravel::now().timestamp())
         .unwrap_or_else(|_| Utc::now())
+}
+
+/// Computes `hex(HMAC-SHA1(key, cookie_name || "v2"))` matching `laravel-rust-http`'s
+/// `EncryptCookies` cookie-name binding prefix.
+fn laravel_cookie_prefix_hex(cookie_name: &str, key: &[u8]) -> String {
+    let mut msg = Vec::with_capacity(cookie_name.len() + 2);
+    msg.extend_from_slice(cookie_name.as_bytes());
+    msg.extend_from_slice(b"v2");
+    hex::encode(hmac_sha1(key, &msg))
+}
+
+fn hmac_sha1(key: &[u8], message: &[u8]) -> [u8; 20] {
+    let mut key_block = [0u8; 64];
+    if key.len() > 64 {
+        let hashed = sha1_digest(key);
+        key_block[..20].copy_from_slice(&hashed);
+    } else {
+        key_block[..key.len()].copy_from_slice(key);
+    }
+
+    let mut ipad = [0x36u8; 64];
+    let mut opad = [0x5cu8; 64];
+    for i in 0..64 {
+        ipad[i] ^= key_block[i];
+        opad[i] ^= key_block[i];
+    }
+
+    let mut inner = Vec::with_capacity(64 + message.len());
+    inner.extend_from_slice(&ipad);
+    inner.extend_from_slice(message);
+    let inner_hash = sha1_digest(&inner);
+
+    let mut outer = [0u8; 84];
+    outer[..64].copy_from_slice(&opad);
+    outer[64..].copy_from_slice(&inner_hash);
+    sha1_digest(&outer)
+}
+
+fn sha1_digest(data: &[u8]) -> [u8; 20] {
+    let mut h0: u32 = 0x6745_2301;
+    let mut h1: u32 = 0xEFCD_AB89;
+    let mut h2: u32 = 0x98BA_DCFE;
+    let mut h3: u32 = 0x1032_5476;
+    let mut h4: u32 = 0xC3D2_E1F0;
+
+    let bit_len = (data.len() as u64).wrapping_mul(8);
+    let mut padded = Vec::with_capacity(data.len() + 72);
+    padded.extend_from_slice(data);
+    padded.push(0x80);
+    while (padded.len() % 64) != 56 {
+        padded.push(0);
+    }
+    padded.extend_from_slice(&bit_len.to_be_bytes());
+
+    let mut w = [0u32; 80];
+    for chunk in padded.as_chunks::<64>().0 {
+        for (i, word) in chunk.as_chunks::<4>().0.iter().enumerate() {
+            w[i] = u32::from_be_bytes(*word);
+        }
+        for i in 16..80 {
+            w[i] = (w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16]).rotate_left(1);
+        }
+
+        let (mut a, mut b, mut c, mut d, mut e) = (h0, h1, h2, h3, h4);
+        for (i, &wi) in w.iter().enumerate() {
+            let (f, k) = match i {
+                0..=19 => ((b & c) | ((!b) & d), 0x5A82_7999u32),
+                20..=39 => (b ^ c ^ d, 0x6ED9_EBA1u32),
+                40..=59 => ((b & c) | (b & d) | (c & d), 0x8F1B_BCDC),
+                _ => (b ^ c ^ d, 0xCA62_C1D6u32),
+            };
+            let temp = a
+                .rotate_left(5)
+                .wrapping_add(f)
+                .wrapping_add(e)
+                .wrapping_add(k)
+                .wrapping_add(wi);
+            e = d;
+            d = c;
+            c = b.rotate_left(30);
+            b = a;
+            a = temp;
+        }
+
+        h0 = h0.wrapping_add(a);
+        h1 = h1.wrapping_add(b);
+        h2 = h2.wrapping_add(c);
+        h3 = h3.wrapping_add(d);
+        h4 = h4.wrapping_add(e);
+    }
+
+    let mut out = [0u8; 20];
+    out[0..4].copy_from_slice(&h0.to_be_bytes());
+    out[4..8].copy_from_slice(&h1.to_be_bytes());
+    out[8..12].copy_from_slice(&h2.to_be_bytes());
+    out[12..16].copy_from_slice(&h3.to_be_bytes());
+    out[16..20].copy_from_slice(&h4.to_be_bytes());
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hmac_sha1_matches_rfc_2202_test_vector_2() {
+        // RFC 2202 Case 2: key = "Jefe", data = "what do ya want for nothing?"
+        let mac = hmac_sha1(b"Jefe", b"what do ya want for nothing?");
+        assert_eq!(hex::encode(mac), "effcdf6ae5eb2fa2d27416d5f184df9c259a7c79");
+    }
+
+    #[test]
+    fn cookie_prefix_binds_cookie_name_distinctly() {
+        let key = [7u8; 32];
+        let sess = laravel_cookie_prefix_hex("laravel_session", &key);
+        let other = laravel_cookie_prefix_hex("xsrf_token", &key);
+        assert_eq!(sess.len(), 40);
+        assert_ne!(sess, other);
+    }
+
+    #[test]
+    fn redirect_sanitizers_block_open_redirects_and_control_chars() {
+        assert_eq!(
+            sanitize_same_origin_redirect(Some("//evil.example/phish"), None, "example.com"),
+            None
+        );
+        assert_eq!(
+            sanitize_same_origin_redirect(Some("https://evil.example"), None, "example.com"),
+            None
+        );
+        assert_eq!(
+            sanitize_same_origin_redirect(
+                None,
+                Some("https://example.com/events/workshop?tab=rsvp"),
+                "example.com",
+            ),
+            Some("/events/workshop?tab=rsvp".to_owned())
+        );
+        assert!(!is_safe_configured_redirect_url("javascript:alert(1)"));
+        assert!(!is_safe_configured_redirect_url(
+            "https://example.com/ok\r\nSet-Cookie: a=b"
+        ));
+        assert!(is_safe_configured_redirect_url("https://example.com/thanks"));
+        assert!(is_safe_configured_redirect_url("/thanks"));
+    }
+
+    #[test]
+    fn multipart_parser_ignores_midline_boundary_and_keeps_empty_named_file() {
+        let boundary = "StokeBnd";
+        let payload = concat!(
+            "--StokeBnd\r\n",
+            "Content-Disposition: form-data; name=\"message\"\r\n\r\n",
+            "Line with --StokeBnd inside text\r\n",
+            "--StokeBnd\r\n",
+            "Content-Disposition: form-data; name=\"doc\"; filename=\"empty.pdf\"\r\n\r\n",
+            "\r\n",
+            "--StokeBnd--\r\n",
+        );
+        let mut raw = IndexMap::new();
+        let mut nested = HashMap::new();
+        let mut files = Vec::new();
+        let (mut tok, mut redir, mut hp, mut cap) = (None, None, None, None);
+
+        parse_multipart_parts(
+            payload.as_bytes(),
+            boundary,
+            "_hp_website",
+            &mut raw,
+            &mut nested,
+            &mut files,
+            &mut tok,
+            &mut redir,
+            &mut hp,
+            &mut cap,
+        )
+        .unwrap();
+
+        assert_eq!(
+            raw.get("message").and_then(|v| v.first()).map(String::as_str),
+            Some("Line with --StokeBnd inside text")
+        );
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].filename, "empty.pdf");
+        assert!(files[0].bytes.is_empty());
+    }
 }

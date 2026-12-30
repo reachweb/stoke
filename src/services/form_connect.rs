@@ -172,6 +172,7 @@ pub struct FormConnectSnapshot {
 #[derive(Debug, Clone, Default)]
 pub struct ConnectDispatchReport {
     pub delivery_ids: Vec<String>,
+    pub emails_queued: usize,
     pub skipped_rules: usize,
 }
 
@@ -671,6 +672,7 @@ impl FormConnectService {
                     .dispatch()
                     .await
                     .map_err(|e| FormConnectError::Database(e.to_string()))?;
+                report.emails_queued += 1;
                 report.delivery_ids.push(delivery.delivery_id);
             }
         }
@@ -781,6 +783,7 @@ impl FormConnectService {
                     .dispatch()
                     .await
                     .map_err(|e| FormConnectError::Database(e.to_string()))?;
+                report.emails_queued += 1;
                 report.delivery_ids.push(delivery.delivery_id);
             }
         }
