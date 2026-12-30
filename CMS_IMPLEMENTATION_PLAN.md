@@ -21,8 +21,8 @@ Update counts and statuses as tasks are completed. Pick the first unchecked task
 | **Phase 6** | End-to-End Agent Benchmark, Security Hardening & Production Readiness | `1R + 5T` | 6 | `6 / 6` | `Complete` |
 | **v0.2** | Visual Click-to-Edit Overlays in Split-Screen Live Preview | `1T` | 1 | `1 / 1` | `Complete` |
 | **Phase 10** | MCP Prompts, `update_asset_meta` & Durable Bulk AI Workflows | `1R + 6T` | 7 | `7 / 7` | `Complete` |
-| **Phase 11** | Forms Engine (Forms 2.0 + Easy Forms), Automagic URLs, Connect, Anti-Spam & MCP | `1R + 9T` | 10 | `9 / 10` | `In Progress` |
-| **Total** | **All Phases + v0.2 + Phases 10–11** | **`11R + 73T`** | **84** | **`83 / 84`** | **`In Progress`** |
+| **Phase 11** | Forms Engine (Forms 2.0 + Easy Forms), Automagic URLs, Connect, Anti-Spam & MCP | `1R + 9T` | 10 | `10 / 10` | `Complete` |
+| **Total** | **All Phases + v0.2 + Phases 10–11** | **`11R + 73T`** | **84** | **`84 / 84`** | **`Complete`** |
 
 ---
 
@@ -2202,7 +2202,7 @@ All prompts below follow the locked **`Stoke: Ink and Coral`** Design Guide (`01
 
 ##### Wave 4 — MCP Server (`mcp:submissions`), CLI, Agent Skills, Security Audit & E2E
 
-- [ ] **T11.9 — Implement MCP Form & Submission Tools (`mcp:submissions`), CLI Commands, Agent Skills & Security/E2E Suite**
+- [x] **T11.9 — Implement MCP Form & Submission Tools (`mcp:submissions`), CLI Commands, Agent Skills & Security/E2E Suite**
   - **Depends on:** T11.1–T11.8
   - **Files:** `crates/stoke-mcp/src/{auth,server,resources}.rs`, `crates/stoke-mcp/src/tools/forms.rs`, `src/services/mcp_sinks.rs`, `src/console/{mcp,forms}.rs`, `src/http/handlers/cp/ai_inbox.rs`, `resources/js/pages/Settings/Tokens.tsx`, `.agents/skills/stoke-{architecture,blueprints,content-modeling,templating,control-panel}/SKILL.md`, `docs/{MCP_GUIDE,BLUEPRINT_REFERENCE,DEPLOYMENT}.md`, `tests/integration/{mcp_http_transport,security_suite,forms_e2e}.rs`, `e2e/forms.spec.ts`
   - **Steps:**
