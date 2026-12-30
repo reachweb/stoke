@@ -33,13 +33,23 @@ cargo build --release --bin stoke
 
 Put `stoke` on your `PATH` (for example, `export PATH="$PWD/target/release:$PATH"` or `cargo install --path .`) so `.mcp.json`, `herd.yml`, and terminal commands find it directly.
 
-## 2. Initialize a site workspace (`stoke init`)
+## 2. Create a new site (`stoke new` or `stoke init`)
 
-Create an empty directory and scaffold a starter site. Stoke ships three presets:
+The fastest way to start is the interactive `stoke new <name>` wizard. It creates `<name>` (or uses it if empty, aborting if non-empty), prompts for your website's display name, explains each starter preset before you choose one, optionally creates your first super-admin account, writes `.env` with a fresh `APP_KEY`, runs SQLite migrations, and validates the site:
+
+```bash
+stoke new fieldnotes
+cd fieldnotes
+stoke serve
+```
+
+Stoke ships three starter presets:
 
 - `minimal`: Home (`/`), structured Pages (`/{parent_uri}/{slug}`), dated Articles (`/articles/{slug}`), `seo` fieldset, `hero` and `callout` blocks, and MiniJinja templates (Tailwind CSS v4 via Vite+ by default, or static CSS with `--frontend none`).
 - `editorial`: Adds a `tags` taxonomy (`/tags/{slug}`), tag index/term templates, and sample articles.
 - `agency`: Adds `tags`, a `case_studies` collection (`/work/{slug}`), and a `feature_grid` block.
+
+For scripted setups or initializing an existing directory in place, use `stoke init`:
 
 ```bash
 mkdir -p ~/sites/fieldnotes && cd ~/sites/fieldnotes
@@ -48,36 +58,23 @@ stoke init --name "Fieldnotes" --preset editorial
 
 `stoke init` won't overwrite existing files unless you pass `--force`. By default (`--frontend vite`), it scaffolds a Vite+ (`vp`) and Tailwind CSS v4 starter (`package.json`, `vite.config.js`, `resources/css/site.css`, `resources/js/site.js`, `public/favicon.svg`) along with a pre-compiled `public/build/` bundle so `stoke serve` renders styled HTML before `npm install`. Pass `--frontend none` for static CSS (`public/css/site.css`) with no Node toolchain.
 
-Alongside `config/stoke.yaml`, Blueprints, sample content, and MiniJinja templates (`{{ vite(...) }}` / `{{ asset(...) }}`), `stoke init` writes:
+Alongside `config/stoke.yaml`, Blueprints, sample content, and MiniJinja templates (`{{ vite(...) }}` / `{{ asset(...) }}`), `stoke new` and `stoke init` write:
 
+- `.env` (with a fresh CSPRNG `APP_KEY` and SQLite defaults) and `.env.example`
 - `.mcp.json`: `stdio` MCP client config (`stoke mcp`)
 - `herd.yml`: Laravel Herd config (`stoke serve --port {{port}}`)
 - `AGENTS.md` and `CLAUDE.md`: short entry guides for coding agents
 - `.agents/skills/stoke-*/SKILL.md`: six Agent Skills (`stoke-architecture`, `stoke-blueprints`, `stoke-content-modeling`, `stoke-templating`, `stoke-media-seo`, `stoke-control-panel`)
 
-`stoke init` runs `stoke validate` at the end to verify the new workspace has no errors.
+Both commands run `stoke validate` at the end to verify the new workspace has no errors.
 
-## 3. Configure `.env`, migrate, and create an admin
+## 3. Database migrations and admin setup (when using `stoke init`)
 
-Create `.env` and run the SQLite migrations (`storage/stoke.sqlite`):
+If you used `stoke new`, your `.env` and SQLite database (`storage/stoke.sqlite`) are already migrated (and your admin account is already created if you opted in). Skip straight to step 4.
+
+If you used `stoke init` (or cloned an existing repository), run the operational SQLite migrations:
 
 ```bash
-cat <<'EOF' > .env
-APP_NAME=Fieldnotes
-APP_ENV=local
-APP_DEBUG=true
-APP_URL=http://127.0.0.1:8000
-APP_LOCALE=en
-APP_FALLBACK_LOCALE=en
-DB_CONNECTION=sqlite
-DB_DATABASE=storage/stoke.sqlite
-SESSION_DRIVER=database
-CACHE_STORE=database
-QUEUE_CONNECTION=database
-BROADCAST_CONNECTION=discard
-EOF
-
-stoke key:generate
 stoke migrate --force
 ```
 
@@ -86,13 +83,9 @@ Create the first Control Panel admin in either of two ways:
 - **Browser wizard:** Start the server and open `http://127.0.0.1:8000/cp/setup`.
 - **CLI (`stoke user:create`):**
   ```bash
-  stoke user:create \
-    --name "Alex Rivera" \
-    --email "alex@fieldnotes.test" \
-    --password "choose-a-strong-passphrase" \
-    --super
+  stoke user:create --super
   ```
-  Passwords must be at least 12 characters.
+  Omitted fields (`--name`, `--email`, `--password`) are prompted interactively; passwords must be at least 12 characters. You can also pass `--name`, `--email`, and `--password` explicitly for non-interactive scripts.
 
 > **Using Laravel Herd:** Plain HTTP (`APP_URL=http://<site>.test`) works out of the box — Stoke automatically disables Inertia browser-history encryption on non-HTTPS non-loopback hosts where `window.crypto.subtle` is unavailable. If you enable HTTPS with `herd secure`, set both `APP_URL=https://<site>.test` and `STOKE_TRUSTED_PROXIES=127.0.0.1` in `.env` (then run `herd restart`) so Stoke trusts Herd's local `X-Forwarded-Proto: https` header for redirects and encrypted history.
 

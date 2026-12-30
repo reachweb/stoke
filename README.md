@@ -35,14 +35,13 @@ grep "stoke-${VERSION}-${TARGET}.tar.gz" SHA256SUMS.txt | shasum -a 256 -c - # L
 tar -xzf "stoke-${VERSION}-${TARGET}.tar.gz"
 install -m 755 "stoke-${VERSION}-${TARGET}/stoke" /usr/local/bin/stoke
 
-# 2. Initialize a new workspace (presets: minimal, editorial, agency) and start serving
-mkdir -p my-site && cd my-site
-stoke init --name "Fieldnotes" --preset editorial
-cp "../stoke-${VERSION}-${TARGET}/.env.example" .env
-stoke key:generate
-stoke migrate --force
+# 2. Create a new project interactively (website name, preset, and optional admin account)
+stoke new my-site
+cd my-site
 stoke serve
 ```
+
+> Prefer non-interactive scaffolding inside an existing directory? Use `stoke init --name "Fieldnotes" --preset editorial`, then `stoke migrate --force` and `stoke serve`.
 
 ### Option B: Build from source
 
@@ -54,16 +53,11 @@ git clone https://github.com/reachweb/stoke.git stoke && cd stoke
 npm ci && npm run build
 cargo build --release --bin stoke
 
-# 2. Initialize a new workspace (presets: minimal, editorial, agency)
-mkdir -p ../my-site && cd ../my-site
-../stoke/target/release/stoke init --name "Fieldnotes" --preset editorial
+# 2. Create a new project interactively (scaffolds .env, runs migrations, and optionally creates an admin)
+../stoke/target/release/stoke new ../my-site
+cd ../my-site
 
-# 3. Configure environment and run operational SQLite migrations
-cp ../stoke/.env.example .env
-../stoke/target/release/stoke key:generate
-../stoke/target/release/stoke migrate --force
-
-# 4. Serve immediately with the prebuilt starter bundle, or run Vite+ HMR + Stoke together
+# 3. Serve immediately with the prebuilt starter bundle, or run Vite+ HMR + Stoke together
 ../stoke/target/release/stoke serve
 # Or for live Tailwind CSS v4 + JS HMR:
 npm install && ../stoke/target/release/stoke dev

@@ -1305,6 +1305,22 @@ async fn cli_user_create_secret_password_prompt_and_user_role_console_search(
     assert_eq!(audit.target_path.as_deref(), Some(format!("users/{user_id}").as_str()));
     assert_eq!(audit.outcome, "ok");
 
+    // 3. `user:create --super` without `--name`, `--email`, or `--password` prompts interactively
+    //    for all three fields and creates a working super-admin account.
+    let interactive_super = app
+        .command("user:create --super --json")
+        .expects_question("Name", "Interactive Admin")
+        .expects_question("Email address", "InteractiveAdmin@Fieldnotes.Dev")
+        .expects_password("Password", "InteractiveSuperPass2026!")
+        .await;
+    interactive_super.assert_successful();
+
+    let super_json: Value =
+        serde_json::from_str(interactive_super.output()).expect("parse interactive super json");
+    assert_eq!(super_json["name"], "Interactive Admin");
+    assert_eq!(super_json["email"], "interactiveadmin@fieldnotes.dev");
+    assert_eq!(super_json["is_super_admin"], true);
+
     Ok(())
 }
 

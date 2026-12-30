@@ -758,3 +758,395 @@ async fn cli_version_and_help_report_stoke_brand_and_version() {
     sub_help.assert_successful();
     assert!(sub_help.output().contains("Serve the application"));
 }
+
+fn parse_scaffolded_env_pairs(workspace: &Path) -> Vec<(String, String)> {
+    let env_raw = fs::read_to_string(workspace.join(".env")).expect("read scaffolded .env");
+    let mut pairs = Vec::new();
+    for line in env_raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if let Some((k, v)) = trimmed.split_once('=') {
+            let val = v.trim();
+            let unquoted = val
+                .strip_prefix('"')
+                .and_then(|s| s.strip_suffix('"'))
+                .unwrap_or(val);
+            pairs.push((k.trim().to_owned(), unquoted.to_owned()));
+        }
+    }
+    pairs
+}
+
+#[laravel::test]
+async fn stoke_new_interactive_creates_missing_folder_explains_presets_and_seeds_admin()
+-> laravel::Result<()> {
+    let host_dir = TempDir::new().expect("host temp dir");
+    let parent_dir = TempDir::new().expect("parent temp dir");
+    let target = parent_dir.path().join("fieldnotes-journal");
+    assert!(!target.exists());
+
+    let cli_app = build_cli_app(host_dir.path());
+    let target_str = target.to_string_lossy().into_owned();
+
+    let res = cli_app
+        .command_args(["new", &target_str])
+        .expects_question("What is the name of your website?", "Fieldnotes Journal")
+        .expects_choice(
+            "Which starter preset would you like to use?",
+            ScaffoldPreset::Editorial,
+        )
+        .expects_confirmation("Would you like to create an admin account?", true)
+        .expects_question("Admin name", "Ada Lovelace")
+        .expects_question("Admin email", "Ada@Fieldnotes.Test")
+        .expects_password("Admin password", "StrongNewSitePass2026!")
+        .await;
+    res.assert_successful();
+
+    let stderr = res.error_output();
+    assert!(
+        stderr.contains("Starter presets"),
+        "expected preset overview note before selection, got:\n{stderr}"
+    );
+    for preset in ScaffoldPreset::ALL {
+        assert!(
+            stderr.contains(preset.title()) && stderr.contains(preset.description()),
+            "expected preset {} explanation in output, got:\n{stderr}",
+            preset.title()
+        );
+    }
+    assert!(
+        stderr.contains("Ada Lovelace") && stderr.contains("ada@fieldnotes.test"),
+        "expected admin summary on stderr, got:\n{stderr}"
+    );
+    assert!(
+        !stderr.contains("StrongNewSitePass2026!"),
+        "plaintext admin password must never appear in CLI output:\n{stderr}"
+    );
+
+    assert!(target.join("config/stoke.yaml").is_file());
+    assert!(target.join(".env").is_file());
+    assert!(target.join("storage/stoke.sqlite").is_file());
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let db_mode = fs::metadata(target.join("storage/stoke.sqlite"))
+            .expect("stat sqlite")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(
+            db_mode, 0o600,
+            "newly migrated storage/stoke.sqlite should be owner-only (0600)"
+        );
+    }
+
+    // Boot the newly created site using ONLY its scaffolded `.env` (no test DB overrides)
+    // and verify both the editorial public site and CP sign-in with the created super-admin.
+    let env_pairs = parse_scaffolded_env_pairs(&target);
+    let site_app = app::app::configure_with_root(&target)
+        .replace_env(laravel::config::Env::from_iter(env_pairs))
+        .create();
+
+    let home = site_app.get("/").await;
+    home.assert_ok();
+    assert!(
+        home.text().contains("Fieldnotes Journal"),
+        "homepage should reflect chosen website name"
+    );
+    site_app.get("/tags").await.assert_ok();
+
+    // Admin already exists, so `/cp/login` renders directly instead of redirecting to `/cp/setup`.
+    site_app.get("/cp/login").await.assert_ok();
+
+    site_app
+        .post("/cp/login")
+        .form([
+            ("email", "ada@fieldnotes.test"),
+            ("password", "StrongNewSitePass2026!"),
+        ])
+        .await
+        .assert_redirect()
+        .assert_authenticated();
+
+    site_app
+        .scope(async || -> laravel::Result<()> {
+            let user = app::models::User::query()
+                .filter(app::models::User::email.eq("ada@fieldnotes.test"))
+                .first()
+                .await?
+                .expect("created admin user");
+            assert_eq!(user.name, "Ada Lovelace");
+            assert!(user.is_super_admin);
+
+            let audit = app::models::AuditLog::query()
+                .filter(app::models::AuditLog::action.eq("cli.user.create"))
+                .first()
+                .await?
+                .expect("cli.user.create audit row");
+            assert!(
+                !audit
+                    .diff_summary
+                    .as_deref()
+                    .unwrap_or_default()
+                    .contains("StrongNewSitePass2026!")
+            );
+            Ok(())
+        })
+        .await?;
+
+    Ok(())
+}
+
+#[laravel::test]
+async fn stoke_new_uses_existing_empty_folder_and_supports_declining_admin()
+-> laravel::Result<()> {
+    let host_dir = TempDir::new().expect("host temp dir");
+    let target = TempDir::new().expect("existing empty target dir");
+
+    let cli_app = build_cli_app(host_dir.path());
+    let target_str = target.path().to_string_lossy().into_owned();
+
+    let res = cli_app
+        .command_args(["new", &target_str])
+        .expects_question("What is the name of your website?", "Northstar Studio")
+        .expects_choice(
+            "Which starter preset would you like to use?",
+            ScaffoldPreset::Agency,
+        )
+        .expects_confirmation("Would you like to create an admin account?", false)
+        .await;
+    res.assert_successful();
+    res.assert_error_output_contains("stoke user:create --super");
+
+    let env_pairs = parse_scaffolded_env_pairs(target.path());
+    let site_app = app::app::configure_with_root(target.path())
+        .replace_env(laravel::config::Env::from_iter(env_pairs))
+        .create();
+
+    let home = site_app.get("/").await;
+    home.assert_ok();
+    assert!(home.text().contains("Northstar Studio"));
+    site_app.get("/work").await.assert_ok();
+
+    // Migrations ran even without an admin account, so `/cp/login` redirects cleanly to `/cp/setup`
+    // and `/cp/setup` renders 200 OK instead of 503 migrations-required.
+    let login_resp = site_app.get("/cp/login").await;
+    login_resp.assert_redirect();
+    assert!(
+        login_resp
+            .header("location")
+            .is_some_and(|loc| loc.ends_with("/cp/setup")),
+        "expected /cp/login to redirect to /cp/setup, got: {:?}",
+        login_resp.header("location")
+    );
+    site_app.get("/cp/setup").await.assert_ok();
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn stoke_new_aborts_on_non_empty_folder_or_file_before_prompting() {
+    let host_dir = TempDir::new().expect("host temp dir");
+    let cli_app = build_cli_app(host_dir.path());
+
+    // 1. Directory containing a regular file -> aborts immediately with zero prompts.
+    let non_empty = TempDir::new().expect("non-empty dir");
+    let sentinel = "do not touch\n";
+    fs::write(non_empty.path().join("existing.txt"), sentinel).unwrap();
+    let non_empty_str = non_empty.path().to_string_lossy().into_owned();
+
+    let res = cli_app.command_args(["new", &non_empty_str]).await;
+    res.assert_exit_code(1);
+    res.assert_error_output_contains("not empty");
+    assert_eq!(
+        fs::read_to_string(non_empty.path().join("existing.txt")).unwrap(),
+        sentinel
+    );
+    assert!(!non_empty.path().join("config/stoke.yaml").exists());
+
+    // 2. Directory containing only a hidden dotfile -> still treated as non-empty and aborted.
+    let dot_dir = TempDir::new().expect("dotfile dir");
+    fs::write(dot_dir.path().join(".gitkeep"), "").unwrap();
+    let dot_str = dot_dir.path().to_string_lossy().into_owned();
+
+    let dot_res = cli_app.command_args(["new", &dot_str]).await;
+    dot_res.assert_exit_code(1);
+    dot_res.assert_error_output_contains("not empty");
+    assert!(!dot_dir.path().join("config/stoke.yaml").exists());
+
+    // 3. Existing regular file at target path -> aborts immediately.
+    let parent = TempDir::new().expect("parent dir");
+    let file_path = parent.path().join("already-a-file");
+    fs::write(&file_path, "precious data").unwrap();
+    let file_str = file_path.to_string_lossy().into_owned();
+
+    let file_res = cli_app.command_args(["new", &file_str]).await;
+    file_res.assert_exit_code(1);
+    file_res.assert_error_output_contains("not a directory");
+    assert_eq!(fs::read_to_string(&file_path).unwrap(), "precious data");
+
+    // 4. `..` through a non-existent segment (`ghost/..`) must abort before prompting and
+    //    must neither create `ghost/` nor scaffold into the non-empty parent directory.
+    let ghost_parent_str = non_empty
+        .path()
+        .join("ghost")
+        .join("..")
+        .to_string_lossy()
+        .into_owned();
+    let ghost_res = cli_app.command_args(["new", &ghost_parent_str]).await;
+    ghost_res.assert_exit_code(1);
+    ghost_res.assert_error_output_contains("non-existent");
+    assert!(!non_empty.path().join("ghost").exists());
+    assert!(!non_empty.path().join("config/stoke.yaml").exists());
+
+    // 5. Broken symlink ancestor (`broken-link/my-site`) and trailing slash (`broken-link/`)
+    //    must abort before prompting.
+    #[cfg(unix)]
+    {
+        let broken = parent.path().join("broken-link");
+        std::os::unix::fs::symlink(parent.path().join("does-not-exist"), &broken).unwrap();
+
+        let under_broken = broken.join("my-site").to_string_lossy().into_owned();
+        let broken_anc_res = cli_app.command_args(["new", &under_broken]).await;
+        broken_anc_res.assert_exit_code(1);
+        broken_anc_res.assert_error_output_contains("broken symlink");
+
+        let broken_trailing = format!("{}/", broken.display());
+        let broken_trail_res = cli_app.command_args(["new", &broken_trailing]).await;
+        broken_trail_res.assert_exit_code(1);
+        broken_trail_res.assert_error_output_contains("broken symlink");
+    }
+
+    // 6. Malformed `--admin-email` rejected by `/cp/login` aborts up front before prompting.
+    let fresh_target = parent
+        .path()
+        .join("never-created")
+        .to_string_lossy()
+        .into_owned();
+    let bad_email_res = cli_app
+        .command_args(["new", &fresh_target, "--admin-email", "ada@-example.com"])
+        .await;
+    bad_email_res.assert_exit_code(1);
+    bad_email_res.assert_error_output_contains("Invalid email address");
+    assert!(!parent.path().join("never-created").exists());
+}
+
+#[tokio::test]
+async fn stoke_new_prompts_for_project_directory_when_omitted() {
+    let host_dir = TempDir::new().expect("host temp dir");
+    let parent_dir = TempDir::new().expect("parent temp dir");
+    let target = parent_dir.path().join("prompted-folder");
+    let target_str = target.to_string_lossy().into_owned();
+
+    let cli_app = build_cli_app(host_dir.path());
+    let res = cli_app
+        .command_args(["new"])
+        .expects_question("Project directory", target_str)
+        .expects_question("What is the name of your website?", "Prompted Folder Site")
+        .expects_choice(
+            "Which starter preset would you like to use?",
+            ScaffoldPreset::Minimal,
+        )
+        .expects_confirmation("Would you like to create an admin account?", false)
+        .await;
+    res.assert_successful();
+    assert!(target.join("config/stoke.yaml").is_file());
+    assert!(target.join("storage/stoke.sqlite").is_file());
+}
+
+#[tokio::test]
+async fn stoke_new_compiled_binary_runs_outside_workspace_with_relative_path_and_flags() {
+    let bin = env!("CARGO_BIN_EXE_stoke");
+    let scratch = TempDir::new().expect("scratch dir");
+
+    // 1. `--help` lists `new` command.
+    let help = std::process::Command::new(bin)
+        .arg("--help")
+        .env_remove("APP_ENV")
+        .env_remove("APP_KEY")
+        .env_remove("STOKE_MEDIA_SIGNING_KEY")
+        .current_dir(scratch.path())
+        .output()
+        .expect("run stoke --help");
+    assert!(help.status.success());
+    let help_stdout = String::from_utf8_lossy(&help.stdout);
+    assert!(help_stdout.contains("new"), "expected `new` in help:\n{help_stdout}");
+
+    // 2. `stoke new my-blog --no-interaction` succeeds outside any workspace (no `.env` / `APP_KEY`),
+    //    creating `my-blog/`, humanizing site name to "My Blog", and migrating SQLite.
+    let created = std::process::Command::new(bin)
+        .args(["new", "my-blog", "--no-interaction"])
+        .env_remove("APP_ENV")
+        .env_remove("APP_KEY")
+        .env_remove("STOKE_MEDIA_SIGNING_KEY")
+        .env("STOKE_NO_UPDATE_NOTIFIER", "1")
+        .current_dir(scratch.path())
+        .output()
+        .expect("run stoke new my-blog --no-interaction");
+    assert!(
+        created.status.success(),
+        "stoke new failed: stderr={}",
+        String::from_utf8_lossy(&created.stderr)
+    );
+    let blog_dir = scratch.path().join("my-blog");
+    assert!(blog_dir.join("config/stoke.yaml").is_file());
+    assert!(blog_dir.join("storage/stoke.sqlite").is_file());
+    let stoke_yaml = fs::read_to_string(blog_dir.join("config/stoke.yaml")).unwrap();
+    assert!(
+        stoke_yaml.contains("My Blog"),
+        "expected humanized default site name 'My Blog', got:\n{stoke_yaml}"
+    );
+
+    // 3. Re-running `stoke new my-blog` on the now non-empty folder aborts with non-zero status.
+    let second = std::process::Command::new(bin)
+        .args(["new", "my-blog", "--no-interaction"])
+        .env_remove("APP_ENV")
+        .env_remove("APP_KEY")
+        .env_remove("STOKE_MEDIA_SIGNING_KEY")
+        .env("STOKE_NO_UPDATE_NOTIFIER", "1")
+        .current_dir(scratch.path())
+        .output()
+        .expect("re-run stoke new on non-empty dir");
+    assert!(!second.status.success());
+    assert!(
+        String::from_utf8_lossy(&second.stderr).contains("not empty"),
+        "expected non-empty error, got: {}",
+        String::from_utf8_lossy(&second.stderr)
+    );
+
+    // 4. `stoke new` with explicit site/preset/admin flags creates an agency site + admin cleanly.
+    let with_admin = std::process::Command::new(bin)
+        .args([
+            "new",
+            "agency-site",
+            "--site-name",
+            "Studio X",
+            "--preset",
+            "agency",
+            "--admin-name",
+            "Sam Studio",
+            "--admin-email",
+            "sam@studio.test",
+            "--admin-password",
+            "AgencyStrongPass2026!",
+        ])
+        .env_remove("APP_ENV")
+        .env_remove("APP_KEY")
+        .env_remove("STOKE_MEDIA_SIGNING_KEY")
+        .env("STOKE_NO_UPDATE_NOTIFIER", "1")
+        .current_dir(scratch.path())
+        .output()
+        .expect("run stoke new with explicit admin flags");
+    assert!(
+        with_admin.status.success(),
+        "stoke new with explicit admin flags failed: stderr={}",
+        String::from_utf8_lossy(&with_admin.stderr)
+    );
+    let agency_dir = scratch.path().join("agency-site");
+    assert!(agency_dir.join("config/stoke.yaml").is_file());
+    assert!(agency_dir.join("content/collections/case_studies/collection.yaml").is_file());
+    assert!(agency_dir.join("storage/stoke.sqlite").is_file());
+}

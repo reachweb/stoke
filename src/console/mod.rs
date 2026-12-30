@@ -1,4 +1,4 @@
-//! Stoke CLI console commands (`stoke init`, `stoke dev`, `stoke validate`, `stoke build`, `stoke upgrade`, `stoke mcp`, `stoke ai:status`, `stoke ai:translate`, `stoke ai:alt-text`, `stoke ai:seo-fill`, `stoke skills:sync`, `stoke search:reindex`, `stoke maintenance:prune`, `stoke token:create`, `stoke token:revoke`, `stoke user:create`, `stoke user:role`).
+//! Stoke CLI console commands (`stoke new`, `stoke init`, `stoke dev`, `stoke validate`, `stoke build`, `stoke upgrade`, `stoke mcp`, `stoke ai:status`, `stoke ai:translate`, `stoke ai:alt-text`, `stoke ai:seo-fill`, `stoke skills:sync`, `stoke search:reindex`, `stoke maintenance:prune`, `stoke token:create`, `stoke token:revoke`, `stoke user:create`, `stoke user:role`).
 
 pub mod ai_alt_text;
 pub mod ai_seo_fill;
@@ -11,6 +11,7 @@ pub mod git;
 pub mod git_cred;
 pub mod init;
 pub mod mcp;
+pub mod new;
 pub mod prune;
 pub mod reindex;
 pub mod skills;
@@ -40,6 +41,7 @@ pub use mcp::{
     build_mcp_server_from_state, build_mcp_server_from_state_with_options, init_stderr_tracing,
     is_mcp_stdio_invocation,
 };
+pub use new::NewCommand;
 pub use prune::{
     MaintenancePruneCommand, MaintenancePruneReport, PruneRetentionConfig, PruneTableSummary,
 };
@@ -378,6 +380,8 @@ where
         Some(
             "help"
                 | "list"
+                | "new"
+                | "stoke:new"
                 | "init"
                 | "stoke:init"
                 | "dev"
@@ -517,6 +521,8 @@ where
         Some(
             "help"
                 | "list"
+                | "new"
+                | "stoke:new"
                 | "init"
                 | "stoke:init"
                 | "validate"
@@ -768,6 +774,8 @@ mod tests {
         assert!(is_keyless_cli_invocation(["stoke", "--help"]));
         assert!(is_keyless_cli_invocation(["stoke", "-V"]));
         assert!(is_keyless_cli_invocation(["stoke", "serve", "--help"]));
+        assert!(is_keyless_cli_invocation(["stoke", "new", "my-site"]));
+        assert!(is_keyless_cli_invocation(["stoke", "stoke:new", "my-site"]));
         assert!(is_keyless_cli_invocation(["stoke", "init", "--preset", "editorial"]));
         assert!(is_keyless_cli_invocation(["stoke", "dev", "--port", "8000"]));
         assert!(is_keyless_cli_invocation(["stoke", "validate", "--strict"]));
@@ -776,6 +784,8 @@ mod tests {
         assert!(is_keyless_cli_invocation(["stoke", "skills:sync", "--check"]));
         assert!(is_keyless_cli_invocation(["stoke", "upgrade", "--dry-run"]));
         assert!(is_keyless_cli_invocation(["stoke", "stoke:upgrade", "--site-only"]));
+        assert!(is_config_tolerant_cli_invocation(["stoke", "new", "my-site"]));
+        assert!(is_config_tolerant_cli_invocation(["stoke", "stoke:new"]));
         assert!(is_config_tolerant_cli_invocation(["stoke", "upgrade", "--binary-only"]));
         assert!(is_config_tolerant_cli_invocation(["stoke", "validate", "--json"]));
         assert!(is_config_tolerant_cli_invocation(["stoke", "build", "--static", "--out", "dist"]));
