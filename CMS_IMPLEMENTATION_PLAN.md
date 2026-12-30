@@ -21,8 +21,8 @@ Update counts and statuses as tasks are completed. Pick the first unchecked task
 | **Phase 6** | End-to-End Agent Benchmark, Security Hardening & Production Readiness | `1R + 5T` | 6 | `6 / 6` | `Complete` |
 | **v0.2** | Visual Click-to-Edit Overlays in Split-Screen Live Preview | `1T` | 1 | `1 / 1` | `Complete` |
 | **Phase 10** | MCP Prompts, `update_asset_meta` & Durable Bulk AI Workflows | `1R + 6T` | 7 | `7 / 7` | `Complete` |
-| **Phase 11** | Forms Engine (Forms 2.0 + Easy Forms), Automagic URLs, Connect, Anti-Spam & MCP | `1R + 9T` | 10 | `6 / 10` | `In Progress` |
-| **Total** | **All Phases + v0.2 + Phases 10–11** | **`11R + 73T`** | **84** | **`80 / 84`** | **`In Progress`** |
+| **Phase 11** | Forms Engine (Forms 2.0 + Easy Forms), Automagic URLs, Connect, Anti-Spam & MCP | `1R + 9T` | 10 | `9 / 10` | `In Progress` |
+| **Total** | **All Phases + v0.2 + Phases 10–11** | **`11R + 73T`** | **84** | **`83 / 84`** | **`In Progress`** |
 
 ---
 
@@ -2172,7 +2172,7 @@ All prompts below follow the locked **`Stoke: Ink and Coral`** Design Guide (`01
 
 ##### Wave 3 — Control Panel UI *(Paraframe Design-First Gate: F1–F12)*
 
-- [ ] **T11.6 — Build CP Forms Index, Create Dialog, RBAC & 3-Panel Visual Form Builder**
+- [x] **T11.6 — Build CP Forms Index, Create Dialog, RBAC & 3-Panel Visual Form Builder**
   - **Depends on:** T11.1, T11.5, *Paraframe F1–F5 & F12 approved*
   - **Files:** `src/http/handlers/cp/forms.rs`, `src/http/handlers/cp/shared.rs`, `src/http/middleware/require_permission.rs`, `src/routes/web.rs`, `resources/js/types/forms.ts`, `resources/js/layouts/StudioLayout.tsx`, `resources/js/pages/Forms/{Index,Builder}.tsx`, `resources/js/components/forms/{CreateFormDialog,FormPalette,FormPreviewCanvas,FormFieldInspector,FormWorkspaceHeader}.tsx`, `tests/integration/cp_forms.rs`
   - **Paraframe Frames:** `frame:3nb3dcqy58` (Forms: index), `frame:zkb2ep8y93` (Forms: empty), `frame:wvryf9ada4` (Forms: new form dialog), `frame:8thudjd3ku` (Form Builder: 3-panel editor, light), `frame:zdd5cm8bml` (Form Builder: 3-panel editor, dark), `frame:wa79o58ker` (Forms & Submissions: mobile, 390×844)
@@ -2182,7 +2182,7 @@ All prompts below follow the locked **`Stoke: Ink and Coral`** Design Guide (`01
     3. Build the 3-panel `Forms/Builder.tsx` (`FormPalette` -> `@dnd-kit` `FormPreviewCanvas` with 12-col width resize, coral selection outline, inline duplicate/delete -> `FormFieldInspector` with validation rules, `show_when` builder, type-specific Easy Forms display options, and YAML/JSON Schema preview drawer), saving atomically via `PUT /cp/forms/{handle}/blueprint` with ETag conflict checks and `Cmd+S` `SaveScopeRegistry`.
   - **Verification:** `cargo test --test cp_forms`, `npm run typecheck && npm run test:coverage && npm run build`, plus light/dark visual parity check against Paraframe F1–F5 & F12.
 
-- [ ] **T11.7 — Build CP Connect Tab (Email/Slack/Webhooks Composer + Test Send) & Settings / Automagic URL Tab**
+- [x] **T11.7 — Build CP Connect Tab (Email/Slack/Webhooks Composer + Test Send) & Settings / Automagic URL Tab**
   - **Depends on:** T11.4, T11.6, *Paraframe F6–F8 approved*
   - **Files:** `src/http/handlers/cp/forms.rs`, `resources/js/pages/Forms/{Connect,Settings}.tsx`, `resources/js/components/forms/{EmailRuleSlideout,SlackRuleSlideout,WebhookRuleSlideout}.tsx`, `tests/integration/cp_forms.rs`
   - **Paraframe Frames:** `frame:vdmhdtsajp` (Form: Connect tab), `frame:qdyu0to0bt` (Form: Edit email notification slideout), `frame:wn20q2mqnv` (Form: Settings & Automagic URL)
@@ -2191,7 +2191,7 @@ All prompts below follow the locked **`Stoke: Ink and Coral`** Design Guide (`01
     2. Build `Forms/Settings.tsx` managing Automagic URL toggle + branding/copy/noindex + copyable `{{ form("...") }}` snippet, entry-scoping, login guard, submission caps, open/close schedule, `store: false` pass-through, retention days, IP privacy mode, layered spam controls (with `.env` status badges for Turnstile/hCaptcha/Altcha), and crimson `Delete form` confirmation dialog.
   - **Verification:** `cargo test --test cp_forms`, `npm run typecheck && npm run test:coverage && npm run build`, plus visual parity check against Paraframe F6–F8.
 
-- [ ] **T11.8 — Build CP Submissions Inbox (`.live()`), Spam Quarantine & Rescue Flow, Detail Slideout & Export**
+- [x] **T11.8 — Build CP Submissions Inbox (`.live()`), Spam Quarantine & Rescue Flow, Detail Slideout & Export**
   - **Depends on:** T11.2, T11.3, T11.4, T11.6, *Paraframe F9–F12 approved*
   - **Files:** `src/http/handlers/cp/form_submissions.rs`, `src/routes/web.rs`, `resources/js/pages/Forms/Submissions.tsx`, `resources/js/components/forms/{SubmissionDetailSlideout,SubmissionDeliveryLog}.tsx`, `tests/integration/cp_form_submissions.rs`
   - **Paraframe Frames:** `frame:8ya5u8rljb` (Submissions: inbox table), `frame:xilm593lc1` (Submissions: spam tab & rescue), `frame:21q8ldvxyh` (Submissions: detail slideout), `frame:wa79o58ker` (Forms & Submissions: mobile, 390×844)
