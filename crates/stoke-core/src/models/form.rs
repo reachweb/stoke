@@ -726,14 +726,15 @@ impl FormConfig {
             });
         }
         let bp = self.resolved_blueprint_key();
-        if !bp.starts_with("forms/") || bp.len() <= "forms/".len() {
+        let Some(bp_handle) = bp.strip_prefix("forms/") else {
             return Err(ModelError::InvalidField {
                 field: "blueprint",
                 message: format!(
                     "form blueprint key '{bp}' must live under the 'forms/' namespace"
                 ),
             });
-        }
+        };
+        validate_snake_handle("blueprint", bp_handle)?;
         for col in &self.columns {
             validate_snake_handle("column", col)?;
         }
@@ -848,6 +849,15 @@ impl FormConfig {
                 message: "rate_limit_window_minutes must be between 1 and 1440".to_owned(),
             });
         }
+        if self.spam.blocked_keywords.len() > 256
+            || self.spam.blocked_emails.len() > 256
+            || self.spam.blocked_ips.len() > 256
+        {
+            return Err(ModelError::InvalidField {
+                field: "spam.blocked_keywords",
+                message: "spam blocklists cannot exceed 256 entries each".to_owned(),
+            });
+        }
         if let Some(env_name) = self.spam.captcha.site_key_env.as_deref()
             && !is_valid_env_var_name(env_name)
         {
@@ -927,12 +937,22 @@ impl FormConfig {
                     ),
                 });
             }
-            if rule.body_mode == EmailBodyMode::Template
-                && rule
-                    .template
-                    .as_deref()
-                    .is_none_or(|t| t.trim().is_empty() || t.contains("..") || t.starts_with('/'))
+            if let Some(tpl) = rule.template.as_deref()
+                && (tpl.trim().is_empty()
+                    || tpl.contains("..")
+                    || tpl.starts_with('/')
+                    || tpl.contains('\\')
+                    || tpl.chars().any(char::is_control))
             {
+                return Err(ModelError::InvalidField {
+                    field: "connect.emails.template",
+                    message: format!(
+                        "email rule '{}' template must be a safe relative path",
+                        rule.id
+                    ),
+                });
+            }
+            if rule.body_mode == EmailBodyMode::Template && rule.template.is_none() {
                 return Err(ModelError::InvalidField {
                     field: "connect.emails.template",
                     message: format!(
@@ -965,6 +985,17 @@ impl FormConfig {
                     field: "connect.slack",
                     message: format!(
                         "slack rule '{}' requires either 'webhook_env' or 'channel'",
+                        rule.id
+                    ),
+                });
+            }
+            if let Some(ch) = rule.channel.as_deref()
+                && has_header_control_chars(ch)
+            {
+                return Err(ModelError::InvalidField {
+                    field: "connect.slack.channel",
+                    message: format!(
+                        "slack rule '{}' channel cannot contain control characters",
                         rule.id
                     ),
                 });

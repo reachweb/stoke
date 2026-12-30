@@ -295,6 +295,51 @@ async fn private_and_ephemeral_uploads_verify_magic_bytes_and_cleanup_after_deli
         let reloaded_file = FormSubmissionFile::find_or_fail(eph.record.id).await?;
         assert!(reloaded_file.deleted_at.is_some());
 
+        // IDOR regression check: a second submission passing an already-bound private `file_id`
+        // MUST NOT re-link or hijack the first submission's private attachment.
+        let victim_sub = FormSubmissionService::create_submission(CreateSubmissionInput {
+            form: &form,
+            site: "default".to_owned(),
+            entry_id: None,
+            origin_uri: None,
+            is_spam: false,
+            spam_reasons: vec![],
+            data: IndexMap::from([("name".to_owned(), FieldValue::String("Victim".to_owned()))]),
+            client_ip: None,
+            ip_hash_key: b"k",
+            user_agent: None,
+            user_id: None,
+            file_ids: vec![stored_pdf.record.file_id.clone()],
+            mark_connect_dispatched: true,
+        })
+        .await
+        .expect("victim submission");
+
+        let _attacker_sub = FormSubmissionService::create_submission(CreateSubmissionInput {
+            form: &form,
+            site: "default".to_owned(),
+            entry_id: None,
+            origin_uri: None,
+            is_spam: false,
+            spam_reasons: vec![],
+            data: IndexMap::from([("name".to_owned(), FieldValue::String("Attacker".to_owned()))]),
+            client_ip: None,
+            ip_hash_key: b"k",
+            user_agent: None,
+            user_id: None,
+            file_ids: vec![stored_pdf.record.file_id.clone()],
+            mark_connect_dispatched: true,
+        })
+        .await
+        .expect("attacker submission");
+
+        let pdf_row = FormSubmissionFile::find_or_fail(stored_pdf.record.id).await?;
+        assert_eq!(
+            pdf_row.submission_id,
+            Some(victim_sub.id),
+            "already-bound private file MUST stay owned by victim submission"
+        );
+
         Ok(())
     })
     .await

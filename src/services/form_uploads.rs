@@ -21,6 +21,7 @@ use laravel::db;
 use laravel::model::{create, update};
 use sha2::{Digest as _, Sha256};
 use stoke_core::fs::{SafePath, atomic_write_bytes};
+use stoke_core::models::validate_form_handle;
 use stoke_core::schema::FieldDefinition;
 use thiserror::Error;
 use ulid::Ulid;
@@ -185,7 +186,7 @@ pub fn sniff_safe_upload_mime(
     }
 
     // 3. Reject HTML, SVG, XML, and server-side script probes even in text-like uploads.
-    let probe_len = bytes.len().min(4096);
+    let probe_len = bytes.len().min(65_536);
     if !bytes[..probe_len].contains(&0)
         && let Ok(text) = std::str::from_utf8(bytes)
     {
@@ -202,7 +203,11 @@ pub fn sniff_safe_upload_mime(
             "<?php",
             "<?xml",
         ] {
-            if trimmed.starts_with(forbidden) || lower_prefix.contains("<script") || lower_prefix.contains("<svg") {
+            if trimmed.starts_with(forbidden)
+                || lower_prefix.contains("<script")
+                || lower_prefix.contains("<svg")
+                || lower_prefix.contains("<?php")
+            {
                 return Err(
                     "HTML, SVG, XML, and active script documents are not permitted in form uploads"
                         .to_owned(),
@@ -330,6 +335,8 @@ impl FormUploadService {
         bytes: &[u8],
         submission_db_id: Option<i64>,
     ) -> Result<StoredFormUpload, FormUploadError> {
+        validate_form_handle(form_handle)
+            .map_err(|e| FormUploadError::UnsafePath(e.to_string()))?;
         let safe_name = sanitize_original_filename(original_name);
         if bytes.is_empty() {
             return Err(FormUploadError::EmptyFile { name: safe_name });

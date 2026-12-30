@@ -279,7 +279,7 @@ pub fn format_stored_ip(mode: IpStorageMode, raw_ip: Option<&str>, key: &[u8]) -
 /// after leading whitespace) by prefixing a single quote `'`, then applies RFC 4180 CSV quoting.
 #[must_use]
 pub fn escape_csv_cell(raw: &str) -> String {
-    let trimmed_start = raw.trim_start_matches([' ', '\t', '\r', '\n']);
+    let trimmed_start = raw.trim_start();
     let needs_formula_guard = raw
         .chars()
         .next()
@@ -507,10 +507,13 @@ impl FormSubmissionService {
             .await?;
 
             for fid in &file_ids {
+                // Only bind unbound uploads (`submission_id IS NULL`) so a caller can never
+                // hijack or re-link another submission's private file by guessing/reusing a `file_id`.
                 if let Some(mut file_row) = FormSubmissionFile::query()
                     .filter(
                         FormSubmissionFile::file_id.eq(fid.as_str())
-                            & FormSubmissionFile::form_handle.eq(form_handle.as_str()),
+                            & FormSubmissionFile::form_handle.eq(form_handle.as_str())
+                            & FormSubmissionFile::submission_id.is_null(),
                     )
                     .first()
                     .await?
