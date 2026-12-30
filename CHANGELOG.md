@@ -10,6 +10,31 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ---
 
+## [0.4.3] — 2026-12-30
+
+Release adding the flat-file Forms Engine, Automagic standalone `/f/{handle}` pages, queued Connect notifications, 5-layer anti-spam, Control Panel Forms workspace, and opt-in `mcp:submissions` MCP tools (`R11.1`, `T11.1`–`T11.9`), along with the interactive `stoke new` project wizard and interactive `stoke user:create` prompts.
+
+### Added
+
+- **Forms Engine, Automagic URLs, Connect, Anti-Spam & Opt-In MCP (`R11.1`, `T11.1`–`T11.9`):**
+  - Added `FieldType::{File, Time}` (20 built-in fieldtypes total, each with a unique 14px Lucide icon), `BlueprintFieldEntry::Presentation` layout items, and `ValidationRule::{Accepted, Phone}` in `crates/stoke-core/`, alongside flat-file `FormConfig` (`content/forms/{handle}.yaml`) and form-safe Blueprint loading (`blueprints/forms/{handle}.yaml`) with `ArcSwap<ContentGraph>` hot reloads and env-var-only secret enforcement.
+  - Added operational SQL migration `2026_12_30_000017_create_forms_tables` (`form_submissions`, `form_submission_files`, `form_deliveries`, `form_submission_notes`, registered in `stoke upgrade`), transactional submission caps, magic-byte MIME sniffing and IDOR-bound private/ephemeral uploads (`storage/app/private/form-uploads/`), retention pruning, and formula-safe CSV/JSON exports.
+  - Added stateless public submission pipelines (`POST /forms/{handle}`, `POST /api/v1/forms/{handle}`, `GET /forms/{handle}/token`) with Precognition blur validation, entry scoping, 5-layer anti-spam (honeypot, signed minimum fill time, IPv6 `/64` rate limiting, Turnstile/hCaptcha/reCAPTCHA/Altcha verification, and optional Akismet), and HMAC-signed PRG flash cookies so static-cached pages stay session-free.
+  - Added queued Connect notifications (`laravel::mail` with a rustls `lettre` SMTP adapter in `src/compat/mail.rs`, `laravel::slack`, and SSRF-guarded outbound webhooks on the `mail`/`webhooks` queues) with per-delivery audit logs, retry/resend, and idempotent retroactive dispatch on spam rescue.
+  - Added MiniJinja `{{ form(...) }}` helpers, standalone Automagic `/f/{handle}` pages, and the embedded opt-in progressive script `/vendor/stoke-forms/forms.js` (`<= 4 kB` gzipped, also emitted by `stoke build --static`).
+  - Added the Control Panel Forms workspace (`/cp/forms`, 3-panel visual Form Builder, Connect rule editor with test sends, Settings, and live Submissions Inbox with a 560px detail slideout, `J`/`K` navigation, safe attachment downloads, internal notes, and RBAC-guarded Reverb `cp.forms` broadcasts).
+  - Added opt-in 5th MCP scope `McpScope::Submissions` (`mcp:submissions`, unchecked by default and excluded from `mcp:*`), `mcp.allow_submissions_stdio` (`STOKE_MCP_ALLOW_SUBMISSIONS_STDIO`), 8 Form & Submission MCP tools (`list_forms`, `get_form`, `upsert_form`, `delete_form`, `query_submissions`, `get_submission`, `triage_submission`, `summarize_form_submissions`, bringing total canonical tools from 25 to 33), 2 `stoke://forms/*` resources (10 total) with `<untrusted_submission_data>` prompt-injection delimiters, and CLI commands `stoke forms:list`, `stoke forms:export` (`--redact-pii`, `0o600` atomic file output), and `stoke forms:prune`.
+- **Interactive `stoke new` Project Wizard & `stoke user:create` Prompts:**
+  - Added `stoke new [name]` (`alias: stoke:new`) to interactively create a new Stoke project (creating the target folder if missing, aborting before prompting if non-empty or not a directory), prompt for the website display name and starter preset (`minimal`, `editorial`, `agency`), optionally create an initial super-admin account inside a transaction, generate `.env` with a fresh `APP_KEY`, pre-create `storage/stoke.sqlite` (`0600` + `O_NOFOLLOW`), run SQLite migrations, and auto-run `stoke validate`.
+  - Updated `stoke user:create` to interactively prompt for omitted `--name`, `--email`, and masked password inputs using shared hardened validation helpers.
+
+### Changed
+
+- **Queue Worker & Container Updates:** Updated `Dockerfile` (building and embedding `public/vendor/stoke-forms/forms.js` and creating `storage/app/private/form-uploads/`), `docker-compose.yml`, `stoke dev --worker`, and `docs/DEPLOYMENT.md` to include the `mail` queue (`--queue=default,workflows,webhooks,mail,ai,git`) for queued form Connect emails.
+  - **Deployment note:** Run `stoke migrate --force` (or `stoke upgrade --site-only`) on deploy to apply `2026_12_30_000017_create_forms_tables`, and include `mail` in your queue worker's `--queue=` list when using Form Connect email rules.
+
+---
+
 ## [0.4.2] — 2026-12-29
 
 Release adding MCP Prompts, asset metadata authoring and resources, durable bulk AI workflows and Collection bulk AI actions (`R10.1`, `T10.1`–`T10.6`), server-side image cropping with EXIF orientation and redesigned Focal Point and Image Details dialogs (`V2.5`), and a cached non-blocking CLI update notifier.
