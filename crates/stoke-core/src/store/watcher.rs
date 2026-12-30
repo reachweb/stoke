@@ -361,6 +361,7 @@ pub fn classify_relative_path(rel_path: &Path) -> WatchClassification {
         ["content", "trees", ..]
         | ["content", "taxonomies", ..]
         | ["content", "globals", ..]
+        | ["content", "forms", ..]
             if parts.len() >= 3 && filename.ends_with(".yaml") =>
         {
             WatchClassification::FullRebuild

@@ -12,6 +12,8 @@ use laravel::time::{Dates as _, Timestamp, ToSpan};
 use serde::{Deserialize, Serialize};
 
 use crate::models::{AuditLog, DraftAutosave, GitSyncRun, WebhookDelivery};
+use crate::services::form_submissions::{FormPruneSummary, FormSubmissionService};
+use crate::state::AppState;
 
 /// Environment variable configuring `draft_autosaves` retention in days (`0` disables).
 pub const ENV_PRUNE_AUTOSAVES_DAYS: &str = "STOKE_PRUNE_AUTOSAVES_DAYS";
@@ -188,6 +190,9 @@ pub struct MaintenancePruneReport {
     /// Pruning summary for historical `git_sync_runs`.
     #[serde(default)]
     pub git_sync_runs: PruneTableSummary,
+    /// Pruning summary for form submissions, spam quarantine, and ephemeral upload files.
+    #[serde(default)]
+    pub form_submissions: FormPruneSummary,
 }
 
 /// Isolated CLI command pruning aged operational database records via `chunk_by_id`.
@@ -345,6 +350,25 @@ async fn execute_prune(cmd: MaintenancePruneCommand, console: &mut Console) -> l
             }
         };
 
+    let form_submissions = match laravel::resolve::<AppState>().await {
+        Ok(state) => {
+            let graph = state.content_store.load();
+            match FormSubmissionService::prune_retention(state.root(), &graph, cmd.dry_run).await {
+                Ok(summary) => summary,
+                Err(err) => {
+                    return emit_prune_error(
+                        console,
+                        cmd.json,
+                        cmd.dry_run,
+                        cmd.chunk_size,
+                        &format!("Form submission pruning failed: {err}"),
+                    );
+                }
+            }
+        }
+        Err(_) => FormPruneSummary::default(),
+    };
+
     let report = MaintenancePruneReport {
         ok: true,
         error: None,
@@ -355,6 +379,7 @@ async fn execute_prune(cmd: MaintenancePruneCommand, console: &mut Console) -> l
         audit_logs,
         ai_conversations,
         git_sync_runs,
+        form_submissions,
     };
 
     if cmd.json {
@@ -369,12 +394,15 @@ async fn execute_prune(cmd: MaintenancePruneCommand, console: &mut Console) -> l
             "Pruned"
         };
         console.info(format!(
-            "{verb} {} draft autosave(s), {} webhook delivery row(s), {} audit log(s), {} AI conversation(s), and {} Git sync run(s) (chunk_size={}).",
+            "{verb} {} draft autosave(s), {} webhook delivery row(s), {} audit log(s), {} AI conversation(s), {} Git sync run(s), and {} form submission(s) ({} spam, {} ephemeral file(s)) (chunk_size={}).",
             report.draft_autosaves.rows,
             report.webhook_deliveries.rows,
             report.audit_logs.rows,
             report.ai_conversations.rows,
             report.git_sync_runs.rows,
+            report.form_submissions.submissions_deleted,
+            report.form_submissions.spam_deleted,
+            report.form_submissions.ephemeral_files_deleted,
             report.chunk_size,
         ));
     }
@@ -481,6 +509,7 @@ fn emit_prune_error(
             audit_logs: PruneTableSummary::default(),
             ai_conversations: PruneTableSummary::default(),
             git_sync_runs: PruneTableSummary::default(),
+            form_submissions: FormPruneSummary::default(),
         };
         let payload = serde_json::to_string_pretty(&report).map_err(|err| {
             std::io::Error::other(format!("failed to serialize prune error report: {err}"))

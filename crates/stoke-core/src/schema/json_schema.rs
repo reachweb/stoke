@@ -17,7 +17,7 @@ use serde_json::{Map, Number, Value, json};
 use crate::codec::frontmatter::{SYSTEM_KEYS, serialize_frontmatter};
 use crate::schema::blueprint::{
     Blueprint, BlueprintError, BlueprintFieldEntry, FieldDefinition, FieldType, MAX_NESTING_DEPTH,
-    ResolvedField, ValidationRule,
+    ResolvedField, ValidationRule, is_valid_phone_number, is_valid_wall_clock_time,
 };
 use crate::schema::condition::ConditionExpr;
 use crate::schema::fieldset::Fieldset;
@@ -36,6 +36,12 @@ const COLOR_PATTERN: &str = "^#([0-9a-fA-F]{3}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$";
 
 /// Canonical URL regex pattern accepting `http(s)://...` or site-relative `/path`.
 const URL_PATTERN: &str = "^(https?://.+|/.*)$";
+
+/// Canonical 24-hour wall-clock time regex pattern (`HH:MM` or `HH:MM:SS`).
+const TIME_PATTERN: &str = "^([01][0-9]|2[0-3]):[0-5][0-9](:[0-5][0-9])?$";
+
+/// Canonical international/local phone regex pattern (7–32 chars, optional leading `+`).
+const PHONE_PATTERN: &str = "^\\+?[0-9\\s\\-().]{7,32}$";
 
 /// Optional graph-level hints passed into [`compile_blueprint_to_json_schema`].
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -210,7 +216,7 @@ fn is_field_required_when_visible(field: &FieldDefinition) -> bool {
         || field
             .validate
             .iter()
-            .any(|rule| matches!(rule, ValidationRule::Required))
+            .any(|rule| matches!(rule, ValidationRule::Required | ValidationRule::Accepted))
 }
 
 fn is_field_unconditionally_required(field: &FieldDefinition) -> bool {
@@ -225,7 +231,9 @@ struct ExtractedRules {
     min_items: Option<u64>,
     max_items: Option<u64>,
     has_email: bool,
+    has_phone: bool,
     has_url: bool,
+    has_accepted: bool,
     has_unique: bool,
     regex_rules: Vec<(String, Option<String>)>,
     allowed_mime_types: Vec<String>,
@@ -238,9 +246,15 @@ fn extract_rules(field: &FieldDefinition) -> Result<ExtractedRules, BlueprintErr
     let mut min_num: Option<f64> = None;
     let mut max_num: Option<f64> = None;
     let mut min_items = field.config.get("min_items").and_then(Value::as_u64);
-    let mut max_items = field.config.get("max_items").and_then(Value::as_u64);
+    let mut max_items = field
+        .config
+        .get("max_items")
+        .or_else(|| field.config.get("max_files"))
+        .and_then(Value::as_u64);
     let mut has_email = false;
+    let mut has_phone = false;
     let mut has_url = false;
+    let mut has_accepted = false;
     let mut has_unique = false;
     let mut regex_rules = Vec::new();
     let mut allowed_mime_types = Vec::new();
@@ -249,6 +263,7 @@ fn extract_rules(field: &FieldDefinition) -> Result<ExtractedRules, BlueprintErr
     for rule in &field.validate {
         match rule {
             ValidationRule::Required => {}
+            ValidationRule::Accepted => has_accepted = true,
             ValidationRule::MinLength { value } => {
                 min_length = Some(min_length.map_or(*value, |prev| prev.max(*value)));
             }
@@ -265,6 +280,7 @@ fn extract_rules(field: &FieldDefinition) -> Result<ExtractedRules, BlueprintErr
                 regex_rules.push((pattern.clone(), message.clone()));
             }
             ValidationRule::Email => has_email = true,
+            ValidationRule::Phone => has_phone = true,
             ValidationRule::Url => has_url = true,
             ValidationRule::UniqueInCollection => has_unique = true,
             ValidationRule::AllowedValues { values } => {
@@ -317,7 +333,9 @@ fn extract_rules(field: &FieldDefinition) -> Result<ExtractedRules, BlueprintErr
         min_items,
         max_items,
         has_email,
+        has_phone,
         has_url,
+        has_accepted,
         has_unique,
         regex_rules,
         allowed_mime_types,
@@ -470,6 +488,14 @@ fn compile_field_schema(
         FieldType::Toggle => {
             insert_type(&mut schema, "boolean", is_unconditionally_required);
             schema.insert("title".to_owned(), Value::String(field.display.clone()));
+            if rules.has_accepted {
+                if is_unconditionally_required {
+                    schema.insert("const".to_owned(), Value::Bool(true));
+                } else {
+                    schema.insert("enum".to_owned(), json!([true, null]));
+                }
+                description_parts.push("Must be explicitly accepted (true).".to_owned());
+            }
         }
 
         FieldType::Number => {
@@ -512,6 +538,27 @@ fn compile_field_schema(
                 "format".to_owned(),
                 Value::String(if time_enabled { "date-time" } else { "date" }.to_owned()),
             );
+        }
+
+        FieldType::Time => {
+            insert_type(&mut schema, "string", is_unconditionally_required);
+            schema.insert("title".to_owned(), Value::String(field.display.clone()));
+            schema.insert("pattern".to_owned(), Value::String(TIME_PATTERN.to_owned()));
+            let mut time_hints = Vec::new();
+            if let Some(min_t) = field.config.get("min_time").and_then(Value::as_str) {
+                time_hints.push(format!("min {min_t}"));
+            }
+            if let Some(max_t) = field.config.get("max_time").and_then(Value::as_str) {
+                time_hints.push(format!("max {max_t}"));
+            }
+            if time_hints.is_empty() {
+                description_parts.push("24-hour wall-clock time (HH:MM or HH:MM:SS).".to_owned());
+            } else {
+                description_parts.push(format!(
+                    "24-hour wall-clock time (HH:MM or HH:MM:SS; {}).",
+                    time_hints.join(", ")
+                ));
+            }
         }
 
         FieldType::Select => {
@@ -593,6 +640,49 @@ fn compile_field_schema(
             }
             if explicit_disk.is_none() && !graph_hints.disks.is_empty() {
                 let _ = write!(hint, " (available disks: {})", graph_hints.disks.join(", "));
+            }
+            if !rules.allowed_mime_types.is_empty() {
+                let _ = write!(
+                    hint,
+                    ", allowed MIME: {}",
+                    rules.allowed_mime_types.join(", ")
+                );
+            }
+            hint.push('.');
+            description_parts.push(hint);
+        }
+
+        FieldType::File => {
+            let min_len = rules.min_length.unwrap_or(1).max(1);
+            if field.is_multiple() {
+                insert_type(&mut schema, "array", is_unconditionally_required);
+                schema.insert("title".to_owned(), Value::String(field.display.clone()));
+                apply_array_bounds(&mut schema, rules.min_items, rules.max_items);
+                let mut item = Map::new();
+                item.insert("type".to_owned(), Value::String("string".to_owned()));
+                item.insert("minLength".to_owned(), Value::Number((min_len as u64).into()));
+                schema.insert("items".to_owned(), Value::Object(item));
+            } else {
+                insert_type(&mut schema, "string", is_unconditionally_required);
+                schema.insert("title".to_owned(), Value::String(field.display.clone()));
+                schema.insert("minLength".to_owned(), Value::Number((min_len as u64).into()));
+            }
+            let storage_mode = field
+                .config
+                .get("storage_mode")
+                .and_then(Value::as_str)
+                .unwrap_or("private");
+            let max_mb = field
+                .config
+                .get("max_size_mb")
+                .and_then(Value::as_u64)
+                .unwrap_or(10);
+            let mut hint = format!(
+                "Uploaded file reference (storage: {storage_mode}, max {max_mb} MB)"
+            );
+            let exts = extract_string_list(field.config.get("allowed_extensions"));
+            if !exts.is_empty() {
+                let _ = write!(hint, ", allowed extensions: {}", exts.join(", "));
             }
             if !rules.allowed_mime_types.is_empty() {
                 let _ = write!(
@@ -935,6 +1025,9 @@ fn apply_string_constraints(
     }
     if rules.has_url && !patterns.iter().any(|p| p == URL_PATTERN) {
         patterns.push(URL_PATTERN.to_owned());
+    }
+    if rules.has_phone && !patterns.iter().any(|p| p == PHONE_PATTERN) {
+        patterns.push(PHONE_PATTERN.to_owned());
     }
     for (pat, msg) in &rules.regex_rules {
         if !patterns.contains(pat) {
@@ -1288,6 +1381,7 @@ fn extract_group_child_fields(field: &FieldDefinition) -> Result<Vec<FieldDefini
     for entry in entries {
         match entry {
             BlueprintFieldEntry::Inline(def) => defs.push(def),
+            BlueprintFieldEntry::Presentation(_) => {}
             BlueprintFieldEntry::Import { import, .. } => {
                 return Err(BlueprintError::InvalidFieldConfig {
                     handle: field.handle.clone(),
@@ -1518,6 +1612,9 @@ fn generate_example_field_value(
                     rules.max_length,
                 )));
             }
+            if rules.has_phone {
+                return Ok(Value::String("+1-555-010-9999".to_owned()));
+            }
             if !rules.regex_rules.is_empty() {
                 return Ok(Value::String(generate_regex_matching_string(
                     &rules.regex_rules,
@@ -1609,7 +1706,7 @@ fn generate_example_field_value(
             Ok(Value::String(preset.unwrap_or_else(|| "#C84E1D".to_owned())))
         }
 
-        FieldType::Toggle => Ok(Value::Bool(false)),
+        FieldType::Toggle => Ok(Value::Bool(rules.has_accepted)),
 
         FieldType::Number => Ok(Value::Number(generate_example_number(
             field.config.get("integer").and_then(Value::as_bool).unwrap_or(false),
@@ -1629,6 +1726,16 @@ fn generate_example_field_value(
             } else {
                 "2026-12-01".to_owned()
             }))
+        }
+
+        FieldType::Time => {
+            let seed = field
+                .config
+                .get("min_time")
+                .and_then(Value::as_str)
+                .filter(|t| is_valid_wall_clock_time(t))
+                .unwrap_or("09:00");
+            Ok(Value::String(seed.to_owned()))
         }
 
         FieldType::Select | FieldType::Checkboxes => {
@@ -1678,6 +1785,18 @@ fn generate_example_field_value(
                     None => filename,
                 };
                 Ok(Value::String(path))
+            }
+        }
+
+        FieldType::File => {
+            if field.is_multiple() {
+                let count = example_array_count(rules.min_items, rules.max_items, usize::MAX);
+                let items = (1..=count)
+                    .map(|idx| Value::String(format!("fil_01J0000000000000000000{idx:02}")))
+                    .collect();
+                Ok(Value::Array(items))
+            } else {
+                Ok(Value::String("fil_01J000000000000000000001".to_owned()))
             }
         }
 
@@ -1861,6 +1980,9 @@ fn is_default_compatible_with_field(
             if rules.has_url && !(s.starts_with("https://") || s.starts_with("http://") || s.starts_with('/')) {
                 return false;
             }
+            if rules.has_phone && !is_valid_phone_number(s) {
+                return false;
+            }
             for (pat, _) in &rules.regex_rules {
                 if let Ok(re) = RegexBuilder::new(pat)
                     .size_limit(1 << 20)
@@ -1882,7 +2004,10 @@ fn is_default_compatible_with_field(
                 && rules.max_length.is_none_or(|max| s.chars().count() <= max)
         }
         FieldType::Color => val.as_str().is_some_and(is_valid_hex_color),
-        FieldType::Toggle => val.is_boolean(),
+        FieldType::Toggle => {
+            val.as_bool()
+                .is_some_and(|b| !rules.has_accepted || b)
+        }
         FieldType::Number => {
             let is_int = field
                 .config
@@ -1943,7 +2068,8 @@ fn is_default_compatible_with_field(
             })
         }),
         FieldType::Date => val.is_string(),
-        FieldType::Asset | FieldType::Entries | FieldType::Terms => {
+        FieldType::Time => val.as_str().is_some_and(is_valid_wall_clock_time),
+        FieldType::Asset | FieldType::File | FieldType::Entries | FieldType::Terms => {
             if field.is_multiple() {
                 val.as_array()
                     .is_some_and(|arr| arr.iter().all(|v| v.as_str().is_some_and(|s| !s.is_empty())))

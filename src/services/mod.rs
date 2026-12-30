@@ -2,6 +2,8 @@
 
 pub mod ai_audit;
 pub mod auth_audit;
+pub mod form_submissions;
+pub mod form_uploads;
 pub mod git_automation;
 pub mod mcp_sinks;
 pub mod preview_store;

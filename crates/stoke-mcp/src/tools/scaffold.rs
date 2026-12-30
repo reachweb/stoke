@@ -480,7 +480,13 @@ fn emit_field_markup(out: &mut String, field: &FieldDefinition, expr: &str, inde
                 "{indent}{{% if {expr} %}}<pre><code>{{{{ {expr} }}}}</code></pre>{{% endif %}}"
             );
         }
-        FieldType::Toggle | FieldType::Select | FieldType::Checkboxes | FieldType::Slug | FieldType::Group => {
+        FieldType::Toggle
+        | FieldType::Select
+        | FieldType::Checkboxes
+        | FieldType::Slug
+        | FieldType::Group
+        | FieldType::Time
+        | FieldType::File => {
             let _ = writeln!(
                 out,
                 "{indent}{{% if {expr} %}}<div data-field=\"{}\">{{{{ {expr} }}}}</div>{{% endif %}}",

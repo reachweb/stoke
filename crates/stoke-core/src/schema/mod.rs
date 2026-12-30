@@ -12,8 +12,9 @@ pub mod seo;
 pub use blueprint::{
     Blueprint, BlueprintError, BlueprintFieldEntry, BlueprintRegistry, BlueprintSection,
     FieldDefinition, FieldType, MAX_IMPORT_DEPTH, MAX_NESTING_DEPTH, MAX_SCHEMA_YAML_BYTES,
-    ResolvedField, SectionPlacement, ValidationRule, coerce_data_for_blueprint,
-    coerce_value_for_field, from_json_with_field, schema_yaml_options,
+    PresentationItem, PresentationKind, ResolvedField, ResolvedLayoutItem, SectionPlacement,
+    ValidationRule, coerce_data_for_blueprint, coerce_value_for_field, from_json_with_field,
+    is_valid_phone_number, is_valid_wall_clock_time, schema_yaml_options,
 };
 pub use condition::{ConditionContext, ConditionExpr};
 pub use element::{ElementKind, ElementRef, EntryStatus, ParseEntryStatusError};

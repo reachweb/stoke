@@ -1194,7 +1194,7 @@ fn extract_group_children_defs(field: &FieldDefinition) -> Vec<FieldDefinition> 
             .into_iter()
             .filter_map(|entry| match entry {
                 BlueprintFieldEntry::Inline(def) => Some(def),
-                BlueprintFieldEntry::Import { .. } => None,
+                BlueprintFieldEntry::Import { .. } | BlueprintFieldEntry::Presentation(_) => None,
             })
             .collect();
     }

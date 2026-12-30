@@ -29,6 +29,7 @@ import {
     Megaphone,
     MessageSquare,
     Palette,
+    Paperclip,
     Phone,
     Pilcrow,
     Puzzle,
@@ -74,6 +75,8 @@ export const FIELD_TYPE_ICONS: Record<FieldType, LucideIcon> = {
     toggle: ToggleLeft,
     number: Hash,
     date: Calendar,
+    time: Clock,
+    file: Paperclip,
     color: Palette,
 };
 

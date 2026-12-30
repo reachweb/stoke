@@ -94,7 +94,16 @@ const ALLOWED_CONFIG_KEYS_BY_TYPE: Record<FieldType, ReadonlySet<string>> = {
     toggle: new Set([]),
     select: new Set(['options', 'multiple', 'placeholder']),
     checkboxes: new Set(['options', 'inline']),
-    date: new Set(['time_enabled']),
+    date: new Set(['time_enabled', 'mode', 'min_date', 'max_date']),
+    time: new Set(['format', 'min_time', 'max_time', 'step_minutes']),
+    file: new Set([
+        'multiple',
+        'max_files',
+        'max_size_mb',
+        'allowed_extensions',
+        'allowed_mimes',
+        'storage_mode',
+    ]),
     asset: new Set([
         'disk',
         'folder',
@@ -190,6 +199,8 @@ function defaultFieldForType(type: FieldType, existingHandles: Set<string>): Edi
         toggle: 'Enabled',
         number: 'Number',
         date: 'Date',
+        time: 'Time',
+        file: 'File Upload',
         color: 'Color',
     };
     const baseLabel = labelMap[type] ?? 'Field';

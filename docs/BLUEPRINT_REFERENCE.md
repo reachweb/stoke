@@ -25,6 +25,7 @@ Stoke parses schemas, configs, and frontmatter with `serde-saphyr` (YAML 1.2):
 | **Navigation Tree** | `content/trees/navigations/<handle>.yaml` | *(Built-in tree structure)* | Resolved via `nav('<handle>')` with `is_current` / `is_parent` active flags |
 | **Fieldset** | `fieldsets/<handle>.yaml` | Reusable field group | Expanded via `- import: <handle>` with optional `prefix:` |
 | **Global Block** | `blocks/<handle>.yaml` | Namespace `blocks` | Shared by `replicator` and `aesop` sets; top-level `id`, `type`, `enabled` are reserved |
+| **Form** | `content/forms/<handle>.yaml` | `blueprints/forms/<handle>.yaml` | Public form definition, Automagic `/f/<handle>` URL, anti-spam & Connect rules; submissions live in SQL |
 
 ### Collection config (`collection.yaml`)
 
@@ -196,30 +197,51 @@ sections:
 
 > **Reserved block keys:** Global blocks under `blocks/` cannot declare top-level fields named `id`, `type`, or `enabled` (those belong to the Replicator/Aesop block envelope).
 
-## 4. All 18 fieldtypes
+## 4. All 20 fieldtypes
 
 | `type` | Rust `FieldValue` | Supported `config:` Keys |
 | :--- | :--- | :--- |
-| `text` | `String` | — |
-| `textarea` | `String` | — |
+| `text` | `String` | `input_type: text \| email \| tel \| url \| hidden`, `placeholder`, `autocomplete`, `international`, `default_country` |
+| `textarea` | `String` | `rows`, `placeholder`, `max_length` |
 | `markdown` | `String` | — |
 | `aesop` | `Aesop(Vec<AesopNode>)` | `sets: [block_handle, ...]`, `allow_markdown_input: bool` (default `true`) |
 | `replicator` | `Replicator(Vec<ReplicatorBlock>)` | `blocks: [block_handle, ...]`, `min_items`, `max_items` |
 | `slug` | `String` (`^[a-z0-9]+(?:-[a-z0-9]+)*$`) | — |
-| `number` | `Integer` / `Float` | `integer: bool`, `step: number` |
-| `toggle` | `Bool` | — |
-| `select` | `String` / `List` | `options: { key: "Label" }` or `["a", "b"]`, `multiple: bool` (default `false`) |
-| `checkboxes` | `List` (unique strings) | `options: { key: "Label" }` or `["a", "b"]` |
-| `date` | `Date` (`YYYY-MM-DD`) or `DateTime` (RFC 3339) | `time_enabled: bool` (default `false`) |
+| `number` | `Integer` / `Float` | `integer: bool`, `step: number`, `display: number \| counter \| currency \| rating \| scale`, `currency`, `prefix`, `low_label`, `high_label` |
+| `toggle` | `Bool` | `display: switch \| yes_no \| consent`, `consent_markdown` |
+| `select` | `String` / `List` | `options: { key: "Label" }` or `["a", "b"]`, `multiple: bool` (default `false`), `display: dropdown \| combobox \| radio`, `searchable: bool` |
+| `checkboxes` | `List` (unique strings) | `options: { key: "Label" }` or `["a", "b"]`, `display: checkboxes \| ranking` |
+| `date` | `Date` (`YYYY-MM-DD`) or `DateTime` (RFC 3339) | `time_enabled: bool` (default `false`), `mode: single \| range`, `min_date`, `max_date` |
+| `time` | `String` (`HH:MM` or `HH:MM:SS`, 24-hour wall-clock) | `format: 12h \| 24h`, `min_time`, `max_time`, `step_minutes: 1..=60` |
 | `asset` | `String` (default single) or `List` | `disk: "public"`, `multiple: bool`, `min_items`, `max_items` |
+| `file` | `String` (default single) or `List` (isolated upload IDs) | `multiple: bool`, `max_files: 1..=20`, `max_size_mb: 1..=50`, `allowed_extensions: [...]`, `allowed_mimes: [...]`, `storage_mode: private \| ephemeral_email_only` |
 | `entries` | `List` (default multi) or `String` | `collections: ["articles"]`, `multiple: bool`, `min_items`, `max_items` |
 | `terms` | `List` (default multi) or `String` | `taxonomies: ["tags"]`, `multiple: bool`, `min_items`, `max_items` |
 | `link` | `Map` (`kind: url \| entry \| email`, `label`, `target`, `url`/`entry_id`/`email`) | `collections: ["pages"]` |
 | `code` | `String` | `language: "rust"` |
 | `color` | `String` (`#RGB`, `#RRGGBB`, `#RRGGBBAA`) | `presets: ["#1B1B1F", "#FF5A4D"]` |
-| `group` | `Map` | `fields: [...]` (inline definitions or `import:` directives) |
+| `group` | `Map` | `fields: [...]` (inline definitions, `import:` directives, or `presentation:` layout items) |
 
-Multiplicity for `asset`, `entries`, and `terms` resolves in this order: explicit `config.multiple` -> `max_items: 1` (single) -> `max_items > 1` or `min_items` (list) -> default (`asset` is single; `entries` and `terms` are lists).
+Multiplicity for `asset`, `file`, `entries`, and `terms` resolves in this order: explicit `config.multiple` -> `max_items: 1` / `max_files: 1` (single) -> `max_items > 1` / `max_files > 1` or `min_items` (list) -> default (`asset` and `file` are single; `entries` and `terms` are lists).
+
+> **Form Blueprint Allowlist (`blueprints/forms/*`):** Public form blueprints permit only form-safe fieldtypes (`text`, `textarea`, `number`, `toggle`, `select`, `checkboxes`, `date`, `time`, `color`, `file`, `group`) and non-data `presentation:` items. Admin-only CMS fieldtypes (`aesop`, `replicator`, `entries`, `terms`, `asset`, `slug`, `code`, `markdown`, `link`) are rejected at load/save time.
+
+### Non-data presentation layout items (`presentation:`)
+
+Blueprint sections and fieldsets can interleave non-data visual layout items alongside fields:
+
+```yaml
+- presentation: heading          # heading | paragraph | divider | spacer
+  text: Contact Details
+  level: 2                       # 2 | 3 | 4 (headings only)
+  width: 100
+  show_when:
+    equals:
+      field: topic
+      value: Partnerships
+```
+
+Presentation items carry no submitted value and are omitted from JSON Schema `properties` and submission payloads.
 
 ## 5. Validation rules (`validate:`)
 
@@ -228,15 +250,17 @@ Every rule uses tagged object syntax under `validate:`:
 | Rule | Parameters | Behavior |
 | :--- | :--- | :--- |
 | `required` | *(none)* | Non-empty when visible (shorthand: `required: true` on field) |
+| `accepted` | *(none)* | Requires explicit boolean `true` (e.g. GDPR consent checkbox) |
 | `min_length` / `max_length` | `value: <usize>` | Unicode character count bounds |
 | `min` / `max` | `value: <f64>` | Numeric range bounds |
 | `regex` | `pattern: "..."`, optional `message: "..."` | Compiled via Rust `regex` at schema load |
 | `email` | *(none)* | Structural email validation |
+| `phone` | *(none)* | International/local phone number (7–15 ASCII digits, optional leading `+`, standard separators) |
 | `url` | *(none)* | Accepts absolute `http(s)://` URLs or site-relative `/path` |
 | `unique_in_collection` | *(none)* | Unique across sibling entries in the same `(collection, site)` |
 | `allowed_values` | `values: ["a", "b"]` | Explicit string allowlist |
-| `allowed_mime_types` | `types: ["image/webp", "image/*"]` | Asset MIME type constraint |
-| `min_items` / `max_items` | `value: <usize>` | List, relation, or Replicator item count bounds |
+| `allowed_mime_types` | `types: ["image/webp", "image/*"]` | Asset or file upload MIME type constraint |
+| `min_items` / `max_items` | `value: <usize>` | List, relation, file, or Replicator item count bounds |
 
 ## 6. Conditional visibility (`show_when` / `hide_when`)
 

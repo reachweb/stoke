@@ -460,6 +460,8 @@ impl StaticHtmlCache {
             | StoreEvent::TaxonomyDeleted { generation, .. }
             | StoreEvent::TermSaved { generation, .. }
             | StoreEvent::TermsDeleted { generation, .. }
+            | StoreEvent::FormSaved { generation, .. }
+            | StoreEvent::FormDeleted { generation, .. }
             | StoreEvent::BlueprintSaved { generation, .. }
             | StoreEvent::GraphReloaded { generation } => {
                 self.clear_at_generation(Some(*generation))

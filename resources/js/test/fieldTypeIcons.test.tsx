@@ -16,7 +16,7 @@ const FIELD_TYPES = Object.keys(FIELD_TYPE_ICONS) as FieldType[];
 
 describe('fieldtype icons', () => {
     it('gives every fieldtype its own icon', () => {
-        expect(FIELD_TYPES).toHaveLength(18);
+        expect(FIELD_TYPES).toHaveLength(20);
         expect(new Set(Object.values(FIELD_TYPE_ICONS)).size).toBe(FIELD_TYPES.length);
     });
 

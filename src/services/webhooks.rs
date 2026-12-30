@@ -833,6 +833,20 @@ pub fn map_store_event_to_webhook(
                 "generation": generation,
             }),
         ),
+        StoreEvent::FormSaved { handle, generation } => (
+            "form.saved".to_owned(),
+            json!({
+                "form": handle,
+                "generation": generation,
+            }),
+        ),
+        StoreEvent::FormDeleted { handle, generation } => (
+            "form.deleted".to_owned(),
+            json!({
+                "form": handle,
+                "generation": generation,
+            }),
+        ),
         StoreEvent::GraphReloaded { generation } => (
             "graph.reloaded".to_owned(),
             json!({

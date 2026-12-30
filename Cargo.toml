@@ -224,6 +224,10 @@ path = "tests/agent_benchmark/zero_to_site.rs"
 name = "static_export"
 path = "tests/integration/static_export.rs"
 
+[[test]]
+name = "form_submissions_store"
+path = "tests/integration/form_submissions_store.rs"
+
 [[bench]]
 name = "content_engine"
 harness = false

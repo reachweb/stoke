@@ -78,6 +78,7 @@ fn expand_field_entries(
                 }
                 out.push(cloned);
             }
+            BlueprintFieldEntry::Presentation(_) => {}
             BlueprintFieldEntry::Import { import, prefix } => {
                 if visiting.iter().any(|h| h == import) {
                     continue;
