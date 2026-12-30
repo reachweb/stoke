@@ -13,10 +13,11 @@ Stoke is a compiled Rust flat-file CMS built on `laravel-rust`. Content, schemas
 | :--- | :--- | :--- | :--- |
 | Brand, sites, media, MCP config | `config/stoke.yaml` | YAML 1.2 | Human / Git |
 | Blueprints, fieldsets, blocks | `blueprints/`, `fieldsets/`, `blocks/` | YAML 1.2 | MCP (`create_blueprint`) / Git |
-| Collections, entries, terms, globals, navs | `content/` | Markdown + YAML 1.2 | MCP / CP / Git |
+| Collections, entries, terms, globals, navs, forms | `content/` | Markdown + YAML 1.2 | MCP / CP / Git |
 | Public server-rendered templates | `templates/` | MiniJinja HTML | MCP (`scaffold_template`) / Git |
 | Uploaded assets & sidecar metadata | `storage/app/public/assets/` | Binary + `.meta/*.yaml` | `MediaService` / Git |
-| Users, sessions, RBAC, PATs, audit, reviews, FTS5, `agent_conversations`, `agent_conversation_messages`, `entry_embeddings`, `ai_proposals`, `git_pending_mutations`, `git_sync_runs` | SQLite / Postgres | SQL tables | Stoke runtime (never hand-edit) |
+| Private/ephemeral visitor form uploads | `storage/app/private/form-uploads/` | Binary (never public/Git) | `FormUploadService` |
+| Users, sessions, RBAC, PATs, audit, reviews, FTS5, `agent_conversations`, `agent_conversation_messages`, `entry_embeddings`, `ai_proposals`, `git_pending_mutations`, `git_sync_runs`, `form_submissions`, `form_submission_files`, `form_deliveries`, `form_submission_notes` | SQLite / Postgres | SQL tables | Stoke runtime (never hand-edit) |
 
 ## Canonical Workspace Layout
 
@@ -136,6 +137,7 @@ mcp:
     - http://127.0.0.1:8000
     - http://localhost:8000
   draft_only_policy: false
+  allow_submissions_stdio: false
   rate_limit_rpm: 120
 ai:
   enabled: false
@@ -166,7 +168,10 @@ ai:
 | `stoke dev [--host 127.0.0.1] [--port 8000] [--reverb] [--worker] [--no-frontend]` | Run `stoke serve`, the site frontend dev server (`vp dev` / `npm run dev`), and optionally local Reverb (`--reverb`) and a queue worker (`--worker`: `--queue=default,workflows,webhooks,ai,git`) concurrently with prefixed logs and clean Ctrl-C shutdown. |
 | `stoke validate [--strict] [--json] [--skip-links] [--path <dir>]` | Validate YAML syntax, Blueprints, content, templates, partials, relations, assets, static `public/` assets, and rendered links/alt text. Exits `0` on pass, `1` on failure. |
 | `stoke build --static [--out <dir>] [--clean] [--base-url <url>] [--path <dir>] [--json]` | Export all published routes, `/sitemap.xml`, `/robots.txt`, `/rss/*.xml`, `404.html`, pre-rendered `/img/*` derivatives, and `public/` static assets into a static deployable bundle. |
-| `stoke mcp [--read-only] [--draft-only] [--path <dir>]` | Start the embedded `rmcp` server over `stdio` (all logs routed strictly to `stderr`; `stdout` carries only JSON-RPC). |
+| `stoke mcp [--read-only] [--draft-only] [--allow-submissions] [--path <dir>]` | Start the embedded `rmcp` server over `stdio` (all logs routed strictly to `stderr`; `stdout` carries only JSON-RPC; pass `--allow-submissions` to opt into `mcp:submissions`). |
+| `stoke forms:list [--path <dir>] [--json]` | List configured flat-file forms (`content/forms/*.yaml`) with live open/scheduled/closed status, Automagic URLs, and submission/unread counts. |
+| `stoke forms:export <handle> [--format csv\|json] [--status <filter>] [--entry <id>] [--search <q>] [--redact-pii] [--output <file>] [--path <dir>]` | Stream formula-injection-safe CSV or JSON submissions to stdout or a file (with optional `--redact-pii` masking). |
+| `stoke forms:prune [--form <handle>] [--dry-run] [--path <dir>] [--json]` | Prune aged form submissions, expired spam rows, and orphaned ephemeral upload files per form privacy retention settings. |
 | `stoke token:create --name "<name>" --scopes "<csv>" [--user-id <id>] [--draft-only] [--rate-limit-rpm <rpm>] [--expires-in-days <n>] [--json]` | Mint a scoped Personal Access Token (`stoke_pat_...`) for Streamable HTTP `/mcp` (supports interactive user lookup via `console.search`); prints plaintext once to `stdout`. |
 | `stoke token:revoke [--id <id> \| --prefix <prefix>] [--json]` | Revoke an active MCP Personal Access Token (interactive `console.search` when flags are omitted). |
 | `stoke user:create --name "<name>" --email "<email>" [--password "<pw>"] [--super] [--role <handle>] [--json]` | Create a Control Panel user account in the operational database (prompts secretly when `--password` is omitted; minimum 12-character password). |
@@ -205,14 +210,15 @@ Prefer MCP tools over manual file edits so schema validation, atomic writes, gra
     }
   }
   ```
-- **Scopes:** `mcp:read`, `mcp:schema`, `mcp:write`, `mcp:publish`. When `draft_only_policy: true` or `mcp:publish` is missing, `upsert_entry` downgrades `published` and `scheduled` writes to `in_review`, returns `policy_downgraded_to_draft: true`, and logs an `editorial_reviews` record; `update_asset_meta` stages an `ai_proposals` (`alt_text`) record without mutating `.meta/*.yaml` until approved in `/cp/ai-inbox`.
+- **Scopes:** `mcp:read`, `mcp:schema`, `mcp:write`, `mcp:publish`, plus opt-in **`mcp:submissions`** (visitor form submission PII — off by default on new PATs and `local_stdio`, NEVER matched by `mcp:*`). When `draft_only_policy: true` or `mcp:publish` is missing, `upsert_entry` downgrades `published` and `scheduled` writes to `in_review`, returns `policy_downgraded_to_draft: true`, and logs an `editorial_reviews` record; `update_asset_meta` stages an `ai_proposals` (`alt_text`) record without mutating `.meta/*.yaml` until approved in `/cp/ai-inbox`.
 
-### Complete Tool, Resource & Prompt Index (25 Tools, 8 Resources, 4 Prompts)
+### Complete Tool, Resource & Prompt Index (33 Tools, 10 Resources, 4 Prompts)
 
-- **Introspection (`mcp:read`):** `get_site_map`, `list_blueprints`, `get_blueprint_json_schema`, `query_entries`, `search_content`, `semantic_search`, `get_entry`, `query_terms`, `get_term`, `list_assets`.
-- **Authoring & Scaffolding (`mcp:schema` / `mcp:write` / `mcp:publish`):** `create_collection`, `create_taxonomy`, `delete_taxonomy`, `create_blueprint`, `upsert_entry`, `delete_entry`, `upsert_term`, `delete_term`, `upsert_global`, `upsert_navigation`, `update_asset_meta`, `scaffold_template`.
+- **Introspection (`mcp:read`):** `get_site_map`, `list_blueprints`, `get_blueprint_json_schema`, `query_entries`, `search_content`, `semantic_search`, `get_entry`, `query_terms`, `get_term`, `list_assets`, `list_forms`, `get_form`.
+- **Authoring & Scaffolding (`mcp:schema` / `mcp:write` / `mcp:publish`):** `create_collection`, `create_taxonomy`, `delete_taxonomy`, `create_blueprint`, `upsert_entry`, `delete_entry`, `upsert_term`, `delete_term`, `upsert_global`, `upsert_navigation`, `update_asset_meta`, `upsert_form`, `delete_form`, `scaffold_template`.
+- **Form Submissions (`mcp:submissions` — opt-in PII scope):** `query_submissions`, `get_submission`, `triage_submission`, `summarize_form_submissions` (visitor strings wrapped in `<untrusted_submission_data>` delimiters; attachments metadata-only).
 - **Verification (`mcp:read`):** `validate_project`, `render_route_preview`, `check_broken_links`.
-- **Resources (`mcp:read`):** `stoke://site/map`, `stoke://blueprints/{namespace}/{handle}`, `stoke://blueprints/{namespace}/{handle}/schema.json`, `stoke://content/{collection}/{slug}`, `stoke://templates/{path}`, `stoke://validation/report`, `stoke://assets/missing-alt`, `stoke://assets/{path}/meta`.
+- **Resources (`mcp:read`):** `stoke://site/map`, `stoke://blueprints/{namespace}/{handle}`, `stoke://blueprints/{namespace}/{handle}/schema.json`, `stoke://content/{collection}/{slug}`, `stoke://templates/{path}`, `stoke://validation/report`, `stoke://assets/missing-alt`, `stoke://assets/{path}/meta`, `stoke://forms/{handle}`, `stoke://forms/{handle}/schema.json`.
 - **Prompts & Autocomplete (`mcp:read`):** `generate_alt_text`, `translate_missing_locales`, `fill_seo_metadata`, `editorial_audit` (grounded workspace snapshots wrapped in `<workspace_data>` delimiters), plus `completion/complete` autocomplete for prompt arguments and `stoke://` resource template variables.
 
 ## Sibling Skills

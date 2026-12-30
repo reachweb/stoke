@@ -64,6 +64,14 @@ Variables merge from lowest to highest precedence. Later layers override earlier
 | `asset` | `asset('favicon.svg')` — resolves a static file path under `public/` to a safe root-relative URL (`/favicon.svg`). |
 | `__` | `__("Welcome back, :Name!", name=entry.author)` — translates UI copy from `lang/<locale>.json` for the active `site.locale` (across public SSR, `stoke build --static`, Live Preview, and HTTP MCP previews) with `:name` / `:Name` / `:NAME` placeholder substitution; always HTML auto-escaped, falling back to English passthrough when no translation matches or outside a booted application context (e.g. `stoke mcp` stdio). |
 | `trans_choice` | `trans_choice(count, ":count article", ":count articles", count="1,204")` — selects CLDR singular/plural wording from `lang/<locale>.json` for numeric `count` in the active `site.locale` and fills `:count` plus keyword placeholders. Run `stoke lang:publish <locale>` to initialize a site language file. |
+| `form` | `form(handle, entry=none, js=false, action=none, class="")` — renders a complete WCAG 2.1 AA Zero-JS HTML form (`POST /forms/{handle}` with signed HMAC token, honeypot, PRG error/old-input recovery, and optional `entry` scoping). Set `js=true` to opt into the standalone `/vendor/stoke-forms/forms.js` progressive script (AJAX, live `show_when`, Precognition blur validation). |
+| `form_open` / `form_fields` / `form_honeypot` / `form_errors` / `form_old` / `form_close` | Low-level composable helpers for custom form markup while keeping Stoke's signed HMAC token, honeypot, and PRG flash error/old-input bindings intact. |
+
+## Forms, Automagic Standalone URLs & Static Exports
+
+- **Automagic standalone pages (`/f/{handle}` and `/{site_prefix}/f/{handle}`):** Enable `automagic.enabled: true` on `content/forms/{handle}.yaml` to serve a ready-to-use distraction-free form page (`noindex` by default) with zero custom templates. Override globally with `templates/forms/automagic.html` or per form via `automagic.template`.
+- **Custom field/wrapper partials:** Override built-in form rendering via `templates/forms/`. `stoke validate` checks that every `form("...")` reference in `templates/` resolves to an existing form.
+- **Static export & caching (`stoke build --static`):** Forms stay compatible with `StaticHtmlCacheMiddleware` (bypassed only when a visitor carries the short-lived `stoke_form_flash` cookie) and static exports via stateless `GET /forms/{handle}/token` refresh.
 
 ## Visual Click-to-Edit Markers (Split-Screen Live Preview)
 

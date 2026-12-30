@@ -3,6 +3,7 @@
 //! Keeps `stoke-mcp` completely decoupled from web frameworks and SQLx while staying aligned
 //! with `src/models/mcp_token.rs`, `src/models/audit_log.rs`, and `src/models/editorial_review.rs`.
 
+use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::future::Future;
 use std::pin::Pin;
@@ -47,10 +48,12 @@ impl fmt::Display for McpTransport {
 
 /// Error returned when parsing an unrecognized [`McpScope`] string.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
-#[error("invalid MCP scope '{0}' (expected one of: mcp:read, mcp:write, mcp:schema, mcp:publish)")]
+#[error(
+    "invalid MCP scope '{0}' (expected one of: mcp:read, mcp:write, mcp:schema, mcp:publish, mcp:submissions)"
+)]
 pub struct ParseMcpScopeError(pub String);
 
-/// Canonical Stoke MCP authorization scopes (`R3.1` §3).
+/// Canonical Stoke MCP authorization scopes (`R3.1` §3, `R11.1` §6.2).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum McpScope {
     /// Read-only site, blueprint, content, asset, validation, and preview access.
@@ -59,19 +62,33 @@ pub enum McpScope {
     /// Content mutation access (entries, globals, navigation).
     #[serde(rename = "mcp:write")]
     Write,
-    /// Schema and template authoring access (collections, blueprints, scaffolded templates).
+    /// Schema and template authoring access (collections, blueprints, forms, scaffolded templates).
     #[serde(rename = "mcp:schema")]
     Schema,
     /// Permission to publish content directly without automatic draft downgrade.
     #[serde(rename = "mcp:publish")]
     Publish,
+    /// Opt-in PII scope granting read, triage, and summary access to visitor form submissions.
+    ///
+    /// Off by default on new PATs and local `stdio` sessions, and NEVER matched by `mcp:*`.
+    #[serde(rename = "mcp:submissions")]
+    Submissions,
 }
 
 impl McpScope {
-    /// All four canonical Stoke MCP scopes.
+    /// The four default non-PII Stoke MCP scopes (excludes opt-in `mcp:submissions`).
     pub const ALL_SCOPES: [Self; 4] = [Self::Read, Self::Schema, Self::Write, Self::Publish];
 
-    /// Returns the canonical wire scope string (`"mcp:read"`, `"mcp:write"`, etc.).
+    /// All five canonical Stoke MCP scopes including opt-in `mcp:submissions`.
+    pub const ALL_SCOPES_WITH_SUBMISSIONS: [Self; 5] = [
+        Self::Read,
+        Self::Schema,
+        Self::Write,
+        Self::Publish,
+        Self::Submissions,
+    ];
+
+    /// Returns the canonical wire scope string (`"mcp:read"`, `"mcp:submissions"`, etc.).
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
@@ -79,6 +96,7 @@ impl McpScope {
             Self::Write => "mcp:write",
             Self::Schema => "mcp:schema",
             Self::Publish => "mcp:publish",
+            Self::Submissions => "mcp:submissions",
         }
     }
 }
@@ -98,6 +116,7 @@ impl FromStr for McpScope {
             "mcp:write" => Ok(Self::Write),
             "mcp:schema" => Ok(Self::Schema),
             "mcp:publish" => Ok(Self::Publish),
+            "mcp:submissions" => Ok(Self::Submissions),
             other => Err(ParseMcpScopeError(other.to_owned())),
         }
     }
@@ -106,19 +125,36 @@ impl FromStr for McpScope {
 /// Server-wide MCP safety policy derived from `config/stoke.yaml` and CLI flags.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct McpPolicy {
-    /// Blocks all non-read scopes regardless of caller grants (`stoke mcp --read-only`).
+    /// Blocks all mutating scopes regardless of caller grants (`stoke mcp --read-only`).
     pub read_only: bool,
     /// Forces content writes into draft/review workflows (`stoke mcp --draft-only` or config).
     pub draft_only_policy: bool,
+    /// Opt-in flag enabling `mcp:submissions` on local `stdio` sessions (`stoke mcp --allow-submissions`
+    /// or `mcp.allow_submissions_stdio: true`). Fail-closed `false` by default.
+    #[serde(default)]
+    pub allow_submissions: bool,
 }
 
 impl McpPolicy {
     /// Builds an [`McpPolicy`] from [`McpConfig`] plus optional CLI `--read-only` / `--draft-only` flags.
     #[must_use]
     pub const fn from_config(cfg: &McpConfig, read_only: bool, draft_only_flag: bool) -> Self {
+        Self::from_config_with_submissions(cfg, read_only, draft_only_flag, false)
+    }
+
+    /// Builds an [`McpPolicy`] from [`McpConfig`] plus CLI `--read-only`, `--draft-only`, and
+    /// `--allow-submissions` flags.
+    #[must_use]
+    pub const fn from_config_with_submissions(
+        cfg: &McpConfig,
+        read_only: bool,
+        draft_only_flag: bool,
+        allow_submissions_flag: bool,
+    ) -> Self {
         Self {
             read_only,
             draft_only_policy: draft_only_flag || cfg.draft_only_policy,
+            allow_submissions: allow_submissions_flag || cfg.allow_submissions_stdio,
         }
     }
 }
@@ -146,14 +182,15 @@ pub struct McpCallerContext {
 }
 
 impl McpCallerContext {
-    /// Constructs the default local `stdio` caller context derived from [`McpPolicy`] (`R3.1` §3).
+    /// Constructs the default local `stdio` caller context derived from [`McpPolicy`] (`R3.1` §3, `R11.1` §6.2).
     ///
     /// - `policy.read_only`: `[mcp:read]`, `draft_only: true`
     /// - `policy.draft_only_policy`: `[mcp:read, mcp:schema, mcp:write]`, `draft_only: true`
     /// - default: `[mcp:read, mcp:schema, mcp:write, mcp:publish]`, `draft_only: false`
+    /// - `mcp:submissions` is NEVER granted by default; it is appended only when `policy.allow_submissions` is `true`.
     #[must_use]
     pub fn local_stdio(policy: &McpPolicy) -> Self {
-        let (scopes, draft_only) = if policy.read_only {
+        let (mut scopes, draft_only) = if policy.read_only {
             (vec![McpScope::Read.as_str().to_owned()], true)
         } else if policy.draft_only_policy {
             (
@@ -173,6 +210,10 @@ impl McpCallerContext {
                 false,
             )
         };
+
+        if policy.allow_submissions {
+            scopes.push(McpScope::Submissions.as_str().to_owned());
+        }
 
         Self {
             actor_type: "mcp_agent".to_owned(),
@@ -246,6 +287,10 @@ impl McpCallerContext {
                 if prefix.is_empty() || !is_valid_scope(prefix) {
                     return false;
                 }
+                // Opt-in PII scope `mcp:submissions` MUST NEVER be matched by `mcp:*` wildcard.
+                if requested == McpScope::Submissions.as_str() {
+                    return false;
+                }
                 return requested
                     .strip_prefix(prefix)
                     .and_then(|rest| rest.strip_prefix(':'))
@@ -253,6 +298,9 @@ impl McpCallerContext {
             }
             if let Some(prefix) = granted.strip_suffix(".*") {
                 if prefix.is_empty() || !is_valid_scope(prefix) {
+                    return false;
+                }
+                if requested == McpScope::Submissions.as_str() {
                     return false;
                 }
                 return requested
@@ -279,7 +327,9 @@ impl McpCallerContext {
 
     /// Enforces `required` scope against both server `policy` and caller grants.
     ///
-    /// - Blocks all non-read scopes when `policy.read_only` is `true` ([`UNAUTHORIZED_SCOPE`]).
+    /// - Blocks mutating content/schema scopes when `policy.read_only` is `true` ([`UNAUTHORIZED_SCOPE`]).
+    ///   (Read-only submission tools may run under `--read-only --allow-submissions`; mutating
+    ///   `triage_submission` additionally rejects `policy.read_only` explicitly.)
     /// - Blocks [`McpScope::Publish`] when draft-only policy is active ([`DRAFT_POLICY_ENFORCED`]).
     /// - Blocks any caller lacking `required` ([`UNAUTHORIZED_SCOPE`]).
     pub fn require_scope(
@@ -287,7 +337,7 @@ impl McpCallerContext {
         policy: &McpPolicy,
         required: McpScope,
     ) -> Result<(), McpToolError> {
-        if policy.read_only && required != McpScope::Read {
+        if policy.read_only && !matches!(required, McpScope::Read | McpScope::Submissions) {
             return Err(McpToolError::unauthorized_scope(format!(
                 "MCP server is running in read-only mode; scope '{}' is not permitted.",
                 required.as_str()
@@ -502,6 +552,201 @@ pub trait AssetMetaReviewSink: Send + Sync {
     ) -> BoxFuture<'a, Result<AssetMetaReviewReceipt, String>>;
 }
 
+// =============================================================================
+// Form Submissions Operational MCP Sink (`T11.9`, `R11.1 §6.2`)
+// =============================================================================
+
+/// Filter and pagination parameters passed to [`FormSubmissionMcpSink::query_submissions`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McpSubmissionQuery {
+    pub form_handle: String,
+    pub status: Option<String>,
+    pub entry_id: Option<String>,
+    pub search: Option<String>,
+    pub from: Option<DateTime<Utc>>,
+    pub to: Option<DateTime<Utc>>,
+    pub limit: usize,
+    pub offset: usize,
+}
+
+/// Per-form submission status counts.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McpSubmissionCounts {
+    pub total: u64,
+    pub unread: u64,
+    pub read: u64,
+    pub replied: u64,
+    pub archived: u64,
+    pub spam: u64,
+    pub last_submitted_at: Option<DateTime<Utc>>,
+}
+
+/// Strictly metadata-only file upload summary (never exposes disk paths or file bytes).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McpSubmissionFileMeta {
+    pub file_id: String,
+    pub field_handle: String,
+    pub original_name: String,
+    pub mime_type: String,
+    pub size_bytes: i64,
+    pub storage_mode: String,
+    pub deleted: bool,
+    pub created_at: DateTime<Utc>,
+}
+
+/// Connect delivery receipt surfaced in MCP `get_submission`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McpSubmissionDelivery {
+    pub delivery_id: String,
+    pub channel: String,
+    pub rule_id: String,
+    pub rule_name: String,
+    pub target_summary: String,
+    pub status: String,
+    pub attempts: i32,
+    pub http_status: Option<i32>,
+    pub provider_message_id: Option<String>,
+    pub error_message: Option<String>,
+    pub dispatched_at: DateTime<Utc>,
+    pub completed_at: Option<DateTime<Utc>>,
+}
+
+/// Internal editorial note attached to a submission.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McpSubmissionNote {
+    pub id: i64,
+    pub user_id: Option<i64>,
+    pub author_name: String,
+    pub body: String,
+    pub created_at: DateTime<Utc>,
+}
+
+/// Raw submission row returned by [`FormSubmissionMcpSink`] prior to prompt-injection wrapping.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct McpSubmissionRecord {
+    pub submission_id: String,
+    pub form_handle: String,
+    pub site: String,
+    pub entry_id: Option<String>,
+    pub origin_uri: Option<String>,
+    pub status: String,
+    pub spam_reasons: Vec<String>,
+    pub data: serde_json::Map<String, serde_json::Value>,
+    pub ip_hash_or_addr: Option<String>,
+    pub file_count: usize,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+/// Paginated submission results returned by [`FormSubmissionMcpSink::query_submissions`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct McpSubmissionPage {
+    pub items: Vec<McpSubmissionRecord>,
+    pub total: u64,
+    pub limit: usize,
+    pub offset: usize,
+    pub counts: McpSubmissionCounts,
+}
+
+/// Complete detail payload returned by [`FormSubmissionMcpSink::get_submission`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct McpSubmissionDetail {
+    pub submission: McpSubmissionRecord,
+    pub user_agent: Option<String>,
+    pub connect_dispatched_at: Option<DateTime<Utc>>,
+    pub files: Vec<McpSubmissionFileMeta>,
+    pub deliveries: Vec<McpSubmissionDelivery>,
+    pub notes: Vec<McpSubmissionNote>,
+}
+
+/// Triage request DTO passed to [`FormSubmissionMcpSink::triage_submission`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McpTriageRequest {
+    pub form_handle: String,
+    pub submission_id: String,
+    pub status: Option<String>,
+    pub rescue_spam: bool,
+    pub dispatch_notifications: bool,
+    pub note: Option<String>,
+    pub actor_label: String,
+    pub user_id: Option<i64>,
+}
+
+/// Receipt returned by [`FormSubmissionMcpSink::triage_submission`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McpTriageReceipt {
+    pub submission_id: String,
+    pub status: String,
+    pub rescued_spam: bool,
+    pub connect_deliveries_queued: usize,
+    pub note_id: Option<i64>,
+}
+
+/// PII-safe aggregate summary returned by [`FormSubmissionMcpSink::summarize_form`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McpSubmissionSummary {
+    pub form_handle: String,
+    pub total_non_spam: u64,
+    pub by_status: BTreeMap<String, u64>,
+    pub by_day: BTreeMap<String, u64>,
+    pub by_entry: BTreeMap<String, u64>,
+    pub option_distributions: BTreeMap<String, BTreeMap<String, u64>>,
+}
+
+/// Structured error returned by [`FormSubmissionMcpSink`] implementations.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum McpSubmissionSinkError {
+    #[error("submission not found: {0}")]
+    NotFound(String),
+    #[error("invalid submission request: {0}")]
+    InvalidInput(String),
+    #[error("submissions database unavailable: {0}")]
+    Unavailable(String),
+    #[error("submissions database error: {0}")]
+    Internal(String),
+}
+
+/// Context-free pure-Rust async sink bridging `stoke-mcp` submission tools (`query_submissions`,
+/// `get_submission`, `triage_submission`, `summarize_form_submissions`) to the host SQL database.
+pub trait FormSubmissionMcpSink: Send + Sync {
+    /// Lists paginated submissions matching `query`.
+    fn query_submissions<'a>(
+        &'a self,
+        query: McpSubmissionQuery,
+    ) -> BoxFuture<'a, Result<McpSubmissionPage, McpSubmissionSinkError>>;
+
+    /// Fetches a single submission with metadata-only attachments, deliveries, and notes.
+    fn get_submission<'a>(
+        &'a self,
+        form_handle: &'a str,
+        submission_id: &'a str,
+    ) -> BoxFuture<'a, Result<Option<McpSubmissionDetail>, McpSubmissionSinkError>>;
+
+    /// Performs status transition, spam rescue, and/or note addition on a submission.
+    fn triage_submission<'a>(
+        &'a self,
+        request: McpTriageRequest,
+    ) -> BoxFuture<'a, Result<McpTriageReceipt, McpSubmissionSinkError>>;
+
+    /// Returns PII-safe aggregate counts and option histograms for a form.
+    fn summarize_form<'a>(
+        &'a self,
+        form_handle: &'a str,
+    ) -> BoxFuture<'a, Result<McpSubmissionSummary, McpSubmissionSinkError>>;
+
+    /// Returns aggregate counts per form handle (for `list_forms` when authorized).
+    fn form_counts<'a>(
+        &'a self,
+        form_handles: &'a [String],
+    ) -> BoxFuture<'a, Result<HashMap<String, McpSubmissionCounts>, McpSubmissionSinkError>>;
+
+    /// Deletes all submissions, deliveries, notes, and private upload files for `form_handle`.
+    fn delete_all_for_form<'a>(
+        &'a self,
+        form_handle: &'a str,
+    ) -> BoxFuture<'a, Result<u64, McpSubmissionSinkError>>;
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -640,6 +885,7 @@ mod tests {
         let ro_policy = McpPolicy {
             read_only: true,
             draft_only_policy: false,
+            allow_submissions: false,
         };
 
         assert!(token_caller.effective_draft_only(&ro_policy));
@@ -697,6 +943,7 @@ mod tests {
         let server_draft_policy = McpPolicy {
             read_only: false,
             draft_only_policy: true,
+            allow_submissions: false,
         };
         assert!(token_full.can_publish(&default_policy));
         assert!(!token_full.can_publish(&server_draft_policy));
@@ -748,5 +995,75 @@ mod tests {
             .expect("noop review sink succeeds");
         assert_eq!(receipt.review_id, None);
         assert_eq!(receipt.status, "in_review");
+    }
+
+    #[test]
+    fn submissions_scope_is_opt_in_and_isolated_from_mcp_wildcard() {
+        // 1. ALL_SCOPES stays strictly the 4 non-PII defaults; ALL_SCOPES_WITH_SUBMISSIONS has 5.
+        assert_eq!(McpScope::ALL_SCOPES.len(), 4);
+        assert!(!McpScope::ALL_SCOPES.contains(&McpScope::Submissions));
+        assert_eq!(McpScope::ALL_SCOPES_WITH_SUBMISSIONS.len(), 5);
+        assert!(McpScope::ALL_SCOPES_WITH_SUBMISSIONS.contains(&McpScope::Submissions));
+        assert_eq!(
+            "mcp:submissions".parse::<McpScope>().expect("parse submissions"),
+            McpScope::Submissions
+        );
+
+        // 2. Default local_stdio omits mcp:submissions unless allow_submissions is explicitly true.
+        let default_policy = McpPolicy::default();
+        let default_stdio = McpCallerContext::local_stdio(&default_policy);
+        assert!(!default_stdio.has_scope("mcp:submissions"));
+        assert_eq!(
+            default_stdio
+                .require_scope(&default_policy, McpScope::Submissions)
+                .unwrap_err()
+                .code(),
+            UNAUTHORIZED_SCOPE
+        );
+
+        let opt_in_policy = McpPolicy {
+            read_only: false,
+            draft_only_policy: false,
+            allow_submissions: true,
+        };
+        let opt_in_stdio = McpCallerContext::local_stdio(&opt_in_policy);
+        assert!(opt_in_stdio.has_scope("mcp:submissions"));
+        assert!(
+            opt_in_stdio
+                .require_scope(&opt_in_policy, McpScope::Submissions)
+                .is_ok()
+        );
+
+        // 3. `mcp:*` wildcard MUST NOT grant `mcp:submissions`!
+        let wildcard_mcp = McpCallerContext::from_token(
+            50,
+            None,
+            "mcp_token:50",
+            vec!["mcp:*".to_owned()],
+            false,
+        );
+        assert!(wildcard_mcp.has_scope("mcp:read"));
+        assert!(wildcard_mcp.has_scope("mcp:schema"));
+        assert!(wildcard_mcp.has_scope("mcp:write"));
+        assert!(wildcard_mcp.has_scope("mcp:publish"));
+        assert!(
+            !wildcard_mcp.has_scope("mcp:submissions"),
+            "mcp:* wildcard must NEVER implicitly grant opt-in PII scope mcp:submissions"
+        );
+
+        // Explicit `mcp:submissions` grant succeeds.
+        let explicit_sub = McpCallerContext::from_token(
+            51,
+            None,
+            "mcp_token:51",
+            vec!["mcp:read".to_owned(), "mcp:submissions".to_owned()],
+            false,
+        );
+        assert!(explicit_sub.has_scope("mcp:submissions"));
+        assert!(
+            explicit_sub
+                .require_scope(&default_policy, McpScope::Submissions)
+                .is_ok()
+        );
     }
 }

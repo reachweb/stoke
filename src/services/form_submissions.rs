@@ -1435,7 +1435,18 @@ impl FormSubmissionService {
         form: &FormConfig,
         blueprint: Option<&Blueprint>,
         graph: &ContentGraph,
+        params: SubmissionQueryParams,
+    ) -> Result<String, FormSubmissionError> {
+        Self::export_csv_with_options(form, blueprint, graph, params, false).await
+    }
+
+    /// Exports filtered submissions as a formula-injection-safe UTF-8 CSV string with optional PII redaction.
+    pub async fn export_csv_with_options(
+        form: &FormConfig,
+        blueprint: Option<&Blueprint>,
+        graph: &ContentGraph,
         mut params: SubmissionQueryParams,
+        redact_pii: bool,
     ) -> Result<String, FormSubmissionError> {
         params.form_handle = form.handle.clone();
         params.page = 1;
@@ -1490,7 +1501,10 @@ impl FormSubmissionService {
 
             let sub_files = files_by_sub.get(&item.db_id);
             for handle in &field_handles {
-                let cell = match item.data.get(handle) {
+                let lower_k = handle.to_ascii_lowercase();
+                let is_email = lower_k.contains("email");
+                let is_phone = lower_k.contains("phone") || lower_k.contains("tel");
+                let mut cell = match item.data.get(handle) {
                     Some(JsonValue::String(s)) => {
                         // Replace file IDs with readable `original_name (file_id)` when matched.
                         if let Some(matched) = sub_files
@@ -1522,6 +1536,9 @@ impl FormSubmissionService {
                     Some(JsonValue::Object(obj)) => serde_json::to_string(obj).unwrap_or_default(),
                     Some(JsonValue::Null) | None => String::new(),
                 };
+                if redact_pii && (is_email || is_phone || cell.contains('@')) {
+                    cell = redact_pii_string(&cell, is_email, is_phone);
+                }
                 cols.push(escape_csv_cell(&cell));
             }
             out.push_str(&cols.join(","));
@@ -1574,6 +1591,16 @@ impl FormSubmissionService {
         graph: &ContentGraph,
         dry_run: bool,
     ) -> Result<FormPruneSummary, FormSubmissionError> {
+        Self::prune_retention_for_form(workspace_root, graph, None, dry_run).await
+    }
+
+    /// Prunes aged form submissions, optionally restricted to a single `form_handle_filter`.
+    pub async fn prune_retention_for_form(
+        workspace_root: &Path,
+        graph: &ContentGraph,
+        form_handle_filter: Option<&str>,
+        dry_run: bool,
+    ) -> Result<FormPruneSummary, FormSubmissionError> {
         let conn = db::default_connection()
             .map_err(|e| FormSubmissionError::Database(e.to_string()))?;
         if !conn
@@ -1596,6 +1623,11 @@ impl FormSubmissionService {
         };
 
         for (handle, form) in &graph.forms {
+            if let Some(target) = form_handle_filter
+                && handle != target
+            {
+                continue;
+            }
             // 1. Prune non-spam submissions past `privacy.retention_days`.
             if let Some(days) = form.privacy.retention_days
                 && days > 0

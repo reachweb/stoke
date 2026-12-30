@@ -1,17 +1,23 @@
 //! Host-application SQL audit/review sinks, Reverb inbox event hook, and shared
 //! Streamable HTTP MCP runtime (`T3.5`, `T3.6`).
 
+use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
 use laravel::model::{create, update};
 use stoke_core::search::SearchIndex;
+use stoke_core::store::ContentStore;
 use stoke_mcp::{
     AssetMetaReviewReceipt, AssetMetaReviewRequest, AssetMetaReviewSink, BoxFuture,
     CompositeAuditSink, EditorialReviewReceipt, EditorialReviewRequest, EditorialReviewSink,
-    LocalSessionManager, McpAuditRecord, McpAuditSink, McpEventHook, McpInboxEvent, McpPolicy,
-    StokeMcpServer, StreamableHttpServerConfig, StreamableHttpService,
+    FormSubmissionMcpSink, LocalSessionManager, McpAuditRecord, McpAuditSink, McpEventHook,
+    McpInboxEvent, McpPolicy, McpSubmissionCounts, McpSubmissionDelivery, McpSubmissionDetail,
+    McpSubmissionFileMeta, McpSubmissionNote, McpSubmissionPage, McpSubmissionQuery,
+    McpSubmissionRecord, McpSubmissionSinkError, McpSubmissionSummary, McpTriageReceipt,
+    McpTriageRequest, StokeMcpServer, StreamableHttpServerConfig, StreamableHttpService,
 };
 use tokio::sync::OnceCell;
 
@@ -20,6 +26,10 @@ use crate::events::{EditorialReviewUpdated, EntrySaved, McpActionLogged};
 use crate::http::handlers::cp::entries::{broadcast_entry_saved, entry_display_title};
 use crate::http::middleware::mcp_auth::McpAuthState;
 use crate::models::{AiProposal, AuditLog, EditorialReview, McpToken, Revision};
+use crate::services::form_connect::FormConnectService;
+use crate::services::form_submissions::{
+    FormSubmissionError, FormSubmissionService, SubmissionQueryParams,
+};
 use crate::state::AppState;
 
 /// Names what a commit is about: the file's stem, or the folder for `collection.yaml` and
@@ -560,6 +570,400 @@ impl AssetMetaReviewSink for SqlAssetMetaReviewSink {
     }
 }
 
+/// SQL-backed [`FormSubmissionMcpSink`] bridging `stoke-mcp` submission tools
+/// (`query_submissions`, `get_submission`, `triage_submission`, `summarize_form_submissions`)
+/// to `FormSubmissionService` and `FormConnectService` (`T11.9`).
+#[derive(Clone)]
+pub struct SqlFormSubmissionMcpSink {
+    ctx: laravel::context::Context,
+    connection: Option<String>,
+    content_store: Arc<ContentStore>,
+    workspace_root: PathBuf,
+}
+
+impl std::fmt::Debug for SqlFormSubmissionMcpSink {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SqlFormSubmissionMcpSink")
+            .field("connection", &self.connection)
+            .field("workspace_root", &self.workspace_root)
+            .finish_non_exhaustive()
+    }
+}
+
+impl SqlFormSubmissionMcpSink {
+    /// Creates a new [`SqlFormSubmissionMcpSink`] bound to `ctx` and `content_store`.
+    #[must_use]
+    pub fn new(
+        ctx: laravel::context::Context,
+        content_store: Arc<ContentStore>,
+        workspace_root: PathBuf,
+    ) -> Self {
+        Self {
+            ctx,
+            connection: None,
+            content_store,
+            workspace_root,
+        }
+    }
+
+    /// Scopes all database queries for this sink to a named connection (for `stoke mcp --path`).
+    #[must_use]
+    pub fn with_connection(mut self, connection: impl Into<String>) -> Self {
+        self.connection = Some(connection.into());
+        self
+    }
+
+    async fn run_scoped<T, F, Fut>(&self, f: F) -> Result<T, McpSubmissionSinkError>
+    where
+        F: FnOnce() -> Fut + Send,
+        Fut: std::future::Future<Output = Result<T, McpSubmissionSinkError>> + Send,
+        T: Send,
+    {
+        let ctx = self.ctx.clone();
+        let connection = self.connection.clone();
+        ctx.scope(async move {
+            if let Some(conn_name) = connection {
+                laravel::db::manager().using_connection(&conn_name, f()).await
+            } else {
+                f().await
+            }
+        })
+        .await
+    }
+}
+
+fn map_form_sub_err(err: FormSubmissionError) -> McpSubmissionSinkError {
+    match err {
+        FormSubmissionError::NotFound { id } => McpSubmissionSinkError::NotFound(id),
+        FormSubmissionError::InvalidStatus { status } => {
+            McpSubmissionSinkError::InvalidInput(format!("invalid status '{status}'"))
+        }
+        FormSubmissionError::LimitReached { form, cap } => {
+            McpSubmissionSinkError::InvalidInput(format!("form '{form}' reached cap {cap}"))
+        }
+        FormSubmissionError::Upload(e) => McpSubmissionSinkError::Internal(e.to_string()),
+        FormSubmissionError::Database(e) => McpSubmissionSinkError::Internal(e),
+    }
+}
+
+fn map_counts(c: crate::services::form_submissions::FormSubmissionCounts) -> McpSubmissionCounts {
+    McpSubmissionCounts {
+        total: c.total,
+        unread: c.unread,
+        read: c.read,
+        replied: c.replied,
+        archived: c.archived,
+        spam: c.spam,
+        last_submitted_at: c.last_submitted_at,
+    }
+}
+
+fn map_list_item(
+    item: crate::services::form_submissions::SubmissionListItem,
+) -> McpSubmissionRecord {
+    McpSubmissionRecord {
+        submission_id: item.submission_id,
+        form_handle: item.form_handle,
+        site: item.site,
+        entry_id: item.entry_id,
+        origin_uri: item.origin_uri,
+        status: item.status,
+        spam_reasons: item.spam_reasons.iter().map(|r| r.pill_label()).collect(),
+        data: item.data,
+        ip_hash_or_addr: item.ip_hash_or_addr,
+        file_count: item.file_count,
+        created_at: item.created_at,
+        updated_at: item.updated_at,
+    }
+}
+
+impl FormSubmissionMcpSink for SqlFormSubmissionMcpSink {
+    fn query_submissions<'a>(
+        &'a self,
+        query: McpSubmissionQuery,
+    ) -> BoxFuture<'a, Result<McpSubmissionPage, McpSubmissionSinkError>> {
+        Box::pin(async move {
+            self.run_scoped(move || async move {
+                let limit = query.limit.clamp(1, 100);
+                let offset = query.offset;
+                let page_num = (offset / limit) + 1;
+                let intra_offset = offset % limit;
+
+                // Fetch enough rows when `offset` isn't page-aligned.
+                let fetch_per_page = if intra_offset == 0 {
+                    limit
+                } else {
+                    limit.saturating_add(intra_offset)
+                };
+
+                let res = FormSubmissionService::query_submissions(SubmissionQueryParams {
+                    form_handle: query.form_handle,
+                    status: query.status,
+                    entry_id: query.entry_id,
+                    search: query.search,
+                    from: query.from,
+                    to: query.to,
+                    page: if intra_offset == 0 { page_num } else { 1 },
+                    per_page: if intra_offset == 0 {
+                        fetch_per_page
+                    } else {
+                        offset.saturating_add(limit)
+                    },
+                    ids: None,
+                })
+                .await
+                .map_err(map_form_sub_err)?;
+
+                let items: Vec<McpSubmissionRecord> = if intra_offset == 0 {
+                    res.items.into_iter().map(map_list_item).collect()
+                } else {
+                    res.items
+                        .into_iter()
+                        .skip(offset)
+                        .take(limit)
+                        .map(map_list_item)
+                        .collect()
+                };
+
+                Ok(McpSubmissionPage {
+                    items,
+                    total: res.total,
+                    limit,
+                    offset,
+                    counts: map_counts(res.counts),
+                })
+            })
+            .await
+        })
+    }
+
+    fn get_submission<'a>(
+        &'a self,
+        form_handle: &'a str,
+        submission_id: &'a str,
+    ) -> BoxFuture<'a, Result<Option<McpSubmissionDetail>, McpSubmissionSinkError>> {
+        let form = form_handle.to_owned();
+        let sub_id = submission_id.to_owned();
+        Box::pin(async move {
+            self.run_scoped(move || async move {
+                let detail = FormSubmissionService::get_submission_detail(&form, &sub_id)
+                    .await
+                    .map_err(map_form_sub_err)?;
+                Ok(detail.map(|d| McpSubmissionDetail {
+                    submission: map_list_item(d.submission),
+                    user_agent: d.user_agent,
+                    connect_dispatched_at: d.connect_dispatched_at,
+                    files: d
+                        .files
+                        .into_iter()
+                        .map(|f| McpSubmissionFileMeta {
+                            file_id: f.file_id,
+                            field_handle: f.field_handle,
+                            original_name: f.original_name,
+                            mime_type: f.mime_type,
+                            size_bytes: f.size_bytes,
+                            storage_mode: f.storage_mode,
+                            deleted: f.deleted,
+                            created_at: f.created_at,
+                        })
+                        .collect(),
+                    deliveries: d
+                        .deliveries
+                        .into_iter()
+                        .map(|del| McpSubmissionDelivery {
+                            delivery_id: del.delivery_id,
+                            channel: del.channel,
+                            rule_id: del.rule_id,
+                            rule_name: del.rule_name,
+                            target_summary: del.target_summary,
+                            status: del.status,
+                            attempts: del.attempts,
+                            http_status: del.http_status,
+                            provider_message_id: del.provider_message_id,
+                            error_message: del.error_message,
+                            dispatched_at: del.dispatched_at,
+                            completed_at: del.completed_at,
+                        })
+                        .collect(),
+                    notes: d
+                        .notes
+                        .into_iter()
+                        .map(|n| McpSubmissionNote {
+                            id: n.id,
+                            user_id: n.user_id,
+                            author_name: n.author_name,
+                            body: n.body,
+                            created_at: n.created_at,
+                        })
+                        .collect(),
+                }))
+            })
+            .await
+        })
+    }
+
+    fn triage_submission<'a>(
+        &'a self,
+        request: McpTriageRequest,
+    ) -> BoxFuture<'a, Result<McpTriageReceipt, McpSubmissionSinkError>> {
+        let store = Arc::clone(&self.content_store);
+        Box::pin(async move {
+            self.run_scoped(move || async move {
+                let mut rescued_spam = false;
+                let mut connect_deliveries_queued = 0usize;
+                let mut current_status: Option<String> = None;
+
+                if request.rescue_spam {
+                    let graph = store.load();
+                    let form = graph.forms.get(&request.form_handle).ok_or_else(|| {
+                        McpSubmissionSinkError::NotFound(format!(
+                            "form '{}'",
+                            request.form_handle
+                        ))
+                    })?;
+                    let (sub, report) = FormConnectService::rescue_spam_and_dispatch(
+                        form,
+                        &request.submission_id,
+                        request.dispatch_notifications,
+                    )
+                    .await
+                    .map_err(|err| match err {
+                        crate::services::form_connect::FormConnectError::NotFound(m) => {
+                            McpSubmissionSinkError::NotFound(m)
+                        }
+                        crate::services::form_connect::FormConnectError::Database(m)
+                            if m.contains("not found") || m.contains("not_found") =>
+                        {
+                            McpSubmissionSinkError::NotFound(request.submission_id.clone())
+                        }
+                        other => McpSubmissionSinkError::Internal(other.to_string()),
+                    })?;
+                    rescued_spam = true;
+                    connect_deliveries_queued = report.delivery_ids.len();
+                    current_status = Some(sub.status);
+                }
+
+                if let Some(ref target_status) = request.status {
+                    let row = FormSubmissionService::update_status(
+                        &request.form_handle,
+                        &request.submission_id,
+                        target_status,
+                    )
+                    .await
+                    .map_err(map_form_sub_err)?;
+                    current_status = Some(row.status);
+                }
+
+                let mut note_id = None;
+                if let Some(ref body) = request.note {
+                    let note = FormSubmissionService::add_note(
+                        &request.form_handle,
+                        &request.submission_id,
+                        request.user_id,
+                        &request.actor_label,
+                        body,
+                    )
+                    .await
+                    .map_err(map_form_sub_err)?;
+                    note_id = Some(note.id);
+                }
+
+                let final_status = match current_status {
+                    Some(st) => st,
+                    None => FormSubmissionService::get_submission_detail(
+                        &request.form_handle,
+                        &request.submission_id,
+                    )
+                    .await
+                    .map_err(map_form_sub_err)?
+                    .map(|d| d.submission.status)
+                    .ok_or_else(|| {
+                        McpSubmissionSinkError::NotFound(request.submission_id.clone())
+                    })?,
+                };
+
+                Ok(McpTriageReceipt {
+                    submission_id: request.submission_id,
+                    status: final_status,
+                    rescued_spam,
+                    connect_deliveries_queued,
+                    note_id,
+                })
+            })
+            .await
+        })
+    }
+
+    fn summarize_form<'a>(
+        &'a self,
+        form_handle: &'a str,
+    ) -> BoxFuture<'a, Result<McpSubmissionSummary, McpSubmissionSinkError>> {
+        let form = form_handle.to_owned();
+        let store = Arc::clone(&self.content_store);
+        Box::pin(async move {
+            self.run_scoped(move || async move {
+                let graph = store.load();
+                let resolved_fields = graph
+                    .forms
+                    .get(&form)
+                    .and_then(|f| graph.blueprints.get(&f.resolved_blueprint_key()))
+                    .and_then(|bp| bp.resolve_fields(&graph.fieldsets, &graph.blocks).ok())
+                    .unwrap_or_default();
+                let summary = FormSubmissionService::summarize_form(&form, &resolved_fields)
+                    .await
+                    .map_err(map_form_sub_err)?;
+                Ok(McpSubmissionSummary {
+                    form_handle: summary.form_handle,
+                    total_non_spam: summary.total_non_spam,
+                    by_status: summary.by_status,
+                    by_day: summary.by_day,
+                    by_entry: summary.by_entry,
+                    option_distributions: summary.option_distributions,
+                })
+            })
+            .await
+        })
+    }
+
+    fn form_counts<'a>(
+        &'a self,
+        form_handles: &'a [String],
+    ) -> BoxFuture<'a, Result<HashMap<String, McpSubmissionCounts>, McpSubmissionSinkError>> {
+        let handles: std::collections::HashSet<String> = form_handles.iter().cloned().collect();
+        Box::pin(async move {
+            self.run_scoped(move || async move {
+                let all = FormSubmissionService::counts_by_form()
+                    .await
+                    .map_err(map_form_sub_err)?;
+                let mut out = HashMap::with_capacity(handles.len());
+                for (h, c) in all {
+                    if handles.contains(&h) {
+                        out.insert(h, map_counts(c));
+                    }
+                }
+                Ok(out)
+            })
+            .await
+        })
+    }
+
+    fn delete_all_for_form<'a>(
+        &'a self,
+        form_handle: &'a str,
+    ) -> BoxFuture<'a, Result<u64, McpSubmissionSinkError>> {
+        let form = form_handle.to_owned();
+        let root = self.workspace_root.clone();
+        Box::pin(async move {
+            self.run_scoped(move || async move {
+                FormSubmissionService::delete_all_for_form(&root, &form)
+                    .await
+                    .map_err(map_form_sub_err)
+            })
+            .await
+        })
+    }
+}
+
 /// Builds a Streamable HTTP [`StokeMcpServer`] optionally linked to a live atomic
 /// `draft_only_policy` flag from [`McpAuthState`].
 pub async fn build_http_mcp_server_with_policy_flag(
@@ -590,6 +994,13 @@ pub async fn build_http_mcp_server_with_policy_flag(
     let review_sink: Arc<dyn EditorialReviewSink> = Arc::new(SqlEditorialReviewSink::new(ctx.clone()));
     let asset_meta_review_sink: Arc<dyn AssetMetaReviewSink> =
         Arc::new(SqlAssetMetaReviewSink::new(ctx.clone()));
+    let form_submission_sink: Arc<dyn FormSubmissionMcpSink> = Arc::new(
+        SqlFormSubmissionMcpSink::new(
+            ctx.clone(),
+            Arc::clone(&state.content_store),
+            state.root().to_path_buf(),
+        ),
+    );
     let semantic_search = state.semantic_search_with_context(ctx);
 
     let mut server = StokeMcpServer::new(
@@ -602,7 +1013,8 @@ pub async fn build_http_mcp_server_with_policy_flag(
     .with_semantic_search(semantic_search)
     .with_audit_sink(audit_sink)
     .with_review_sink(review_sink)
-    .with_asset_meta_review_sink(asset_meta_review_sink);
+    .with_asset_meta_review_sink(asset_meta_review_sink)
+    .with_form_submission_sink(form_submission_sink);
 
     if let Some(flag) = draft_only_flag {
         server = server.with_dynamic_draft_policy(flag);

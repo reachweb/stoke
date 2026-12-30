@@ -186,6 +186,126 @@ pub struct ConnectRuleLastDeliveryDto {
     pub error_message: Option<String>,
 }
 
+/// Always-array Connect wire DTO so Inertia/JSON responses never omit empty `emails`/`slack`/`webhooks`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FormConnectWireDto {
+    #[serde(default)]
+    pub emails: Vec<stoke_core::models::FormEmailRule>,
+    #[serde(default)]
+    pub slack: Vec<stoke_core::models::FormSlackRule>,
+    #[serde(default)]
+    pub webhooks: Vec<stoke_core::models::FormWebhookRule>,
+}
+
+impl From<&ConnectConfig> for FormConnectWireDto {
+    fn from(c: &ConnectConfig) -> Self {
+        Self {
+            emails: c.emails.clone(),
+            slack: c.slack.clone(),
+            webhooks: c.webhooks.clone(),
+        }
+    }
+}
+
+/// Mailer health wire DTO matching `MailHealthSummaryDto` in `resources/js/types/forms.ts`.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MailHealthWireDto {
+    pub default_mailer: String,
+    pub driver: String,
+    pub queued: bool,
+    pub configured: bool,
+    pub display_label: String,
+    pub warning: Option<String>,
+}
+
+impl From<MailHealthSummary> for MailHealthWireDto {
+    fn from(summary: MailHealthSummary) -> Self {
+        let driver_label = match summary.driver.to_ascii_lowercase().as_str() {
+            "smtp" => "SMTP",
+            "resend" => "Resend",
+            "ses" => "SES",
+            "log" => "Log",
+            "failover" => "Failover",
+            _ => summary.driver.as_str(),
+        };
+        let queued = !summary.queue_name.trim().is_empty();
+        let display_label = if queued {
+            format!("{driver_label} · queued")
+        } else {
+            driver_label.to_owned()
+        };
+        let warning = if !summary.configured {
+            Some(format!(
+                "Mailer '{}' is not fully configured in .env; test sends will log or fail until credentials are set.",
+                summary.default_mailer
+            ))
+        } else {
+            None
+        };
+        Self {
+            default_mailer: summary.default_mailer,
+            driver: summary.driver,
+            queued,
+            configured: summary.configured,
+            display_label,
+            warning,
+        }
+    }
+}
+
+/// Always-array Spam settings wire DTO so Inertia/JSON responses never omit empty blocklists.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FormSpamWireDto {
+    pub honeypot_enabled: bool,
+    pub honeypot_field: String,
+    pub honeypot_silent_success: bool,
+    pub min_fill_seconds: u32,
+    pub rate_limit_max: u32,
+    pub rate_limit_window_minutes: u32,
+    #[serde(default)]
+    pub blocked_keywords: Vec<String>,
+    #[serde(default)]
+    pub blocked_emails: Vec<String>,
+    #[serde(default)]
+    pub blocked_ips: Vec<String>,
+    pub captcha: CaptchaConfig,
+}
+
+impl From<&SpamConfig> for FormSpamWireDto {
+    fn from(s: &SpamConfig) -> Self {
+        Self {
+            honeypot_enabled: s.honeypot_enabled,
+            honeypot_field: s.honeypot_field.clone(),
+            honeypot_silent_success: s.honeypot_silent_success,
+            min_fill_seconds: s.min_fill_seconds,
+            rate_limit_max: s.rate_limit_max,
+            rate_limit_window_minutes: s.rate_limit_window_minutes,
+            blocked_keywords: s.blocked_keywords.clone(),
+            blocked_emails: s.blocked_emails.clone(),
+            blocked_ips: s.blocked_ips.clone(),
+            captcha: s.captcha.clone(),
+        }
+    }
+}
+
+impl From<FormSpamWireDto> for SpamConfig {
+    fn from(s: FormSpamWireDto) -> Self {
+        Self {
+            honeypot_enabled: s.honeypot_enabled,
+            honeypot_field: s.honeypot_field,
+            honeypot_silent_success: s.honeypot_silent_success,
+            min_fill_seconds: s.min_fill_seconds,
+            rate_limit_max: s.rate_limit_max,
+            rate_limit_window_minutes: s.rate_limit_window_minutes,
+            blocked_keywords: s.blocked_keywords,
+            blocked_emails: s.blocked_emails,
+            blocked_ips: s.blocked_ips,
+            captcha: s.captcha,
+        }
+    }
+}
+
 /// Editable Settings DTO for `Forms/Settings.tsx` (`frame:wn20q2mqnv`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -199,7 +319,7 @@ pub struct FormSettingsDto {
     pub automagic: AutomagicConfig,
     pub limits: FormLimits,
     pub privacy: PrivacyConfig,
-    pub spam: SpamConfig,
+    pub spam: FormSpamWireDto,
 }
 
 impl From<&FormConfig> for FormSettingsDto {
@@ -213,7 +333,7 @@ impl From<&FormConfig> for FormSettingsDto {
             automagic: form.automagic.clone(),
             limits: form.limits.clone(),
             privacy: form.privacy.clone(),
-            spam: form.spam.clone(),
+            spam: FormSpamWireDto::from(&form.spam),
         }
     }
 }
@@ -1529,7 +1649,8 @@ pub async fn connect(
     let now = Utc::now();
     let workspace = build_workspace_header(&graph, &form, &user, &roles, now).await;
     let field_variables = extract_field_variables(&graph, &form);
-    let mail_health: MailHealthSummary = mail_health_summary(&laravel::config());
+    let mail_health = MailHealthWireDto::from(mail_health_summary(&laravel::config()));
+    let connect_dto = FormConnectWireDto::from(&form.connect);
     let env_status = build_connect_env_status(&form.connect, &connect_cfg);
     let etag = graph.form_etags.get(&handle).cloned();
 
@@ -1555,7 +1676,7 @@ pub async fn connect(
             StatusCode::OK,
             json!({
                 "workspace": workspace,
-                "connect": form.connect,
+                "connect": connect_dto,
                 "fieldVariables": field_variables,
                 "mailHealth": mail_health,
                 "envStatus": env_status,
@@ -1569,7 +1690,7 @@ pub async fn connect(
         "Forms/Connect",
         props! {
             workspace,
-            connect => form.connect,
+            connect => connect_dto,
             fieldVariables => field_variables,
             mailHealth => mail_health,
             envStatus => env_status,
@@ -1642,13 +1763,14 @@ pub async fn update_connect(
     .await;
 
     let env_status = build_connect_env_status(&saved.connect, &connect_cfg);
+    let connect_dto = FormConnectWireDto::from(&saved.connect);
 
     Ok(json_no_store(
         StatusCode::OK,
         json!({
             "ok": true,
             "etag": new_etag,
-            "connect": saved.connect,
+            "connect": connect_dto,
             "envStatus": env_status,
         }),
     ))
@@ -1854,7 +1976,7 @@ pub async fn update_settings(
             IpStorageMode::Full => IpStorageMode::Full,
         },
     };
-    form.spam = s.spam;
+    form.spam = s.spam.into();
 
     let (saved, new_etag) = match state
         .content_store

@@ -71,6 +71,7 @@ pub enum BlueprintNamespaceFilter {
     Collections,
     Taxonomies,
     Globals,
+    Forms,
     Blocks,
     Fieldsets,
 }
@@ -431,6 +432,24 @@ pub(crate) fn build_site_map_json(
         })
         .collect();
 
+    let mut form_handles: Vec<&String> = graph.forms.keys().collect();
+    form_handles.sort();
+    let forms: Vec<Value> = form_handles
+        .into_iter()
+        .map(|handle| {
+            let f = &graph.forms[handle];
+            json!({
+                "handle": f.handle,
+                "title": f.title,
+                "blueprint": f.resolved_blueprint_key(),
+                "store": f.store,
+                "entry_scoped": f.entry_scoped,
+                "automagic_enabled": f.automagic.enabled,
+                "automagic_url": f.automagic.enabled.then(|| format!("/f/{handle}")),
+            })
+        })
+        .collect();
+
     let template_list = templates.list_templates().unwrap_or_default();
 
     let mut blocks: Vec<String> = graph.blocks.keys().cloned().collect();
@@ -446,6 +465,7 @@ pub(crate) fn build_site_map_json(
         "taxonomies": taxonomies,
         "globals": globals,
         "navigations": navigations,
+        "forms": forms,
         "templates": template_list,
         "blocks": blocks,
         "fieldsets": fieldsets,
@@ -532,6 +552,7 @@ impl StokeMcpServer {
                         | BlueprintNamespaceFilter::Collections
                         | BlueprintNamespaceFilter::Taxonomies
                         | BlueprintNamespaceFilter::Globals
+                        | BlueprintNamespaceFilter::Forms
                 );
                 if include_blueprints {
                     let mut bp_keys: Vec<&String> = graph.blueprints.keys().collect();
@@ -550,6 +571,9 @@ impl StokeMcpServer {
                             }
                             BlueprintNamespaceFilter::Globals => {
                                 bp.namespace == "globals" || bp.namespace.starts_with("globals/")
+                            }
+                            BlueprintNamespaceFilter::Forms => {
+                                bp.namespace == "forms" || bp.namespace.starts_with("forms/")
                             }
                             BlueprintNamespaceFilter::Blocks
                             | BlueprintNamespaceFilter::Fieldsets => false,

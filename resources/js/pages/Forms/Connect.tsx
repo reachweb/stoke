@@ -73,6 +73,16 @@ function makeRuleId(prefix: string): string {
     return `${prefix}_${Math.random().toString(36).slice(2, 8)}`;
 }
 
+function normalizeConnect(
+    raw?: Partial<FormConnectConfigDto> | null,
+): FormConnectConfigDto {
+    return {
+        emails: Array.isArray(raw?.emails) ? raw.emails : [],
+        slack: Array.isArray(raw?.slack) ? raw.slack : [],
+        webhooks: Array.isArray(raw?.webhooks) ? raw.webhooks : [],
+    };
+}
+
 /**
  * Form Connect tab (`T11.7`), implementing Paraframe `F6` (`frame:vdmhdtsajp`) and
  * `F7` (`frame:qdyu0to0bt`):
@@ -92,8 +102,12 @@ export default function FormConnect({
     const page = usePage<SharedPageProps>();
     const cpPrefix = sanitizeRelativeCpPrefix(page.props.brand?.cpPrefix ?? '/cp');
 
-    const [connect, setConnect] = React.useState<FormConnectConfigDto>(initialConnect);
-    const [envStatus, setEnvStatus] = React.useState<Record<string, boolean>>(initialEnvStatus);
+    const [connect, setConnect] = React.useState<FormConnectConfigDto>(() =>
+        normalizeConnect(initialConnect),
+    );
+    const [envStatus, setEnvStatus] = React.useState<Record<string, boolean>>(
+        initialEnvStatus ?? {},
+    );
     const [etag, setEtag] = React.useState<string | null>(initialEtag);
     const [dirty, setDirty] = React.useState(false);
     const [saving, setSaving] = React.useState(false);
@@ -143,7 +157,7 @@ export default function FormConnect({
                     return false;
                 }
                 if (data.etag) setEtag(data.etag);
-                if (data.connect) setConnect(data.connect);
+                if (data.connect) setConnect(normalizeConnect(data.connect));
                 if (data.envStatus) setEnvStatus(data.envStatus);
                 setDirty(false);
                 toast.success('Connect settings saved.');
@@ -258,7 +272,8 @@ export default function FormConnect({
                                 Email notifications
                             </h2>
                             <span className="rounded bg-subtle px-2 py-0.5 text-[11.5px] font-medium text-ink-secondary">
-                                {mailHealth.displayLabel}
+                                {mailHealth?.displayLabel ||
+                                    `${mailHealth?.driver ?? 'log'} · queued`}
                             </span>
                             <Link
                                 href={`${cpPrefix}/settings`}

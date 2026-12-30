@@ -216,6 +216,11 @@ impl TokenCreateCommand {
                 created.draft_only,
                 created.rate_limit_rpm,
             ));
+            if scopes.iter().any(|s| s == "mcp:submissions") {
+                console.warn(
+                    "Warning: This token grants 'mcp:submissions' (read & triage access to visitor form submissions containing PII).",
+                );
+            }
             console.info("Store this token securely — it will not be shown again:");
             // Emit the plaintext token once to stdout so scripts can capture it cleanly.
             console.line(generated.plaintext);
@@ -234,7 +239,7 @@ fn parse_and_validate_scopes(raw: &str) -> Result<Vec<String>, String> {
         }
         if trimmed != "*" && trimmed != "mcp:*" && McpScope::from_str(trimmed).is_err() {
             return Err(format!(
-                "Invalid MCP scope '{trimmed}'. Allowed scopes: mcp:read, mcp:schema, mcp:write, mcp:publish, mcp:*, *."
+                "Invalid MCP scope '{trimmed}'. Allowed scopes: mcp:read, mcp:schema, mcp:write, mcp:publish, mcp:submissions, mcp:*, *."
             ));
         }
         if !scopes.iter().any(|s| s == trimmed) {

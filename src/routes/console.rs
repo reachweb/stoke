@@ -4,8 +4,9 @@ use laravel::console::Commands;
 
 use crate::console::{
     AiAltTextCommand, AiSeoFillCommand, AiStatusCommand, AiTranslateCommand, BuildCommand,
-    DevCommand, GitPushCommand, GitStatusCommand, GitSyncCommand, HelpCommand, InitCommand,
-    ListCommand, MaintenancePruneCommand, McpCommand, SearchReindexCommand, SkillsSyncCommand,
+    DevCommand, FormsExportCommand, FormsListCommand, FormsPruneCommand, GitPushCommand,
+    GitStatusCommand, GitSyncCommand, HelpCommand, InitCommand, ListCommand,
+    MaintenancePruneCommand, McpCommand, SearchReindexCommand, SkillsSyncCommand,
     TokenCreateCommand, TokenRevokeCommand, UpgradeCommand, UserCreateCommand, UserRoleCommand,
     ValidateCommand,
 };
@@ -20,6 +21,9 @@ pub fn register(commands: &mut Commands) {
     commands.add::<BuildCommand>();
     commands.add::<UpgradeCommand>();
     commands.add::<McpCommand>();
+    commands.add::<FormsListCommand>();
+    commands.add::<FormsExportCommand>();
+    commands.add::<FormsPruneCommand>();
     commands.add::<GitStatusCommand>();
     commands.add::<GitSyncCommand>();
     commands.add::<GitPushCommand>();

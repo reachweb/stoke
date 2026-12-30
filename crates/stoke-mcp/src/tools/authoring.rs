@@ -2303,6 +2303,7 @@ mod tests {
         let fx = build_rich_fixture(McpPolicy {
             read_only: false,
             draft_only_policy: true,
+            allow_submissions: false,
         })
         .await;
 
@@ -2691,6 +2692,7 @@ mod tests {
         let draft_only = McpPolicy {
             read_only: false,
             draft_only_policy: true,
+            allow_submissions: false,
         };
         let writer = McpCallerContext::from_token(
             7,
@@ -2769,6 +2771,7 @@ mod tests {
         let policy = McpPolicy {
             read_only: false,
             draft_only_policy: true,
+            allow_submissions: false,
         };
         let fx = scheduled_fixture(policy, "draft").await;
         let args = json!({
@@ -2787,6 +2790,7 @@ mod tests {
         let policy = McpPolicy {
             read_only: false,
             draft_only_policy: true,
+            allow_submissions: false,
         };
         let fx = scheduled_fixture(policy, "draft").await;
         for (n, slug) in ["brand-new", "draft-roadmap"].into_iter().enumerate() {
@@ -3045,6 +3049,7 @@ mod tests {
         let draft_policy = McpPolicy {
             read_only: false,
             draft_only_policy: true,
+            allow_submissions: false,
         };
 
         // 1. Without AssetMetaReviewSink -> fails closed with DRAFT_POLICY_ENFORCED and audits denied.

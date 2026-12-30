@@ -137,6 +137,10 @@ impl McpToken {
                 if prefix.is_empty() || !is_valid_scope(prefix) {
                     return false;
                 }
+                // Opt-in PII scope `mcp:submissions` MUST NEVER be matched by `mcp:*` wildcard.
+                if requested == "mcp:submissions" {
+                    return false;
+                }
                 return requested
                     .strip_prefix(prefix)
                     .and_then(|rest| rest.strip_prefix(':'))
@@ -144,6 +148,9 @@ impl McpToken {
             }
             if let Some(prefix) = granted.strip_suffix(".*") {
                 if prefix.is_empty() || !is_valid_scope(prefix) {
+                    return false;
+                }
+                if requested == "mcp:submissions" {
                     return false;
                 }
                 return requested

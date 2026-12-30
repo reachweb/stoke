@@ -89,9 +89,24 @@ export default function FormSettings({
     const cpPrefix = sanitizeRelativeCpPrefix(page.props.brand?.cpPrefix ?? '/cp');
 
     const [workspace, setWorkspace] = React.useState<FormWorkspaceHeaderDto>(initialWorkspace);
-    const [settings, setSettings] = React.useState<FormSettingsDto>(initialSettings);
-    const [captchaEnvStatus, setCaptchaEnvStatus] =
-        React.useState<Record<string, boolean>>(initialCaptchaEnvStatus);
+    const [settings, setSettings] = React.useState<FormSettingsDto>(() => ({
+        ...initialSettings,
+        spam: {
+            ...initialSettings.spam,
+            blocked_keywords: Array.isArray(initialSettings.spam?.blocked_keywords)
+                ? initialSettings.spam.blocked_keywords
+                : [],
+            blocked_emails: Array.isArray(initialSettings.spam?.blocked_emails)
+                ? initialSettings.spam.blocked_emails
+                : [],
+            blocked_ips: Array.isArray(initialSettings.spam?.blocked_ips)
+                ? initialSettings.spam.blocked_ips
+                : [],
+        },
+    }));
+    const [captchaEnvStatus, setCaptchaEnvStatus] = React.useState<Record<string, boolean>>(
+        initialCaptchaEnvStatus ?? {},
+    );
     const [etag, setEtag] = React.useState<string | null>(initialEtag);
     const [dirty, setDirty] = React.useState(false);
     const [saving, setSaving] = React.useState(false);
@@ -789,6 +804,7 @@ export default function FormSettings({
                             <div className="flex items-center justify-end gap-2">
                                 <Input
                                     type="number"
+                                    aria-label="Minimum fill time seconds"
                                     min={0}
                                     max={60}
                                     disabled={readOnly}

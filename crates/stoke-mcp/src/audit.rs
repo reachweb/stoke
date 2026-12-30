@@ -265,6 +265,7 @@ mod tests {
         let ro_fx = build_rich_fixture(McpPolicy {
             read_only: true,
             draft_only_policy: false,
+            allow_submissions: false,
         })
         .await;
         let ro_memory = Arc::new(MemoryAuditSink::new(16));

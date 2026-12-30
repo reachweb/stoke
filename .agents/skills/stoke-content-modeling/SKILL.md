@@ -18,6 +18,7 @@ Model site content with clear boundaries between repeatable entries, classificat
 | Cross-cutting tags, topics, industries | **Taxonomy** | `content/taxonomies/<handle>/` | `route: /tags/{slug}` + index `/tags` |
 | Site-wide singleton settings (brand, footer, SEO defaults) | **Global Set** | `content/globals/<handle>.yaml` | No standalone URI; injected as `globals.<handle>` |
 | Header/footer menus & nested links | **Navigation Tree** | `content/trees/navigations/<handle>.yaml` | Resolved via `nav('<handle>')` with `is_current` / `is_parent` |
+| Visitor contact forms, RSVPs, surveys, uploads | **Form** | `content/forms/<handle>.yaml` + `blueprints/forms/<handle>.yaml` | Rendered via `{{ form('<handle>') }}` or Automagic `/f/<handle>`; submissions stored in SQL |
 
 ## Route Tokens & Collection Configuration
 
@@ -125,7 +126,8 @@ seo_noindex: false
    - If `draft_only_policy` is enabled or `mcp:publish` is missing, `status: "published"` or `"scheduled"` automatically downgrades to `in_review` with `policy_downgraded_to_draft: true` and records an `editorial_reviews` row. Published and scheduled entries, and entries their translations inherit from, can't be changed at all then (`DRAFT_POLICY_ENFORCED`): save new text as a draft under another slug.
 6. **Update singletons & menus:** Use `upsert_global` and `upsert_navigation` (validates every `entry_id` and rejects unsafe `javascript:`/`data:` URLs; always requires `mcp:publish`, and is refused under draft-only policy, because globals/navs render live).
 7. **Delete with backlink protection:** `delete_entry` blocks deletion with `BROKEN_REFERENCE` if other entries or navigation trees reference the target entry unless `force: true` is passed, and blocks deleting published or scheduled entries under draft-only policy. `delete_term` works the same way, and `force: true` with `remove_links: true` also takes the term out of the entries that use it. Neither covers globals, other terms or field defaults, listed as `other_uses` by `get_term`: take the term out of those first. `delete_taxonomy` is refused while anything uses its terms or a Blueprint field targets it.
-8. **Always verify:** Finish mutations with `validate_project` and `check_broken_links`.
+8. **Manage Forms & Submissions over MCP:** Use `list_forms`, `get_form`, `upsert_form` (`mcp:schema`, enforcing form-safe fieldtypes and `.env`-only secret keys), and `delete_form` (`confirm: true`; `delete_submissions: true` also requires `mcp:submissions`), plus `stoke://forms/{handle}` and `stoke://forms/{handle}/schema.json`. Reading or triaging visitor submissions (`query_submissions`, `get_submission`, `triage_submission`, `summarize_form_submissions`) requires the opt-in **`mcp:submissions`** scope (never matched by `mcp:*`), wraps visitor input in `<untrusted_submission_data>` delimiters, and exposes uploads strictly as metadata.
+9. **Always verify:** Finish mutations with `validate_project` and `check_broken_links`.
 
 ## Anti-Patterns
 

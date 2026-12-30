@@ -19,8 +19,11 @@ pub use audit::{
 
 pub use auth::{
     AssetMetaReviewReceipt, AssetMetaReviewRequest, AssetMetaReviewSink, BoxFuture,
-    EditorialReviewReceipt, EditorialReviewRequest, EditorialReviewSink, McpAuditRecord,
-    McpAuditSink, McpCallerContext, McpPolicy, McpScope, McpTransport, NoopAuditSink,
+    EditorialReviewReceipt, EditorialReviewRequest, EditorialReviewSink, FormSubmissionMcpSink,
+    McpAuditRecord, McpAuditSink, McpCallerContext, McpPolicy, McpScope, McpSubmissionCounts,
+    McpSubmissionDelivery, McpSubmissionDetail, McpSubmissionFileMeta, McpSubmissionNote,
+    McpSubmissionPage, McpSubmissionQuery, McpSubmissionRecord, McpSubmissionSinkError,
+    McpSubmissionSummary, McpTransport, McpTriageReceipt, McpTriageRequest, NoopAuditSink,
     NoopEditorialReviewSink, ParseMcpScopeError,
 };
 pub use error::{

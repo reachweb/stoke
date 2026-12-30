@@ -338,6 +338,8 @@ Merged from lowest to highest priority (protected keys `config`, `site`, `global
 | `seo_head` | `seo_head(title=none, description=none, image=none, canonical=none, noindex=none)` | Emits `<title>`, meta description, canonical, robots, Open Graph, Twitter Cards, reciprocal `hreflang`, RSS link, and `</script>`-safe JSON-LD `@graph` |
 | `vite` | `vite('resources/css/site.css', 'resources/js/site.js')` or `vite([...])` | Emits local Vite+ HMR tags in `APP_ENV=local` when `public/hot` is active, or hashed `/build/assets/*` tags (with `modulepreload` & SRI) from `public/build/manifest.json` in production, `stoke validate`, and `stoke build --static`. See [docs/FRONTEND.md](FRONTEND.md). |
 | `asset` | `asset('favicon.svg')` | Resolves a file under `public/` to a percent-encoded root-relative URL (`/favicon.svg`) |
+| `form` | `form(handle, entry=none, js=false, action=none, class="")` | Renders a complete WCAG 2.1 AA Zero-JS HTML form (`POST /forms/{handle}`, signed HMAC token, honeypot, PRG error/old-input recovery); set `js=true` to load `/vendor/stoke-forms/forms.js` |
+| `form_open` / `form_fields` / `form_honeypot` / `form_errors` / `form_old` / `form_close` | Low-level composable form tags | Build custom HTML markup around any flat-file form while preserving signed tokens, honeypots, and PRG flash recovery |
 
 ### Click-to-Edit markers (`stoke_field` & `stoke_block`)
 

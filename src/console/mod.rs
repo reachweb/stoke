@@ -6,6 +6,7 @@ pub mod ai_status;
 pub mod ai_translate;
 pub mod build;
 pub mod dev;
+pub mod forms;
 pub mod git;
 pub mod git_cred;
 pub mod init;
@@ -28,13 +29,15 @@ pub use ai_status::AiStatusCommand;
 pub use ai_translate::{AiTranslateCliItem, AiTranslateCliReport, AiTranslateCommand};
 pub use build::{BuildCommand, BuildCommandReport, MediaImageRenderer, run_static_build};
 pub use dev::{DevCommand, FrontendPm, FrontendRunner, has_package_dev_script, resolve_frontend_runner};
+pub use forms::{FormExportFormat, FormListCliRow, FormsExportCommand, FormsListCommand, FormsPruneCommand};
 pub use git::{
     GitPushCommand, GitStatusCliReport, GitStatusCommand, GitSyncCliReport, GitSyncCommand,
 };
 pub use git_cred::{GIT_CRED_SUBCOMMAND, is_git_cred_invocation};
 pub use init::InitCommand;
 pub use mcp::{
-    McpCommand, build_mcp_server_for_workspace, build_mcp_server_from_state, init_stderr_tracing,
+    McpCommand, build_mcp_server_for_workspace, build_mcp_server_for_workspace_with_options,
+    build_mcp_server_from_state, build_mcp_server_from_state_with_options, init_stderr_tracing,
     is_mcp_stdio_invocation,
 };
 pub use prune::{

@@ -66,6 +66,8 @@ const CANONICAL_RESOURCE_URIS: &[&str] = &[
     "stoke://validation/report",
     "stoke://assets/missing-alt",
     "stoke://assets/{path}/meta",
+    "stoke://forms/{handle}",
+    "stoke://forms/{handle}/schema.json",
 ];
 
 struct CodeFence {
@@ -264,15 +266,15 @@ async fn all_referenced_mcp_tools_and_resources_exist_in_live_stoke_mcp_server()
         .collect();
     assert_eq!(
         live_tools.len(),
-        25,
-        "expected all 25 MCP tools registered in StokeMcpServer, got: {live_tools:?}"
+        33,
+        "expected all 33 MCP tools registered in StokeMcpServer, got: {live_tools:?}"
     );
 
     let canonical_resources: BTreeSet<&str> = CANONICAL_RESOURCE_URIS.iter().copied().collect();
 
     // Matches backticked snake_case MCP tool invocations/names (e.g., `upsert_entry` or `render_route_preview(...)`)
     let tool_ref_re = Regex::new(
-        r"`((?:get|list|query|search|semantic|create|upsert|update|delete|scaffold|validate|render|check)_[a-z0-9_]+)(?:\([^`]*\))?`",
+        r"`((?:get|list|query|search|semantic|create|upsert|update|delete|scaffold|validate|render|check|triage|summarize)_[a-z0-9_]+)(?:\([^`]*\))?`",
     )
     .unwrap();
     let resource_ref_re = Regex::new(r"`(stoke://[^`]+)`").unwrap();

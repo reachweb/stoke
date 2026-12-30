@@ -420,7 +420,7 @@ impl<S: Send + Sync> FromRequest<S> for ValidatedTokenCreate {
                         errors.push(FieldError::new(
                             "scopes",
                             format!(
-                                "Invalid scope '{}'. Allowed scopes: mcp:read, mcp:schema, mcp:write, mcp:publish.",
+                                "Invalid scope '{}'. Allowed scopes: mcp:read, mcp:schema, mcp:write, mcp:publish, mcp:submissions.",
                                 raw_scope.trim()
                             ),
                         ));
@@ -435,7 +435,13 @@ impl<S: Send + Sync> FromRequest<S> for ValidatedTokenCreate {
             ));
         }
         // Sort scopes into deterministic canonical display order.
-        let order = ["mcp:read", "mcp:schema", "mcp:write", "mcp:publish"];
+        let order = [
+            "mcp:read",
+            "mcp:schema",
+            "mcp:write",
+            "mcp:publish",
+            "mcp:submissions",
+        ];
         canonical_scopes.sort_by_key(|s| order.iter().position(|o| o == s).unwrap_or(99));
 
         let rate_limit_rpm = payload
