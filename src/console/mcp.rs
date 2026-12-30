@@ -606,7 +606,7 @@ mod tests {
         line.clear();
         reader.read_line(&mut line).await.unwrap();
         let list_resp: serde_json::Value = serde_json::from_str(line.trim()).unwrap();
-        assert_eq!(list_resp["result"]["tools"].as_array().unwrap().len(), 25);
+        assert_eq!(list_resp["result"]["tools"].as_array().unwrap().len(), 33);
 
         drop(client_write);
         drop(reader);
@@ -626,6 +626,7 @@ mod tests {
         help.assert_successful()
             .assert_output_contains("--read-only")
             .assert_output_contains("--draft-only")
+            .assert_output_contains("--allow-submissions")
             .assert_output_contains("--path");
 
         let parsed_root = <McpCommand as clap::Parser>::try_parse_from([
