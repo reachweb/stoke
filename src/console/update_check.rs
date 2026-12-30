@@ -492,7 +492,7 @@ where
             mode: UpdateCheckMode::BeforeLongRunning,
             context: default_context,
         },
-        Some("init" | "stoke:init") => UpdateCheckPlan {
+        Some("init" | "stoke:init" | "new" | "stoke:new") => UpdateCheckPlan {
             mode: UpdateCheckMode::AfterCommand,
             context: UpdateNoticeContext::Init,
         },
@@ -913,6 +913,20 @@ mod tests {
         );
         assert_eq!(
             classify_cli_args(["stoke", "stoke:init"], true, true),
+            UpdateCheckPlan {
+                mode: UpdateCheckMode::AfterCommand,
+                context: UpdateNoticeContext::Init,
+            }
+        );
+        assert_eq!(
+            classify_cli_args(["stoke", "new", "my-site"], true, false),
+            UpdateCheckPlan {
+                mode: UpdateCheckMode::AfterCommand,
+                context: UpdateNoticeContext::Init,
+            }
+        );
+        assert_eq!(
+            classify_cli_args(["stoke", "stoke:new", "my-site"], true, true),
             UpdateCheckPlan {
                 mode: UpdateCheckMode::AfterCommand,
                 context: UpdateNoticeContext::Init,

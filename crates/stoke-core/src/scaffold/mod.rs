@@ -46,6 +46,32 @@ impl ScaffoldPreset {
         }
     }
 
+    /// Human-readable title shown in interactive CLI prompts.
+    #[must_use]
+    pub const fn title(self) -> &'static str {
+        match self {
+            Self::Minimal => "Minimal",
+            Self::Editorial => "Editorial",
+            Self::Agency => "Agency",
+        }
+    }
+
+    /// Concise explanation of what this preset scaffolds.
+    #[must_use]
+    pub const fn description(self) -> &'static str {
+        match self {
+            Self::Minimal => {
+                "Home, structured pages, dated articles, SEO fieldset, and Hero/Callout blocks"
+            }
+            Self::Editorial => {
+                "Minimal + tags taxonomy, tag archive pages (/tags/{slug}), and multiple starter articles"
+            }
+            Self::Agency => {
+                "Editorial + case studies collection (/work/{slug}) and a feature grid block"
+            }
+        }
+    }
+
     /// All supported presets in canonical order.
     pub const ALL: [Self; 3] = [Self::Minimal, Self::Editorial, Self::Agency];
 }
