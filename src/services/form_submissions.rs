@@ -365,6 +365,33 @@ pub fn build_search_text(data: &IndexMap<String, FieldValue>) -> String {
     parts.join(" ").to_lowercase().chars().take(8_000).collect()
 }
 
+/// Formats a [`FieldValue`] as deterministic human-readable plain text (for Connect emails,
+/// Slack cards, CSV cells, and anti-spam scanning).
+#[must_use]
+pub fn field_value_to_plain_text(val: &FieldValue) -> String {
+    match val {
+        FieldValue::Null => String::new(),
+        FieldValue::Bool(b) => if *b { "true" } else { "false" }.to_owned(),
+        FieldValue::Integer(i) => i.to_string(),
+        FieldValue::Float(f) => f.to_string(),
+        FieldValue::Date(d) => d.format("%Y-%m-%d").to_string(),
+        FieldValue::DateTime(dt) => dt.to_rfc3339(),
+        FieldValue::String(s) => s.clone(),
+        FieldValue::List(items) => items
+            .iter()
+            .map(field_value_to_plain_text)
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>()
+            .join(", "),
+        FieldValue::Map(map) => map
+            .iter()
+            .map(|(k, v)| format!("{k}: {}", field_value_to_plain_text(v)))
+            .collect::<Vec<_>>()
+            .join("; "),
+        FieldValue::Aesop(_) | FieldValue::Replicator(_) => val.as_plain_text(),
+    }
+}
+
 /// Computes the inclusive UTC window start for a [`FormCapMode`].
 #[must_use]
 pub fn cap_window_start(mode: FormCapMode, now: DateTime<Utc>) -> Option<DateTime<Utc>> {
@@ -390,6 +417,31 @@ pub fn cap_window_start(mode: FormCapMode, now: DateTime<Utc>) -> Option<DateTim
 pub struct FormSubmissionService;
 
 impl FormSubmissionService {
+    /// Counts active (non-spam) submissions for `form` within its active cap window.
+    pub async fn count_active_in_window(
+        form: &FormConfig,
+        entry_id: Option<&str>,
+        now: DateTime<Utc>,
+    ) -> Result<u64, FormSubmissionError> {
+        let mut q = FormSubmission::query().filter(
+            FormSubmission::form_handle.eq(form.handle.as_str())
+                & FormSubmission::status.ne("spam"),
+        );
+        if form.limits.cap_mode == FormCapMode::PerEntry
+            && let Some(eid) = entry_id
+        {
+            q = q.filter(FormSubmission::entry_id.eq(eid));
+        }
+        if let Some(start) = cap_window_start(form.limits.cap_mode, now) {
+            let start_jiff = chrono_to_jiff(start)
+                .map_err(|e| FormSubmissionError::Database(e.to_string()))?;
+            q = q.filter(FormSubmission::created_at.ge(start_jiff));
+        }
+        q.count()
+            .await
+            .map_err(|e| FormSubmissionError::Database(e.to_string()))
+    }
+
     /// Atomically checks submission caps (when non-spam), inserts a `form_submissions` row inside
     /// `db::transaction(...)`, and binds any uploaded `form_submission_files` to the new row.
     pub async fn create_submission(

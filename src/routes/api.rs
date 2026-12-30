@@ -3,7 +3,7 @@ use laravel::http::{Json, Method, Request, Response};
 use laravel::prelude::*;
 
 use crate::http::errors::JsonErrorEnvelope;
-use crate::http::handlers::content_api;
+use crate::http::handlers::{content_api, forms};
 use crate::http::middleware::mcp_auth::McpBearerAuth;
 use crate::services::mcp_sinks::McpHttpRuntime;
 use crate::state::AppState;
@@ -34,6 +34,10 @@ pub fn routes(route: &mut Router) {
         route.get("/navs/{handle}", content_api::show_nav);
         route.get("/search", content_api::search_content);
     });
+
+    route
+        .post("/v1/forms/{handle}", forms::submit_api)
+        .precognitive();
 }
 
 /// Mount the authenticated Streamable HTTP MCP endpoint at `http_path` (default `"/mcp"`)

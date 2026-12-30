@@ -76,6 +76,12 @@ pub fn has_embedded_manifest() -> bool {
     parsed_embedded_manifest().is_some()
 }
 
+/// Returns the embedded standalone opt-in progressive forms script (`/vendor/stoke-forms/forms.js`).
+#[must_use]
+pub fn embedded_forms_script() -> Option<&'static [u8]> {
+    generated::EMBEDDED_FORMS_JS
+}
+
 /// Returns a stable content hash of the embedded CP Vite manifest for Inertia asset versioning.
 #[must_use]
 pub fn manifest_hash() -> Option<&'static str> {

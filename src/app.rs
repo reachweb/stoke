@@ -26,6 +26,7 @@ use stoke_templates::TemplateWatcher;
 use crate::compat::ai::{
     AiEnvBaseline, configure_laravel_ai_from_stoke, sanitize_unregistered_ai_defaults,
 };
+use crate::compat::mail::{configure_stoke_mail, register_stoke_mail_drivers};
 use crate::console::PruneRetentionConfig;
 use crate::http::errors::{
     ApiErrorFormat, JsonErrorEnvelope, StartupConfigError, cp_json_error, format_handled_error,
@@ -44,6 +45,8 @@ use crate::models::User;
 use crate::routes;
 use crate::services::ai_audit::register_ai_audit_listeners;
 use crate::services::auth_audit::register_auth_audit_listeners;
+use crate::services::form_connect::FormConnectConfig;
+use crate::services::form_spam::FormSpamConfig;
 use crate::services::git_automation::{
     GitAutomationService, register_git_job_listeners, spawn_in_process_git_worker,
 };
@@ -303,6 +306,7 @@ pub(crate) fn sync_stoke_disks_to_laravel_filesystems(
 
 impl ServiceProvider for StokeCoreProvider {
     fn config(&self, config: &mut Config, env: &Env) {
+        configure_stoke_mail(config, env);
         if let Some(parent_dir) =
             ensure_sqlite_connection_from_db_database(config, env, &self.root_dir)
         {
@@ -501,6 +505,8 @@ impl ServiceProvider for StokeCoreProvider {
             include_loopback,
         ));
         app.instance(McpHttpRuntime::new(mcp_auth_state));
+        app.instance(FormConnectConfig::default());
+        app.instance(FormSpamConfig::default());
         app.instance(GitAutomationService::new());
         app.instance(active_stoke_config.clone());
         if let Some(ai_baseline) = self.resolved_ai_env_baseline.get().cloned() {
@@ -778,6 +784,9 @@ pub fn configure_with_root(root_dir: impl Into<PathBuf>) -> ApplicationBuilder {
                 provider_init_error,
             ));
         })
+        .with_services(|app| {
+            register_stoke_mail_drivers(app);
+        })
         .with_views(|views, _| {
             views.namespace("stoke", laravel::embed!("resources/views"));
         })
@@ -808,7 +817,9 @@ pub fn configure_with_root(root_dir: impl Into<PathBuf>) -> ApplicationBuilder {
                 .map_or(fallback_max_upload_bytes, |c| c.media.max_upload_bytes);
             routing
                 .routes(move |route| routes::api::mcp_routes(route, &mcp_path))
-                .routes(routes::web::public_routes)
+                .routes(move |route| {
+                    routes::web::public_routes_with_upload_limit(route, max_upload_bytes)
+                })
                 .web(move |route| {
                     routes::web::cp_routes_with_upload_limit(route, &cp_prefix, max_upload_bytes)
                 })

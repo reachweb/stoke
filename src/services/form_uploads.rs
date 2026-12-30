@@ -318,7 +318,7 @@ impl FormUploadService {
     }
 
     /// Resolves a stored file's path strictly confined inside `storage/app/private/form-uploads/`.
-    fn resolve_stored_file(&self, rel_inside_uploads: &str) -> Result<SafePath, FormUploadError> {
+    pub fn resolve_stored_file(&self, rel_inside_uploads: &str) -> Result<SafePath, FormUploadError> {
         let private_root = self.ensure_private_root()?;
         SafePath::resolve(private_root.as_path(), rel_inside_uploads)
             .map_err(|e| FormUploadError::UnsafePath(e.to_string()))

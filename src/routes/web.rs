@@ -17,7 +17,7 @@ use crate::http::handlers::cp::{
     terms as cp_terms, workflows as cp_workflows,
 };
 use crate::http::handlers::media::{self, MediaTransformState};
-use crate::http::handlers::{public, seo};
+use crate::http::handlers::{forms, public, seo};
 use crate::http::middleware::html_cache::StaticHtmlCacheMiddleware;
 use crate::http::middleware::inertia::{CpEncryptHistory, HandleInertiaRequests};
 use crate::http::middleware::require_permission::{
@@ -31,7 +31,21 @@ use crate::http::middleware::require_permission::{
 /// - `/img/custom/{*path}` and `/img/{preset}/{*path}` (signed/preset media transforms)
 /// - `.fallback(public::resolve)` (catch-all zero-JS MiniJinja public page delivery)
 pub fn public_routes(route: &mut Router) {
+    public_routes_with_upload_limit(route, DEFAULT_MAX_UPLOAD_BYTES);
+}
+
+/// Register stateless public site routes with an explicit upload ceiling for `POST /forms/{handle}`.
+pub fn public_routes_with_upload_limit(route: &mut Router, max_upload_bytes: u64) {
+    let upload_limit = LimitUploads::bytes(effective_upload_limit_bytes(max_upload_bytes));
     route.get("/vendor/stoke-cp/assets/{*path}", crate::embedded_cp::serve_build_asset);
+    route.get("/vendor/stoke-forms/forms.js", forms::serve_forms_script);
+    route.get("/forms/{handle}/token", forms::mint_token);
+    route
+        .post("/forms/{handle}", forms::submit_public)
+        .precognitive()
+        .middleware(upload_limit);
+    route.get("/f/{handle}", forms::show_automagic);
+    route.get("/{site_prefix}/f/{handle}", forms::show_automagic_prefixed);
     route.get("/sitemap.xml", seo::sitemap);
     route.get("/robots.txt", seo::robots);
     route.get("/rss/{collection_xml}", seo::rss);

@@ -4,12 +4,14 @@ use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
 fn main() {
+    println!("cargo::rerun-if-changed=build.rs");
     println!("cargo::rerun-if-changed=database/migrations");
     println!("cargo::rerun-if-changed=resources/views/app.html");
     println!("cargo::rerun-if-changed=public/vendor/stoke-cp");
     println!("cargo::rerun-if-changed=public/vendor/stoke-cp/.vite/manifest.json");
     println!("cargo::rerun-if-changed=public/vendor/stoke-cp/manifest.json");
     println!("cargo::rerun-if-changed=public/vendor/stoke-cp/assets");
+    println!("cargo::rerun-if-changed=public/vendor/stoke-forms/forms.js");
 
     let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"));
     let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR"));
@@ -61,6 +63,20 @@ fn main() {
         .expect("write empty manifest");
         writeln!(out, "pub const EMBEDDED_ASSET_FILES: &[(&str, &[u8])] = &[];")
             .expect("write empty assets");
+    }
+
+    let forms_js_path = manifest_dir.join("public/vendor/stoke-forms/forms.js");
+    if forms_js_path.is_file() {
+        let abs_forms_js = fs::canonicalize(&forms_js_path).expect("canonicalize forms.js");
+        writeln!(
+            out,
+            "pub const EMBEDDED_FORMS_JS: Option<&[u8]> = Some(include_bytes!({:?}));",
+            abs_forms_js.to_string_lossy()
+        )
+        .expect("write embedded forms js");
+    } else {
+        writeln!(out, "pub const EMBEDDED_FORMS_JS: Option<&[u8]> = None;")
+            .expect("write empty embedded forms js");
     }
 
     emit_upgrade_metadata(&manifest_dir, &out_dir);

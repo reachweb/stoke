@@ -18,7 +18,7 @@ use chrono::{DateTime, Duration, Utc};
 use laravel::axum::body::{Body, HttpBody as _, to_bytes};
 use laravel::axum::http as axum_http;
 use laravel::http::header::{
-    CACHE_CONTROL, CONTENT_DISPOSITION, CONTENT_LENGTH, CONTENT_TYPE, ETAG, HeaderName,
+    CACHE_CONTROL, CONTENT_DISPOSITION, CONTENT_LENGTH, CONTENT_TYPE, COOKIE, ETAG, HeaderName,
     HeaderValue, SET_COOKIE, X_CONTENT_TYPE_OPTIONS,
 };
 use laravel::http::{IntoResponse, Method, Middleware, Next, Request, Response, StatusCode};
@@ -575,6 +575,8 @@ pub fn is_bypass_path(path: &str, cp_prefix: &str) -> bool {
         || path.starts_with("/api/")
         || path == "/img"
         || path.starts_with("/img/")
+        || path == "/forms"
+        || path.starts_with("/forms/")
         || path == "/sitemap.xml"
         || path == "/robots.txt"
         || path.starts_with("/rss/")
@@ -746,8 +748,18 @@ impl Middleware for StaticHtmlCacheMiddleware {
         let host = extract_host(&request).to_owned();
 
         // Strict safety bypass: non-GET, ANY query string (including ?preview_token=...),
+        // requests carrying a one-shot signed form flash cookie (`stoke_form_flash=`),
         // or reserved/non-HTML paths NEVER hit or populate the cache.
-        if method != Method::GET || has_query || is_bypass_path(&path, &deps.cp_prefix) {
+        let has_form_flash_cookie = request.headers().get_all(COOKIE).iter().any(|val| {
+            val.to_str()
+                .ok()
+                .is_some_and(|raw| raw.contains("stoke_form_flash="))
+        });
+        if method != Method::GET
+            || has_query
+            || has_form_flash_cookie
+            || is_bypass_path(&path, &deps.cp_prefix)
+        {
             let mut resp = next.run(request).await;
             resp.headers_mut()
                 .insert(HEADER_X_CACHE, HeaderValue::from_static("BYPASS"));

@@ -19,5 +19,6 @@
 
 pub mod ai;
 pub mod inertia;
+pub mod mail;
 pub mod storage;
 pub mod workflow;

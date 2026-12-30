@@ -431,6 +431,7 @@ impl StaticExporter {
                 &route.uri,
                 template,
                 now,
+                self.options.base_url.as_deref(),
             )?;
 
             claimed_html_paths.insert(rel_html_path.clone(), route.uri.clone());
@@ -1451,6 +1452,7 @@ fn collect_export_routes(
     routes.into_iter().collect()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_matched_route_html(
     graph: &Arc<ContentGraph>,
     templates: &TemplateEngine,
@@ -1459,6 +1461,7 @@ fn render_matched_route_html(
     uri: &str,
     template: &str,
     now: DateTime<Utc>,
+    base_url: Option<&str>,
 ) -> Result<String, StaticExportError> {
     let cascade_req = CascadeRequest::from_uri(host, uri);
     let augmenter = Augmenter::new(graph);
@@ -1490,7 +1493,9 @@ fn render_matched_route_html(
     )
     .with_include_drafts(false)
     .with_now(now)
-    .with_allow_vite_hmr(false);
+    .with_allow_vite_hmr(false)
+    .with_form_static_export(true)
+    .with_form_action_base_url(base_url.map(str::to_owned));
 
     templates
         .render_with_graph(template, MiniJinjaValue::from_object(ctx), scope)

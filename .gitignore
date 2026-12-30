@@ -12,6 +12,7 @@
 /public/build/
 /public/hot
 /public/vendor/stoke-cp/
+/public/vendor/stoke-forms/
 /bootstrap/ssr/
 /dist/
 
