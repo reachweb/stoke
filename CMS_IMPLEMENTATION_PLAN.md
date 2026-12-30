@@ -21,8 +21,8 @@ Update counts and statuses as tasks are completed. Pick the first unchecked task
 | **Phase 6** | End-to-End Agent Benchmark, Security Hardening & Production Readiness | `1R + 5T` | 6 | `6 / 6` | `Complete` |
 | **v0.2** | Visual Click-to-Edit Overlays in Split-Screen Live Preview | `1T` | 1 | `1 / 1` | `Complete` |
 | **Phase 10** | MCP Prompts, `update_asset_meta` & Durable Bulk AI Workflows | `1R + 6T` | 7 | `7 / 7` | `Complete` |
-| **Phase 11** | Forms Engine (Forms 2.0 + Easy Forms), Automagic URLs, Connect, Anti-Spam & MCP | `1R + 9T` | 10 | `0 / 10` | `Planned` |
-| **Total** | **All Phases + v0.2 + Phases 10–11** | **`11R + 73T`** | **84** | **`74 / 84`** | **`In Progress`** |
+| **Phase 11** | Forms Engine (Forms 2.0 + Easy Forms), Automagic URLs, Connect, Anti-Spam & MCP | `1R + 9T` | 10 | `1 / 10` | `In Progress` |
+| **Total** | **All Phases + v0.2 + Phases 10–11** | **`11R + 73T`** | **84** | **`75 / 84`** | **`In Progress`** |
 
 ---
 
@@ -2107,7 +2107,7 @@ All prompts below follow the locked **`Stoke: Ink and Coral`** Design Guide (`01
 
 #### Phase 11 Atomic Task Tracker (`1R + 9T` Across 4 Waves)
 
-- [ ] **R11.1 — [Research] Forms Architecture, `laravel::mail` / `lettre` SMTP, Stateless Public POST/PRG, Anti-Spam & MCP PII Spec**
+- [x] **R11.1 — [Research] Forms Architecture, `laravel::mail` / `lettre` SMTP, Stateless Public POST/PRG, Anti-Spam & MCP PII Spec**
   - **Depends on:** T2.9, T3.5, T10.2
   - **Files:** `docs/research/R11.1_forms_engine_and_submissions_spec.md`
   - **Steps:**
