@@ -5,6 +5,7 @@ pub mod console;
 pub mod embedded_cp;
 pub mod events;
 pub mod http;
+pub mod jobs;
 pub mod models;
 pub mod routes;
 pub mod services;

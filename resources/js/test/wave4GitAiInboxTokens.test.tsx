@@ -728,6 +728,13 @@ describe('Settings/Tokens.tsx (T5.7)', () => {
         const nameInput = await screen.findByLabelText(/^Name$/i);
         fireEvent.change(nameInput, { target: { value: 'release-notes-bot' } });
 
+        // Opt-in `mcp:submissions` PII scope is present, unchecked by default, and carries warning badge
+        const submissionsCheckbox = screen.getByRole('checkbox', { name: 'mcp:submissions' });
+        expect(submissionsCheckbox).not.toBeChecked();
+        expect(screen.getByTestId('mcp-submissions-pii-warning')).toHaveTextContent(
+            /Visitor PII/i,
+        );
+
         // Site-wide draft-only policy locks per-token draft-only switch ON
         expect(
             screen.getByText(/Locked on by the site-wide draft-only policy/i),

@@ -722,6 +722,18 @@ fn field_type_catalog() -> Vec<FieldTypeCatalogItemDto> {
             description: "ISO date or timestamp picker".to_owned(),
         },
         FieldTypeCatalogItemDto {
+            value: "time".to_owned(),
+            label: "Time".to_owned(),
+            group: "Data".to_owned(),
+            description: "Standalone wall-clock time (HH:MM)".to_owned(),
+        },
+        FieldTypeCatalogItemDto {
+            value: "file".to_owned(),
+            label: "File Upload".to_owned(),
+            group: "Media".to_owned(),
+            description: "Private or ephemeral visitor file upload".to_owned(),
+        },
+        FieldTypeCatalogItemDto {
             value: "color".to_owned(),
             label: "Color".to_owned(),
             group: "Data".to_owned(),
@@ -1079,7 +1091,7 @@ fn count_fieldset_usage(graph: &ContentGraph, fieldset_handle: &str) -> usize {
     fn entries_use_fieldset(entries: &[BlueprintFieldEntry], target: &str) -> bool {
         entries.iter().any(|entry| match entry {
             BlueprintFieldEntry::Import { import, .. } => import == target,
-            BlueprintFieldEntry::Inline(_) => false,
+            BlueprintFieldEntry::Inline(_) | BlueprintFieldEntry::Presentation(_) => false,
         })
     }
 
@@ -1515,6 +1527,7 @@ pub async fn index(
     let mut blueprints: Vec<BlueprintListRowDto> = graph
         .blueprints
         .values()
+        .filter(|bp| bp.namespace != "forms")
         .map(|bp| {
             let (category, group_label) = group_label_for_namespace(&graph, &bp.namespace);
             let resolved_count = bp

@@ -11,13 +11,14 @@ use crate::http::handlers::cp::{
     ai_actions as cp_ai_actions, ai_inbox as cp_ai_inbox, ai_studio as cp_ai_studio,
     assets as cp_assets, auth as cp_auth, blueprints as cp_blueprints,
     collections as cp_collections, dashboard as cp_dashboard, entries as cp_entries,
+    form_submissions as cp_form_submissions, forms as cp_forms,
     git as cp_git, globals as cp_globals, navigations as cp_navigations, preview as cp_preview,
     revisions as cp_revisions, search as cp_search, settings as cp_settings, shared as cp_shared,
     sites as cp_sites, taxonomies as cp_taxonomies, taxonomy_settings as cp_taxonomy_settings,
     terms as cp_terms, workflows as cp_workflows,
 };
 use crate::http::handlers::media::{self, MediaTransformState};
-use crate::http::handlers::{public, seo};
+use crate::http::handlers::{forms, public, seo};
 use crate::http::middleware::html_cache::StaticHtmlCacheMiddleware;
 use crate::http::middleware::inertia::{CpEncryptHistory, HandleInertiaRequests};
 use crate::http::middleware::require_permission::{
@@ -31,7 +32,21 @@ use crate::http::middleware::require_permission::{
 /// - `/img/custom/{*path}` and `/img/{preset}/{*path}` (signed/preset media transforms)
 /// - `.fallback(public::resolve)` (catch-all zero-JS MiniJinja public page delivery)
 pub fn public_routes(route: &mut Router) {
+    public_routes_with_upload_limit(route, DEFAULT_MAX_UPLOAD_BYTES);
+}
+
+/// Register stateless public site routes with an explicit upload ceiling for `POST /forms/{handle}`.
+pub fn public_routes_with_upload_limit(route: &mut Router, max_upload_bytes: u64) {
+    let upload_limit = LimitUploads::bytes(effective_upload_limit_bytes(max_upload_bytes));
     route.get("/vendor/stoke-cp/assets/{*path}", crate::embedded_cp::serve_build_asset);
+    route.get("/vendor/stoke-forms/forms.js", forms::serve_forms_script);
+    route.get("/forms/{handle}/token", forms::mint_token);
+    route
+        .post("/forms/{handle}", forms::submit_public)
+        .precognitive()
+        .middleware(upload_limit);
+    route.get("/f/{handle}", forms::show_automagic);
+    route.get("/{site_prefix}/f/{handle}", forms::show_automagic_prefixed);
     route.get("/sitemap.xml", seo::sitemap);
     route.get("/robots.txt", seo::robots);
     route.get("/rss/{collection_xml}", seo::rss);
@@ -315,6 +330,148 @@ pub fn cp_routes_with_upload_limit(
                 route.get("/globals", cp_globals::index);
                 route.get("/globals/{handle}", cp_globals::edit);
                 route.put("/globals/{handle}", cp_globals::update);
+
+                // Forms Engine, Visual Form Builder, Connect, Settings & Live Submissions (`T11.6`–`T11.8`).
+                // Handle-scoped RBAC is enforced inside `cp_forms::index` so users with scoped
+                // permissions like `forms.view:<handle>` or `submissions.view:<handle>` can list
+                // their permitted forms cleanly.
+                route.get("/forms", cp_forms::index);
+                route
+                    .post("/forms", cp_forms::store)
+                    .middleware(
+                        RequirePermission::new("forms.manage")
+                            .resource("Forms")
+                            .permission_label("manage forms")
+                            .locked_section("forms"),
+                    );
+                route
+                    .middleware(
+                        RequirePermission::new("forms.view")
+                            .or_permissions(cp_forms::FORMS_CONFIG_VIEW_PERMISSIONS)
+                            .scope_param("handle")
+                            .resource("Forms")
+                            .permission_label("view forms")
+                            .locked_section("forms"),
+                    )
+                    .group(|route| {
+                        route.get("/forms/{handle}/builder", cp_forms::builder);
+                        route.post(
+                            "/forms/{handle}/blueprint/preview",
+                            cp_forms::preview_blueprint,
+                        );
+                        route.get("/forms/{handle}/connect", cp_forms::connect);
+                        route.get("/forms/{handle}/settings", cp_forms::settings);
+                    });
+                route
+                    .middleware(
+                        RequirePermission::new("forms.manage")
+                            .scope_param("handle")
+                            .resource("Forms")
+                            .permission_label("manage forms")
+                            .locked_section("forms"),
+                    )
+                    .group(|route| {
+                        route.put("/forms/{handle}/blueprint", cp_forms::update_blueprint);
+                        route.put("/forms/{handle}/connect", cp_forms::update_connect);
+                        route.post("/forms/{handle}/connect/test", cp_forms::test_connect);
+                        route.put("/forms/{handle}/settings", cp_forms::update_settings);
+                        route.post("/forms/{handle}/duplicate", cp_forms::duplicate);
+                        route.delete("/forms/{handle}", cp_forms::destroy);
+                    });
+
+                // Form Submissions Inbox (`.live()`), Spam Rescue, Detail Slideout & Exports (`T11.8`).
+                route
+                    .middleware(
+                        RequirePermission::new("submissions.export")
+                            .scope_param("handle")
+                            .resource("Submissions")
+                            .permission_label("export submissions")
+                            .locked_section("forms"),
+                    )
+                    .group(|route| {
+                        route.get(
+                            "/forms/{handle}/submissions/export.csv",
+                            cp_form_submissions::export_csv,
+                        );
+                        route.get(
+                            "/forms/{handle}/submissions/export.json",
+                            cp_form_submissions::export_json,
+                        );
+                    });
+                route
+                    .middleware(
+                        RequirePermission::new("submissions.delete")
+                            .scope_param("handle")
+                            .resource("Submissions")
+                            .permission_label("delete submissions")
+                            .locked_section("forms"),
+                    )
+                    .group(|route| {
+                        route.delete(
+                            "/forms/{handle}/submissions/spam",
+                            cp_form_submissions::empty_spam,
+                        );
+                        route.delete(
+                            "/forms/{handle}/submissions/{id}",
+                            cp_form_submissions::destroy,
+                        );
+                    });
+                route
+                    .post("/forms/{handle}/submissions/bulk", cp_form_submissions::bulk)
+                    .middleware(
+                        RequirePermission::new("submissions.manage")
+                            .or_permissions(&["submissions.delete"])
+                            .scope_param("handle")
+                            .resource("Submissions")
+                            .permission_label("manage submissions")
+                            .locked_section("forms"),
+                    );
+                route
+                    .middleware(
+                        RequirePermission::new("submissions.manage")
+                            .scope_param("handle")
+                            .resource("Submissions")
+                            .permission_label("manage submissions")
+                            .locked_section("forms"),
+                    )
+                    .group(|route| {
+                        route.put(
+                            "/forms/{handle}/submissions/{id}/status",
+                            cp_form_submissions::update_status,
+                        );
+                        route.post(
+                            "/forms/{handle}/submissions/{id}/rescue",
+                            cp_form_submissions::rescue,
+                        );
+                        route.post(
+                            "/forms/{handle}/submissions/{id}/notes",
+                            cp_form_submissions::add_note,
+                        );
+                        route.post(
+                            "/forms/{handle}/deliveries/{delivery_id}/retry",
+                            cp_form_submissions::retry_delivery,
+                        );
+                    });
+                route
+                    .middleware(
+                        RequirePermission::new("submissions.view")
+                            .or_permissions(cp_forms::SUBMISSIONS_VIEW_PERMISSIONS)
+                            .scope_param("handle")
+                            .resource("Submissions")
+                            .permission_label("view submissions")
+                            .locked_section("forms"),
+                    )
+                    .group(|route| {
+                        route.get("/forms/{handle}/submissions", cp_form_submissions::index);
+                        route.get(
+                            "/forms/{handle}/submissions/{id}",
+                            cp_form_submissions::show,
+                        );
+                        route.get(
+                            "/forms/{handle}/submissions/{id}/files/{file_id}",
+                            cp_form_submissions::download_file,
+                        );
+                    });
 
                 // Blueprint Visual Builder, Fieldsets & Global Blocks (`T4.11`).
                 route

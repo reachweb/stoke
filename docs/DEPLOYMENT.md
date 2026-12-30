@@ -212,7 +212,7 @@ WantedBy=multi-user.target
 For scheduled publishing, editorial workflows, outgoing webhooks, background AI indexing, or queued Git automation, run a worker unit alongside `stoke.service`:
 
 ```ini
-ExecStart=/srv/stoke/bin/stoke queue:work --queue=default,workflows,webhooks,ai,git
+ExecStart=/srv/stoke/bin/stoke queue:work --queue=default,workflows,webhooks,mail,ai,git
 ```
 
 To run the daily `maintenance:prune` schedule (pruning expired `draft_autosaves`, old `webhook_deliveries`, `audit_logs`, `agent_conversations`, and `git_sync_runs` per `STOKE_PRUNE_*_DAYS`), either run `stoke schedule:work` as a sidecar unit or invoke `stoke schedule:run` every minute via cron or a systemd timer:
@@ -445,7 +445,7 @@ What `stoke build --static` does:
 
 Point `config/webhooks.yaml` (`entry.published`, `entry.updated`, `entry.deleted`) from a private CP instance at your CI deploy hook (Cloudflare Pages Deploy Hook, Netlify Build Hook, or GitHub Actions `repository_dispatch`) so publishes run `stoke validate --strict && stoke build --static --clean --out dist --base-url https://example.com`.
 
-- Run a queue worker polling `default`, `workflows`, `webhooks`, `ai`, and `git` (`stoke queue:work --queue=default,workflows,webhooks,ai,git` or `docker compose --profile worker up -d`) so `DeliverWebhookJob`, `DeliverDeployWebhookJob`, background AI jobs, and `GitSyncJob` / `GitManualPushJob` all drain cleanly.
+- Run a queue worker polling `default`, `mail`, `workflows`, `webhooks`, `ai`, and `git` (`stoke queue:work --queue=default,workflows,webhooks,mail,ai,git` or `docker compose --profile worker up -d`) so `DeliverFormEmailJob`, `DeliverWebhookJob`, `DeliverDeployWebhookJob`, background AI jobs, and `GitSyncJob` / `GitManualPushJob` all drain cleanly.
 - Set `coalesce_seconds` (e.g. `30`–`300`) on deploy hooks in `config/webhooks.yaml` to batch rapid multi-entry editorial or MCP edits into one deploy trigger, scheduling a follow-up rebuild if another edit arrives mid-delivery.
 
 ## 6. Git automation & GitHub push
@@ -454,10 +454,10 @@ Stoke supports both manual Control Panel pushes (`/cp/git`) and queued, debounce
 
 ### Queue worker requirement
 
-In production (`QUEUE_CONNECTION=database`), include `git` in your queue worker subscription:
+In production (`QUEUE_CONNECTION=database`), include `mail` and `git` in your queue worker subscription:
 
 ```bash
-stoke queue:work --queue=default,workflows,webhooks,ai,git
+stoke queue:work --queue=default,workflows,webhooks,mail,ai,git
 ```
 
 Locally, pass `--worker` to `stoke dev`:
@@ -500,3 +500,27 @@ Never store tokens or private keys in `config/stoke.yaml` or `.git/config` remot
 ### Persistent working-tree & multi-node caveats
 
 Local working-tree Git automation requires a persistent `.git` directory writable by both `stoke serve` and `stoke queue:work` on a single writer node. When running with Docker Compose, build with `STOKE_DOCKER_INCLUDE_GIT=true` and layer `docker-compose.git.yml` so `./.git` is mounted into both `stoke` and `worker` (`STOKE_DOCKER_INCLUDE_GIT=true docker compose -f docker-compose.yml -f docker-compose.git.yml --profile worker up -d --build`) and ensure `./.git` is writable by the runtime UID (`10001`). On zero-downtime symlinked deploy setups (timestamped `releases/` folders), keep the Git working tree in a persistent directory outside ephemeral release snapshots. On multi-replica or ephemeral-disk PaaS environments (such as Laravel Cloud or horizontally scaled containers), run Git sync only from a single persistent editorial node rather than ephemeral web replicas.
+
+## 7. Forms Engine, Connect mailers, anti-spam & retention
+
+Stoke stores form definitions (`content/forms/*.yaml`) and form-safe Blueprints (`blueprints/forms/*.yaml`) in Git, while visitor submissions, Connect delivery logs, internal notes, and private upload records live in SQLite/PostgreSQL (`storage/app/private/form-uploads/` stays strictly outside `public/` and Git).
+
+### Mail, Slack, Webhook & CAPTCHA environment variables
+
+All credentials and webhook secrets live strictly in `.env` — `content/forms/*.yaml` references only environment variable names (`*_env`):
+
+- **Email delivery (`laravel::mail` + custom pure-Rust `lettre` SMTP):**
+  - `MAIL_MAILER=smtp|resend|ses|log|failover` (`MAIL_FROM_ADDRESS`, `MAIL_FROM_NAME`)
+  - **SMTP (`lettre`, `rustls`, zero OpenSSL):** `MAIL_HOST`, `MAIL_PORT` (`587` STARTTLS or `465` TLS), `MAIL_USERNAME`, `MAIL_PASSWORD`, `MAIL_ENCRYPTION=starttls|tls|none`
+  - **Resend / SES:** `RESEND_API_KEY` or `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY` / `AWS_DEFAULT_REGION`
+- **Slack Connect:** Per-rule `.env` webhook URL (for example `STOKE_SLACK_EDITORIAL_WEBHOOK=https://hooks.slack.com/services/...`) or `SLACK_BOT_TOKEN` for channel delivery.
+- **Form Webhooks:** Per-rule HMAC signing secret env var (for example `STOKE_FORM_CRM_SECRET`).
+- **Anti-Spam CAPTCHA providers (optional, fail-closed):**
+  - Cloudflare Turnstile: `TURNSTILE_SITE_KEY`, `TURNSTILE_SECRET_KEY`
+  - hCaptcha: `HCAPTCHA_SITE_KEY`, `HCAPTCHA_SECRET_KEY`
+  - Self-hosted Altcha (zero third-party network calls): `ALTCHA_HMAC_KEY`
+
+### Queue workers & retention pruning
+
+- **Queue subscription:** Run `stoke queue:work --queue=default,workflows,webhooks,mail,ai,git` so `DeliverFormEmailJob`, `DeliverFormSlackJob`, and `DeliverFormWebhookJob` execute asynchronously with retries, delivery receipts, and automatic cleanup of `ephemeral_email_only` attachments once all email jobs settle.
+- **CLI operations:** Inspect forms with `stoke forms:list [--json]`, export formula-safe submissions with `stoke forms:export <handle> --format csv|json [--redact-pii]`, and prune expired submissions/spam/ephemeral uploads with `stoke forms:prune [--form <handle>] [--dry-run]` (also executed daily by `stoke maintenance:prune`).

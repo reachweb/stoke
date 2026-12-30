@@ -559,6 +559,7 @@ async fn scopes_and_draft_only_policy_guard_every_tool() {
     let policy = McpPolicy {
         read_only: false,
         draft_only_policy: true,
+        allow_submissions: false,
     };
     let fx = fixture(policy).await;
     let before = snapshot(&fx);

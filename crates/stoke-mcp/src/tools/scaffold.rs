@@ -39,18 +39,18 @@ pub enum ScaffoldTemplateKind {
 /// Input parameters for `scaffold_template`.
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
 pub struct ScaffoldTemplateParams {
-    /// Relative path under `templates/` (e.g. `"articles/show.html"` or `"blocks/hero.html"`).
+    /// Path under `templates/` (e.g. `"articles/show.html"`).
     pub template_path: String,
-    /// Optional Blueprint or Block key to wire field handles from (e.g. `"collections/articles/article"` or `"blocks/hero"`).
+    /// Blueprint or Block key to wire fields from.
     #[serde(default)]
     pub blueprint: Option<String>,
-    /// Starter template archetype used when `content` is omitted (default: `"collection_show"`).
+    /// Archetype when `content` omitted.
     #[serde(default)]
     pub kind: ScaffoldTemplateKind,
-    /// Optional explicit MiniJinja template source. When omitted, Stoke generates idiomatic HTML from `blueprint` + `kind`.
+    /// Explicit MiniJinja source.
     #[serde(default)]
     pub content: Option<String>,
-    /// Whether to overwrite an existing template file (default: `false`).
+    /// Overwrite existing file.
     #[serde(default)]
     pub overwrite: bool,
 }
@@ -59,7 +59,7 @@ pub struct ScaffoldTemplateParams {
 impl StokeMcpServer {
     #[tool(
         name = "scaffold_template",
-        description = "Generate or write a Zero-JS MiniJinja template under templates/, compile-check it immediately via TemplateEngine::compile_check, and return referenced fields and missing partials.",
+        description = "Write or generate a MiniJinja template under templates/ and compile-check it.",
         annotations(
             title = "Scaffold Template",
             read_only_hint = false,
@@ -480,7 +480,13 @@ fn emit_field_markup(out: &mut String, field: &FieldDefinition, expr: &str, inde
                 "{indent}{{% if {expr} %}}<pre><code>{{{{ {expr} }}}}</code></pre>{{% endif %}}"
             );
         }
-        FieldType::Toggle | FieldType::Select | FieldType::Checkboxes | FieldType::Slug | FieldType::Group => {
+        FieldType::Toggle
+        | FieldType::Select
+        | FieldType::Checkboxes
+        | FieldType::Slug
+        | FieldType::Group
+        | FieldType::Time
+        | FieldType::File => {
             let _ = writeln!(
                 out,
                 "{indent}{{% if {expr} %}}<div data-field=\"{}\">{{{{ {expr} }}}}</div>{{% endif %}}",

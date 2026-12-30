@@ -1,4 +1,9 @@
-import type { FieldType, HydratedRelations, ResolvedBlueprintDef } from '@/types/blueprint';
+import type {
+    FieldType,
+    HydratedRelations,
+    PresentationItemDef,
+    ResolvedBlueprintDef,
+} from '@/types/blueprint';
 
 export interface BlueprintListRowDto {
     key: string;
@@ -83,12 +88,21 @@ export interface EditableInlineFieldEntry {
     config?: Record<string, unknown>;
 }
 
-export type EditableBlueprintFieldEntry = EditableFieldImportEntry | EditableInlineFieldEntry;
+export type EditableBlueprintFieldEntry =
+    | EditableFieldImportEntry
+    | EditableInlineFieldEntry
+    | PresentationItemDef;
 
 export function isImportFieldEntry(
     entry: EditableBlueprintFieldEntry,
 ): entry is EditableFieldImportEntry {
     return typeof (entry as EditableFieldImportEntry).import === 'string';
+}
+
+export function isSchemaPresentationEntry(
+    entry: EditableBlueprintFieldEntry,
+): entry is PresentationItemDef {
+    return typeof (entry as PresentationItemDef).presentation === 'string';
 }
 
 export interface EditableSectionDto {

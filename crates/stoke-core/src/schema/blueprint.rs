@@ -244,6 +244,24 @@ pub enum BlueprintError {
         /// Detailed explanation.
         message: String,
     },
+
+    /// A form blueprint (`blueprints/forms/*`) declared or imported an admin-only CMS field type.
+    #[error("form blueprint '{blueprint}' cannot use admin-only field type '{field_type}' on field '{handle}'")]
+    DisallowedFormFieldType {
+        /// Blueprint key (e.g. `"forms/contact"`).
+        blueprint: String,
+        /// Field handle using the disallowed type.
+        handle: String,
+        /// Disallowed CMS field type.
+        field_type: FieldType,
+    },
+
+    /// A non-data [`PresentationItem`] had invalid configuration (e.g. invalid width or heading level).
+    #[error("invalid presentation layout item: {message}")]
+    InvalidPresentation {
+        /// Detailed validation message.
+        message: String,
+    },
 }
 
 /// Runtime YAML Blueprint (or Global Block) schema definition.
@@ -297,7 +315,83 @@ pub enum SectionPlacement {
     Sidebar,
 }
 
-/// An entry inside a section's or fieldset's `fields` list: either a fieldset `import:` or an inline [`FieldDefinition`].
+/// Non-data presentation layout kinds supported inside Blueprint sections (`T11.1`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PresentationKind {
+    /// Section or form sub-heading (`<h2>`–`<h4>`).
+    Heading,
+    /// Explanatory plain-text paragraph (HTML-escaped in templates).
+    Paragraph,
+    /// Horizontal visual rule (`<hr>`).
+    Divider,
+    /// Vertical spacing block.
+    Spacer,
+}
+
+impl PresentationKind {
+    /// Canonical snake_case wire name.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Heading => "heading",
+            Self::Paragraph => "paragraph",
+            Self::Divider => "divider",
+            Self::Spacer => "spacer",
+        }
+    }
+}
+
+/// Non-data layout item inside a Blueprint section or fieldset (`heading`, `paragraph`, `divider`, `spacer`).
+///
+/// Carries no submitted value, is omitted from JSON Schema `properties` and submission rows, and
+/// participates in visual Form Builder / template rendering via [`Blueprint::resolve_layout_items`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PresentationItem {
+    /// Presentation kind discriminator (`heading`, `paragraph`, `divider`, `spacer`).
+    pub presentation: PresentationKind,
+    /// Optional stable identifier for drag-and-drop selection in visual builders.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    /// Display text for `heading` and `paragraph` items (plain text, never raw HTML).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+    /// Heading level (`2`, `3`, or `4`, default `2`; applicable when `presentation == Heading`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub level: Option<u8>,
+    /// Grid width percentage (`25`, `33`, `50`, `66`, `75`, or `100`, default `100`).
+    #[serde(default = "default_width")]
+    pub width: u8,
+    /// Conditional rule: item is shown only when this evaluates to `true`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub show_when: Option<ConditionExpr>,
+    /// Conditional rule: item is hidden whenever this evaluates to `true`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hide_when: Option<ConditionExpr>,
+}
+
+impl PresentationItem {
+    /// Evaluates presentation item visibility (`show_when` && `!hide_when`) against a root data map.
+    #[must_use]
+    pub fn is_visible(&self, data: &IndexMap<String, FieldValue>) -> bool {
+        self.is_visible_in(&ConditionContext {
+            root: data,
+            local: data,
+        })
+    }
+
+    /// Evaluates presentation item visibility (`show_when` && `!hide_when`) in a two-scope [`ConditionContext`].
+    #[must_use]
+    pub fn is_visible_in(&self, ctx: &ConditionContext<'_>) -> bool {
+        let shown = self.show_when.as_ref().is_none_or(|c| c.evaluate_in(ctx));
+        let hidden = self.hide_when.as_ref().is_some_and(|c| c.evaluate_in(ctx));
+        shown && !hidden
+    }
+}
+
+/// An entry inside a section's or fieldset's `fields` list: a fieldset `import:`, a non-data
+/// `presentation:` layout item, or an inline [`FieldDefinition`].
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(untagged)]
 #[allow(clippy::large_enum_variant)]
@@ -310,6 +404,8 @@ pub enum BlueprintFieldEntry {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         prefix: Option<String>,
     },
+    /// Non-data presentation layout item (`heading`, `paragraph`, `divider`, `spacer`).
+    Presentation(PresentationItem),
     /// Inline field definition.
     Inline(FieldDefinition),
 }
@@ -322,7 +418,7 @@ impl<'de> Deserialize<'de> for BlueprintFieldEntry {
         let value = Value::deserialize(deserializer)?;
         let Some(obj) = value.as_object() else {
             return Err(serde::de::Error::custom(
-                "blueprint field entry must be a mapping with either 'import' or inline field keys ('handle', 'display', 'type')",
+                "blueprint field entry must be a mapping with 'import', 'presentation', or inline field keys ('handle', 'display', 'type')",
             ));
         };
 
@@ -342,6 +438,10 @@ impl<'de> Deserialize<'de> for BlueprintFieldEntry {
                 import: raw.import,
                 prefix: normalized_prefix,
             })
+        } else if obj.contains_key("presentation") {
+            let item: PresentationItem =
+                serde_json::from_value(value).map_err(serde::de::Error::custom)?;
+            Ok(Self::Presentation(item))
         } else {
             let field: FieldDefinition =
                 serde_json::from_value(value).map_err(serde::de::Error::custom)?;
@@ -394,7 +494,7 @@ const fn default_width() -> u8 {
     100
 }
 
-/// All 18 native Stoke CMS field types.
+/// All 20 native Stoke CMS field types.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum FieldType {
@@ -420,8 +520,12 @@ pub enum FieldType {
     Checkboxes,
     /// ISO calendar date (`YYYY-MM-DD`) or RFC 3339 date-time when `time_enabled: true`.
     Date,
+    /// Standalone wall-clock time (`HH:MM` or `HH:MM:SS`).
+    Time,
     /// Asset path reference(s) on a configured storage disk.
     Asset,
+    /// Untrusted visitor file upload(s) isolated in private/ephemeral form storage.
+    File,
     /// Entry relation reference(s) (ULID or slug).
     Entries,
     /// Taxonomy term reference(s) (slug or ULID).
@@ -437,8 +541,8 @@ pub enum FieldType {
 }
 
 impl FieldType {
-    /// All 18 native [`FieldType`] variants in canonical order.
-    pub const ALL: [Self; 18] = [
+    /// All 20 native [`FieldType`] variants in canonical order.
+    pub const ALL: [Self; 20] = [
         Self::Text,
         Self::Textarea,
         Self::Markdown,
@@ -450,7 +554,9 @@ impl FieldType {
         Self::Select,
         Self::Checkboxes,
         Self::Date,
+        Self::Time,
         Self::Asset,
+        Self::File,
         Self::Entries,
         Self::Terms,
         Self::Link,
@@ -474,7 +580,9 @@ impl FieldType {
             Self::Select => "select",
             Self::Checkboxes => "checkboxes",
             Self::Date => "date",
+            Self::Time => "time",
             Self::Asset => "asset",
+            Self::File => "file",
             Self::Entries => "entries",
             Self::Terms => "terms",
             Self::Link => "link",
@@ -482,6 +590,29 @@ impl FieldType {
             Self::Color => "color",
             Self::Group => "group",
         }
+    }
+
+    /// Returns `true` when this field type is safe to expose on public visitor forms (`blueprints/forms/*`).
+    ///
+    /// Admin-only CMS fieldtypes (`aesop`, `replicator`, `entries`, `terms`, `asset`, `slug`,
+    /// `code`, `markdown`, `link`) return `false` so public forms never expose internal CMS
+    /// relations, media libraries, or ProseMirror payloads.
+    #[must_use]
+    pub const fn is_form_safe(self) -> bool {
+        matches!(
+            self,
+            Self::Text
+                | Self::Textarea
+                | Self::Number
+                | Self::Toggle
+                | Self::Select
+                | Self::Checkboxes
+                | Self::Date
+                | Self::Time
+                | Self::Color
+                | Self::File
+                | Self::Group
+        )
     }
 }
 
@@ -491,12 +622,14 @@ impl fmt::Display for FieldType {
     }
 }
 
-/// All 13 declarative validation rules attachable to a [`FieldDefinition`].
+/// All 15 declarative validation rules attachable to a [`FieldDefinition`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "rule", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ValidationRule {
     /// Field must be present and non-empty when visible.
     Required,
+    /// Boolean consent/terms toggle must be explicitly accepted (`true`).
+    Accepted,
     /// Minimum Unicode scalar character length.
     MinLength {
         /// Inclusive lower bound.
@@ -527,6 +660,8 @@ pub enum ValidationRule {
     },
     /// Structural email address format check.
     Email,
+    /// International/local phone number format check (7–15 digits, optional `+`, standard separators).
+    Phone,
     /// Absolute `http(s)://` URL or site-relative `/path` check.
     Url,
     /// Value must be unique across sibling entries in the same `(collection, site)`.
@@ -536,20 +671,41 @@ pub enum ValidationRule {
         /// Allowed string options.
         values: Vec<String>,
     },
-    /// Restricts asset MIME types (supports exact MIME types or wildcards like `"image/*"`).
+    /// Restricts asset or file upload MIME types (supports exact MIME types or wildcards like `"image/*"`).
     AllowedMimeTypes {
         /// Allowed MIME patterns.
         types: Vec<String>,
     },
-    /// Maximum number of items in a list, relation, asset array, or replicator.
+    /// Maximum number of items in a list, relation, asset/file array, or replicator.
     MaxItems {
         /// Inclusive upper bound.
         value: usize,
     },
-    /// Minimum number of items in a list, relation, asset array, or replicator.
+    /// Minimum number of items in a list, relation, asset/file array, or replicator.
     MinItems {
         /// Inclusive lower bound.
         value: usize,
+    },
+}
+
+/// An interleaved resolved layout element emitted by [`Blueprint::resolve_layout_items`],
+/// preserving both data-bearing fields and non-data [`PresentationItem`] elements in exact YAML order.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+#[allow(clippy::large_enum_variant)]
+pub enum ResolvedLayoutItem {
+    /// Data-bearing Blueprint field.
+    Field(ResolvedField),
+    /// Non-data presentation element (`heading`, `paragraph`, `divider`, `spacer`).
+    Presentation {
+        /// Section key where this item was declared or imported.
+        section: String,
+        /// Visual placement of the owning section.
+        placement: SectionPlacement,
+        /// Resolved presentation item with any prefix-rewritten `show_when`/`hide_when` conditions.
+        item: PresentationItem,
+        /// Human-readable provenance string.
+        source: String,
     },
 }
 
@@ -603,14 +759,20 @@ impl FieldDefinition {
                 .get("multiple")
                 .and_then(Value::as_bool)
                 .unwrap_or(false),
-            FieldType::Asset | FieldType::Entries | FieldType::Terms => {
+            FieldType::Asset | FieldType::File | FieldType::Entries | FieldType::Terms => {
                 // 1. Explicit `config.multiple` always wins.
                 if let Some(explicit) = self.config.get("multiple").and_then(Value::as_bool) {
                     return explicit;
                 }
 
-                // 2. Check explicit `max_items` from config or validation rules.
-                let config_max = self.config.get("max_items").and_then(Value::as_u64);
+                // 2. Check explicit `max_items` / `max_files` from config or validation rules.
+                let config_max = match (
+                    self.config.get("max_items").and_then(Value::as_u64),
+                    self.config.get("max_files").and_then(Value::as_u64),
+                ) {
+                    (Some(a), Some(b)) => Some(a.min(b)),
+                    (a, b) => a.or(b),
+                };
                 let rule_max = self.validate.iter().find_map(|rule| match rule {
                     ValidationRule::MaxItems { value } => Some(*value as u64),
                     _ => None,
@@ -634,8 +796,8 @@ impl FieldDefinition {
                     return true;
                 }
 
-                // 4. Default by field type.
-                !matches!(self.field_type, FieldType::Asset)
+                // 4. Default by field type (`Asset` and `File` default to single).
+                !matches!(self.field_type, FieldType::Asset | FieldType::File)
             }
             _ => false,
         }
@@ -674,7 +836,8 @@ impl FieldDefinition {
             | FieldType::Markdown
             | FieldType::Slug
             | FieldType::Code
-            | FieldType::Color => Ok(FieldCoercionSpec::String),
+            | FieldType::Color
+            | FieldType::Time => Ok(FieldCoercionSpec::String),
 
             FieldType::Toggle => Ok(FieldCoercionSpec::Bool),
 
@@ -697,6 +860,7 @@ impl FieldDefinition {
             FieldType::Select
             | FieldType::Checkboxes
             | FieldType::Asset
+            | FieldType::File
             | FieldType::Entries
             | FieldType::Terms => {
                 if self.is_multiple() {
@@ -917,10 +1081,19 @@ impl Blueprint {
         }
     }
 
+    /// Returns `true` when this blueprint belongs to the public forms namespace (`blueprints/forms/*`).
+    #[must_use]
+    pub fn is_form_blueprint(&self) -> bool {
+        self.namespace == "forms" || self.namespace.starts_with("forms/")
+    }
+
     /// Expands all `import:` fieldset directives (composing prefixes left-to-right and rewriting
     /// scope-relative `show_when`/`hide_when` paths), resolves nested `Group` child fields in fresh
     /// local scopes, detects duplicate resolved handles, and validates acyclic fieldset and block
     /// reference graphs while preserving exact YAML declaration order.
+    ///
+    /// Non-data [`BlueprintFieldEntry::Presentation`] items are omitted; use
+    /// [`Self::resolve_layout_items`] when rendering forms or visual builders.
     pub fn resolve_fields(
         &self,
         fieldsets: &HashMap<String, Arc<Fieldset>>,
@@ -942,12 +1115,74 @@ impl Blueprint {
         )
     }
 
+    /// Resolves both data-bearing fields and non-data [`PresentationItem`] elements in exact YAML
+    /// declaration order (expanding `import:` fieldsets and rewriting `show_when`/`hide_when` paths).
+    pub fn resolve_layout_items(
+        &self,
+        fieldsets: &HashMap<String, Arc<Fieldset>>,
+        blocks: &HashMap<String, Arc<Blueprint>>,
+    ) -> Result<Vec<ResolvedLayoutItem>, BlueprintError> {
+        self.validate_syntax()?;
+        let mut active_fieldsets = Vec::new();
+        let mut active_blocks = Vec::new();
+        if self.namespace == "blocks" {
+            active_blocks.push(self.handle.clone());
+        }
+        let scope_name = self.key();
+        let is_form = self.is_form_blueprint();
+        let mut resolved_items = Vec::new();
+        let mut seen_handles: HashMap<String, String> = HashMap::new();
+
+        for (section_key, section) in &self.sections {
+            validate_handle("section", section_key)?;
+            let inline_source = format!("section '{section_key}' (inline)");
+            expand_layout_items_into(
+                &section.fields,
+                &scope_name,
+                section_key,
+                section.placement,
+                "",
+                &inline_source,
+                is_form,
+                fieldsets,
+                blocks,
+                &mut active_fieldsets,
+                &mut active_blocks,
+                0,
+                0,
+                &mut seen_handles,
+                &mut resolved_items,
+            )?;
+        }
+
+        if self.namespace == "blocks" {
+            for item in &resolved_items {
+                if let ResolvedLayoutItem::Field(rf) = item
+                    && RESERVED_REPLICATOR_KEYS.contains(&rf.field.handle.as_str())
+                {
+                    return Err(BlueprintError::ReservedBlockFieldHandle {
+                        block: self.handle.clone(),
+                        handle: rf.field.handle.clone(),
+                        declared_in: rf.source.clone(),
+                    });
+                }
+            }
+        }
+
+        Ok(resolved_items)
+    }
+
     pub(crate) fn validate_syntax(&self) -> Result<(), BlueprintError> {
         validate_handle("blueprint", &self.handle)?;
         validate_namespace(&self.namespace)?;
+        let is_form = self.is_form_blueprint();
+        let scope_name = self.key();
         for (section_key, section) in &self.sections {
             validate_handle("section", section_key)?;
             validate_field_entries(&section.fields, 0)?;
+            if is_form {
+                validate_form_safe_entries(&scope_name, &section.fields, 0)?;
+            }
         }
         Ok(())
     }
@@ -998,8 +1233,142 @@ impl Blueprint {
             }
         }
 
+        if self.is_form_blueprint() {
+            for rf in &resolved {
+                validate_form_safe_field(&scope_name, &rf.field, 0)?;
+            }
+        }
+
         Ok(resolved)
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn expand_layout_items_into(
+    entries: &[BlueprintFieldEntry],
+    scope_name: &str,
+    section_key: &str,
+    placement: SectionPlacement,
+    active_prefix: &str,
+    current_source: &str,
+    enforce_form_safe: bool,
+    fieldsets: &HashMap<String, Arc<Fieldset>>,
+    blocks: &HashMap<String, Arc<Blueprint>>,
+    active_fieldsets: &mut Vec<String>,
+    active_blocks: &mut Vec<String>,
+    import_depth: usize,
+    nesting_depth: usize,
+    seen_handles: &mut HashMap<String, String>,
+    out: &mut Vec<ResolvedLayoutItem>,
+) -> Result<(), BlueprintError> {
+    for entry in entries {
+        match entry {
+            BlueprintFieldEntry::Import { import, prefix } => {
+                validate_handle("fieldset", import)?;
+                let seg = match prefix.as_deref() {
+                    None | Some("") => "",
+                    Some(p) => {
+                        validate_prefix(p)?;
+                        p
+                    }
+                };
+                if let Some(pos) = active_fieldsets.iter().position(|h| h == import) {
+                    let mut cycle = active_fieldsets[pos..].to_vec();
+                    cycle.push(import.clone());
+                    return Err(BlueprintError::CircularFieldsetImport { cycle });
+                }
+                let next_import_depth = import_depth + 1;
+                if next_import_depth > MAX_IMPORT_DEPTH {
+                    return Err(BlueprintError::MaxNestingDepthExceeded {
+                        kind: "fieldset import",
+                        max_depth: MAX_IMPORT_DEPTH,
+                        context: scope_name.to_owned(),
+                    });
+                }
+                let fieldset =
+                    fieldsets
+                        .get(import)
+                        .ok_or_else(|| BlueprintError::MissingFieldset {
+                            handle: import.clone(),
+                            referenced_by: scope_name.to_owned(),
+                        })?;
+                let next_prefix = format!("{active_prefix}{seg}");
+                let import_source = if next_prefix.is_empty() {
+                    format!("section '{section_key}' (import '{import}')")
+                } else {
+                    format!(
+                        "section '{section_key}' (import '{import}' with prefix '{next_prefix}')"
+                    )
+                };
+                active_fieldsets.push(import.clone());
+                let res = expand_layout_items_into(
+                    &fieldset.fields,
+                    scope_name,
+                    section_key,
+                    placement,
+                    &next_prefix,
+                    &import_source,
+                    enforce_form_safe,
+                    fieldsets,
+                    blocks,
+                    active_fieldsets,
+                    active_blocks,
+                    next_import_depth,
+                    nesting_depth,
+                    seen_handles,
+                    out,
+                );
+                active_fieldsets.pop();
+                res?;
+            }
+            BlueprintFieldEntry::Presentation(item) => {
+                validate_presentation_item(item)?;
+                let mut resolved_item = item.clone();
+                if !active_prefix.is_empty() {
+                    resolved_item.show_when = resolved_item
+                        .show_when
+                        .as_ref()
+                        .map(|cond| cond.with_prefix(active_prefix));
+                    resolved_item.hide_when = resolved_item
+                        .hide_when
+                        .as_ref()
+                        .map(|cond| cond.with_prefix(active_prefix));
+                }
+                out.push(ResolvedLayoutItem::Presentation {
+                    section: section_key.to_owned(),
+                    placement,
+                    item: resolved_item,
+                    source: current_source.to_owned(),
+                });
+            }
+            BlueprintFieldEntry::Inline(_) => {
+                let mut single = Vec::with_capacity(1);
+                expand_entries_into(
+                    std::slice::from_ref(entry),
+                    scope_name,
+                    section_key,
+                    placement,
+                    active_prefix,
+                    current_source,
+                    fieldsets,
+                    blocks,
+                    active_fieldsets,
+                    active_blocks,
+                    import_depth,
+                    nesting_depth,
+                    seen_handles,
+                    &mut single,
+                )?;
+                for rf in single {
+                    if enforce_form_safe {
+                        validate_form_safe_field(scope_name, &rf.field, 0)?;
+                    }
+                    out.push(ResolvedLayoutItem::Field(rf));
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1082,6 +1451,10 @@ fn expand_entries_into(
                 );
                 active_fieldsets.pop();
                 res?;
+            }
+
+            BlueprintFieldEntry::Presentation(item) => {
+                validate_presentation_item(item)?;
             }
 
             BlueprintFieldEntry::Inline(field_def) => {
@@ -1728,12 +2101,165 @@ pub(crate) fn validate_field_entries(
                     validate_prefix(p)?;
                 }
             }
+            BlueprintFieldEntry::Presentation(item) => {
+                validate_presentation_item(item)?;
+            }
             BlueprintFieldEntry::Inline(field) => {
                 validate_field_definition(field, nesting_depth)?;
             }
         }
     }
     Ok(())
+}
+
+fn validate_presentation_item(item: &PresentationItem) -> Result<(), BlueprintError> {
+    if !VALID_FIELD_WIDTHS.contains(&item.width) {
+        return Err(BlueprintError::InvalidPresentation {
+            message: format!(
+                "invalid width {} on '{}' presentation item (expected one of 25, 33, 50, 66, 75, 100)",
+                item.width,
+                item.presentation.as_str()
+            ),
+        });
+    }
+    if let Some(level) = item.level
+        && !(2..=4).contains(&level)
+    {
+        return Err(BlueprintError::InvalidPresentation {
+            message: format!(
+                "invalid heading level {level} on '{}' presentation item (expected 2, 3, or 4)",
+                item.presentation.as_str()
+            ),
+        });
+    }
+    if matches!(
+        item.presentation,
+        PresentationKind::Heading | PresentationKind::Paragraph
+    ) && item.text.as_deref().is_none_or(|t| t.trim().is_empty())
+    {
+        return Err(BlueprintError::InvalidPresentation {
+            message: format!(
+                "presentation item '{}' requires non-empty 'text'",
+                item.presentation.as_str()
+            ),
+        });
+    }
+    Ok(())
+}
+
+fn validate_form_safe_entries(
+    blueprint_key: &str,
+    entries: &[BlueprintFieldEntry],
+    nesting_depth: usize,
+) -> Result<(), BlueprintError> {
+    if nesting_depth > MAX_NESTING_DEPTH {
+        return Ok(());
+    }
+    for entry in entries {
+        if let BlueprintFieldEntry::Inline(field) = entry {
+            validate_form_safe_field(blueprint_key, field, nesting_depth)?;
+        }
+    }
+    Ok(())
+}
+
+/// Reserved field handles owned by Stoke's public Forms protocol (cannot be declared as
+/// user data fields inside `blueprints/forms/*.yaml`).
+pub const RESERVED_FORM_FIELD_HANDLES: [&str; 4] = [
+    "_stoke_form_sig",
+    "_stoke_redirect",
+    "altcha",
+    "_captcha_token",
+];
+
+/// Returns `true` if `handle` collides with Stoke's reserved public form protocol fields.
+#[must_use]
+pub fn is_reserved_form_field_handle(handle: &str) -> bool {
+    RESERVED_FORM_FIELD_HANDLES.contains(&handle) || handle.starts_with("_stoke_")
+}
+
+fn validate_form_safe_field(
+    blueprint_key: &str,
+    field: &FieldDefinition,
+    nesting_depth: usize,
+) -> Result<(), BlueprintError> {
+    if is_reserved_form_field_handle(&field.handle) {
+        return Err(BlueprintError::InvalidFieldConfig {
+            handle: field.handle.clone(),
+            message: format!(
+                "field handle '{}' is reserved by Stoke's form protocol in '{blueprint_key}'",
+                field.handle
+            ),
+        });
+    }
+    if !field.field_type.is_form_safe() {
+        return Err(BlueprintError::DisallowedFormFieldType {
+            blueprint: blueprint_key.to_owned(),
+            handle: field.handle.clone(),
+            field_type: field.field_type,
+        });
+    }
+    if field.field_type == FieldType::Group && nesting_depth < MAX_NESTING_DEPTH {
+        let children = parse_group_entries(&field.handle, &field.config)?;
+        validate_form_safe_entries(blueprint_key, &children, nesting_depth + 1)?;
+    }
+    Ok(())
+}
+
+/// Validates a strict 24-hour wall-clock time string (`HH:MM` or `HH:MM:SS`).
+#[must_use]
+pub fn is_valid_wall_clock_time(raw: &str) -> bool {
+    let bytes = raw.as_bytes();
+    let valid_shape = match bytes.len() {
+        5 => bytes[2] == b':' && [0, 1, 3, 4].iter().all(|&i| bytes[i].is_ascii_digit()),
+        8 => {
+            bytes[2] == b':'
+                && bytes[5] == b':'
+                && [0, 1, 3, 4, 6, 7].iter().all(|&i| bytes[i].is_ascii_digit())
+        }
+        _ => false,
+    };
+    if !valid_shape {
+        return false;
+    }
+    let hh = (bytes[0] - b'0') * 10 + (bytes[1] - b'0');
+    let mm = (bytes[3] - b'0') * 10 + (bytes[4] - b'0');
+    let ss = if bytes.len() == 8 {
+        (bytes[6] - b'0') * 10 + (bytes[7] - b'0')
+    } else {
+        0
+    };
+    hh <= 23 && mm <= 59 && ss <= 59
+}
+
+/// Validates a phone number string (optional leading `+`, 7–15 ASCII digits, standard separators, <= 32 chars, no control chars).
+#[must_use]
+pub fn is_valid_phone_number(raw: &str) -> bool {
+    if raw.len() > 32 || raw.chars().any(char::is_control) {
+        return false;
+    }
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let rest = trimmed.strip_prefix('+').unwrap_or(trimmed);
+    let mut digits = 0usize;
+    let mut open_parens = 0i32;
+    for ch in rest.chars() {
+        if ch.is_ascii_digit() {
+            digits += 1;
+        } else if ch == '(' {
+            open_parens += 1;
+        } else if ch == ')' {
+            open_parens -= 1;
+            if open_parens < 0 {
+                return false;
+            }
+        } else if !matches!(ch, ' ' | '-' | '.') {
+            return false;
+        }
+    }
+    open_parens == 0 && (7..=15).contains(&digits)
 }
 
 fn validate_field_definition(
@@ -1759,11 +2285,24 @@ fn validate_field_definition(
     for rule in &field.validate {
         match rule {
             ValidationRule::Regex { pattern, .. } => {
-                if let Err(err) = regex::Regex::new(pattern) {
+                if let Err(err) = regex::RegexBuilder::new(pattern)
+                    .size_limit(1 << 20)
+                    .dfa_size_limit(1 << 20)
+                    .build()
+                {
                     return Err(BlueprintError::InvalidRegex {
                         handle: field.handle.clone(),
                         pattern: pattern.clone(),
                         message: err.to_string(),
+                    });
+                }
+            }
+            ValidationRule::Accepted => {
+                if field.field_type != FieldType::Toggle {
+                    return Err(BlueprintError::InvalidFieldConfig {
+                        handle: field.handle.clone(),
+                        message: "validation rule 'accepted' is only valid on 'toggle' fields"
+                            .to_owned(),
                     });
                 }
             }
@@ -1863,6 +2402,127 @@ fn validate_field_definition(
                 return Err(BlueprintError::InvalidFieldConfig {
                     handle: field.handle.clone(),
                     message: "'time_enabled' must be a boolean".to_owned(),
+                });
+            }
+        }
+        FieldType::Time => {
+            if let Some(v) = field.config.get("format")
+                && !matches!(v.as_str(), Some("12h" | "24h"))
+            {
+                return Err(BlueprintError::InvalidFieldConfig {
+                    handle: field.handle.clone(),
+                    message: "'format' must be \"12h\" or \"24h\"".to_owned(),
+                });
+            }
+            for bound_key in ["min_time", "max_time"] {
+                if let Some(v) = field.config.get(bound_key)
+                    && !v.as_str().is_some_and(is_valid_wall_clock_time)
+                {
+                    return Err(BlueprintError::InvalidFieldConfig {
+                        handle: field.handle.clone(),
+                        message: format!("'{bound_key}' must be a valid HH:MM or HH:MM:SS time"),
+                    });
+                }
+            }
+            if let (Some(min_t), Some(max_t)) = (
+                field.config.get("min_time").and_then(Value::as_str),
+                field.config.get("max_time").and_then(Value::as_str),
+            ) {
+                let norm = |t: &str| {
+                    if t.len() == 5 {
+                        format!("{t}:00")
+                    } else {
+                        t.to_owned()
+                    }
+                };
+                if norm(min_t) > norm(max_t) {
+                    return Err(BlueprintError::InvalidFieldConfig {
+                        handle: field.handle.clone(),
+                        message: format!("'min_time' ({min_t}) cannot be later than 'max_time' ({max_t})"),
+                    });
+                }
+            }
+            if let Some(v) = field.config.get("step_minutes")
+                && !v.as_u64().is_some_and(|n| (1..=60).contains(&n))
+            {
+                return Err(BlueprintError::InvalidFieldConfig {
+                    handle: field.handle.clone(),
+                    message: "'step_minutes' must be an integer between 1 and 60".to_owned(),
+                });
+            }
+        }
+        FieldType::File => {
+            if let Some(v) = field.config.get("multiple")
+                && !v.is_boolean()
+            {
+                return Err(BlueprintError::InvalidFieldConfig {
+                    handle: field.handle.clone(),
+                    message: "'multiple' must be a boolean".to_owned(),
+                });
+            }
+            if let Some(v) = field.config.get("max_files") {
+                let Some(n) = v.as_u64().filter(|&n| (1..=20).contains(&n)) else {
+                    return Err(BlueprintError::InvalidFieldConfig {
+                        handle: field.handle.clone(),
+                        message: "'max_files' must be an integer between 1 and 20".to_owned(),
+                    });
+                };
+                max_items = Some(max_items.map_or(n, |prev| prev.min(n)));
+            }
+            if let Some(v) = field.config.get("max_items") {
+                let Some(n) = v.as_u64().filter(|&n| (1..=20).contains(&n)) else {
+                    return Err(BlueprintError::InvalidFieldConfig {
+                        handle: field.handle.clone(),
+                        message: "'max_items' on file fields must be an integer between 1 and 20"
+                            .to_owned(),
+                    });
+                };
+                max_items = Some(max_items.map_or(n, |prev| prev.min(n)));
+            }
+            if let Some(v) = field.config.get("min_items") {
+                let Some(n) = v.as_u64().filter(|&n| n <= 20) else {
+                    return Err(BlueprintError::InvalidFieldConfig {
+                        handle: field.handle.clone(),
+                        message: "'min_items' on file fields must be an integer between 0 and 20"
+                            .to_owned(),
+                    });
+                };
+                min_items = Some(min_items.map_or(n, |prev| prev.max(n)));
+            }
+            if let Some(v) = field.config.get("max_size_mb")
+                && !v.as_u64().is_some_and(|n| (1..=50).contains(&n))
+            {
+                return Err(BlueprintError::InvalidFieldConfig {
+                    handle: field.handle.clone(),
+                    message: "'max_size_mb' must be an integer between 1 and 50".to_owned(),
+                });
+            }
+            for list_key in ["allowed_extensions", "allowed_mimes"] {
+                if let Some(v) = field.config.get(list_key) {
+                    let Some(arr) = v.as_array() else {
+                        return Err(BlueprintError::InvalidFieldConfig {
+                            handle: field.handle.clone(),
+                            message: format!("'{list_key}' must be an array of non-empty strings"),
+                        });
+                    };
+                    if !arr
+                        .iter()
+                        .all(|item| item.as_str().is_some_and(|s| !s.trim().is_empty()))
+                    {
+                        return Err(BlueprintError::InvalidFieldConfig {
+                            handle: field.handle.clone(),
+                            message: format!("'{list_key}' must contain only non-empty strings"),
+                        });
+                    }
+                }
+            }
+            if let Some(v) = field.config.get("storage_mode")
+                && !matches!(v.as_str(), Some("private" | "ephemeral_email_only"))
+            {
+                return Err(BlueprintError::InvalidFieldConfig {
+                    handle: field.handle.clone(),
+                    message: "'storage_mode' must be \"private\" or \"ephemeral_email_only\""
+                        .to_owned(),
                 });
             }
         }
@@ -2218,6 +2878,14 @@ sections:
         type: date
         config:
           time_enabled: false
+      - handle: publish_time
+        display: Publish Time
+        type: time
+        config:
+          format: "24h"
+          min_time: "08:00"
+          max_time: "20:00"
+          step_minutes: 15
       - handle: cover_image
         display: Cover Image
         type: asset
@@ -2227,6 +2895,24 @@ sections:
         validate:
           - rule: allowed_mime_types
             types: ["image/jpeg", "image/png", "image/webp", "image/avif"]
+      - handle: press_kit
+        display: Press Kit
+        type: file
+        config:
+          max_files: 2
+          max_size_mb: 10
+          storage_mode: private
+          allowed_extensions: ["pdf", "zip"]
+      - handle: contact_phone
+        display: Contact Phone
+        type: text
+        validate:
+          - rule: phone
+      - handle: terms_accepted
+        display: Terms Accepted
+        type: toggle
+        validate:
+          - rule: accepted
       - handle: authors
         display: Authors
         type: entries
@@ -2301,8 +2987,8 @@ sections:
         }
         assert_eq!(
             rule_names.len(),
-            13,
-            "expected all 13 validation rules, found: {rule_names:?}"
+            15,
+            "expected all 15 validation rules, found: {rule_names:?}"
         );
 
         // Verify deterministic recursive prefixed import order in `seo` section.
@@ -2361,18 +3047,106 @@ sections:
     fn rule_discriminant(rule: &ValidationRule) -> &'static str {
         match rule {
             ValidationRule::Required => "required",
+            ValidationRule::Accepted => "accepted",
             ValidationRule::MinLength { .. } => "min_length",
             ValidationRule::MaxLength { .. } => "max_length",
             ValidationRule::Min { .. } => "min",
             ValidationRule::Max { .. } => "max",
             ValidationRule::Regex { .. } => "regex",
             ValidationRule::Email => "email",
+            ValidationRule::Phone => "phone",
             ValidationRule::Url => "url",
             ValidationRule::UniqueInCollection => "unique_in_collection",
             ValidationRule::AllowedValues { .. } => "allowed_values",
             ValidationRule::AllowedMimeTypes { .. } => "allowed_mime_types",
             ValidationRule::MaxItems { .. } => "max_items",
             ValidationRule::MinItems { .. } => "min_items",
+        }
+    }
+
+    #[test]
+    fn form_blueprints_reject_admin_only_field_types_and_preserve_presentation_layout() {
+        let valid_form_yaml = r#"
+handle: contact
+namespace: forms
+title: Contact
+sections:
+  main:
+    display: Fields
+    fields:
+      - presentation: heading
+        text: Contact Details
+        level: 2
+      - handle: email
+        display: Email
+        type: text
+        required: true
+        validate:
+          - rule: email
+      - presentation: divider
+      - handle: attachment
+        display: Attachment
+        type: file
+        config:
+          max_files: 1
+          max_size_mb: 5
+          storage_mode: private
+      - handle: preferred_time
+        display: Preferred Time
+        type: time
+        config:
+          min_time: "09:00"
+          max_time: "17:00"
+      - handle: consent
+        display: Consent
+        type: toggle
+        validate:
+          - rule: accepted
+"#;
+        let bp = Blueprint::from_yaml_str(valid_form_yaml).expect("valid form blueprint");
+        let resolved_fields = bp
+            .resolve_fields(&HashMap::new(), &HashMap::new())
+            .expect("resolve fields");
+        // Presentation items are excluded from data fields.
+        assert_eq!(resolved_fields.len(), 4);
+        assert_eq!(resolved_fields[0].field.handle, "email");
+        assert_eq!(resolved_fields[1].field.handle, "attachment");
+        assert_eq!(resolved_fields[2].field.handle, "preferred_time");
+        assert_eq!(resolved_fields[3].field.handle, "consent");
+
+        let layout = bp
+            .resolve_layout_items(&HashMap::new(), &HashMap::new())
+            .expect("resolve layout items");
+        assert_eq!(layout.len(), 6);
+        assert!(matches!(
+            &layout[0],
+            ResolvedLayoutItem::Presentation { item, .. } if item.presentation == PresentationKind::Heading
+        ));
+        assert!(matches!(
+            &layout[2],
+            ResolvedLayoutItem::Presentation { item, .. } if item.presentation == PresentationKind::Divider
+        ));
+
+        for disallowed in [
+            "aesop",
+            "replicator",
+            "entries",
+            "terms",
+            "asset",
+            "slug",
+            "code",
+            "markdown",
+            "link",
+        ] {
+            let bad_yaml = format!(
+                "handle: bad\nnamespace: forms\ntitle: Bad\nsections:\n  main:\n    display: Main\n    fields:\n      - handle: f1\n        display: F1\n        type: {disallowed}\n"
+            );
+            let err = Blueprint::from_yaml_str(&bad_yaml)
+                .expect_err(&format!("disallowed type '{disallowed}' must fail in forms blueprint"));
+            assert!(
+                matches!(err, BlueprintError::DisallowedFormFieldType { .. }),
+                "expected DisallowedFormFieldType for '{disallowed}', got: {err:?}"
+            );
         }
     }
 

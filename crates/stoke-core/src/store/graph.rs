@@ -17,8 +17,8 @@ use crate::config::StokeConfig;
 use crate::fs::SafePath;
 use crate::loader::{ContentLoader, FilesystemLoader};
 use crate::models::{
-    CollectionConfig, CollectionTree, Entry, GlobalSet, ModelError, NavTree, TaxonomyConfig, Term,
-    TreeNodeMeta, model_yaml_options,
+    CollectionConfig, CollectionTree, Entry, FormConfig, GlobalSet, MAX_FORMS, ModelError, NavTree,
+    TaxonomyConfig, Term, TreeNodeMeta, model_yaml_options,
 };
 use crate::schema::{
     AesopNode, Blueprint, BlueprintError, BlueprintFieldEntry, BlueprintRegistry, CoercionError,
@@ -60,6 +60,10 @@ pub struct ContentGraph {
     pub collections: HashMap<String, Arc<CollectionConfig>>,
     /// Loaded taxonomy configurations keyed by taxonomy handle.
     pub taxonomies: HashMap<String, Arc<TaxonomyConfig>>,
+    /// Loaded form configurations (`content/forms/{handle}.yaml`) in deterministic sorted handle order.
+    pub forms: IndexMap<String, Arc<FormConfig>>,
+    /// BLAKE3 ETags of loaded form configuration YAML files keyed by form handle.
+    pub form_etags: HashMap<String, String>,
     /// All loaded entries keyed by unique `entry.id`.
     pub entries_by_id: HashMap<String, Arc<Entry>>,
     /// Secondary URI index mapping `(site, normalized_uri) -> entry_id`.
@@ -234,18 +238,28 @@ impl ContentGraph {
             }
         }
 
-        // 3. Scan trees, taxonomies/terms, globals, and navigations off the async runtime.
+        // 3. Scan trees, taxonomies/terms, globals, navigations, and forms off the async runtime.
         let phase3_root = root_path.clone();
         let phase3_config = config.clone();
-        let (trees, taxonomies, terms_by_id, globals, navigations) = run_blocking(move || {
-            let trees = load_collection_trees_from_disk(&phase3_root, &phase3_config)?;
-            let (taxonomies, terms_by_id) =
-                load_taxonomies_and_terms_from_disk(&phase3_root, &phase3_config)?;
-            let globals = load_globals_from_disk(&phase3_root, &phase3_config)?;
-            let navigations = load_navigations_from_disk(&phase3_root, &phase3_config)?;
-            Ok((trees, taxonomies, terms_by_id, globals, navigations))
-        })
-        .await?;
+        let (trees, taxonomies, terms_by_id, globals, navigations, forms, form_etags) =
+            run_blocking(move || {
+                let trees = load_collection_trees_from_disk(&phase3_root, &phase3_config)?;
+                let (taxonomies, terms_by_id) =
+                    load_taxonomies_and_terms_from_disk(&phase3_root, &phase3_config)?;
+                let globals = load_globals_from_disk(&phase3_root, &phase3_config)?;
+                let navigations = load_navigations_from_disk(&phase3_root, &phase3_config)?;
+                let (forms, form_etags) = load_forms_from_disk(&phase3_root)?;
+                Ok((
+                    trees,
+                    taxonomies,
+                    terms_by_id,
+                    globals,
+                    navigations,
+                    forms,
+                    form_etags,
+                ))
+            })
+            .await?;
 
         let mut graph = Self {
             generation: 1,
@@ -256,6 +270,8 @@ impl ContentGraph {
             blocks: registry.blocks,
             collections,
             taxonomies,
+            forms,
+            form_etags,
             entries_by_id,
             entries_by_uri: HashMap::new(),
             entries_by_collection: HashMap::new(),
@@ -544,6 +560,36 @@ impl ContentGraph {
             }
         }
         None
+    }
+
+    /// Looks up a configured [`FormConfig`] by handle.
+    #[must_use]
+    pub fn form(&self, handle: &str) -> Option<&Arc<FormConfig>> {
+        self.forms.get(handle)
+    }
+
+    /// Looks up a configured [`FormConfig`] by either its exact snake_case handle (`newsletter_pitch`)
+    /// or its hyphenated Automagic slug (`newsletter-pitch`).
+    #[must_use]
+    pub fn form_by_automagic_slug(&self, slug_or_handle: &str) -> Option<&Arc<FormConfig>> {
+        if let Some(form) = self.forms.get(slug_or_handle) {
+            return Some(form);
+        }
+        let normalized = slug_or_handle.replace('-', "_");
+        self.forms.get(&normalized)
+    }
+
+    /// Returns the BLAKE3 ETag of `content/forms/{handle}.yaml` if loaded.
+    #[must_use]
+    pub fn form_etag(&self, handle: &str) -> Option<&str> {
+        self.form_etags.get(handle).map(String::as_str)
+    }
+
+    /// Resolves the registered form [`Blueprint`] (`blueprints/forms/{handle}.yaml`) for `form`.
+    #[must_use]
+    pub fn blueprint_for_form(&self, form: &FormConfig) -> Option<&Arc<Blueprint>> {
+        let key = form.resolved_blueprint_key();
+        self.blueprints.get(&key)
     }
 
     /// Returns the set of entry IDs referencing `target_id` (an entry ID or term ID).
@@ -1569,6 +1615,69 @@ impl ContentGraph {
                 issues.extend(self.validate_data_for_blueprint(bp, &global.data, &ctx));
             }
         }
+
+        // 4. Validate all forms reference an existing form-safe blueprint.
+        for (handle, form) in &self.forms {
+            let file = format!("content/forms/{handle}.yaml");
+            let bp_key = form.resolved_blueprint_key();
+            match self.blueprints.get(&bp_key) {
+                None => {
+                    issues.push(ValidationDiagnostic {
+                        severity: DiagnosticSeverity::Error,
+                        category: DiagnosticCategory::Schema,
+                        file,
+                        field_path: Some("blueprint".to_owned()),
+                        rule: "missing_form_blueprint".to_owned(),
+                        expected: format!("Existing form blueprint at blueprints/{bp_key}.yaml"),
+                        actual: bp_key.clone(),
+                        message: format!(
+                            "Form '{handle}' references missing blueprint '{bp_key}'."
+                        ),
+                        fix_hint: format!(
+                            "Create blueprints/{bp_key}.yaml or update 'blueprint' in content/forms/{handle}.yaml."
+                        ),
+                    });
+                }
+                Some(bp) => match bp.resolve_fields(&self.fieldsets, &self.blocks) {
+                    Err(err) => {
+                        issues.push(ValidationDiagnostic {
+                            severity: DiagnosticSeverity::Error,
+                            category: DiagnosticCategory::Schema,
+                            file: format!("blueprints/{bp_key}.yaml"),
+                            field_path: None,
+                            rule: "invalid_form_blueprint".to_owned(),
+                            expected: "Valid form-safe blueprint".to_owned(),
+                            actual: bp_key.clone(),
+                            message: err.to_string(),
+                            fix_hint: "Replace disallowed admin-only CMS fieldtypes with form-safe fieldtypes."
+                                .to_owned(),
+                        });
+                    }
+                    Ok(resolved) => {
+                        if form.spam.honeypot_enabled
+                            && resolved
+                                .iter()
+                                .any(|rf| rf.field.handle == form.spam.honeypot_field)
+                        {
+                            issues.push(ValidationDiagnostic {
+                                severity: DiagnosticSeverity::Error,
+                                category: DiagnosticCategory::Schema,
+                                file,
+                                field_path: Some("spam.honeypot_field".to_owned()),
+                                rule: "honeypot_field_collision".to_owned(),
+                                expected: "Honeypot field handle distinct from blueprint field handles".to_owned(),
+                                actual: form.spam.honeypot_field.clone(),
+                                message: format!(
+                                    "Form '{handle}' honeypot field '{}' collides with a data field in blueprint '{bp_key}'.",
+                                    form.spam.honeypot_field
+                                ),
+                                fix_hint: "Rename spam.honeypot_field (e.g. '_hp_website') or rename the conflicting blueprint field.".to_owned(),
+                            });
+                        }
+                    }
+                },
+            }
+        }
     }
 
     /// Validates R1.1 §1.3 multi-site `origin_id` lineage rules for `entry`.
@@ -2228,6 +2337,48 @@ fn scan_site_scoped_yaml_dir(
     Ok(results)
 }
 
+type LoadedForms = (IndexMap<String, Arc<FormConfig>>, HashMap<String, String>);
+
+fn load_forms_from_disk(root: &Path) -> Result<LoadedForms, StoreError> {
+    let mut forms = IndexMap::new();
+    let mut etags = HashMap::new();
+
+    let safe_dir = SafePath::resolve(root, "content/forms")?;
+    let Some(names) = read_sorted_dir_names(safe_dir.as_path())? else {
+        return Ok((forms, etags));
+    };
+
+    for name in names {
+        if name.starts_with('.') || !name.ends_with(".yaml") {
+            continue;
+        }
+        if forms.len() >= MAX_FORMS {
+            return Err(StoreError::InvalidInput {
+                message: format!(
+                    "workspace exceeds maximum of {MAX_FORMS} forms in content/forms/"
+                ),
+            });
+        }
+        let rel = format!("content/forms/{name}");
+        let safe_file = SafePath::resolve(root, &rel)?;
+        if !safe_file.as_path().is_file() {
+            continue;
+        }
+        let (cfg, etag) = FormConfig::load_from_file(root, &rel)?;
+        let handle = cfg.handle.clone();
+        if forms.contains_key(&handle) {
+            return Err(StoreError::AlreadyExists {
+                kind: "form",
+                id: handle,
+            });
+        }
+        forms.insert(handle.clone(), Arc::new(cfg));
+        etags.insert(handle, etag);
+    }
+
+    Ok((forms, etags))
+}
+
 fn read_sorted_dir_names(dir: &Path) -> Result<Option<Vec<String>>, StoreError> {
     match std::fs::metadata(dir) {
         Ok(meta) if meta.is_dir() => {}
@@ -2408,7 +2559,7 @@ fn extract_resolved_group_fields(field: &FieldDefinition) -> Option<Vec<FieldDef
             .into_iter()
             .filter_map(|e| match e {
                 BlueprintFieldEntry::Inline(f) => Some(f),
-                BlueprintFieldEntry::Import { .. } => None,
+                BlueprintFieldEntry::Import { .. } | BlueprintFieldEntry::Presentation(_) => None,
             })
             .collect();
         return Some(defs);

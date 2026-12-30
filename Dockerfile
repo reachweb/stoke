@@ -25,7 +25,7 @@ FROM node:${NODE_VERSION} AS frontend-builder
 
 WORKDIR /app
 
-COPY package.json package-lock.json tsconfig.json vite.config.ts ./
+COPY package.json package-lock.json tsconfig.json vite.config.ts vite.forms.config.ts ./
 RUN npm ci --no-audit --no-fund
 
 COPY resources ./resources
@@ -60,6 +60,7 @@ COPY .agents/skills ./.agents/skills
 COPY tests ./tests
 COPY benches ./benches
 COPY --from=frontend-builder /app/public/vendor/stoke-cp ./public/vendor/stoke-cp
+COPY --from=frontend-builder /app/public/vendor/stoke-forms ./public/vendor/stoke-forms
 
 # Size-optimized stripped release build for minimal container footprint (zero effect on local dev builds).
 ENV CARGO_PROFILE_RELEASE_LTO=thin \
@@ -78,6 +79,7 @@ RUN mkdir -p \
     /rootfs/app/content \
     /rootfs/app/templates \
     /rootfs/app/storage/app/public/assets \
+    /rootfs/app/storage/app/private/form-uploads \
     /rootfs/app/storage/cache/images \
     /rootfs/app/storage/cache/html \
     /rootfs/app/storage/logs
@@ -99,6 +101,7 @@ ENV APP_ENV=production \
 COPY --from=rust-builder --chown=65532:65532 /rootfs/app /app
 COPY --from=rust-builder /app/target/release/stoke /usr/local/bin/stoke
 COPY --from=frontend-builder --chown=65532:65532 /app/public/vendor/stoke-cp /app/public/vendor/stoke-cp
+COPY --from=frontend-builder --chown=65532:65532 /app/public/vendor/stoke-forms /app/public/vendor/stoke-forms
 COPY --chown=65532:65532 resources/views/app.html /app/resources/views/app.html
 COPY --chown=65532:65532 config/stoke.yaml /app/config/stoke.yaml
 
@@ -137,6 +140,7 @@ ENV APP_ENV=production \
 COPY --from=rust-builder --chown=10001:10001 /rootfs/app /app
 COPY --from=rust-builder /app/target/release/stoke /usr/local/bin/stoke
 COPY --from=frontend-builder --chown=10001:10001 /app/public/vendor/stoke-cp /app/public/vendor/stoke-cp
+COPY --from=frontend-builder --chown=10001:10001 /app/public/vendor/stoke-forms /app/public/vendor/stoke-forms
 COPY --chown=10001:10001 resources/views/app.html /app/resources/views/app.html
 COPY --chown=10001:10001 config/stoke.yaml /app/config/stoke.yaml
 

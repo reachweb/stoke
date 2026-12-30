@@ -1125,7 +1125,7 @@ fn extract_group_field_defs(field: &FieldDefinition) -> Vec<FieldDefinition> {
             .into_iter()
             .filter_map(|e| match e {
                 BlueprintFieldEntry::Inline(f) => Some(f),
-                BlueprintFieldEntry::Import { .. } => None,
+                BlueprintFieldEntry::Import { .. } | BlueprintFieldEntry::Presentation(_) => None,
             })
             .collect();
     }

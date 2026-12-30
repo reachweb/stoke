@@ -241,6 +241,9 @@ pub async fn run_static_build(
     let mut options = StaticExportOptions::default()
         .with_clean(clean)
         .with_workspace_root(workspace_root);
+    if let Some(forms_js) = crate::embedded_cp::embedded_forms_script() {
+        options = options.with_forms_js_bytes(forms_js);
+    }
     if let Some(url) = base_url {
         options = options.with_base_url(url);
     }

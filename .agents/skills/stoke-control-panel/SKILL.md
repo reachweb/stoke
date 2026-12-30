@@ -34,6 +34,7 @@ Isolate CP handlers and services from `0.x` beta framework churn by routing thro
 | `src/compat/workflow.rs` | `WorkflowRunStatus` (`#[derive(laravel::Enum)]`), nanosecond-exact `chrono_to_jiff` / `jiff_to_chrono`, `review_token`, and `WorkflowController` (`WorkflowController::find`, `WorkflowController::list_runs`, `WorkflowController::resume`, `WorkflowController::cancel`, `WorkflowController::retry`). |
 | `src/compat/storage.rs` | `StokeDisk` async trait, `LaravelStorageDisk` (uses `get_with_limit` bypassing the 8 MiB cap and `StokeDisk::delete_many` for batched S3 deletes), and `LocalFsDisk` (context-free for `stoke-media` & `stoke mcp`). |
 | `src/compat/ai/` | `AiCapability` (`to_modality()` -> `laravel::ai::Modality`), `ai_provider_supports_capability` (delegating to `Ai::supports`), `AiUnavailable` (`503 ai_not_configured` / `403 ai_capability_disabled`), `ensure_ai_capability`, `ensure_ai_alt_text_enabled`, `StokeTokenBudgetMiddleware`, per-user AI rate limiting, bounded `safe_asset_attachment`, and secret-free `AiStatusReport` (keeping `crates/stoke-*` free of `laravel::ai`). |
+| `src/compat/mail.rs` | Wires `laravel::mail` (`Resend`, `Ses`, `Log`, `Failover`) and registers Stoke's custom pure-Rust `lettre` (`tokio1-rustls-tls` + `aws-lc-rs`, lazy Tokio pool) `smtp` driver via `Drivers::extend("smtp", ...)` powering queued Form Connect emails. |
 
 ### Critical Inertia & Context Invariants
 
@@ -50,6 +51,7 @@ Isolate CP handlers and services from `0.x` beta framework churn by routing thro
 | `cp.ai.task.{task_id}` | Private | Streams durable `AiEditorialTaskWorkflow` events (tool calls, approval requests, step finishes, final output) to the owning CP user or AI/super administrators (`GET/POST /cp/api/ai/tasks/{task_id}*`). |
 | `cp.collection.{handle}` | Private | Broadcasts `EntrySaved` (`entry.saved`) whenever an entry is created, updated, or deleted, powering `live_on_private::<EntrySaved>` real-time collection tables on `Entries/Index`. |
 | `cp.git` | Private | Broadcasts `GitSyncUpdated` (`git.sync.updated`, `immediately`) whenever a Git commit, push, Pull Request, or conflict state changes, powering `.live()` sync activity on `/cp/git`. |
+| `cp.forms` / `cp.forms.{handle}` | Private | Broadcasts `FormSubmitted` (`form.submitted`, `immediately`) when a public submission arrives, powering `.live()` Submissions Inbox refreshes on `/cp/forms/{handle}/submissions` (strictly gated on `submissions.view` / `submissions.manage` / `submissions.export` / `submissions.delete`). |
 | `cp.preview.{token}` | Private | Pushes instant split-screen Live Preview HTML/reload notifications from editor drafts without writing to disk. |
 | `cp.entry.{collection}.{id}` | Presence | Tracks active editors and soft-lock indicators on open entries. |
 
@@ -71,9 +73,10 @@ Authorize private and presence channels in `src/routes/channels.rs` checking aut
 ## Custom CP Fieldtype & Form Binding Pattern
 
 1. Every Blueprint compiles to **JSON Schema Draft 2020-12** on the server (`stoke-core::schema::json_schema`).
-2. Control Panel entry forms bind `react-hook-form` + `ajv` directly to that compiled schema and render fields via a typed `FieldRegistry` keyed by the 18 `FieldType` names (see `.agents/skills/stoke-blueprints/SKILL.md`).
-3. Structured `aesop` fields render inline `AesopNode::Set` blocks as TipTap React NodeViews while serializing losslessly back to `Vec<AesopNode>`.
-4. Server-side Blueprint validation errors map through `src/compat/inertia.rs` (`normalize_field_path`) so nested block errors (`data.blocks.1.cta_url`) highlight the exact field in `react-hook-form`.
+2. Control Panel entry forms bind `react-hook-form` + `ajv` directly to that compiled schema and render fields via a typed `FieldRegistry` keyed by the 20 `FieldType` names (see `.agents/skills/stoke-blueprints/SKILL.md`), with every fieldtype registered in `resources/js/lib/fieldTypeIcon.ts`.
+3. Forms Engine CP workspace (`/cp/forms*`) provides Forms Index, 3-panel Visual Form Builder (`Builder.tsx`), Connect composer (`Connect.tsx` + Email/Slack/Webhook slideouts with `.env`-only secret keys), Settings & Automagic URL tab (`Settings.tsx`), and `.live()` Submissions Inbox (`Submissions.tsx` + Spam quarantine rescue + 560px detail slideout + CSV/JSON export).
+4. Structured `aesop` fields render inline `AesopNode::Set` blocks as TipTap React NodeViews while serializing losslessly back to `Vec<AesopNode>`.
+5. Server-side Blueprint validation errors map through `src/compat/inertia.rs` (`normalize_field_path`) so nested block errors (`data.blocks.1.cta_url`) highlight the exact field in `react-hook-form`.
 
 ## Split-Screen Live Preview & Visual Click-to-Edit Overlays
 

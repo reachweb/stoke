@@ -1,6 +1,6 @@
 //! Dual-transport (`stdio` + Streamable HTTP) Stoke CMS MCP server (`rmcp v3.15.0`).
 //!
-//! Registers all 25 canonical Stoke MCP tools with explicit 4-flag [`rmcp::model::ToolAnnotations`],
+//! Registers all 33 canonical Stoke MCP tools with explicit 4-flag [`rmcp::model::ToolAnnotations`],
 //! advertises static & templated `stoke://` resources, resolves per-request caller identity across
 //! both transports as a pure-Rust crate, and exposes ergonomic transport runners.
 
@@ -31,8 +31,8 @@ use stoke_media::MediaService;
 use stoke_templates::TemplateEngine;
 
 use crate::auth::{
-    AssetMetaReviewSink, EditorialReviewSink, McpAuditRecord, McpAuditSink, McpCallerContext,
-    McpPolicy, McpScope, NoopAuditSink, NoopEditorialReviewSink,
+    AssetMetaReviewSink, EditorialReviewSink, FormSubmissionMcpSink, McpAuditRecord, McpAuditSink,
+    McpCallerContext, McpPolicy, McpScope, NoopAuditSink, NoopEditorialReviewSink,
 };
 use crate::error::McpErrorEnvelope;
 use crate::{prompts, resources};
@@ -62,6 +62,7 @@ pub struct StokeMcpServer {
     pub(crate) audit_sink: Arc<dyn McpAuditSink>,
     review_sink: Arc<dyn EditorialReviewSink>,
     asset_meta_review_sink: Option<Arc<dyn AssetMetaReviewSink>>,
+    form_submission_sink: Option<Arc<dyn FormSubmissionMcpSink>>,
     template_epoch: Arc<AtomicU64>,
     validation_cache: Arc<RwLock<Option<CachedValidationReport>>>,
     tool_router: ToolRouter<Self>,
@@ -90,15 +91,16 @@ impl fmt::Debug for StokeMcpServer {
 ///   the JSON Schema default.
 /// - Single-use leaf `$defs` entries (with no nested `$ref`) are inlined transitively at their
 ///   sole reference site, keeping recursive `$defs` (such as navigation trees) untouched.
-/// - Nullable `anyOf: [{type: T, ...}, {type: "null"}]` wrappers (without type-agnostic keywords
-///   like `enum`/`const`/`not`/`$ref`) are collapsed to `type: [T, "null"]`.
+/// - Nullable `anyOf: [{type: T, ...}, {type: "null"}]` wrappers (including nullable `enum`s,
+///   where `null` is appended to `enum`, and excluding `const`/`not`/`$ref`/combinators) are
+///   collapsed to `type: [T, "null"]`.
 fn slim_input_schema(schema: &mut serde_json::Map<String, Value>) {
     const RUST_NUMERIC_FORMATS: &[&str] = &[
         "uint", "uint8", "uint16", "uint32", "uint64", "int8", "int16", "int32", "int64", "float",
         "double",
     ];
     const TYPE_AGNOSTIC_KEYWORDS: &[&str] = &[
-        "enum", "const", "not", "anyOf", "oneOf", "allOf", "if", "then", "else", "$ref",
+        "const", "not", "anyOf", "oneOf", "allOf", "if", "then", "else", "$ref",
     ];
 
     fn is_null_only_schema(value: &Value) -> bool {
@@ -110,6 +112,11 @@ fn slim_input_schema(schema: &mut serde_json::Map<String, Value>) {
 
     fn collapse_nullable_any_of(map: &mut serde_json::Map<String, Value>) {
         // Recurse into children first.
+        if map.contains_key("description")
+            && let Some(Value::Object(items_map)) = map.get_mut("items")
+        {
+            items_map.remove("description");
+        }
         for (key, value) in map.iter_mut() {
             if matches!(key.as_str(), "properties" | "$defs") {
                 for sub in value.as_object_mut().into_iter().flat_map(|m| m.values_mut()) {
@@ -168,6 +175,11 @@ fn slim_input_schema(schema: &mut serde_json::Map<String, Value>) {
         let Value::String(ty_owned) = inner_owned.remove("type").expect("checked above") else {
             return;
         };
+        if let Some(Value::Array(variants)) = inner_owned.get_mut("enum")
+            && !variants.contains(&Value::Null)
+        {
+            variants.push(Value::Null);
+        }
         map.insert(
             "type".to_owned(),
             Value::Array(vec![Value::String(ty_owned), Value::String("null".to_owned())]),
@@ -362,6 +374,7 @@ impl StokeMcpServer {
         let mut tool_router = Self::introspection_router()
             + Self::authoring_router()
             + Self::taxonomies_router()
+            + Self::forms_router()
             + Self::scaffold_router()
             + Self::verification_router();
         for route in tool_router.map.values_mut() {
@@ -379,6 +392,7 @@ impl StokeMcpServer {
             audit_sink: Arc::new(NoopAuditSink),
             review_sink: Arc::new(NoopEditorialReviewSink),
             asset_meta_review_sink: None,
+            form_submission_sink: None,
             template_epoch: Arc::new(AtomicU64::new(0)),
             validation_cache: Arc::new(RwLock::new(None)),
             tool_router,
@@ -410,6 +424,14 @@ impl StokeMcpServer {
     #[must_use]
     pub fn with_asset_meta_review_sink(mut self, sink: Arc<dyn AssetMetaReviewSink>) -> Self {
         self.asset_meta_review_sink = Some(sink);
+        self
+    }
+
+    /// Installs a [`FormSubmissionMcpSink`] backing `query_submissions`, `get_submission`,
+    /// `triage_submission`, and `summarize_form_submissions`.
+    #[must_use]
+    pub fn with_form_submission_sink(mut self, sink: Arc<dyn FormSubmissionMcpSink>) -> Self {
+        self.form_submission_sink = Some(sink);
         self
     }
 
@@ -490,6 +512,12 @@ impl StokeMcpServer {
     #[must_use]
     pub fn asset_meta_review_sink(&self) -> Option<&Arc<dyn AssetMetaReviewSink>> {
         self.asset_meta_review_sink.as_ref()
+    }
+
+    /// Returns a reference to the optional [`FormSubmissionMcpSink`].
+    #[must_use]
+    pub fn form_submission_sink(&self) -> Option<&Arc<dyn FormSubmissionMcpSink>> {
+        self.form_submission_sink.as_ref()
     }
 
     /// Returns a reference to the compiled [`ToolRouter`].
@@ -1222,15 +1250,15 @@ mod tests {
         let tools = list_resp["result"]["tools"]
             .as_array()
             .expect("tools array");
-        assert_eq!(tools.len(), 25, "expected exactly 25 canonical Stoke tools");
+        assert_eq!(tools.len(), 33, "expected exactly 33 canonical Stoke tools");
 
         let tools_by_name: HashMap<&str, &Value> = tools
             .iter()
             .map(|tool| (tool["name"].as_str().expect("tool name"), tool))
             .collect();
 
-        // Exact R3.1 §3 + R8.1 Wave 4 + R10.1 matrix: (name, readOnlyHint, destructiveHint, idempotentHint, openWorldHint)
-        let expected_matrix: [(&str, bool, bool, bool, bool); 25] = [
+        // Exact R3.1 §3 + R8.1 Wave 4 + R10.1 + R11.1 matrix: (name, readOnlyHint, destructiveHint, idempotentHint, openWorldHint)
+        let expected_matrix: [(&str, bool, bool, bool, bool); 33] = [
             ("get_site_map", true, false, true, false),
             ("list_blueprints", true, false, true, false),
             ("get_blueprint_json_schema", true, false, true, false),
@@ -1252,6 +1280,14 @@ mod tests {
             ("delete_taxonomy", false, true, false, false),
             ("upsert_term", false, false, true, false),
             ("delete_term", false, true, false, false),
+            ("list_forms", true, false, true, false),
+            ("get_form", true, false, true, false),
+            ("upsert_form", false, false, true, false),
+            ("delete_form", false, true, false, false),
+            ("query_submissions", true, false, true, false),
+            ("get_submission", true, false, true, false),
+            ("triage_submission", false, false, false, true),
+            ("summarize_form_submissions", true, false, true, false),
             ("scaffold_template", false, false, false, false),
             ("validate_project", true, false, true, false),
             ("render_route_preview", true, false, true, false),
@@ -1370,7 +1406,7 @@ mod tests {
         let templates = tpl_resp["result"]["resourceTemplates"]
             .as_array()
             .expect("resourceTemplates array");
-        assert_eq!(templates.len(), 5);
+        assert_eq!(templates.len(), 7);
         let tpl_uris: Vec<&str> = templates
             .iter()
             .map(|t| t["uriTemplate"].as_str().expect("uriTemplate"))
@@ -1383,6 +1419,8 @@ mod tests {
                 "stoke://content/{collection}/{slug}",
                 "stoke://templates/{path}",
                 "stoke://assets/{path}/meta",
+                "stoke://forms/{handle}",
+                "stoke://forms/{handle}/schema.json",
             ]
         );
 
@@ -1396,6 +1434,7 @@ mod tests {
         let policy = McpPolicy {
             read_only: true,
             draft_only_policy: false,
+            allow_submissions: false,
         };
         let (_dir, server) = build_test_server(policy).await;
         let (client_io, server_io) = tokio::io::duplex(64 * 1024);
@@ -1586,7 +1625,7 @@ mod tests {
     #[tokio::test]
     async fn streamable_http_service_builder_and_accessors_work() {
         let (_dir, server) = build_test_server(McpPolicy::default()).await;
-        assert_eq!(server.tool_router().list_all().len(), 25);
+        assert_eq!(server.tool_router().list_all().len(), 33);
         assert!(!server.policy().read_only);
         assert!(!server.policy().draft_only_policy);
         let _ = server.content_store();
@@ -1652,6 +1691,21 @@ mod tests {
         assert!(
             nav_tool.input_schema.contains_key("$defs"),
             "upsert_navigation must retain its recursive navigation node $defs"
+        );
+
+        let form_tool = tools
+            .iter()
+            .find(|t| t.name == "upsert_form")
+            .expect("upsert_form tool");
+        let starter_prop = &form_tool.input_schema["properties"]["starter"];
+        assert!(
+            starter_prop.get("anyOf").is_none(),
+            "nullable enum 'starter' should collapse anyOf: {starter_prop}"
+        );
+        assert_eq!(starter_prop["type"], json!(["string", "null"]));
+        assert_eq!(
+            starter_prop["enum"],
+            json!(["blank", "contact", "event_rsvp", "newsletter_signup", null])
         );
     }
 

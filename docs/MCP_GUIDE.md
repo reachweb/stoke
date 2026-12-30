@@ -17,6 +17,9 @@ stoke mcp --read-only
 
 # Draft-only authoring (omits `mcp:publish`; writes downgrade to drafts/review)
 stoke mcp --draft-only
+
+# Opt-in access to visitor form submissions (`mcp:submissions`, contains PII; off by default)
+stoke mcp --allow-submissions
 ```
 
 **`stdout` hygiene:** When started as `stoke mcp` (or `stoke stoke:mcp`), Stoke sends all tracing output to `stderr` so non-JSON-RPC bytes never reach `stdout`.
@@ -50,12 +53,17 @@ stoke token:create \
 
 | Scope | Grants |
 | :--- | :--- |
-| `mcp:read` | All 10 introspection tools (including `search_content`, `semantic_search`, `query_terms`, `get_term`, `list_assets`), all 3 verification tools, all 8 `stoke://` resources, all 4 MCP prompts (`prompts/list`, `prompts/get`), and `completion/complete` |
-| `mcp:schema` | `create_collection`, `create_taxonomy`, `delete_taxonomy`, `create_blueprint`, `scaffold_template` |
+| `mcp:read` | All 12 introspection tools (including `search_content`, `semantic_search`, `query_terms`, `get_term`, `list_assets`, `list_forms`, `get_form`), all 3 verification tools, all 10 `stoke://` resources, all 4 MCP prompts (`prompts/list`, `prompts/get`), and `completion/complete` |
+| `mcp:schema` | `create_collection`, `create_taxonomy`, `delete_taxonomy`, `create_blueprint`, `upsert_form`, `delete_form`, `scaffold_template` |
 | `mcp:write` | `upsert_entry`, `delete_entry`, `upsert_term`, `delete_term`, `upsert_global`, `upsert_navigation`, `update_asset_meta` |
 | `mcp:publish` | Publishing entries directly to `status: published`, changing or deleting published and scheduled entries, direct `.meta/*.yaml` writes via `update_asset_meta`, and changes that are live at once: globals, navigations, terms, and deleting a taxonomy |
+| `mcp:submissions` *(opt-in PII)* | `query_submissions`, `get_submission`, `triage_submission`, `summarize_form_submissions`, and `delete_form(delete_submissions=true)`. **Off by default** on new PATs and `stoke mcp` (`stdio`), and **never** matched by `mcp:*`. |
 
-Wildcard `mcp:*` or `*` can be granted for trusted automation tokens.
+Wildcard `mcp:*` grants all four non-PII CMS scopes (`read`, `schema`, `write`, `publish`) while strictly excluding `mcp:submissions`. To grant visitor submission access, list `mcp:submissions` explicitly (or pass `--allow-submissions` / set `mcp.allow_submissions_stdio: true` for local `stdio`).
+
+### Indirect prompt-injection guard on form submissions
+
+Public form submissions are untrusted attacker-controlled strings. `query_submissions` and `get_submission` wrap every visitor-supplied field (plus `origin_uri`, `user_agent`, and attachment `original_name`) inside `<untrusted_submission_data submission_id="..." field="...">...</untrusted_submission_data>`, neutralize any case-insensitive embedded closing/opening tags so visitors cannot break out of the boundary, include a top-level `security_notice`, expose uploaded files strictly as metadata (never disk paths or bytes), and audit every submission read/triage call without writing raw visitor PII into `audit_logs`.
 
 ## 3. Draft-only policy and AI Approval Inbox
 
@@ -69,7 +77,7 @@ Turn on draft-only mode globally (`mcp.draft_only_policy: true` in `config/stoke
 
 ## 4. Tool and resource catalog
 
-### 25 MCP tools
+### 33 MCP tools
 
 Every tool declares all 4 MCP `ToolAnnotations` booleans (`readOnlyHint`, `destructiveHint`, `idempotentHint`, `openWorldHint`).
 
@@ -96,17 +104,27 @@ Every tool declares all 4 MCP `ToolAnnotations` booleans (`readOnlyHint`, `destr
 | `delete_taxonomy` | `mcp:schema` + `mcp:publish` | `F / T / F / F` | Delete a taxonomy and its terms (`BROKEN_REFERENCE` while anything uses its terms or a Blueprint field targets it) |
 | `upsert_term` | `mcp:write` + `mcp:publish` | `F / F / T / F` | Validate and create or update a term (supports `expected_etag` and partial updates; the slug is locked while anything uses the term) |
 | `delete_term` | `mcp:write` + `mcp:publish` | `F / T / F / F` | Delete a term (`BROKEN_REFERENCE` while entries use it unless `force: true`; add `remove_links: true` to take it out of them too). A term used by a global, another term or a field default is never deleted |
+| `list_forms` | `mcp:read` | `T / F / T / F` | List configured flat-file forms, Automagic `/f/{handle}` URLs, Blueprint keys, and optional submission counts (when caller also holds `mcp:submissions`) |
+| `get_form` | `mcp:read` | `T / F / T / F` | Inspect one form's config, Blueprint fields, ETag, `{{ form(...) }}` snippet, and compiled Draft 2020-12 JSON Schema |
+| `upsert_form` | `mcp:schema` | `F / F / T / F` | Atomically create or update `content/forms/{handle}.yaml` and optional form-safe Blueprint (`blueprints/forms/{handle}.yaml`), enforcing form-safe fieldtypes and `.env`-only secret keys |
+| `delete_form` | `mcp:schema` (+ `mcp:submissions` if purging rows) | `F / T / F / F` | Delete a form config and dedicated Blueprint (requires `confirm: true`; pass `delete_submissions: true` with `mcp:submissions` to also purge SQL rows and private files) |
+| `query_submissions` | `mcp:submissions` | `T / F / T / F` | Query visitor submissions with status, entry, date, and search filters; wraps visitor strings in `<untrusted_submission_data>` |
+| `get_submission` | `mcp:submissions` | `T / F / T / F` | Read one submission's wrapped answers, metadata-only attachments, Connect delivery receipts, and internal notes |
+| `triage_submission` | `mcp:submissions` (non-read-only) | `F / F / F / F` | Update submission status, rescue quarantined spam (`rescue_spam: true` + retroactive Connect dispatch), and/or add an internal note |
+| `summarize_form_submissions` | `mcp:submissions` | `T / F / T / F` | Return PII-safe aggregate metrics (counts by status, day, entry, and option histograms — zero free-text PII) |
 | `scaffold_template` | `mcp:schema` | `F / F / F / F` | Compile-check and write a MiniJinja template under `templates/`, returning `referenced_fields` and `missing_partials` |
 | `validate_project` | `mcp:read` | `T / F / T / F` | Run `ProjectValidator` (`scope`: `"all"`, `"blueprints"`, `"content"`, `"templates"`) |
 | `render_route_preview` | `mcp:read` | `T / F / T / F` | Render a route URI in memory (including drafts) and return HTML, `<title>`, meta description, and microsecond timing |
 | `check_broken_links` | `mcp:read` | `T / F / T / F` | Render all published routes with `html5ever` and report `broken_links`, `broken_images`, and `missing_alt_images` |
 
-### 8 `stoke://` resources (`mcp:read`)
+### 10 `stoke://` resources (`mcp:read`)
 
-- `stoke://site/map`: Live JSON site topology
+- `stoke://site/map`: Live JSON site topology (including configured forms)
 - `stoke://validation/report`: Cached project validation report
 - `stoke://assets/missing-alt`: Raster image assets missing sidecar `alt` text (up to 200), with dimensions, sidecar `etag`, and content backlinks (`application/json`)
 - `stoke://assets/{path}/meta`: Canonical YAML 1.2 sidecar metadata (`.meta/*.yaml`) for a single asset (`application/yaml`)
+- `stoke://forms/{handle}`: Canonical YAML 1.2 form configuration (`content/forms/{handle}.yaml`) (`application/yaml`)
+- `stoke://forms/{handle}/schema.json`: Compiled Draft 2020-12 JSON Schema for a form's validated submission payload (`application/schema+json`)
 - `stoke://blueprints/{namespace}/{handle}`: Raw Blueprint / Fieldset / Block YAML
 - `stoke://blueprints/{namespace}/{handle}/schema.json`: Compiled Draft 2020-12 JSON Schema
 - `stoke://content/{collection}/{slug}`: Raw Markdown + YAML frontmatter source
@@ -155,7 +173,7 @@ Error codes: `UNAUTHORIZED_SCOPE`, `NOT_FOUND`, `PATH_TRAVERSAL_BLOCKED`, `BLUEP
 MCP clients that support completion receive live prefix-filtered suggestions (capped at 100 values per response):
 
 - **Prompt arguments:** `collection` (configured collections), `site` / `source_site` / `target_sites` (comma-separated site handles), `folder` (existing asset folders), `entry_id` (optionally scoped by `collection` context), `locale` (configured site BCP-47 locales), `style` (`concise`, `descriptive`, `editorial`), and boolean flags (`overwrite`, `include_outdated`).
-- **Resource template variables:** `stoke://content/{collection}/{slug}` (`collection`, `slug`), `stoke://assets/{path}/meta` (`path`), `stoke://blueprints/{namespace}/{handle}` and `.../schema.json` (`namespace`, `handle`), and `stoke://templates/{path}` (`path`).
+- **Resource template variables:** `stoke://content/{collection}/{slug}` (`collection`, `slug`), `stoke://assets/{path}/meta` (`path`), `stoke://forms/{handle}` and `.../schema.json` (`handle`), `stoke://blueprints/{namespace}/{handle}` and `.../schema.json` (`namespace`, `handle`), and `stoke://templates/{path}` (`path`).
 
 ## 6. Client configurations
 

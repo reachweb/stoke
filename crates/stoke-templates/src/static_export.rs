@@ -128,6 +128,10 @@ pub struct StaticExportOptions {
     pub export_404: bool,
     /// Run post-export on-disk internal link & image integrity verification (default `true`).
     pub verify_links: bool,
+    /// Optional bytes for the embedded standalone progressive forms script (`/vendor/stoke-forms/forms.js`).
+    /// When provided and any exported HTML page references it, written automatically to
+    /// `out_dir/vendor/stoke-forms/forms.js` so static link verification and progressive forms succeed.
+    pub forms_js_bytes: Option<Vec<u8>>,
 }
 
 impl Default for StaticExportOptions {
@@ -139,6 +143,7 @@ impl Default for StaticExportOptions {
             workspace_root: None,
             export_404: true,
             verify_links: true,
+            forms_js_bytes: None,
         }
     }
 }
@@ -184,6 +189,14 @@ impl StaticExportOptions {
     #[must_use]
     pub const fn with_verify_links(mut self, verify_links: bool) -> Self {
         self.verify_links = verify_links;
+        self
+    }
+
+    /// Supplies embedded `/vendor/stoke-forms/forms.js` bytes to emit into static exports whenever
+    /// any rendered page references the standalone progressive forms script.
+    #[must_use]
+    pub fn with_forms_js_bytes(mut self, bytes: impl Into<Vec<u8>>) -> Self {
+        self.forms_js_bytes = Some(bytes.into());
         self
     }
 }
@@ -431,6 +444,7 @@ impl StaticExporter {
                 &route.uri,
                 template,
                 now,
+                self.options.base_url.as_deref(),
             )?;
 
             claimed_html_paths.insert(rel_html_path.clone(), route.uri.clone());
@@ -462,6 +476,7 @@ impl StaticExporter {
                 &host,
                 template,
                 now,
+                self.options.base_url.as_deref(),
             )?;
             claimed_html_paths.insert("404.html".to_owned(), "/404.html".to_owned());
             rendered_pages.push(RenderedPage {
@@ -693,6 +708,29 @@ impl StaticExporter {
                 &mut bytes_written,
                 &mut warnings,
             )?;
+        }
+
+        // 8c. Emit embedded `/vendor/stoke-forms/forms.js` when referenced by any exported page
+        // and not already copied from `public/`.
+        let forms_js_rel = crate::forms::STOKE_FORMS_JS_URL.trim_start_matches('/');
+        if !written_files.contains(forms_js_rel)
+            && rendered_pages
+                .iter()
+                .any(|p| p.html.contains(crate::forms::STOKE_FORMS_JS_URL))
+            && let Some(bytes) = self.options.forms_js_bytes.as_deref()
+        {
+            let safe_dest = resolve_export_safe_path(&canonical_out_dir, forms_js_rel)?;
+            let write_res =
+                atomic_write_bytes(safe_dest.as_path(), bytes).map_err(|source| {
+                    StaticExportError::AtomicWrite {
+                        rel_path: forms_js_rel.to_owned(),
+                        source,
+                    }
+                })?;
+            if written_files.insert(forms_js_rel.to_owned()) {
+                assets_written += 1;
+                bytes_written += write_res.bytes_written as u64;
+            }
         }
 
         // 9. Post-export on-disk internal link & asset integrity verification pass.
@@ -1451,6 +1489,7 @@ fn collect_export_routes(
     routes.into_iter().collect()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_matched_route_html(
     graph: &Arc<ContentGraph>,
     templates: &TemplateEngine,
@@ -1459,6 +1498,7 @@ fn render_matched_route_html(
     uri: &str,
     template: &str,
     now: DateTime<Utc>,
+    base_url: Option<&str>,
 ) -> Result<String, StaticExportError> {
     let cascade_req = CascadeRequest::from_uri(host, uri);
     let augmenter = Augmenter::new(graph);
@@ -1490,7 +1530,9 @@ fn render_matched_route_html(
     )
     .with_include_drafts(false)
     .with_now(now)
-    .with_allow_vite_hmr(false);
+    .with_allow_vite_hmr(false)
+    .with_form_static_export(true)
+    .with_form_action_base_url(base_url.map(str::to_owned));
 
     templates
         .render_with_graph(template, MiniJinjaValue::from_object(ctx), scope)
@@ -1507,6 +1549,7 @@ fn render_404_html(
     host: &str,
     template: &str,
     now: DateTime<Utc>,
+    base_url: Option<&str>,
 ) -> Result<String, StaticExportError> {
     let route_match = RouteMatch::NotFound {
         site: site.clone(),
@@ -1531,7 +1574,9 @@ fn render_404_html(
     let scope = RenderScope::new(Arc::clone(graph), site.handle.clone(), "/404.html")
         .with_include_drafts(false)
         .with_now(now)
-        .with_allow_vite_hmr(false);
+        .with_allow_vite_hmr(false)
+        .with_form_static_export(true)
+        .with_form_action_base_url(base_url.map(str::to_owned));
 
     templates
         .render_with_graph(template, MiniJinjaValue::from_object(ctx), scope)

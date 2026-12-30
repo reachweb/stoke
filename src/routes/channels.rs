@@ -59,6 +59,24 @@ const AI_INBOX_PERMISSIONS: &[&str] = &[
     "entries.publish",
 ];
 
+/// Permissions authorizing subscription to `private-cp.forms`.
+const FORMS_ACCESS_PERMISSIONS: &[&str] = &[
+    "forms.view",
+    "forms.manage",
+    "submissions.view",
+    "submissions.manage",
+    "submissions.export",
+    "submissions.delete",
+];
+
+/// Permissions authorizing subscription to `private-cp.forms.{handle}` live submission updates.
+const FORM_SUBMISSIONS_CHANNEL_PERMISSIONS: &[&str] = &[
+    "submissions.view",
+    "submissions.manage",
+    "submissions.export",
+    "submissions.delete",
+];
+
 /// Sanitized user payload exposed to co-editors on presence channels (`cp.entry.{collection}.{id}`).
 ///
 /// Explicitly omits `password`, `remember_token`, `is_super_admin`, roles, and permissions so
@@ -79,6 +97,8 @@ pub fn routes(channel: &mut Channels) {
     channel.private("cp.ai.inbox", authorize_ai_inbox);
     channel.private("cp.ai.task.{task_id}", authorize_ai_task);
     channel.private("cp.git", authorize_git);
+    channel.private("cp.forms", authorize_forms_global);
+    channel.private("cp.forms.{handle}", authorize_form_handle);
     channel.presence("cp.entry.{collection}.{id}", authorize_entry_presence);
 }
 
@@ -220,6 +240,45 @@ async fn authorize_git(Authenticated(user): Authenticated<User>) -> laravel::Res
     }
     let roles = load_user_roles(&user).await?;
     Ok(roles_allow_any(&user, &roles, GIT_VIEW_PERMISSIONS, None))
+}
+
+/// Authorizes `private-cp.forms` strictly for authenticated Control Panel users holding unscoped
+/// forms/submissions permissions (fail-closed, preventing cross-form metadata disclosure to
+/// single-form-scoped editors).
+async fn authorize_forms_global(
+    Authenticated(user): Authenticated<User>,
+    _state: Inject<AppState>,
+) -> laravel::Result<bool> {
+    if user.is_super_admin {
+        return Ok(true);
+    }
+    let roles = load_user_roles(&user).await?;
+    Ok(roles_allow_any(&user, &roles, FORMS_ACCESS_PERMISSIONS, None))
+}
+
+/// Authorizes `private-cp.forms.{handle}` strictly when form `handle` exists and the user holds
+/// forms or submissions permissions scoped to `handle` (fail-closed).
+async fn authorize_form_handle(
+    Params(handle): Params<String>,
+    Authenticated(user): Authenticated<User>,
+    state: Inject<AppState>,
+) -> laravel::Result<bool> {
+    if handle.is_empty() || handle.len() > 128 {
+        return Ok(false);
+    }
+    if !state.content_store.load().forms.contains_key(&handle) {
+        return Ok(false);
+    }
+    if user.is_super_admin {
+        return Ok(true);
+    }
+    let roles = load_user_roles(&user).await?;
+    Ok(roles_allow_any(
+        &user,
+        &roles,
+        FORM_SUBMISSIONS_CHANNEL_PERMISSIONS,
+        Some(&handle),
+    ))
 }
 
 /// Authorizes `presence-cp.entry.{collection}.{id}` for authenticated users permitted to access an

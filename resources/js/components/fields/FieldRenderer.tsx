@@ -5,6 +5,7 @@ import { CodeField } from '@/components/fields/CodeField';
 import { ColorField } from '@/components/fields/ColorField';
 import { DateField } from '@/components/fields/DateField';
 import { EntriesRelationField } from '@/components/fields/EntriesRelationField';
+import { FileField } from '@/components/fields/FileField';
 import { GroupField } from '@/components/fields/GroupField';
 import { LinkField } from '@/components/fields/LinkField';
 import { MarkdownField } from '@/components/fields/MarkdownField';
@@ -15,6 +16,7 @@ import { SlugField } from '@/components/fields/SlugField';
 import { TermsRelationField } from '@/components/fields/TermsRelationField';
 import { TextareaField } from '@/components/fields/TextareaField';
 import { TextField } from '@/components/fields/TextField';
+import { TimeField } from '@/components/fields/TimeField';
 import { ToggleField } from '@/components/fields/ToggleField';
 import type { FieldComponentProps } from '@/components/fields/types';
 import type { AesopNode } from '@/lib/aesopCodec';
@@ -79,6 +81,14 @@ export function FieldRenderer(props: FieldComponentProps<unknown>) {
             );
         case 'date':
             return <DateField {...(props as FieldComponentProps<string | null | undefined>)} />;
+        case 'time':
+            return <TimeField {...(props as FieldComponentProps<string | null | undefined>)} />;
+        case 'file':
+            return (
+                <FileField
+                    {...(props as FieldComponentProps<string | string[] | null | undefined>)}
+                />
+            );
         case 'link':
             return (
                 <LinkField

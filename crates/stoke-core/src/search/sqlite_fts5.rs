@@ -586,7 +586,9 @@ impl SqliteFts5Search {
             | StoreEvent::TaxonomySaved { .. }
             | StoreEvent::TaxonomyDeleted { .. }
             | StoreEvent::TermSaved { .. }
-            | StoreEvent::TermsDeleted { .. } => Ok(()),
+            | StoreEvent::TermsDeleted { .. }
+            | StoreEvent::FormSaved { .. }
+            | StoreEvent::FormDeleted { .. } => Ok(()),
         }
     }
 

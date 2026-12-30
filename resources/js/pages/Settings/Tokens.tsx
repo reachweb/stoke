@@ -111,14 +111,20 @@ const SCOPE_OPTIONS: ReadonlyArray<{
     id: string;
     description: string;
     isPublish?: boolean;
+    isSubmissions?: boolean;
 }> = [
     { id: 'mcp:read', description: 'Read content, drafts, blueprints and assets' },
-    { id: 'mcp:schema', description: 'Create and change collections, taxonomies, blueprints and templates' },
+    { id: 'mcp:schema', description: 'Create and change collections, taxonomies, blueprints, forms and templates' },
     { id: 'mcp:write', description: 'Create, edit and delete entries, terms, globals and navigation' },
     {
         id: 'mcp:publish',
         description: 'Publish without review; also needed to change terms or delete taxonomies',
         isPublish: true,
+    },
+    {
+        id: 'mcp:submissions',
+        description: 'Read, triage and summarize visitor form submissions (contains visitor PII; opt-in only)',
+        isSubmissions: true,
     },
 ];
 
@@ -818,7 +824,7 @@ export default function SettingsTokensPage() {
                                                 className="mt-0.5"
                                                 onCheckedChange={() => toggleScope(scope.id)}
                                             />
-                                            <div className="grid flex-1 gap-x-4 sm:grid-cols-[120px_1fr]">
+                                            <div className="grid flex-1 gap-x-4 sm:grid-cols-[136px_1fr]">
                                                 <code className="font-mono text-[12.5px] font-medium text-ink">
                                                     {scope.id}
                                                 </code>
@@ -832,6 +838,18 @@ export default function SettingsTokensPage() {
                                                             <span>
                                                                 No effect while the draft-only
                                                                 policy is on.
+                                                            </span>
+                                                        </span>
+                                                    )}
+                                                    {scope.isSubmissions && (
+                                                        <span
+                                                            data-testid="mcp-submissions-pii-warning"
+                                                            className="inline-flex items-center gap-1 rounded border border-warning-border bg-warning-soft px-1.5 py-0.5 text-[11px] font-medium text-draft"
+                                                        >
+                                                            <AlertTriangle className="h-3 w-3 shrink-0" />
+                                                            <span>
+                                                                Visitor PII · Off by default; never
+                                                                granted by mcp:*
                                                             </span>
                                                         </span>
                                                     )}

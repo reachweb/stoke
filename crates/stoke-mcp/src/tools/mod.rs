@@ -1,4 +1,4 @@
-//! All 25 canonical Stoke CMS MCP tools split by domain:
+//! All 33 canonical Stoke CMS MCP tools split by domain:
 //!
 //! - [`introspection`][]: `get_site_map`, `list_blueprints`, `get_blueprint_json_schema`,
 //!   `query_entries`, `search_content`, `semantic_search`, `get_entry`, `list_assets` (`mcp:read`)
@@ -6,10 +6,14 @@
 //!   `upsert_global`, `upsert_navigation`, `update_asset_meta` (`mcp:schema` / `mcp:write` / `mcp:publish`)
 //! - [`taxonomies`][]: `query_terms`, `get_term`, `create_taxonomy`, `delete_taxonomy`,
 //!   `upsert_term`, `delete_term` (`mcp:read` / `mcp:schema` / `mcp:write` / `mcp:publish`)
+//! - [`forms`][]: `list_forms`, `get_form`, `upsert_form`, `delete_form`, `query_submissions`,
+//!   `get_submission`, `triage_submission`, `summarize_form_submissions`
+//!   (`mcp:read` / `mcp:schema` / opt-in `mcp:submissions`)
 //! - [`scaffold`][]: `scaffold_template` (`mcp:schema`)
 //! - [`verification`][]: `validate_project`, `render_route_preview`, `check_broken_links` (`mcp:read`)
 
 pub mod authoring;
+pub mod forms;
 pub mod introspection;
 pub mod scaffold;
 pub mod taxonomies;

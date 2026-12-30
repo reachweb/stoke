@@ -32,6 +32,7 @@ use tokio::sync::OnceCell;
 use crate::compat::storage::{LaravelStorageDisk, LocalFsDisk, StokeDisk, into_media_disk};
 use crate::http::handlers::media::MediaTransformState;
 use crate::http::middleware::html_cache::StaticHtmlCache;
+use crate::services::form_spam::HmacFormTokenSigner;
 use crate::services::preview_store::PreviewStore;
 
 /// Maximum number of concurrent transient draft preview overlays retained in memory.
@@ -1660,11 +1661,12 @@ impl AppState {
         let media_resolver = Arc::new(SignedMediaUrlResolver::with_disk(
             disk,
             Arc::new(config.media.clone()),
-            signing_key,
+            Arc::clone(&signing_key),
         ));
         let template_config = TemplateEngineConfig::default()
             .with_media_resolver(Arc::clone(&media_resolver) as Arc<dyn MediaUrlResolver>)
             .with_translator(Arc::new(LaravelTemplateTranslator::new(root_dir.clone())))
+            .with_form_signer(Arc::new(HmacFormTokenSigner::new(signing_key)))
             .with_public_dir(root_dir.join("public"))
             .with_vite_hmr(options.allow_vite_hmr)
             .with_asset_url(options.asset_url);

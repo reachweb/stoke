@@ -420,7 +420,7 @@ impl<S: Send + Sync> FromRequest<S> for ValidatedTokenCreate {
                         errors.push(FieldError::new(
                             "scopes",
                             format!(
-                                "Invalid scope '{}'. Allowed scopes: mcp:read, mcp:schema, mcp:write, mcp:publish.",
+                                "Invalid scope '{}'. Allowed scopes: mcp:read, mcp:schema, mcp:write, mcp:publish, mcp:submissions.",
                                 raw_scope.trim()
                             ),
                         ));
@@ -435,7 +435,13 @@ impl<S: Send + Sync> FromRequest<S> for ValidatedTokenCreate {
             ));
         }
         // Sort scopes into deterministic canonical display order.
-        let order = ["mcp:read", "mcp:schema", "mcp:write", "mcp:publish"];
+        let order = [
+            "mcp:read",
+            "mcp:schema",
+            "mcp:write",
+            "mcp:publish",
+            "mcp:submissions",
+        ];
         canonical_scopes.sort_by_key(|s| order.iter().position(|o| o == s).unwrap_or(99));
 
         let rate_limit_rpm = payload
@@ -994,6 +1000,63 @@ fn user_can_view_activity_log(
     //    `can_view_assets`, regardless of target path or commit message contents.
     if log.action == "mcp.tool.update_asset_meta" || is_asset_related_log_by_action(log) {
         return can_view_assets;
+    }
+
+    // 3b. Fail-closed Forms & Submissions MCP activity RBAC (`T11.9`):
+    //     Submission reads/triage require `submissions.*` scoped to the form handle;
+    //     form definition tools require `forms.view` or `forms.manage`.
+    if matches!(
+        log.action.as_str(),
+        "mcp.tool.query_submissions"
+            | "mcp.tool.get_submission"
+            | "mcp.tool.triage_submission"
+            | "mcp.tool.summarize_form_submissions"
+    ) || norm_target
+        .as_deref()
+        .is_some_and(|p| p.starts_with("form_submissions/"))
+    {
+        let form_handle = norm_target
+            .as_deref()
+            .and_then(|p| p.strip_prefix("form_submissions/"))
+            .and_then(|rest| rest.split('/').next())
+            .filter(|h| !h.is_empty());
+        return roles_allow_any(
+            user,
+            roles,
+            &[
+                "submissions.view",
+                "submissions.manage",
+                "submissions.export",
+                "submissions.delete",
+            ],
+            form_handle,
+        );
+    }
+
+    if matches!(
+        log.action.as_str(),
+        "mcp.tool.list_forms"
+            | "mcp.tool.get_form"
+            | "mcp.tool.upsert_form"
+            | "mcp.tool.delete_form"
+    ) || norm_target
+        .as_deref()
+        .is_some_and(|p| {
+            p == "content/forms"
+                || p.starts_with("content/forms/")
+                || p.starts_with("stoke://forms/")
+        })
+    {
+        let form_handle = norm_target.as_deref().and_then(|p| {
+            if let Some(rest) = p.strip_prefix("content/forms/") {
+                yaml_leaf_handle(rest)
+            } else if let Some(rest) = p.strip_prefix("stoke://forms/") {
+                rest.split('/').next().filter(|h| !h.is_empty())
+            } else {
+                None
+            }
+        });
+        return roles_allow_any(user, roles, &["forms.view", "forms.manage"], form_handle);
     }
 
     // 4. Collection / entry paths & trusted built-in AI JSON collection metadata.
@@ -3714,6 +3777,32 @@ pub async fn tokens_store(
         now,
         request,
     } = validated;
+
+    // Privilege-escalation guard: minting a token with PII `mcp:submissions` scope requires
+    // super-admin or unscoped `submissions.view` / `submissions.manage` authority.
+    if canonical_scopes.iter().any(|s| s == "mcp:submissions") {
+        let roles = load_user_roles(&user).await;
+        if !user.is_super_admin
+            && !crate::http::handlers::cp::entries::roles_allow_any(
+                &user,
+                &roles,
+                &["submissions.view", "submissions.manage"],
+                None,
+            )
+        {
+            return Ok(forbidden_response(
+                &user,
+                &request,
+                &cp_prefix,
+                "submissions.view",
+                None,
+                "Submissions",
+                "mint MCP tokens with mcp:submissions access",
+                Some("settings"),
+            )
+            .await);
+        }
+    }
 
     let site_draft_only = resolve_live_draft_only_policy(&state).await;
     let effective_draft_only = draft_only || site_draft_only;

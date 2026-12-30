@@ -19,7 +19,9 @@ export type FieldType =
     | 'select'
     | 'checkboxes'
     | 'date'
+    | 'time'
     | 'asset'
+    | 'file'
     | 'entries'
     | 'terms'
     | 'link'
@@ -47,18 +49,32 @@ export interface ConditionContext {
 
 export type ValidationRuleDef =
     | { rule: 'required' }
+    | { rule: 'accepted' }
     | { rule: 'min_length'; value: number }
     | { rule: 'max_length'; value: number }
     | { rule: 'min'; value: number }
     | { rule: 'max'; value: number }
     | { rule: 'regex'; pattern: string; message?: string | null }
     | { rule: 'email' }
+    | { rule: 'phone' }
     | { rule: 'url' }
     | { rule: 'unique_in_collection' }
     | { rule: 'allowed_values'; values: string[] }
     | { rule: 'allowed_mime_types'; types: string[] }
     | { rule: 'max_items'; value: number }
     | { rule: 'min_items'; value: number };
+
+export type PresentationKind = 'heading' | 'paragraph' | 'divider' | 'spacer';
+
+export interface PresentationItemDef {
+    presentation: PresentationKind;
+    id?: string | null;
+    text?: string | null;
+    level?: 2 | 3 | 4 | number | null;
+    width?: FieldWidth | number;
+    show_when?: ConditionExpr | null;
+    hide_when?: ConditionExpr | null;
+}
 
 export interface ResolvedBlockDef {
     handle: string;

@@ -615,14 +615,9 @@ impl Middleware for McpBearerAuth {
             scopes,
             draft_only,
         );
-        let has_any_mcp_scope = [
-            McpScope::Read,
-            McpScope::Schema,
-            McpScope::Write,
-            McpScope::Publish,
-        ]
-        .iter()
-        .any(|scope| caller.has_scope(scope.as_str()));
+        let has_any_mcp_scope = McpScope::ALL_SCOPES_WITH_SUBMISSIONS
+            .iter()
+            .any(|scope| caller.has_scope(scope.as_str()));
         if !has_any_mcp_scope {
             return Ok(mcp_json_error(
                 StatusCode::FORBIDDEN,

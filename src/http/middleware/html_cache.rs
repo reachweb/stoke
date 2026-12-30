@@ -460,6 +460,8 @@ impl StaticHtmlCache {
             | StoreEvent::TaxonomyDeleted { generation, .. }
             | StoreEvent::TermSaved { generation, .. }
             | StoreEvent::TermsDeleted { generation, .. }
+            | StoreEvent::FormSaved { generation, .. }
+            | StoreEvent::FormDeleted { generation, .. }
             | StoreEvent::BlueprintSaved { generation, .. }
             | StoreEvent::GraphReloaded { generation } => {
                 self.clear_at_generation(Some(*generation))
@@ -573,6 +575,8 @@ pub fn is_bypass_path(path: &str, cp_prefix: &str) -> bool {
         || path.starts_with("/api/")
         || path == "/img"
         || path.starts_with("/img/")
+        || path == "/forms"
+        || path.starts_with("/forms/")
         || path == "/sitemap.xml"
         || path == "/robots.txt"
         || path.starts_with("/rss/")
@@ -744,8 +748,18 @@ impl Middleware for StaticHtmlCacheMiddleware {
         let host = extract_host(&request).to_owned();
 
         // Strict safety bypass: non-GET, ANY query string (including ?preview_token=...),
+        // requests carrying a one-shot signed form flash cookie (`stoke_form_flash=`),
         // or reserved/non-HTML paths NEVER hit or populate the cache.
-        if method != Method::GET || has_query || is_bypass_path(&path, &deps.cp_prefix) {
+        let has_form_flash_cookie = crate::services::form_spam::extract_raw_cookie(
+            request.headers(),
+            crate::services::form_spam::FORM_FLASH_COOKIE_NAME,
+        )
+        .is_some();
+        if method != Method::GET
+            || has_query
+            || has_form_flash_cookie
+            || is_bypass_path(&path, &deps.cp_prefix)
+        {
             let mut resp = next.run(request).await;
             resp.headers_mut()
                 .insert(HEADER_X_CACHE, HeaderValue::from_static("BYPASS"));

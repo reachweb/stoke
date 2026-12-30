@@ -6,6 +6,7 @@ pub mod ai_status;
 pub mod ai_translate;
 pub mod build;
 pub mod dev;
+pub mod forms;
 pub mod git;
 pub mod git_cred;
 pub mod init;
@@ -29,13 +30,15 @@ pub use ai_status::AiStatusCommand;
 pub use ai_translate::{AiTranslateCliItem, AiTranslateCliReport, AiTranslateCommand};
 pub use build::{BuildCommand, BuildCommandReport, MediaImageRenderer, run_static_build};
 pub use dev::{DevCommand, FrontendPm, FrontendRunner, has_package_dev_script, resolve_frontend_runner};
+pub use forms::{FormExportFormat, FormListCliRow, FormsExportCommand, FormsListCommand, FormsPruneCommand};
 pub use git::{
     GitPushCommand, GitStatusCliReport, GitStatusCommand, GitSyncCliReport, GitSyncCommand,
 };
 pub use git_cred::{GIT_CRED_SUBCOMMAND, is_git_cred_invocation};
 pub use init::InitCommand;
 pub use mcp::{
-    McpCommand, build_mcp_server_for_workspace, build_mcp_server_from_state, init_stderr_tracing,
+    McpCommand, build_mcp_server_for_workspace, build_mcp_server_for_workspace_with_options,
+    build_mcp_server_from_state, build_mcp_server_from_state_with_options, init_stderr_tracing,
     is_mcp_stdio_invocation,
 };
 pub use new::NewCommand;
@@ -453,6 +456,12 @@ where
                     | "stoke:build"
                     | "mcp"
                     | "stoke:mcp"
+                    | "forms:list"
+                    | "stoke:forms:list"
+                    | "forms:export"
+                    | "stoke:forms:export"
+                    | "forms:prune"
+                    | "stoke:forms:prune"
                     | "upgrade"
                     | "stoke:upgrade"
                     | "skills:sync"
@@ -623,6 +632,7 @@ where
 {
     let mut subcommand: Option<String> = None;
     let mut has_json = false;
+    let mut has_output = false;
 
     for raw in args.into_iter().skip(1) {
         let Some(arg) = raw.as_ref().to_str() else {
@@ -651,6 +661,13 @@ where
         if arg == "--json" {
             has_json = true;
         }
+        if matches!(arg, "-o" | "--output") || arg.starts_with("--output=") || arg.starts_with("-o=") {
+            has_output = true;
+        }
+    }
+
+    if matches!(subcommand.as_deref(), Some("forms:export" | "stoke:forms:export")) && !has_output {
+        return true;
     }
 
     has_json
@@ -667,6 +684,10 @@ where
                     | "stoke:ai:translate"
                     | "build"
                     | "stoke:build"
+                    | "forms:list"
+                    | "stoke:forms:list"
+                    | "forms:prune"
+                    | "stoke:forms:prune"
                     | "git:push"
                     | "stoke:git:push"
                     | "git:status"

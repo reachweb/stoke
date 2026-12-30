@@ -4,7 +4,7 @@ pub mod atomic_write;
 pub mod safe_path;
 
 pub use atomic_write::{
-    AtomicWriteError, AtomicWriteResult, atomic_write_bytes, atomic_write_string,
-    atomic_write_string_private,
+    AtomicWriteError, AtomicWriteResult, atomic_write_bytes, atomic_write_bytes_private,
+    atomic_write_string, atomic_write_string_private,
 };
 pub use safe_path::{SafePath, SafePathError};

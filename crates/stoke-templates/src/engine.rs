@@ -26,6 +26,9 @@ use stoke_core::validation::{
 };
 
 use crate::filters::{DefaultMediaUrlResolver, MediaUrlResolver, register_filters};
+use crate::forms::{
+    DefaultFormTokenSigner, FormFlashState, FormTokenSigner, register_form_functions,
+};
 use crate::functions::{DefaultTemplateTranslator, TemplateTranslator, register_functions};
 use crate::seo::register_seo_function;
 use crate::vite::{SiteViteResolver, register_vite_functions};
@@ -73,6 +76,13 @@ pub struct RenderScope {
     /// Whether `vite()` may use local `public/hot` HMR when enabled on the engine (default `true`).
     /// Forced to `false` during `stoke build --static` and `stoke validate`.
     pub allow_vite_hmr: bool,
+    /// Optional one-shot PRG form flash state hydrated from a verified `stoke_form_flash` cookie.
+    pub form_flash: Option<Arc<FormFlashState>>,
+    /// When `true` (`stoke build --static`), forms omit baked per-request `_stoke_form_sig`
+    /// timestamps and point to `/forms/{handle}/token` so exported HTML stays cache-safe.
+    pub form_static_export: bool,
+    /// Optional canonical base URL prepended to form actions in static export mode.
+    pub form_action_base_url: Option<String>,
 }
 
 impl RenderScope {
@@ -92,7 +102,31 @@ impl RenderScope {
             visual_edit_markers: false,
             now: None,
             allow_vite_hmr: true,
+            form_flash: None,
+            form_static_export: false,
+            form_action_base_url: None,
         }
+    }
+
+    /// Attaches a verified one-shot PRG [`FormFlashState`] for `{{ form(...) }}` helpers.
+    #[must_use]
+    pub fn with_form_flash(mut self, flash: FormFlashState) -> Self {
+        self.form_flash = Some(Arc::new(flash));
+        self
+    }
+
+    /// Enables or disables cache-safe static-export form rendering (`stoke build --static`).
+    #[must_use]
+    pub const fn with_form_static_export(mut self, enabled: bool) -> Self {
+        self.form_static_export = enabled;
+        self
+    }
+
+    /// Sets an optional base URL prepended to form actions during static export.
+    #[must_use]
+    pub fn with_form_action_base_url(mut self, base_url: Option<String>) -> Self {
+        self.form_action_base_url = base_url;
+        self
     }
 
     /// Sets whether draft and future-dated entries are visible during this render.
@@ -136,12 +170,17 @@ thread_local! {
 
 struct RenderScopeGuard {
     previous: Option<RenderScope>,
+    previous_open_forms: Vec<crate::forms::OpenFormState>,
 }
 
 impl RenderScopeGuard {
     fn enter(scope: RenderScope) -> Self {
         let previous = ACTIVE_RENDER_SCOPE.with(|slot| slot.borrow_mut().replace(scope));
-        Self { previous }
+        let previous_open_forms = crate::forms::swap_open_form_stack(Vec::new());
+        Self {
+            previous,
+            previous_open_forms,
+        }
     }
 }
 
@@ -151,6 +190,8 @@ impl Drop for RenderScopeGuard {
         ACTIVE_RENDER_SCOPE.with(|slot| {
             *slot.borrow_mut() = prev;
         });
+        let prev_forms = std::mem::take(&mut self.previous_open_forms);
+        let _ = crate::forms::swap_open_form_stack(prev_forms);
     }
 }
 
@@ -242,6 +283,8 @@ pub struct TemplateEngineConfig {
     pub allow_vite_hmr: bool,
     /// Optional CDN base URL (`ASSET_URL`) prepended to built Vite manifest paths (`v0.7.0`).
     pub asset_url: Option<String>,
+    /// Context-free form token signer & CAPTCHA site-key resolver for `{{ form(...) }}`.
+    pub form_signer: Arc<dyn FormTokenSigner>,
 }
 
 impl Default for TemplateEngineConfig {
@@ -257,6 +300,7 @@ impl Default for TemplateEngineConfig {
             public_dir: None,
             allow_vite_hmr: false,
             asset_url: None,
+            form_signer: Arc::new(DefaultFormTokenSigner),
         }
     }
 }
@@ -276,6 +320,7 @@ impl TemplateEngineConfig {
             public_dir: None,
             allow_vite_hmr: false,
             asset_url: None,
+            form_signer: Arc::new(DefaultFormTokenSigner),
         }
     }
 
@@ -346,6 +391,13 @@ impl TemplateEngineConfig {
     #[must_use]
     pub fn with_asset_url(mut self, asset_url: Option<String>) -> Self {
         self.asset_url = asset_url;
+        self
+    }
+
+    /// Sets a custom [`FormTokenSigner`] used by `{{ form(...) }}` and `{{ form_open(...) }}`.
+    #[must_use]
+    pub fn with_form_signer(mut self, signer: Arc<dyn FormTokenSigner>) -> Self {
+        self.form_signer = signer;
         self
     }
 }
@@ -610,6 +662,26 @@ impl TemplateEngine {
         self.render_template_value(name, ctx)
     }
 
+    /// Renders an inline MiniJinja expression or template snippet while binding `scope` on the
+    /// current thread (used by built-in Automagic standalone form pages).
+    pub fn render_inline_with_graph(
+        &self,
+        source: &str,
+        ctx: Value,
+        scope: RenderScope,
+    ) -> Result<String, TemplateError> {
+        let _guard = RenderScopeGuard::enter(scope);
+        let env = {
+            let guard = self.env.read().map_err(|_| TemplateError::LockPoisoned)?;
+            Arc::clone(&guard)
+        };
+        env.render_named_str("<inline>.html", source, ctx)
+            .map_err(|err| TemplateError::Render {
+                template: "<inline>.html".to_owned(),
+                source: err,
+            })
+    }
+
     /// Rebuilds the internal MiniJinja [`Environment`] from scratch and swaps it atomically
     /// under the write lock so template edits on disk take effect immediately.
     pub fn reload(&self) -> Result<(), TemplateError> {
@@ -758,6 +830,7 @@ fn build_environment(templates_root: &Path, config: &TemplateEngineConfig) -> En
         Arc::clone(&config.translator),
     );
     register_seo_function(&mut env, Arc::clone(&config.media_resolver));
+    register_form_functions(&mut env, Arc::clone(&config.form_signer));
 
     let public_dir = config.public_dir.clone().unwrap_or_else(|| {
         templates_root

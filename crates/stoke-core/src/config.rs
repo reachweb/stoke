@@ -809,6 +809,10 @@ pub struct McpConfig {
     pub allowed_origins: Vec<String>,
     /// When `true`, MCP agents may only create/update drafts and cannot publish live.
     pub draft_only_policy: bool,
+    /// When `true`, local `stoke mcp` (`stdio`) grants the opt-in `mcp:submissions` PII scope
+    /// without passing `--allow-submissions` (fail-closed `false` by default).
+    #[serde(default)]
+    pub allow_submissions_stdio: bool,
     /// Maximum MCP requests per minute per client/token.
     pub rate_limit_rpm: u32,
 }
@@ -820,6 +824,7 @@ impl Default for McpConfig {
             http_path: "/mcp".to_string(),
             allowed_origins: default_mcp_allowed_origins(),
             draft_only_policy: false,
+            allow_submissions_stdio: false,
             rate_limit_rpm: 120,
         }
     }
@@ -1234,6 +1239,10 @@ impl StokeConfig {
         }
         if let Some(val) = env("STOKE_MCP_DRAFT_ONLY") {
             self.mcp.draft_only_policy = parse_env_bool("STOKE_MCP_DRAFT_ONLY", &val)?;
+        }
+        if let Some(val) = env("STOKE_MCP_ALLOW_SUBMISSIONS_STDIO") {
+            self.mcp.allow_submissions_stdio =
+                parse_env_bool("STOKE_MCP_ALLOW_SUBMISSIONS_STDIO", &val)?;
         }
         if let Some(val) = env("STOKE_MCP_RATE_LIMIT_RPM") {
             self.mcp.rate_limit_rpm = parse_env_u32("STOKE_MCP_RATE_LIMIT_RPM", &val)?;
@@ -2264,6 +2273,7 @@ fn find_unknown_config_key(
         "http_path",
         "allowed_origins",
         "draft_only_policy",
+        "allow_submissions_stdio",
         "rate_limit_rpm",
     ];
     const AI_KEYS: &[&str] = &[

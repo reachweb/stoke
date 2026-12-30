@@ -55,41 +55,41 @@ const MAX_ASSET_META_TEXT_CHARS: usize = 2_000;
 /// Input parameters for `create_collection`.
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
 pub struct CreateCollectionParams {
-    /// Collection handle (`^[a-z0-9_]+$`).
+    /// Collection handle.
     pub handle: String,
     /// Display title.
     pub title: String,
-    /// URI route pattern (e.g. `"/blog/{slug}"`).
+    /// Route pattern (e.g. `"/blog/{slug}"`).
     #[serde(default)]
     pub route: Option<String>,
-    /// Default template (default: `"{handle}/show.html"`).
+    /// Default template.
     #[serde(default)]
     pub template: Option<String>,
-    /// Default layout (default: `"layouts/base.html"`).
+    /// Default layout.
     #[serde(default)]
     pub layout: Option<String>,
-    /// Use dated filenames (`YYYY-MM-DD.<slug>.md`).
+    /// Dated filenames (`YYYY-MM-DD.slug.md`).
     #[serde(default)]
     pub dated: bool,
-    /// Enable hierarchical page tree.
+    /// Hierarchical page tree.
     #[serde(default)]
     pub structured: bool,
-    /// Default sort field (default: `"title"`).
+    /// Default sort field.
     #[serde(default)]
     pub sort_field: Option<String>,
-    /// Default sort direction (`"asc"` | `"desc"`).
+    /// Default sort direction.
     #[serde(default)]
     pub sort_dir: Option<SortDirectionParam>,
     /// Taxonomy handles.
     #[serde(default)]
     pub taxonomies: Vec<String>,
-    /// Enabled site handles (empty = all sites).
+    /// Site handles (empty = all).
     #[serde(default)]
     pub sites: Vec<String>,
-    /// Default Blueprint key override.
+    /// Default Blueprint key.
     #[serde(default)]
     pub default_blueprint: Option<String>,
-    /// Track editorial revisions.
+    /// Track revisions.
     #[serde(default)]
     pub revisions: bool,
 }
@@ -97,31 +97,31 @@ pub struct CreateCollectionParams {
 /// Input parameters for `create_blueprint`.
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
 pub struct CreateBlueprintParams {
-    /// Namespace (`"collections/<h>"`, `"globals"`, `"taxonomies/<h>"`, `"blocks"`, `"fieldsets"`).
+    /// `"collections/<h>"|"globals"|"taxonomies/<h>"|"blocks"|"fieldsets"`.
     pub namespace: String,
-    /// Schema handle (`^[a-z0-9_]+$`).
+    /// Schema handle.
     pub handle: String,
     /// Display title.
     pub title: String,
-    /// Schema description.
+    /// Description.
     #[serde(default)]
     pub description: Option<String>,
-    /// Control Panel icon name.
+    /// Icon name.
     #[serde(default)]
     pub icon: Option<String>,
-    /// Hex accent color.
+    /// Hex color.
     #[serde(default)]
     pub color: Option<String>,
-    /// Sections map: `handle -> { display, placement?, fields }`.
+    /// `handle -> { display, placement?, fields }`.
     #[serde(default)]
     pub sections: Option<IndexMap<String, Value>>,
-    /// Direct fields list for `fieldsets` namespace.
+    /// Fields list (`fieldsets` only).
     #[serde(default)]
     pub fields: Option<Vec<Value>>,
-    /// Allow overwriting existing schema.
+    /// Overwrite existing schema.
     #[serde(default)]
     pub overwrite: bool,
-    /// BLAKE3 ETag for optimistic locking.
+    /// BLAKE3 ETag.
     #[serde(default)]
     pub expected_etag: Option<String>,
 }
@@ -153,38 +153,38 @@ impl From<UpsertEntryStatusParam> for EntryStatus {
 /// Input parameters for `upsert_entry`.
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
 pub struct UpsertEntryParams {
-    /// Existing entry ID (omitted: match `(collection, site, slug)` or new ULID).
+    /// Entry ID (optional).
     #[serde(default)]
     pub id: Option<String>,
-    /// Owning collection handle.
+    /// Collection handle.
     pub collection: String,
-    /// Blueprint key override.
+    /// Blueprint key.
     #[serde(default)]
     pub blueprint: Option<String>,
-    /// Site handle (defaults to entry/default site).
+    /// Site handle.
     #[serde(default)]
     pub site: Option<String>,
-    /// Multi-site origin entry ID.
+    /// Origin entry ID.
     #[serde(default)]
     pub origin_id: Option<String>,
-    /// URL slug (`^[a-z0-9]+(?:-[a-z0-9]+)*$`).
+    /// URL slug.
     pub slug: String,
-    /// Status (default: `"draft"`; live statuses downgrade to `"in_review"` without publish rights).
+    /// Status (downgrades to `in_review` without publish).
     #[serde(default)]
     pub status: UpsertEntryStatusParam,
-    /// Publication timestamp (RFC 3339).
+    /// RFC 3339 timestamp.
     #[serde(default)]
     pub published_at: Option<DateTime<Utc>>,
-    /// Blueprint fields (Markdown strings on `aesop` fields convert automatically).
+    /// Blueprint fields (`aesop` accepts Markdown).
     #[serde(default)]
     pub data: IndexMap<String, Value>,
-    /// Trailing Markdown body.
+    /// Markdown body.
     #[serde(default)]
     pub body_markdown: Option<String>,
-    /// BLAKE3 ETag for optimistic locking.
+    /// BLAKE3 ETag.
     #[serde(default)]
     pub expected_etag: Option<String>,
-    /// Commit/audit summary note.
+    /// Audit note.
     #[serde(default)]
     pub commit_message: Option<String>,
 }
@@ -194,10 +194,10 @@ pub struct UpsertEntryParams {
 pub struct DeleteEntryParams {
     /// Entry ID.
     pub id: String,
-    /// Delete even if backlinks exist.
+    /// Ignore backlinks.
     #[serde(default)]
     pub force: bool,
-    /// BLAKE3 ETag for optimistic locking.
+    /// BLAKE3 ETag.
     #[serde(default)]
     pub expected_etag: Option<String>,
 }
@@ -205,20 +205,20 @@ pub struct DeleteEntryParams {
 /// Input parameters for `upsert_global`.
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
 pub struct UpsertGlobalParams {
-    /// Global set handle (`^[a-z0-9_]+$`).
+    /// Global handle.
     pub handle: String,
-    /// Site handle (default: default site).
+    /// Site handle.
     #[serde(default)]
     pub site: Option<String>,
     /// Display title.
     #[serde(default)]
     pub title: Option<String>,
-    /// Blueprint key override.
+    /// Blueprint key.
     #[serde(default)]
     pub blueprint: Option<String>,
-    /// Global field values.
+    /// Field values.
     pub data: IndexMap<String, Value>,
-    /// BLAKE3 ETag for optimistic locking.
+    /// BLAKE3 ETag.
     #[serde(default)]
     pub expected_etag: Option<String>,
 }
@@ -229,21 +229,21 @@ pub struct NavNodeInput {
     /// Node ID.
     #[serde(default)]
     pub id: Option<String>,
-    /// Menu label.
+    /// Label.
     pub title: String,
-    /// Referenced entry ID.
+    /// Entry ID.
     #[serde(default)]
     pub entry_id: Option<String>,
-    /// Explicit URL (`https://`, `http://`, `/path`, `#anchor`, `mailto:`, `tel:`).
+    /// Explicit URL.
     #[serde(default)]
     pub url: Option<String>,
-    /// Link target (e.g. `"_blank"`).
+    /// Target (`_blank`).
     #[serde(default)]
     pub target: Option<String>,
-    /// Custom metadata fields.
+    /// Custom metadata.
     #[serde(default)]
     pub data: IndexMap<String, Value>,
-    /// Child nodes.
+    /// Children.
     #[serde(default)]
     pub children: Vec<NavNodeInput>,
 }
@@ -251,20 +251,20 @@ pub struct NavNodeInput {
 /// Input parameters for `upsert_navigation`.
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
 pub struct UpsertNavigationParams {
-    /// Navigation handle (`^[a-z0-9_]+$`).
+    /// Navigation handle.
     pub handle: String,
-    /// Site handle (default: default site).
+    /// Site handle.
     #[serde(default)]
     pub site: Option<String>,
     /// Display title.
     #[serde(default)]
     pub title: Option<String>,
-    /// Max tree depth.
+    /// Max depth.
     #[serde(default)]
     pub max_depth: Option<usize>,
-    /// Top-level items.
+    /// Root nodes.
     pub tree: Vec<NavNodeInput>,
-    /// BLAKE3 ETag for optimistic locking.
+    /// BLAKE3 ETag.
     #[serde(default)]
     pub expected_etag: Option<String>,
 }
@@ -272,33 +272,33 @@ pub struct UpsertNavigationParams {
 /// Input parameters for `update_asset_meta`.
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
 pub struct UpdateAssetMetaParams {
-    /// Asset path on media disk (e.g. `"heroes/banner.png"`).
+    /// Asset path.
     pub path: String,
-    /// Alt text (empty clears; max 2000 chars).
+    /// Alt text (empty clears).
     #[serde(default)]
     pub alt: Option<String>,
     /// Clear `alt`.
     #[serde(default)]
     pub clear_alt: bool,
-    /// Caption (empty clears; max 2000 chars).
+    /// Caption (empty clears).
     #[serde(default)]
     pub caption: Option<String>,
     /// Clear `caption`.
     #[serde(default)]
     pub clear_caption: bool,
-    /// Credit (empty clears; max 2000 chars).
+    /// Credit (empty clears).
     #[serde(default)]
     pub credit: Option<String>,
     /// Clear `credit`.
     #[serde(default)]
     pub clear_credit: bool,
-    /// Focal point `[x, y]` in `0.0..=1.0`.
+    /// Focal `[x, y]` (`0..=1`).
     #[serde(default)]
     pub focal_point: Option<[f32; 2]>,
-    /// Sidecar BLAKE3 ETag for optimistic locking.
+    /// BLAKE3 ETag.
     #[serde(default)]
     pub expected_etag: Option<String>,
-    /// Commit/audit summary note.
+    /// Audit note.
     #[serde(default)]
     pub commit_message: Option<String>,
 }
@@ -311,7 +311,7 @@ pub struct UpdateAssetMetaParams {
 impl StokeMcpServer {
     #[tool(
         name = "create_collection",
-        description = "Create or update a Stoke collection definition YAML, optional structured tree file, and default starter Blueprint if none exists.",
+        description = "Create or update a collection YAML, optional tree, and starter Blueprint.",
         annotations(
             title = "Create Collection",
             read_only_hint = false,
@@ -517,7 +517,7 @@ impl StokeMcpServer {
 
     #[tool(
         name = "create_blueprint",
-        description = "Validate and atomically write a Blueprint, Fieldset, or Global Block YAML schema, reload ContentStore, and return its compiled Draft 2020-12 JSON Schema.",
+        description = "Write a Blueprint, Fieldset, or Block YAML and return its JSON Schema.",
         annotations(
             title = "Create Blueprint",
             read_only_hint = false,
@@ -682,7 +682,7 @@ impl StokeMcpServer {
 
     #[tool(
         name = "upsert_entry",
-        description = "Validate and atomically create or update a flat-file collection entry with ETag concurrency control, Markdown-to-Aesop conversion, and automatic draft-policy enforcement.",
+        description = "Create or update a collection entry with ETag locking and draft-policy enforcement.",
         annotations(
             title = "Upsert Entry",
             read_only_hint = false,
@@ -908,7 +908,7 @@ impl StokeMcpServer {
 
     #[tool(
         name = "delete_entry",
-        description = "Safely delete an entry; blocks by default if referenced by other entries or navigations unless force is true, and blocks deleting published or scheduled entries under draft-only policy.",
+        description = "Delete an entry (blocks on backlinks unless force: true, and on live entries under draft-only).",
         annotations(
             title = "Delete Entry",
             read_only_hint = false,
@@ -1007,7 +1007,7 @@ impl StokeMcpServer {
 
     #[tool(
         name = "upsert_global",
-        description = "Validate and atomically update a site-scoped Global Set YAML file (requires publish capability since globals render live immediately).",
+        description = "Update a site-scoped Global Set YAML (needs mcp:publish).",
         annotations(
             title = "Upsert Global",
             read_only_hint = false,
@@ -1107,7 +1107,7 @@ impl StokeMcpServer {
 
     #[tool(
         name = "upsert_navigation",
-        description = "Validate and atomically update a hierarchical navigation tree YAML file, verifying every referenced entry ID and URL safety.",
+        description = "Update a navigation tree YAML with entry ID and URL safety validation.",
         annotations(
             title = "Upsert Navigation",
             read_only_hint = false,
@@ -1206,7 +1206,7 @@ impl StokeMcpServer {
 
     #[tool(
         name = "update_asset_meta",
-        description = "Update asset .meta/*.yaml (alt, caption, credit, focal_point) with ETag locking and draft-only staging.",
+        description = "Update asset .meta/*.yaml (alt, caption, credit, focal_point) with ETag locking.",
         annotations(
             title = "Update Asset Meta",
             read_only_hint = false,
@@ -2303,6 +2303,7 @@ mod tests {
         let fx = build_rich_fixture(McpPolicy {
             read_only: false,
             draft_only_policy: true,
+            allow_submissions: false,
         })
         .await;
 
@@ -2691,6 +2692,7 @@ mod tests {
         let draft_only = McpPolicy {
             read_only: false,
             draft_only_policy: true,
+            allow_submissions: false,
         };
         let writer = McpCallerContext::from_token(
             7,
@@ -2769,6 +2771,7 @@ mod tests {
         let policy = McpPolicy {
             read_only: false,
             draft_only_policy: true,
+            allow_submissions: false,
         };
         let fx = scheduled_fixture(policy, "draft").await;
         let args = json!({
@@ -2787,6 +2790,7 @@ mod tests {
         let policy = McpPolicy {
             read_only: false,
             draft_only_policy: true,
+            allow_submissions: false,
         };
         let fx = scheduled_fixture(policy, "draft").await;
         for (n, slug) in ["brand-new", "draft-roadmap"].into_iter().enumerate() {
@@ -3045,6 +3049,7 @@ mod tests {
         let draft_policy = McpPolicy {
             read_only: false,
             draft_only_policy: true,
+            allow_submissions: false,
         };
 
         // 1. Without AssetMetaReviewSink -> fails closed with DRAFT_POLICY_ENFORCED and audits denied.

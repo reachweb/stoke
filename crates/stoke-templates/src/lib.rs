@@ -6,6 +6,7 @@
 pub mod cascade;
 pub mod engine;
 pub mod filters;
+pub mod forms;
 pub mod functions;
 pub mod lazy_entry;
 pub mod links;
@@ -23,6 +24,10 @@ pub use engine::{
 };
 pub use filters::{
     DefaultMediaUrlResolver, ImageTransformRequest, MediaUrlResolver, ResolvedImageMeta,
+};
+pub use forms::{
+    AutomagicRenderParams, DefaultFormTokenSigner, FormFlashState, FormTokenSigner,
+    STOKE_FORMS_JS_URL, render_automagic_page_html,
 };
 pub use functions::{
     DefaultTemplateTranslator, MAX_BLOCK_RENDER_DEPTH, TemplateTranslator, is_valid_block_handle,

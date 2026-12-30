@@ -60,7 +60,7 @@ pub enum ValidateProjectScope {
 /// Input parameters for `validate_project`.
 #[derive(Debug, Default, Clone, Deserialize, JsonSchema)]
 pub struct ValidateProjectParams {
-    /// Scope of validation checks to execute (default: `"all"`).
+    /// Validation scope.
     #[serde(default)]
     pub scope: ValidateProjectScope,
 }
@@ -68,15 +68,15 @@ pub struct ValidateProjectParams {
 /// Input parameters for `render_route_preview`.
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
 pub struct RenderRoutePreviewParams {
-    /// Public site path to render (e.g. `"/articles/hello-stoke"` or `"/"`).
+    /// Public URI (e.g. `"/articles/hello"`).
     pub uri: String,
-    /// Optional site handle (defaults to configured default site).
+    /// Site handle.
     #[serde(default)]
     pub site: Option<String>,
-    /// Whether draft and future-dated entries are visible during preview (default: `true`).
+    /// Include drafts.
     #[serde(default = "default_true")]
     pub include_drafts: bool,
-    /// Maximum HTML byte length returned before truncation (default: `16384`).
+    /// Max HTML bytes (default `16384`).
     #[serde(default)]
     pub max_html_bytes: Option<usize>,
 }
@@ -84,10 +84,10 @@ pub struct RenderRoutePreviewParams {
 /// Input parameters for `check_broken_links`.
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
 pub struct CheckBrokenLinksParams {
-    /// Whether to include draft and future-dated routes in link checking (default: `false`).
+    /// Include draft routes.
     #[serde(default)]
     pub include_drafts: bool,
-    /// Whether to validate local `<img src>` existence and missing `alt` attributes (default: `true`).
+    /// Check local images & `alt` attributes.
     #[serde(default = "default_true")]
     pub check_images: bool,
 }
@@ -194,7 +194,7 @@ pub(crate) fn build_validation_report_json(
 impl StokeMcpServer {
     #[tool(
         name = "validate_project",
-        description = "Run Stoke static and runtime integrity validation across YAML syntax, Blueprints, content entries, references, templates, and links.",
+        description = "Validate YAML, Blueprints, content, references, templates, and links.",
         annotations(
             title = "Validate Project",
             read_only_hint = true,
@@ -243,7 +243,7 @@ impl StokeMcpServer {
 
     #[tool(
         name = "render_route_preview",
-        description = "Render any public route in memory through the exact Data Cascade, Augmenter, and MiniJinja pipeline and return status, SEO metadata, render timing, and HTML preview.",
+        description = "Render a public route in memory and return status, SEO metadata, timing, and HTML.",
         annotations(
             title = "Render Route Preview",
             read_only_hint = true,
@@ -319,7 +319,7 @@ impl StokeMcpServer {
 
     #[tool(
         name = "check_broken_links",
-        description = "Crawl rendered routes in memory using html5ever to detect broken internal links, missing local images, and images missing alt attributes.",
+        description = "Crawl rendered routes to find broken internal links, missing images, and missing alt text.",
         annotations(
             title = "Check Broken Links",
             read_only_hint = true,

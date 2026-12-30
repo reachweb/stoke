@@ -16,8 +16,8 @@ use laravel::console::{Console, clap};
 use stoke_core::search::{SearchIndex, SemanticSearchIndex, SqliteFts5Search};
 use stoke_core::store::ContentWatcher;
 use stoke_mcp::{
-    AssetMetaReviewSink, CompositeAuditSink, EditorialReviewSink, McpAuditSink, McpPolicy,
-    StokeMcpServer,
+    AssetMetaReviewSink, CompositeAuditSink, EditorialReviewSink, FormSubmissionMcpSink,
+    McpAuditSink, McpPolicy, StokeMcpServer,
 };
 use tracing_subscriber::EnvFilter;
 
@@ -28,6 +28,7 @@ use crate::console::workspace_db::{
 };
 use crate::services::mcp_sinks::{
     ReverbMcpEventHook, SqlAssetMetaReviewSink, SqlAuditSink, SqlEditorialReviewSink,
+    SqlFormSubmissionMcpSink,
 };
 use crate::services::semantic_search::LaravelSemanticSearch;
 use crate::state::{AppState, AppStateOptions};
@@ -89,6 +90,10 @@ pub struct McpCommand {
     #[arg(long)]
     pub draft_only: bool,
 
+    /// Opt-in flag granting `mcp:submissions` (read/triage visitor form submissions containing PII).
+    #[arg(long)]
+    pub allow_submissions: bool,
+
     /// Optional workspace root override (defaults to AppState::root() or current directory).
     #[arg(long, alias = "root")]
     pub path: Option<PathBuf>,
@@ -103,14 +108,32 @@ impl McpCommand {
 
         let server_res = match &self.path {
             Some(explicit_root) => {
-                build_mcp_server_for_workspace(explicit_root, self.read_only, self.draft_only).await
+                build_mcp_server_for_workspace_with_options(
+                    explicit_root,
+                    self.read_only,
+                    self.draft_only,
+                    self.allow_submissions,
+                )
+                .await
             }
             None => {
                 if let Ok(state) = laravel::resolve::<AppState>().await {
-                    build_mcp_server_from_state(&state, self.read_only, self.draft_only).await
+                    build_mcp_server_from_state_with_options(
+                        &state,
+                        self.read_only,
+                        self.draft_only,
+                        self.allow_submissions,
+                    )
+                    .await
                 } else {
                     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-                    build_mcp_server_for_workspace(&cwd, self.read_only, self.draft_only).await
+                    build_mcp_server_for_workspace_with_options(
+                        &cwd,
+                        self.read_only,
+                        self.draft_only,
+                        self.allow_submissions,
+                    )
+                    .await
                 }
             }
         };
@@ -180,6 +203,16 @@ pub async fn build_mcp_server_from_state(
     read_only: bool,
     draft_only: bool,
 ) -> Result<StokeMcpServer, String> {
+    build_mcp_server_from_state_with_options(state, read_only, draft_only, false).await
+}
+
+/// Builds a [`StokeMcpServer`] from [`AppState`] with explicit `allow_submissions` opt-in control.
+pub async fn build_mcp_server_from_state_with_options(
+    state: &AppState,
+    read_only: bool,
+    draft_only: bool,
+    allow_submissions: bool,
+) -> Result<StokeMcpServer, String> {
     if !state.config.mcp.enabled {
         return Err(
             "Stoke MCP server is disabled in configuration (mcp.enabled = false / STOKE_MCP_ENABLED=false)."
@@ -202,7 +235,12 @@ pub async fn build_mcp_server_from_state(
         .map_err(|err| format!("failed to hydrate FTS5 search index from content graph: {err}"))?;
 
     let search_index: Arc<dyn SearchIndex> = fts;
-    let policy = McpPolicy::from_config(&state.config.mcp, read_only, draft_only);
+    let policy = McpPolicy::from_config_with_submissions(
+        &state.config.mcp,
+        read_only,
+        draft_only,
+        allow_submissions,
+    );
 
     let mut server = StokeMcpServer::new(
         Arc::clone(&state.content_store),
@@ -241,6 +279,7 @@ pub async fn build_mcp_server_from_state(
         }
 
         let want_ops = !policy.read_only;
+        let want_submissions = policy.allow_submissions;
 
         let mut table_sets: Vec<&[&str]> = Vec::new();
         let semantic_idx = if want_semantic {
@@ -260,6 +299,18 @@ pub async fn build_mcp_server_from_state(
         let proposals_idx = if want_ops {
             let idx = table_sets.len();
             table_sets.push(&["ai_proposals"]);
+            Some(idx)
+        } else {
+            None
+        };
+        let submissions_idx = if want_submissions {
+            let idx = table_sets.len();
+            table_sets.push(&[
+                "form_submissions",
+                "form_submission_files",
+                "form_deliveries",
+                "form_submission_notes",
+            ]);
             Some(idx)
         } else {
             None
@@ -305,12 +356,25 @@ pub async fn build_mcp_server_from_state(
                 }
 
                 if proposals_idx.is_some_and(|i| probes[i]) {
-                    let mut sql_asset_meta = SqlAssetMetaReviewSink::new(ctx);
+                    let mut sql_asset_meta = SqlAssetMetaReviewSink::new(ctx.clone());
                     if let Some(ref conn_name) = connection_opt {
                         sql_asset_meta = sql_asset_meta.with_connection(conn_name.clone());
                     }
                     let asset_meta_sink: Arc<dyn AssetMetaReviewSink> = Arc::new(sql_asset_meta);
                     server = server.with_asset_meta_review_sink(asset_meta_sink);
+                }
+
+                if submissions_idx.is_some_and(|i| probes[i]) {
+                    let mut sql_subs = SqlFormSubmissionMcpSink::new(
+                        ctx,
+                        Arc::clone(&state.content_store),
+                        state.root().to_path_buf(),
+                    );
+                    if let Some(ref conn_name) = connection_opt {
+                        sql_subs = sql_subs.with_connection(conn_name.clone());
+                    }
+                    let subs_sink: Arc<dyn FormSubmissionMcpSink> = Arc::new(sql_subs);
+                    server = server.with_form_submission_sink(subs_sink);
                 }
             } else if want_ops && policy.draft_only_policy {
                 tracing::warn!(
@@ -330,6 +394,16 @@ pub async fn build_mcp_server_for_workspace(
     root: &Path,
     read_only: bool,
     draft_only: bool,
+) -> Result<StokeMcpServer, String> {
+    build_mcp_server_for_workspace_with_options(root, read_only, draft_only, false).await
+}
+
+/// Loads a Stoke workspace from `root` with explicit `allow_submissions` opt-in control.
+pub async fn build_mcp_server_for_workspace_with_options(
+    root: &Path,
+    read_only: bool,
+    draft_only: bool,
+    allow_submissions: bool,
 ) -> Result<StokeMcpServer, String> {
     let dotenv = parse_dotenv_file(&root.join(".env"));
     let config_path = root.join("config/stoke.yaml");
@@ -352,7 +426,7 @@ pub async fn build_mcp_server_for_workspace(
                 root.display()
             )
         })?;
-    build_mcp_server_from_state(&state, read_only, draft_only).await
+    build_mcp_server_from_state_with_options(&state, read_only, draft_only, allow_submissions).await
 }
 
 #[cfg(test)]
@@ -532,7 +606,7 @@ mod tests {
         line.clear();
         reader.read_line(&mut line).await.unwrap();
         let list_resp: serde_json::Value = serde_json::from_str(line.trim()).unwrap();
-        assert_eq!(list_resp["result"]["tools"].as_array().unwrap().len(), 25);
+        assert_eq!(list_resp["result"]["tools"].as_array().unwrap().len(), 33);
 
         drop(client_write);
         drop(reader);
@@ -552,6 +626,7 @@ mod tests {
         help.assert_successful()
             .assert_output_contains("--read-only")
             .assert_output_contains("--draft-only")
+            .assert_output_contains("--allow-submissions")
             .assert_output_contains("--path");
 
         let parsed_root = <McpCommand as clap::Parser>::try_parse_from([

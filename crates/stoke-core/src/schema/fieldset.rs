@@ -113,14 +113,18 @@ fields:
                 assert_eq!(f.width, 100);
                 assert_eq!(f.validate, vec![ValidationRule::MaxLength { value: 60 }]);
             }
-            BlueprintFieldEntry::Import { .. } => panic!("expected inline field"),
+            BlueprintFieldEntry::Import { .. } | BlueprintFieldEntry::Presentation(_) => {
+                panic!("expected inline field")
+            }
         }
 
         match &fs.fields[1] {
             BlueprintFieldEntry::Inline(f) => {
                 assert_eq!(f.default, Some(FieldValue::Bool(false)));
             }
-            BlueprintFieldEntry::Import { .. } => panic!("expected inline field"),
+            BlueprintFieldEntry::Import { .. } | BlueprintFieldEntry::Presentation(_) => {
+                panic!("expected inline field")
+            }
         }
 
         match &fs.fields[2] {
@@ -133,7 +137,9 @@ fields:
                     })
                 );
             }
-            BlueprintFieldEntry::Import { .. } => panic!("expected inline field"),
+            BlueprintFieldEntry::Import { .. } | BlueprintFieldEntry::Presentation(_) => {
+                panic!("expected inline field")
+            }
         }
 
         assert_eq!(

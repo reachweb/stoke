@@ -570,6 +570,92 @@ pub(crate) fn color_format_error(
     }
 }
 
+pub(crate) fn accepted_error(
+    file: &str,
+    field_path: &str,
+    actual_summary: String,
+) -> ValidationDiagnostic {
+    let actual = truncate_actual(&actual_summary);
+    ValidationDiagnostic {
+        severity: DiagnosticSeverity::Error,
+        category: DiagnosticCategory::Validation,
+        file: file.to_owned(),
+        field_path: Some(field_path.to_owned()),
+        rule: "accepted".to_owned(),
+        expected: "Boolean true (explicit consent/acceptance)".to_owned(),
+        actual: actual.clone(),
+        message: format!(
+            "Field '{field_path}' failed rule 'accepted': must be accepted (true), got '{actual}'."
+        ),
+        fix_hint: format!("Set '{field_path}' to true to confirm acceptance."),
+    }
+}
+
+pub(crate) fn phone_error(
+    file: &str,
+    field_path: &str,
+    actual_raw: &str,
+) -> ValidationDiagnostic {
+    let actual = truncate_actual(actual_raw);
+    ValidationDiagnostic {
+        severity: DiagnosticSeverity::Error,
+        category: DiagnosticCategory::Validation,
+        file: file.to_owned(),
+        field_path: Some(field_path.to_owned()),
+        rule: "phone".to_owned(),
+        expected: "Valid phone number (7-15 digits, optional leading '+')".to_owned(),
+        actual: actual.clone(),
+        message: format!(
+            "Field '{field_path}' failed rule 'phone': expected a valid phone number, got '{actual}'."
+        ),
+        fix_hint: "Provide a phone number with 7-15 digits, e.g. '+1-555-010-9999'.".to_owned(),
+    }
+}
+
+pub(crate) fn time_format_error(
+    file: &str,
+    field_path: &str,
+    actual_raw: &str,
+) -> ValidationDiagnostic {
+    let actual = truncate_actual(actual_raw);
+    ValidationDiagnostic {
+        severity: DiagnosticSeverity::Error,
+        category: DiagnosticCategory::Validation,
+        file: file.to_owned(),
+        field_path: Some(field_path.to_owned()),
+        rule: "time_format".to_owned(),
+        expected: "24-hour wall-clock time HH:MM or HH:MM:SS".to_owned(),
+        actual: actual.clone(),
+        message: format!(
+            "Field '{field_path}' failed rule 'time_format': expected HH:MM or HH:MM:SS, got '{actual}'."
+        ),
+        fix_hint: "Provide a valid 24-hour time such as '09:30' or '14:15:00'.".to_owned(),
+    }
+}
+
+pub(crate) fn time_range_error(
+    file: &str,
+    field_path: &str,
+    bound_kind: &str,
+    bound: &str,
+    actual_raw: &str,
+) -> ValidationDiagnostic {
+    let actual = truncate_actual(actual_raw);
+    ValidationDiagnostic {
+        severity: DiagnosticSeverity::Error,
+        category: DiagnosticCategory::Validation,
+        file: file.to_owned(),
+        field_path: Some(field_path.to_owned()),
+        rule: bound_kind.to_owned(),
+        expected: format!("Time {bound_kind} {bound}"),
+        actual: actual.clone(),
+        message: format!(
+            "Field '{field_path}' failed rule '{bound_kind}': expected time {bound_kind} '{bound}', got '{actual}'."
+        ),
+        fix_hint: format!("Choose a time {bound_kind} '{bound}'."),
+    }
+}
+
 pub(crate) fn unknown_block_type_error(
     file: &str,
     field_path: &str,

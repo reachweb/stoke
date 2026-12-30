@@ -3783,4 +3783,32 @@ mod tests {
         assert_eq!(ssh_url.protocol, GitRemoteProtocol::Ssh);
         assert_eq!(ssh_url.host.as_deref(), Some("github.com"));
     }
+
+    #[tokio::test]
+    async fn forms_flat_files_are_allowlisted_and_private_form_uploads_are_blocked() {
+        let dir = init_fixture_repo();
+        let svc = GitService::new(dir.path());
+
+        write_file(dir.path(), "content/forms/contact.yaml", b"handle: contact\ntitle: Contact\n");
+        write_file(dir.path(), "blueprints/forms/contact.yaml", b"handle: contact\nnamespace: forms\ntitle: Contact\n");
+        write_file(
+            dir.path(),
+            "storage/app/private/form-uploads/contact/2026-12/fil_01.pdf",
+            b"%PDF-1.7 private upload",
+        );
+
+        let status = svc.status().await.unwrap();
+        let paths: Vec<&str> = status.iter().map(|f| f.path.as_str()).collect();
+        assert!(paths.contains(&"content/forms/contact.yaml"), "status={paths:?}");
+        assert!(paths.contains(&"blueprints/forms/contact.yaml"), "status={paths:?}");
+        assert!(
+            !paths.iter().any(|p| p.contains("form-uploads")),
+            "private form uploads must NEVER appear in Git status: {paths:?}"
+        );
+
+        let err = svc
+            .validate_path("storage/app/private/form-uploads/contact/2026-12/fil_01.pdf")
+            .unwrap_err();
+        assert!(matches!(err, GitError::DisallowedPath { .. }));
+    }
 }

@@ -31,8 +31,8 @@ use crate::config::{ConfigError, StokeConfig};
 use crate::fs::{AtomicWriteError, SafePath, SafePathError, atomic_write_string};
 use crate::loader::{FilesystemLoader, LoaderError, MAX_ENTRY_FILE_BYTES};
 use crate::models::{
-    CollectionConfig, CollectionTree, Entry, GlobalSet, ModelError, NavNode, NavTree, TreeNode,
-    is_effectively_empty_yaml, parse_flexible_datetime,
+    CollectionConfig, CollectionTree, Entry, FormConfig, GlobalSet, MAX_FORMS, ModelError, NavNode,
+    NavTree, TreeNode, is_effectively_empty_yaml, parse_flexible_datetime, validate_form_handle,
 };
 use crate::schema::{
     Blueprint, BlueprintError, CoercionOptions, EntryStatus, FieldValue, Fieldset,
@@ -316,6 +316,20 @@ pub enum StoreEvent {
         taxonomy: String,
         /// Deleted term IDs.
         term_ids: Vec<String>,
+        /// New graph snapshot generation.
+        generation: u64,
+    },
+    /// A form configuration (`content/forms/{handle}.yaml`) was created or updated.
+    FormSaved {
+        /// Form handle.
+        handle: String,
+        /// New graph snapshot generation.
+        generation: u64,
+    },
+    /// A form configuration (`content/forms/{handle}.yaml`) was deleted.
+    FormDeleted {
+        /// Deleted form handle.
+        handle: String,
         /// New graph snapshot generation.
         generation: u64,
     },
@@ -1613,6 +1627,372 @@ impl ContentStore {
         Ok(cfg_arc)
     }
 
+    /// Validates, serializes deterministically, and atomically creates a new form
+    /// (`content/forms/{handle}.yaml`) together with its form-safe [`Blueprint`]
+    /// (`blueprints/{blueprint_key}.yaml`), failing with [`StoreError::AlreadyExists`] under
+    /// `write_lock` if the form or its target blueprint already exists.
+    pub async fn create_form(
+        &self,
+        mut config: FormConfig,
+        mut blueprint: Blueprint,
+    ) -> Result<(Arc<FormConfig>, Arc<Blueprint>, String), StoreError> {
+        let _guard = self.write_lock.lock().await;
+        let current = self.graph.load_full();
+
+        validate_form_handle(&config.handle)?;
+        if current.forms.len() >= MAX_FORMS {
+            return Err(StoreError::InvalidInput {
+                message: format!("workspace already has the maximum of {MAX_FORMS} forms"),
+            });
+        }
+        if config.blueprint.trim().is_empty() {
+            config.blueprint = format!("forms/{}", config.handle);
+        }
+        config.validate()?;
+
+        let bp_key_str = config.resolved_blueprint_key();
+        let bp_handle = bp_key_str
+            .strip_prefix("forms/")
+            .unwrap_or(&config.handle)
+            .to_owned();
+        blueprint.handle = bp_handle.clone();
+        blueprint.namespace = "forms".to_owned();
+        let resolved_fields = blueprint.resolve_fields(&current.fieldsets, &current.blocks)?;
+        if config.spam.honeypot_enabled
+            && resolved_fields
+                .iter()
+                .any(|rf| rf.field.handle == config.spam.honeypot_field)
+        {
+            return Err(StoreError::InvalidInput {
+                message: format!(
+                    "honeypot field '{}' collides with a data field in blueprint '{bp_key_str}'",
+                    config.spam.honeypot_field
+                ),
+            });
+        }
+
+        let form_rel = format!("content/forms/{}.yaml", config.handle);
+        let bp_rel = format!("blueprints/forms/{bp_handle}.yaml");
+        let form_safe = SafePath::resolve(&self.root, &form_rel)?;
+        let bp_safe = SafePath::resolve(&self.root, &bp_rel)?;
+
+        let form_exists = tokio::fs::try_exists(form_safe.as_path())
+            .await
+            .map_err(|source| StoreError::Io {
+                path: form_safe.as_path().to_path_buf(),
+                source,
+            })?;
+        if current.forms.contains_key(&config.handle) || form_exists {
+            return Err(StoreError::AlreadyExists {
+                kind: "form",
+                id: config.handle,
+            });
+        }
+        let bp_exists = tokio::fs::try_exists(bp_safe.as_path())
+            .await
+            .map_err(|source| StoreError::Io {
+                path: bp_safe.as_path().to_path_buf(),
+                source,
+            })?;
+        if current.blueprints.contains_key(&bp_key_str) || bp_exists {
+            return Err(StoreError::AlreadyExists {
+                kind: "blueprint",
+                id: bp_key_str,
+            });
+        }
+
+        let bp_yaml = {
+            let mut y =
+                serde_saphyr::to_string_with_options(&blueprint, frontmatter_serializer_options())?;
+            if !y.ends_with('\n') {
+                y.push('\n');
+            }
+            let _ = Blueprint::from_yaml_str(&y)?;
+            y
+        };
+        let form_yaml = config.to_yaml_string()?;
+        let _ = FormConfig::from_yaml_str(&form_yaml)?;
+
+        let _bp_hash = self.atomic_write_with_echo(&bp_safe, bp_yaml).await?;
+        let form_etag = match self.atomic_write_with_echo(&form_safe, form_yaml).await {
+            Ok(etag) => etag,
+            Err(err) => {
+                // Best-effort rollback of newly created blueprint file on form write failure.
+                let bp_abs = bp_safe.as_path().to_path_buf();
+                let _ = run_blocking_io(move || remove_file_if_exists(&bp_abs)).await;
+                self.clear_self_echo(bp_safe.relative());
+                return Err(err);
+            }
+        };
+
+        let handle = config.handle.clone();
+        let bp_key = blueprint.key();
+        let form_arc = Arc::new(config);
+        let bp_arc = Arc::new(blueprint);
+        let mut next = (*current).clone();
+        next.blueprints.insert(bp_key, Arc::clone(&bp_arc));
+        next.forms.insert(handle.clone(), Arc::clone(&form_arc));
+        next.forms.sort_keys();
+        next.form_etags.insert(handle.clone(), form_etag.clone());
+        next.rebuild_indexes_and_validation();
+        next.generation = current.generation + 1;
+        let new_generation = next.generation;
+
+        self.publish_graph_and_emit(
+            next,
+            StoreEvent::FormSaved {
+                handle,
+                generation: new_generation,
+            },
+        );
+
+        Ok((form_arc, bp_arc, form_etag))
+    }
+
+    /// Validates, serializes deterministically, and atomically saves `content/forms/{handle}.yaml`
+    /// (and optionally its form-safe `blueprints/{blueprint_key}.yaml`), verifying `expected_etag`
+    /// against the form config file when provided.
+    pub async fn save_form(
+        &self,
+        config: FormConfig,
+        expected_etag: Option<&str>,
+    ) -> Result<(Arc<FormConfig>, String), StoreError> {
+        self.save_form_with_blueprint(config, None, expected_etag)
+            .await
+    }
+
+    /// Atomically creates or updates a form config and optional form-safe [`Blueprint`].
+    pub async fn save_form_with_blueprint(
+        &self,
+        mut config: FormConfig,
+        blueprint: Option<Blueprint>,
+        expected_etag: Option<&str>,
+    ) -> Result<(Arc<FormConfig>, String), StoreError> {
+        let _guard = self.write_lock.lock().await;
+        let current = self.graph.load_full();
+
+        validate_form_handle(&config.handle)?;
+        let is_new = !current.forms.contains_key(&config.handle);
+        if is_new && current.forms.len() >= MAX_FORMS {
+            return Err(StoreError::InvalidInput {
+                message: format!("workspace already has the maximum of {MAX_FORMS} forms"),
+            });
+        }
+        if config.blueprint.trim().is_empty() {
+            config.blueprint = format!("forms/{}", config.handle);
+        }
+        config.validate()?;
+
+        let form_rel = format!("content/forms/{}.yaml", config.handle);
+        let form_safe = SafePath::resolve(&self.root, &form_rel)?;
+        verify_file_etag(form_safe.as_path(), expected_etag).await?;
+
+        let bp_key_str = config.resolved_blueprint_key();
+        let bp_handle = bp_key_str
+            .strip_prefix("forms/")
+            .unwrap_or(&config.handle)
+            .to_owned();
+
+        let validated_bp = if let Some(mut bp) = blueprint {
+            bp.handle = bp_handle.clone();
+            bp.namespace = "forms".to_owned();
+            let resolved = bp.resolve_fields(&current.fieldsets, &current.blocks)?;
+            if config.spam.honeypot_enabled
+                && resolved
+                    .iter()
+                    .any(|rf| rf.field.handle == config.spam.honeypot_field)
+            {
+                return Err(StoreError::InvalidInput {
+                    message: format!(
+                        "honeypot field '{}' collides with a data field in blueprint '{bp_key_str}'",
+                        config.spam.honeypot_field
+                    ),
+                });
+            }
+            let mut bp_yaml =
+                serde_saphyr::to_string_with_options(&bp, frontmatter_serializer_options())?;
+            if !bp_yaml.ends_with('\n') {
+                bp_yaml.push('\n');
+            }
+            let _ = Blueprint::from_yaml_str(&bp_yaml)?;
+            Some((bp, bp_yaml))
+        } else {
+            if config.spam.honeypot_enabled
+                && let Some(existing_bp) = current.blueprints.get(&bp_key_str)
+                && let Ok(resolved) = existing_bp.resolve_fields(&current.fieldsets, &current.blocks)
+                && resolved
+                    .iter()
+                    .any(|rf| rf.field.handle == config.spam.honeypot_field)
+            {
+                return Err(StoreError::InvalidInput {
+                    message: format!(
+                        "honeypot field '{}' collides with a data field in blueprint '{bp_key_str}'",
+                        config.spam.honeypot_field
+                    ),
+                });
+            }
+            None
+        };
+
+        let form_yaml = config.to_yaml_string()?;
+        let _ = FormConfig::from_yaml_str(&form_yaml)?;
+
+        let mut next = (*current).clone();
+        let mut written_bp: Option<(SafePath, Option<Vec<u8>>)> = None;
+        if let Some((bp, bp_yaml)) = validated_bp {
+            let bp_rel = format!("blueprints/forms/{bp_handle}.yaml");
+            let bp_safe = SafePath::resolve(&self.root, &bp_rel)?;
+            let prev_bytes = tokio::fs::read(bp_safe.as_path()).await.ok();
+            let _ = self.atomic_write_with_echo(&bp_safe, bp_yaml).await?;
+            let bp_key = bp.key();
+            next.blueprints.insert(bp_key, Arc::new(bp));
+            written_bp = Some((bp_safe, prev_bytes));
+        }
+
+        let form_etag = match self.atomic_write_with_echo(&form_safe, form_yaml).await {
+            Ok(etag) => etag,
+            Err(err) => {
+                if let Some((bp_safe, prev_bytes)) = written_bp {
+                    match prev_bytes {
+                        Some(prev) => {
+                            let bp_abs = bp_safe.as_path().to_path_buf();
+                            let _ = run_blocking_io(move || {
+                                crate::fs::atomic_write_bytes(&bp_abs, &prev)
+                                    .map(|_| ())
+                                    .map_err(|e| StoreError::Io {
+                                        path: bp_abs,
+                                        source: std::io::Error::other(e.to_string()),
+                                    })
+                            })
+                            .await;
+                        }
+                        None => {
+                            let bp_abs = bp_safe.as_path().to_path_buf();
+                            let _ = run_blocking_io(move || remove_file_if_exists(&bp_abs)).await;
+                        }
+                    }
+                    self.clear_self_echo(bp_safe.relative());
+                }
+                return Err(err);
+            }
+        };
+
+        let handle = config.handle.clone();
+        let form_arc = Arc::new(config);
+        next.forms.insert(handle.clone(), Arc::clone(&form_arc));
+        next.forms.sort_keys();
+        next.form_etags.insert(handle.clone(), form_etag.clone());
+        next.rebuild_indexes_and_validation();
+        next.generation = current.generation + 1;
+        let new_generation = next.generation;
+
+        self.publish_graph_and_emit(
+            next,
+            StoreEvent::FormSaved {
+                handle,
+                generation: new_generation,
+            },
+        );
+
+        Ok((form_arc, form_etag))
+    }
+
+    /// Atomically removes `content/forms/{handle}.yaml` and its dedicated
+    /// `blueprints/forms/{handle}.yaml` (if present and unreferenced by any other form),
+    /// returning the list of removed workspace-relative POSIX paths.
+    pub async fn delete_form(
+        &self,
+        handle: &str,
+        expected_etag: Option<&str>,
+    ) -> Result<Vec<String>, StoreError> {
+        let _guard = self.write_lock.lock().await;
+        let current = self.graph.load_full();
+
+        validate_form_handle(handle)?;
+        let Some(existing) = current.forms.get(handle).cloned() else {
+            return Err(StoreError::NotFound {
+                kind: "form",
+                id: handle.to_owned(),
+            });
+        };
+
+        let form_rel = format!("content/forms/{handle}.yaml");
+        let form_safe = SafePath::resolve(&self.root, &form_rel)?;
+        verify_file_etag(form_safe.as_path(), expected_etag).await?;
+
+        self.record_self_delete(form_safe.relative());
+        let form_abs = form_safe.as_path().to_path_buf();
+        if let Err(err) = run_blocking_io(move || remove_file_if_exists(&form_abs)).await {
+            self.clear_self_echo(form_safe.relative());
+            return Err(err);
+        }
+        let mut removed_paths = vec![form_rel];
+
+        let bp_key = existing.resolved_blueprint_key();
+        let bp_shared_by_other = current
+            .forms
+            .iter()
+            .any(|(h, f)| h != handle && f.resolved_blueprint_key() == bp_key);
+        let dedicated_bp_key = format!("forms/{handle}");
+        let mut removed_bp_key: Option<String> = None;
+        let mut bp_cleanup_err: Option<StoreError> = None;
+        if bp_key == dedicated_bp_key && !bp_shared_by_other {
+            let bp_rel = format!("blueprints/forms/{handle}.yaml");
+            match SafePath::resolve(&self.root, &bp_rel) {
+                Ok(bp_safe) => {
+                    if tokio::fs::try_exists(bp_safe.as_path())
+                        .await
+                        .unwrap_or(false)
+                    {
+                        self.record_self_delete(bp_safe.relative());
+                        let bp_abs = bp_safe.as_path().to_path_buf();
+                        match run_blocking_io(move || remove_file_if_exists(&bp_abs)).await {
+                            Ok(()) => {
+                                removed_paths.push(bp_rel);
+                                removed_bp_key = Some(dedicated_bp_key);
+                            }
+                            Err(err) => {
+                                self.clear_self_echo(bp_safe.relative());
+                                bp_cleanup_err = Some(err);
+                            }
+                        }
+                    } else {
+                        removed_bp_key = Some(dedicated_bp_key);
+                    }
+                }
+                Err(err) => {
+                    bp_cleanup_err = Some(err.into());
+                }
+            }
+        }
+
+        // Always publish the updated graph once `content/forms/{handle}.yaml` has been removed
+        // so ArcSwap never stays diverged with a deleted form live in memory.
+        let mut next = (*current).clone();
+        next.forms.shift_remove(handle);
+        next.form_etags.remove(handle);
+        if let Some(key) = removed_bp_key {
+            next.blueprints.remove(&key);
+        }
+        next.rebuild_indexes_and_validation();
+        next.generation = current.generation + 1;
+        let new_generation = next.generation;
+
+        self.publish_graph_and_emit(
+            next,
+            StoreEvent::FormDeleted {
+                handle: handle.to_owned(),
+                generation: new_generation,
+            },
+        );
+
+        if let Some(err) = bp_cleanup_err {
+            return Err(err);
+        }
+
+        Ok(removed_paths)
+    }
+
     /// Validates, coerces, serializes deterministically, and atomically saves a [`GlobalSet`].
     pub async fn save_global(
         &self,
@@ -2175,6 +2555,12 @@ impl ContentStore {
             graph_hashes.insert(
                 normalize_rel_path(&tree.source_path),
                 tree.content_hash.clone(),
+            );
+        }
+        for (handle, etag) in &next.form_etags {
+            graph_hashes.insert(
+                PathBuf::from(format!("content/forms/{handle}.yaml")),
+                etag.clone(),
             );
         }
 

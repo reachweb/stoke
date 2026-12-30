@@ -1,6 +1,7 @@
 //! Flat-file CMS domain models: entries, collections, taxonomies, globals, navigations, and trees.
 
 pub mod collection;
+pub mod form;
 pub mod global;
 pub mod navigation;
 pub mod taxonomy;
@@ -16,6 +17,16 @@ use serde_json::Value;
 use crate::fs::SafePathError;
 
 pub use collection::{CollectionConfig, Entry, SortDirection};
+pub use form::{
+    AutomagicConfig, CaptchaConfig, CaptchaProvider, ConnectConfig,
+    DEFAULT_FORM_MAIL_ATTACHMENT_MAX_MB, EmailBodyMode, FormCapMode, FormConfig, FormEmailRule,
+    FormLimits, FormRuntimeStatus, FormSlackRule, FormStarterPreset, FormWebhookRule,
+    IpStorageMode, MAX_FORM_HANDLE_LEN, MAX_FORM_MAIL_ATTACHMENT_MAX_MB, MAX_FORM_TITLE_CHARS,
+    MAX_FORMS, PrivacyConfig, SpamConfig, is_allowed_email_template_path,
+    is_valid_captcha_secret_key_env, is_valid_captcha_site_key_env, is_valid_env_var_name,
+    is_valid_redirect_url, is_valid_slack_webhook_env, is_valid_webhook_secret_env,
+    validate_form_handle, validate_form_webhook_url_ssrf,
+};
 pub use global::GlobalSet;
 pub use navigation::{NavNode, NavTree};
 pub use taxonomy::{

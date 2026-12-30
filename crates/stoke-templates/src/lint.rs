@@ -1172,6 +1172,190 @@ fn validate_configured_templates(
             }
         }
     }
+
+    validate_forms_and_template_refs(graph, templates, diagnostics);
+}
+
+fn validate_forms_and_template_refs(
+    graph: &ContentGraph,
+    templates: &TemplateEngine,
+    diagnostics: &mut Vec<ValidationDiagnostic>,
+) {
+    let mut form_handles: Vec<&String> = graph.forms.keys().collect();
+    form_handles.sort();
+
+    for handle in form_handles {
+        let form = &graph.forms[handle];
+        let file = format!("content/forms/{handle}.yaml");
+
+        if !graph.blueprints.contains_key(&form.blueprint) {
+            diagnostics.push(ValidationDiagnostic {
+                severity: DiagnosticSeverity::Error,
+                category: DiagnosticCategory::Schema,
+                file: file.clone(),
+                field_path: Some("blueprint".to_owned()),
+                rule: "missing_form_blueprint".to_owned(),
+                expected: "Existing form blueprint under blueprints/forms/".to_owned(),
+                actual: truncate_actual(&form.blueprint),
+                message: format!(
+                    "Form '{handle}' references blueprint '{}' which does not exist.",
+                    form.blueprint
+                ),
+                fix_hint: format!(
+                    "Create 'blueprints/{}.yaml' or update 'blueprint' in '{file}'.",
+                    form.blueprint
+                ),
+            });
+        }
+
+        if let Some(raw_tpl) = form.automagic.template.as_deref() {
+            let tpl = raw_tpl.trim();
+            if !tpl.is_empty() && !templates.has_template(tpl) {
+                diagnostics.push(ValidationDiagnostic {
+                    severity: DiagnosticSeverity::Error,
+                    category: DiagnosticCategory::Template,
+                    file: file.clone(),
+                    field_path: Some("automagic.template".to_owned()),
+                    rule: "missing_template".to_owned(),
+                    expected: "Existing template file inside templates/".to_owned(),
+                    actual: truncate_actual(tpl),
+                    message: format!(
+                        "Form '{handle}' specifies automagic template '{tpl}' which does not exist in templates/."
+                    ),
+                    fix_hint: format!(
+                        "Create 'templates/{tpl}' or clear 'automagic.template' in '{file}'."
+                    ),
+                });
+            }
+        }
+
+        for (idx, email_rule) in form.connect.emails.iter().enumerate() {
+            if let Some(raw_tpl) = email_rule.template.as_deref() {
+                let tpl = raw_tpl.trim();
+                if !tpl.is_empty() && !templates.has_template(tpl) {
+                    diagnostics.push(ValidationDiagnostic {
+                        severity: DiagnosticSeverity::Error,
+                        category: DiagnosticCategory::Template,
+                        file: file.clone(),
+                        field_path: Some(format!("connect.emails.{idx}.template")),
+                        rule: "missing_template".to_owned(),
+                        expected: "Existing email template inside templates/".to_owned(),
+                        actual: truncate_actual(tpl),
+                        message: format!(
+                            "Form '{handle}' email rule '{}' specifies template '{tpl}' which does not exist in templates/.",
+                            email_rule.id
+                        ),
+                        fix_hint: format!(
+                            "Create 'templates/{tpl}' or switch body_mode in '{file}'."
+                        ),
+                    });
+                }
+            }
+        }
+    }
+
+    // Scan templates/ inside MiniJinja tags (`{{ ... }}`, `{% ... %}`) for static form helper calls
+    // (`form`, `form_open`, `form_fields`, `form_honeypot`, `form_errors`, `form_old`, `form_close`),
+    // skipping `{# ... #}` comments, `{% raw %}...{% endraw %}`, plain HTML/JS, and method calls
+    // like `obj.form(...)`.
+    let templates_root = templates.templates_root();
+    if !templates_root.is_dir() {
+        return;
+    }
+    let Ok(canonical_root) = std::fs::canonicalize(templates_root) else {
+        return;
+    };
+    let mut tpl_files = Vec::new();
+    let mut visited = HashSet::new();
+    visited.insert(canonical_root.clone());
+    walk_templates_for_lint(&canonical_root, &canonical_root, 0, &mut visited, &mut tpl_files);
+    tpl_files.sort_by(|a, b| a.0.cmp(&b.0));
+
+    let Ok(re) = regex::Regex::new(
+        r#"(?:^|[^A-Za-z0-9_.])(?:form|form_open|form_fields|form_honeypot|form_errors|form_old|form_close)\s*\(\s*(?:"([^"\r\n]+)"|'([^'\r\n]+)')"#,
+    ) else {
+        return;
+    };
+
+    for (rel_name, abs_path) in tpl_files {
+        let Ok(raw) = read_capped_utf8(&abs_path, MAX_TEMPLATE_SCAN_BYTES) else {
+            continue;
+        };
+        let sanitized = mask_comments_and_raw_blocks(&raw);
+        let bytes = sanitized.as_bytes();
+        let mut cursor = 0usize;
+        while cursor + 1 < bytes.len() {
+            let close_pair = if bytes[cursor] == b'{' && bytes[cursor + 1] == b'{' {
+                (b'}', b'}')
+            } else if bytes[cursor] == b'{' && bytes[cursor + 1] == b'%' {
+                (b'%', b'}')
+            } else {
+                cursor += 1;
+                continue;
+            };
+            let body_start = cursor + 2;
+            let mut end = body_start;
+            let mut in_quote: Option<u8> = None;
+            let mut escaped = false;
+            while end + 1 < bytes.len() {
+                let b = bytes[end];
+                if let Some(q) = in_quote {
+                    if escaped {
+                        escaped = false;
+                    } else if b == b'\\' {
+                        escaped = true;
+                    } else if b == q {
+                        in_quote = None;
+                    }
+                    end += 1;
+                    continue;
+                }
+                if b == b'"' || b == b'\'' {
+                    in_quote = Some(b);
+                    end += 1;
+                    continue;
+                }
+                if b == close_pair.0 && bytes[end + 1] == close_pair.1 {
+                    break;
+                }
+                end += 1;
+            }
+            if end + 1 >= bytes.len() {
+                break;
+            }
+            let tag_body = &sanitized[body_start..end];
+            for caps in re.captures_iter(tag_body) {
+                if let Some(m) = caps.get(1).or_else(|| caps.get(2)) {
+                    let handle = m.as_str();
+                    if !graph.forms.contains_key(handle) {
+                        let abs_offset = body_start + m.start();
+                        let line_num = sanitized[..abs_offset]
+                            .bytes()
+                            .filter(|&b| b == b'\n')
+                            .count()
+                            + 1;
+                        let file = format!("templates/{rel_name}");
+                        diagnostics.push(ValidationDiagnostic {
+                            severity: DiagnosticSeverity::Error,
+                            category: DiagnosticCategory::Template,
+                            file: file.clone(),
+                            field_path: Some(format!("line {line_num}")),
+                            rule: "missing_form".to_owned(),
+                            expected: "Existing form handle defined under content/forms/".to_owned(),
+                            actual: truncate_actual(handle),
+                            message: format!(
+                                "Template '{rel_name}' line {line_num} references unknown form '{handle}'."
+                            ),
+                            fix_hint: format!(
+                                "Create 'content/forms/{handle}.yaml' or update the form helper handle in '{file}'."
+                            ),
+                        });
+                    }
+                }
+            }
+            cursor = end + 2;
+        }
+    }
 }
 
 fn walk_templates_for_lint(

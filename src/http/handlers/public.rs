@@ -39,8 +39,12 @@ use crate::http::handlers::cp::assets::{
     PUBLIC_ASSET_CACHE_CONTROL, RawAssetLookup, RawAssetServeOptions, has_hidden_path_segment,
     serve_raw_asset,
 };
+use crate::http::handlers::forms::{append_clear_flash_cookie, is_https_request};
 use crate::http::handlers::http_utils::{
     extract_host, if_none_match_matches, percent_decode_utf8,
+};
+use crate::services::form_spam::{
+    FORM_FLASH_COOKIE_NAME, extract_raw_cookie, verify_flash_cookie,
 };
 use crate::state::{AppState, PreviewOverlay};
 
@@ -731,14 +735,23 @@ fn render_matched_response(
         base_vars.insert("seo_noindex".to_owned(), MiniJinjaValue::from(true));
     }
 
+    let raw_flash_cookie = extract_raw_cookie(request.headers(), FORM_FLASH_COOKIE_NAME);
+    let has_flash_cookie = raw_flash_cookie.is_some();
+    let form_flash = raw_flash_cookie
+        .as_deref()
+        .and_then(|v| verify_flash_cookie(state.signing_key(), v, now));
+
     let ctx = LazyCascadeContext::new(base_vars, lazy_entry);
-    let scope = RenderScope::new(
+    let mut scope = RenderScope::new(
         Arc::clone(&resolved.graph),
         resolved.route_match.site().handle.clone(),
         resolved.route_match.matched_path().to_owned(),
     )
     .with_include_drafts(resolved.include_drafts)
     .with_now(now);
+    if let Some(flash) = form_flash {
+        scope = scope.with_form_flash(flash);
+    }
 
     let html = match state
         .templates
@@ -773,7 +786,7 @@ fn render_matched_response(
     let etag_hex = blake3::hash(html.as_bytes()).to_hex().to_string();
     let quoted_etag = format!("\"{etag_hex}\"");
 
-    if !resolved.is_preview && if_none_match_matches(request, &etag_hex) {
+    if !resolved.is_preview && !has_flash_cookie && if_none_match_matches(request, &etag_hex) {
         let mut resp = StatusCode::NOT_MODIFIED.into_response();
         let headers = resp.headers_mut();
         if let Ok(etag_hdr) = HeaderValue::from_str(&quoted_etag) {
@@ -814,6 +827,14 @@ fn render_matched_response(
             HEADER_X_ROBOTS_TAG,
             HeaderValue::from_static("noindex, nofollow"),
         );
+    } else if has_flash_cookie {
+        headers.insert(
+            CACHE_CONTROL,
+            HeaderValue::from_static("private, no-store"),
+        );
+        if !is_head {
+            append_clear_flash_cookie(headers, is_https_request(request));
+        }
     } else {
         headers.insert(
             CACHE_CONTROL,

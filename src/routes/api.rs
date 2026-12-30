@@ -1,15 +1,25 @@
 use laravel::container::Inject;
+use laravel::http::middleware::LimitUploads;
 use laravel::http::{Json, Method, Request, Response};
 use laravel::prelude::*;
+use stoke_core::config::DEFAULT_MAX_UPLOAD_BYTES;
 
 use crate::http::errors::JsonErrorEnvelope;
-use crate::http::handlers::content_api;
+use crate::http::handlers::{content_api, forms};
 use crate::http::middleware::mcp_auth::McpBearerAuth;
+use crate::routes::web::effective_upload_limit_bytes;
 use crate::services::mcp_sinks::McpHttpRuntime;
 use crate::state::AppState;
 
 /// Register stateless API routes under `/api` (Public Content API).
 pub fn routes(route: &mut Router) {
+    routes_with_upload_limit(route, DEFAULT_MAX_UPLOAD_BYTES);
+}
+
+/// Register stateless API routes under `/api` with an explicit upload ceiling for
+/// `POST /api/v1/forms/{handle}`.
+pub fn routes_with_upload_limit(route: &mut Router, max_upload_bytes: u64) {
+    let upload_limit = LimitUploads::bytes(effective_upload_limit_bytes(max_upload_bytes));
     route.get("/version", async |state: Inject<AppState>| {
         Json(serde_json::json!({
             "brand": state.brand_name.as_ref(),
@@ -34,6 +44,11 @@ pub fn routes(route: &mut Router) {
         route.get("/navs/{handle}", content_api::show_nav);
         route.get("/search", content_api::search_content);
     });
+
+    route
+        .post("/v1/forms/{handle}", forms::submit_api)
+        .precognitive()
+        .middleware(upload_limit);
 }
 
 /// Mount the authenticated Streamable HTTP MCP endpoint at `http_path` (default `"/mcp"`)

@@ -1,6 +1,6 @@
-//! MCP `stoke://` Resource catalog, template declarations, and safe read handlers (`T3.5`, `T10.1`).
+//! MCP `stoke://` Resource catalog, template declarations, and safe read handlers (`T3.5`, `T10.1`, `T11.9`).
 //!
-//! Serves all 8 canonical Stoke MCP resources with `mcp:read` enforcement and `SafePath`
+//! Serves all 10 canonical Stoke MCP resources with `mcp:read` enforcement and `SafePath`
 //! sandboxing:
 //!
 //! 1. `stoke://site/map` (`application/json`)
@@ -11,6 +11,8 @@
 //! 6. `stoke://validation/report` (`application/json`)
 //! 7. `stoke://assets/missing-alt` (`application/json`)
 //! 8. `stoke://assets/{path}/meta` (`application/yaml`)
+//! 9. `stoke://forms/{handle}` (`application/yaml`)
+//! 10. `stoke://forms/{handle}/schema.json` (`application/schema+json`)
 
 use std::fs::File;
 use std::io::Read as _;
@@ -99,6 +101,18 @@ pub fn resource_templates() -> Vec<ResourceTemplate> {
                 "Canonical YAML 1.2 sidecar metadata (.meta/*.yaml) for an asset on the active media disk.",
             )
             .with_mime_type("application/yaml"),
+        ResourceTemplate::new("stoke://forms/{handle}", "form-config")
+            .with_title("Form Configuration YAML")
+            .with_description(
+                "Canonical YAML 1.2 flat-file form definition (content/forms/{handle}.yaml).",
+            )
+            .with_mime_type("application/yaml"),
+        ResourceTemplate::new("stoke://forms/{handle}/schema.json", "form-json-schema")
+            .with_title("Form Submission JSON Schema")
+            .with_description(
+                "Compiled Draft 2020-12 JSON Schema for a form's validated submission payload.",
+            )
+            .with_mime_type("application/schema+json"),
     ]
 }
 
@@ -146,6 +160,13 @@ pub async fn read_resource(
         ));
     }
 
+    if let Some(form_rest) = trimmed.strip_prefix("stoke://forms/") {
+        if let Some(handle) = form_rest.strip_suffix("/schema.json") {
+            return read_form_json_schema_resource(server, trimmed, handle);
+        }
+        return read_form_yaml_resource(server, trimmed, form_rest).await;
+    }
+
     if let Some(bp_rest) = trimmed.strip_prefix("stoke://blueprints/") {
         if let Some(schema_key) = bp_rest.strip_suffix("/schema.json") {
             return read_blueprint_json_schema_resource(server, trimmed, schema_key);
@@ -189,6 +210,77 @@ async fn read_or_compute_validation_report(
 
     server.store_validation_report_cache(graph_gen, tpl_epoch, report.clone());
     Ok(report)
+}
+
+fn read_form_json_schema_resource(
+    server: &StokeMcpServer,
+    full_uri: &str,
+    raw_handle: &str,
+) -> Result<ReadResourceResult, ErrorData> {
+    reject_unsafe_uri_path(raw_handle, full_uri)?;
+    let handle = raw_handle.trim().trim_matches('/');
+    let graph = server.content_store().load();
+    let form = graph.forms.get(handle).ok_or_else(|| {
+        ErrorData::resource_not_found(format!("Form '{handle}' not found."), None)
+    })?;
+    let bp_key = form.resolved_blueprint_key();
+    let blueprint = graph.blueprints.get(&bp_key).ok_or_else(|| {
+        ErrorData::resource_not_found(
+            format!("Blueprint '{bp_key}' for form '{handle}' not found."),
+            None,
+        )
+    })?;
+    let hints = build_graph_schema_hints(&graph);
+    let schema = compile_blueprint_to_json_schema(
+        blueprint,
+        &graph.fieldsets,
+        &graph.blocks,
+        &hints,
+    )
+    .map_err(|err| {
+        ErrorData::internal_error(
+            format!("Failed to compile Form JSON Schema for '{handle}': {err}"),
+            None,
+        )
+    })?;
+    let text = serde_json::to_string(&schema)
+        .map_err(|err| ErrorData::internal_error(format!("JSON serialization failed: {err}"), None))?;
+
+    Ok(ReadResourceResult::new(vec![
+        ResourceContents::text(text, full_uri).with_mime_type("application/schema+json"),
+    ]))
+}
+
+async fn read_form_yaml_resource(
+    server: &StokeMcpServer,
+    full_uri: &str,
+    raw_handle: &str,
+) -> Result<ReadResourceResult, ErrorData> {
+    reject_unsafe_uri_path(raw_handle, full_uri)?;
+    let handle = raw_handle.trim().trim_matches('/');
+    if handle.is_empty() || handle.contains('/') {
+        return Err(ErrorData::invalid_params(
+            format!("Invalid form resource URI '{full_uri}': expected 'stoke://forms/{{handle}}'."),
+            None,
+        ));
+    }
+    let graph = server.content_store().load();
+    let form = graph.forms.get(handle).ok_or_else(|| {
+        ErrorData::resource_not_found(format!("Form '{handle}' not found."), None)
+    })?;
+    // Redact webhook URL paths/queries/credentials so `mcp:read` callers cannot harvest
+    // secret webhook endpoints embedded in `content/forms/{handle}.yaml`.
+    let redacted = crate::tools::forms::redact_form_for_mcp_read(form);
+    let yaml_text = redacted.to_yaml_string().map_err(|err| {
+        ErrorData::internal_error(
+            format!("Failed to serialize form '{handle}' as YAML: {err}"),
+            None,
+        )
+    })?;
+
+    Ok(ReadResourceResult::new(vec![
+        ResourceContents::text(yaml_text, full_uri).with_mime_type("application/yaml"),
+    ]))
 }
 
 fn read_blueprint_json_schema_resource(
@@ -1122,5 +1214,41 @@ mod tests {
         )
         .await;
         assert!(denied_meta.get("error").is_some());
+    }
+
+    #[tokio::test]
+    async fn reads_form_yaml_and_json_schema_resources() {
+        let fx = build_rich_fixture(McpPolicy::default()).await;
+        let (form, bp) =
+            stoke_core::models::FormStarterPreset::Contact.scaffold("contact", "Contact", true);
+        fx.server
+            .content_store()
+            .save_form_with_blueprint(form, Some(bp), None)
+            .await
+            .expect("save contact form");
+
+        // 1. stoke://forms/contact returns canonical YAML.
+        let yaml_resp = read_resource_via_mcp(fx.server.clone(), "stoke://forms/contact").await;
+        let yaml_item = &yaml_resp["result"]["contents"][0];
+        assert_eq!(yaml_item["mimeType"], "application/yaml");
+        let yaml_text = yaml_item["text"].as_str().unwrap();
+        assert!(yaml_text.contains("handle: contact"));
+        assert!(yaml_text.contains("title: Contact"));
+
+        // 2. stoke://forms/contact/schema.json returns compiled Draft 2020-12 JSON Schema.
+        let schema_resp =
+            read_resource_via_mcp(fx.server.clone(), "stoke://forms/contact/schema.json").await;
+        let schema_item = &schema_resp["result"]["contents"][0];
+        assert_eq!(schema_item["mimeType"], "application/schema+json");
+        let schema: Value = serde_json::from_str(schema_item["text"].as_str().unwrap()).unwrap();
+        assert_eq!(
+            schema["$schema"],
+            "https://json-schema.org/draft/2020-12/schema"
+        );
+        assert!(schema["properties"]["email"].is_object());
+
+        // 3. Traversal rejected with INVALID_PARAMS (-32602).
+        let bad = read_resource_via_mcp(fx.server.clone(), "stoke://forms/../secret").await;
+        assert_eq!(bad["error"]["code"], -32602);
     }
 }

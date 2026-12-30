@@ -300,7 +300,8 @@ fn check_compose_worker_queues(root: &Path, out: &mut Vec<UpgradeAdvisory>) {
             continue;
         };
         if contents.contains("queue:work")
-            && (!contents.contains("webhooks")
+            && (!contents.contains("mail")
+                || !contents.contains("webhooks")
                 || !contents.contains("ai")
                 || !contents.contains("git"))
         {
@@ -309,9 +310,9 @@ fn check_compose_worker_queues(root: &Path, out: &mut Vec<UpgradeAdvisory>) {
                 code: "outdated_worker_queues".to_owned(),
                 path: Some(rel.to_owned()),
                 message: format!(
-                    "`{rel}` runs `queue:work` without subscribing to all Stoke queues (`default,workflows,webhooks,ai,git`)."
+                    "`{rel}` runs `queue:work` without subscribing to all Stoke queues (`default,mail,workflows,webhooks,ai,git`)."
                 ),
-                hint: "Update worker commands to `stoke queue:work --queue=default,workflows,webhooks,ai,git` so scheduled publishes, webhooks, background AI, and Git sync jobs all drain.".to_owned(),
+                hint: "Update worker commands to `stoke queue:work --queue=default,workflows,webhooks,mail,ai,git` so scheduled publishes, form emails, webhooks, background AI, and Git sync jobs all drain.".to_owned(),
             });
         }
     }

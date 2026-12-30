@@ -1,6 +1,6 @@
 ---
 name: stoke-blueprints
-description: Author or modify Stoke CMS YAML Blueprints, Fieldsets, and global Block schemas. Use when creating or editing files under blueprints/, fieldsets/, or blocks/, configuring any of the 18 fieldtypes, writing show_when/hide_when conditions, adding validation rules, or fixing BLUEPRINT_VALIDATION_FAILED diagnostics.
+description: Author or modify Stoke CMS YAML Blueprints, Fieldsets, Form schemas, and global Block schemas. Use when creating or editing files under blueprints/, fieldsets/, or blocks/, configuring any of the 20 fieldtypes or Presentation layout items, writing show_when/hide_when conditions, adding validation rules, or fixing BLUEPRINT_VALIDATION_FAILED diagnostics.
 ---
 
 # Stoke Blueprints, Fieldsets & Global Blocks
@@ -14,6 +14,7 @@ Blueprints compile deterministically into **JSON Schema Draft 2020-12** at runti
 | Collection blueprint | `blueprints/collections/<collection>/<handle>.yaml` | `collections/<collection>/<handle>` |
 | Taxonomy blueprint | `blueprints/taxonomies/<taxonomy>/<handle>.yaml` | `taxonomies/<taxonomy>/<handle>` |
 | Global set blueprint | `blueprints/globals/<handle>.yaml` | `globals/<handle>` |
+| Form blueprint | `blueprints/forms/<handle>.yaml` | `forms/<handle>` (form-safe fieldtypes only) |
 | Reusable fieldset | `fieldsets/<handle>.yaml` | `<handle>` |
 | Global block schema | `blocks/<handle>.yaml` | `<handle>` (namespace `blocks`) |
 
@@ -26,28 +27,33 @@ Blueprints compile deterministically into **JSON Schema Draft 2020-12** at runti
 - **Reserved block handles:** Global block schemas under `blocks/` **cannot** declare top-level fields named `id`, `type`, or `enabled` (reserved by the Replicator/Aesop block envelope).
 - **Depth caps:** Maximum fieldset `import:` depth is `8`; maximum container nesting depth across `group`/`replicator`/`aesop` is `8`. Circular fieldset imports and circular block references fail load; diamond DAGs are allowed.
 
-## All 18 Native Fieldtypes
+## All 20 Native Fieldtypes & Presentation Layout Items
 
 | `type` | Stored Value | Supported `config:` Keys |
 | :--- | :--- | :--- |
-| `text` | Single-line string | — |
-| `textarea` | Multi-line string | — |
-| `markdown` | Raw Markdown string | — |
-| `aesop` | ProseMirror JSON + inline `Set` blocks (`Vec<AesopNode>`) | `sets: [block_handle, ...]`, `allow_markdown_input: bool` (default `true`) |
-| `replicator` | Ordered array of modular blocks (`Vec<ReplicatorBlock>`) | `blocks: [block_handle, ...]`, `min_items`, `max_items` |
-| `slug` | URL slug (`^[a-z0-9]+(?:-[a-z0-9]+)*$`) | — |
-| `number` | Float or integer | `integer: bool`, `step: number` |
-| `toggle` | Boolean (`true` / `false`) | — |
-| `select` | Single string or string list | `options: { key: "Label" }` or `["a", "b"]`, `multiple: bool` (default `false`) |
-| `checkboxes` | Unique string list (always multi) | `options: { key: "Label" }` or `["a", "b"]` |
-| `date` | `YYYY-MM-DD` or RFC 3339 date-time | `time_enabled: bool` (default `false`) |
-| `asset` | Asset path string (default single) or list | `disk: "public"`, `multiple: bool`, `min_items`, `max_items` |
-| `entries` | Entry ULID/slug list (default multi) or single | `collections: ["articles"]`, `multiple: bool`, `min_items`, `max_items` |
-| `terms` | Term slug/ULID list (default multi) or single | `taxonomies: ["tags"]`, `multiple: bool`, `min_items`, `max_items` |
-| `link` | Discriminated object (`kind: url \| entry \| email`) | `collections: ["pages"]` |
-| `code` | Source code string | `language: "rust"` |
+| `text` | Single-line string | `input_type: text \| email \| tel \| url \| hidden`, `placeholder`, `autocomplete`, `international`, `default_country`, `from_query` |
+| `textarea` | Multi-line string | `rows`, `placeholder` |
+| `markdown` | Raw Markdown string *(CMS-only)* | — |
+| `aesop` | ProseMirror JSON + inline `Set` blocks *(CMS-only)* | `sets: [block_handle, ...]`, `allow_markdown_input: bool` (default `true`) |
+| `replicator` | Ordered array of modular blocks *(CMS-only)* | `blocks: [block_handle, ...]`, `min_items`, `max_items` |
+| `slug` | URL slug (`^[a-z0-9]+(?:-[a-z0-9]+)*$`) *(CMS-only)* | — |
+| `number` | Float or integer | `integer: bool`, `step: number`, `display: number \| counter \| currency \| rating \| scale`, `currency`, `prefix`, `low_label`, `high_label` |
+| `toggle` | Boolean (`true` / `false`) | `display: switch \| yes_no \| consent`, `consent_markdown` |
+| `select` | Single string or string list | `display: dropdown \| combobox \| radio`, `options: { key: "Label" }` or `["a", "b"]`, `multiple: bool` (default `false`), `searchable: bool` |
+| `checkboxes` | Unique string list (always multi) | `display: checkboxes \| ranking`, `options: { key: "Label" }` or `["a", "b"]` |
+| `date` | `YYYY-MM-DD` or RFC 3339 date-time | `mode: single \| range`, `time_enabled: bool` (default `false`), `min_date`, `max_date` |
+| `time` | Standalone wall-clock `HH:MM` or `HH:MM:SS` | `format: 12h \| 24h`, `min_time`, `max_time`, `step_minutes` |
+| `file` | Untrusted visitor upload file ID(s) *(isolated from CMS assets)* | `max_files`, `max_size_mb`, `allowed_extensions`, `allowed_mimes`, `storage_mode: private \| ephemeral_email_only` |
+| `asset` | Asset path string (default single) or list *(CMS-only)* | `disk: "public"`, `multiple: bool`, `min_items`, `max_items` |
+| `entries` | Entry ULID/slug list (default multi) or single *(CMS-only)* | `collections: ["articles"]`, `multiple: bool`, `min_items`, `max_items` |
+| `terms` | Term slug/ULID list (default multi) or single *(CMS-only)* | `taxonomies: ["tags"]`, `multiple: bool`, `min_items`, `max_items` |
+| `link` | Discriminated object (`kind: url \| entry \| email`) *(CMS-only)* | `collections: ["pages"]` |
+| `code` | Source code string *(CMS-only)* | `language: "rust"` |
 | `color` | Hex string (`#RGB`, `#RRGGBB`, `#RRGGBBAA`) | `presets: ["#C84E1D", "#1C1917"]` |
 | `group` | Nested keyed object | `fields: [...]` (inline fields or `import:` directives) |
+
+- **Form-safe allowlist (`blueprints/forms/*.yaml`):** Forms reject admin-only CMS fieldtypes (`aesop`, `replicator`, `entries`, `terms`, `asset`, `slug`, `code`, `markdown`, `link`).
+- **Non-data `Presentation` layout items:** Add `- presentation: heading | paragraph | divider | spacer` (with `text`, `level`, optional `show_when`/`hide_when`) inside any section `fields:` array. Presentation items carry no submitted value and are omitted from JSON Schema `properties` and submission rows.
 
 Multiplicity precedence for `asset`, `entries`, and `terms`: explicit `config.multiple` wins -> `max_items: 1` forces single -> `max_items > 1` or `min_items` forces list -> defaults (`asset` = single, `entries`/`terms` = list).
 
@@ -56,10 +62,12 @@ Multiplicity precedence for `asset`, `entries`, and `terms`: explicit `config.mu
 Every rule uses tagged object syntax (`- rule: <name>`):
 
 - `required` — non-empty when visible (shorthand: `required: true` on field)
+- `accepted` — explicit boolean `true` (GDPR / consent toggles)
 - `min_length: { value: N }` / `max_length: { value: N }` — Unicode character bounds
 - `min: { value: N }` / `max: { value: N }` — numeric bounds
 - `regex: { pattern: "...", message: "..." }` — compiled with Rust `regex` at schema load
 - `email` — structural email check
+- `phone` — 7–15 ASCII digits with optional leading `+` and standard phone separators
 - `url` — absolute `http(s)://` URL or site-relative `/path`
 - `unique_in_collection` — unique across sibling entries in the same `(collection, site)`
 - `allowed_values: { values: ["a", "b"] }` — explicit string allowlist

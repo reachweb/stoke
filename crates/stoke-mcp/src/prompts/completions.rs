@@ -200,6 +200,15 @@ async fn complete_resource_template_argument(
             }
             _ => paginate_completions(Vec::new()),
         },
+        "stoke://forms/{handle}" | "stoke://forms/{handle}/schema.json" => match arg_name {
+            "handle" => {
+                let graph = server.content_store().load();
+                let mut handles: Vec<String> = graph.forms.keys().cloned().collect();
+                handles.sort();
+                paginate_completions(filter_prefix(handles, arg_value.trim()))
+            }
+            _ => paginate_completions(Vec::new()),
+        },
         "stoke://templates/{path}" => match arg_name {
             "path" => {
                 let templates_engine = Arc::clone(server.templates());

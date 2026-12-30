@@ -2,7 +2,7 @@
 //! cross-graph referential hooks.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::{Arc, LazyLock};
+use std::sync::{Arc, LazyLock, Mutex};
 
 use chrono::{DateTime, NaiveDate, SecondsFormat};
 use indexmap::IndexMap;
@@ -11,17 +11,18 @@ use serde_json::Value;
 
 use crate::schema::blueprint::{
     Blueprint, BlueprintError, BlueprintFieldEntry, FieldDefinition, FieldType, MAX_IMPORT_DEPTH,
-    MAX_NESTING_DEPTH, ValidationRule,
+    MAX_NESTING_DEPTH, ValidationRule, is_valid_phone_number, is_valid_wall_clock_time,
 };
 use crate::schema::condition::ConditionContext;
 use crate::schema::field_value::{AesopNode, FieldValue, RESERVED_REPLICATOR_KEYS};
 use crate::schema::fieldset::Fieldset;
 use crate::validation::diagnostic::{
-    ValidationDiagnostic, allowed_mime_types_error, color_format_error, date_format_error,
-    email_error, enum_error, hidden_field_has_value_warning, join_field_path, join_index_path,
-    max_items_error, max_length_error, max_value_error, min_items_error, min_length_error,
-    min_value_error, multiple_of_error, reference_not_found_error, regex_error, required_error,
-    reserved_key_error, schema_error, slug_format_error, summarize_field_value, type_error,
+    ValidationDiagnostic, accepted_error, allowed_mime_types_error, color_format_error,
+    date_format_error, email_error, enum_error, hidden_field_has_value_warning, join_field_path,
+    join_index_path, max_items_error, max_length_error, max_value_error, min_items_error,
+    min_length_error, min_value_error, multiple_of_error, phone_error, reference_not_found_error,
+    regex_error, required_error, reserved_key_error, schema_error, slug_format_error,
+    summarize_field_value, time_format_error, time_range_error, type_error,
     unique_in_collection_error, unique_items_error, unknown_block_type_error, unknown_field_error,
     url_error,
 };
@@ -32,6 +33,30 @@ static SLUG_REGEX: LazyLock<Regex> =
 static COLOR_REGEX: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"^#([0-9a-fA-F]{3}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$").expect("valid color regex")
 });
+
+/// Bounded cache of compiled user Blueprint regex patterns (prevents repeated NFA compilation
+/// on public form submission / Precognition traffic while bounding memory to 512 entries).
+static COMPILED_REGEX_CACHE: LazyLock<Mutex<HashMap<String, Regex>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+fn compile_cached_regex(pattern: &str) -> Result<Regex, regex::Error> {
+    if let Ok(guard) = COMPILED_REGEX_CACHE.lock()
+        && let Some(re) = guard.get(pattern)
+    {
+        return Ok(re.clone());
+    }
+    let compiled = RegexBuilder::new(pattern)
+        .size_limit(1 << 20)
+        .dfa_size_limit(1 << 20)
+        .build()?;
+    if let Ok(mut guard) = COMPILED_REGEX_CACHE.lock() {
+        if guard.len() >= 512 {
+            guard.clear();
+        }
+        guard.insert(pattern.to_owned(), compiled.clone());
+    }
+    Ok(compiled)
+}
 
 /// Asset metadata returned by [`ReferentialLookup::asset_info`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -279,9 +304,15 @@ fn validate_value_at_depth(
             .validate
             .iter()
             .any(|r| matches!(r, ValidationRule::Required));
+    let has_accepted = field
+        .validate
+        .iter()
+        .any(|r| matches!(r, ValidationRule::Accepted));
 
     let Some(val) = value else {
-        if is_required {
+        if has_accepted {
+            diagnostics.push(accepted_error(&ctx.file, field_path, "null".to_owned()));
+        } else if is_required {
             diagnostics.push(required_error(
                 &ctx.file,
                 field_path,
@@ -294,7 +325,9 @@ fn validate_value_at_depth(
     };
 
     if matches!(val, FieldValue::Null) {
-        if is_required {
+        if has_accepted {
+            diagnostics.push(accepted_error(&ctx.file, field_path, "null".to_owned()));
+        } else if is_required {
             diagnostics.push(required_error(
                 &ctx.file,
                 field_path,
@@ -307,6 +340,15 @@ fn validate_value_at_depth(
     }
 
     // 3. Required empty-value check on matching scalar/container types.
+    if has_accepted && !matches!(val, FieldValue::Bool(true)) {
+        diagnostics.push(accepted_error(
+            &ctx.file,
+            field_path,
+            summarize_field_value(val),
+        ));
+        return;
+    }
+
     if is_required && is_required_value_empty(field, val) {
         diagnostics.push(required_error(
             &ctx.file,
@@ -372,7 +414,7 @@ fn validate_value_at_depth(
         }
 
         FieldType::Toggle => {
-            if !matches!(val, FieldValue::Bool(_)) {
+            let FieldValue::Bool(flag) = val else {
                 diagnostics.push(type_error(
                     &ctx.file,
                     field_path,
@@ -381,6 +423,13 @@ fn validate_value_at_depth(
                     summarize_field_value(val),
                 ));
                 return;
+            };
+            if has_accepted && !*flag {
+                diagnostics.push(accepted_error(
+                    &ctx.file,
+                    field_path,
+                    summarize_field_value(val),
+                ));
             }
             check_unique_in_collection(field, val, field_path, ctx, diagnostics);
         }
@@ -393,12 +442,20 @@ fn validate_value_at_depth(
             validate_date_field(field, val, field_path, ctx, diagnostics);
         }
 
+        FieldType::Time => {
+            validate_time_field(field, val, field_path, ctx, diagnostics);
+        }
+
         FieldType::Select | FieldType::Checkboxes => {
             validate_enum_field(field, val, field_path, ctx, diagnostics);
         }
 
         FieldType::Asset | FieldType::Entries | FieldType::Terms => {
             validate_reference_field(field, val, field_path, ctx, diagnostics);
+        }
+
+        FieldType::File => {
+            validate_file_field(field, val, field_path, ctx, diagnostics);
         }
 
         FieldType::Link => {
@@ -427,11 +484,13 @@ fn is_required_value_empty(field: &FieldDefinition, val: &FieldValue) -> bool {
         | FieldType::Markdown
         | FieldType::Slug
         | FieldType::Code
-        | FieldType::Color => matches!(val, FieldValue::String(s) if s.trim().is_empty()),
+        | FieldType::Color
+        | FieldType::Time => matches!(val, FieldValue::String(s) if s.trim().is_empty()),
 
         FieldType::Select
         | FieldType::Checkboxes
         | FieldType::Asset
+        | FieldType::File
         | FieldType::Entries
         | FieldType::Terms => {
             if field.is_multiple() {
@@ -512,11 +571,7 @@ fn validate_string_rules(
                     diagnostics.push(max_length_error(&ctx.file, field_path, *value, char_len, s));
                 }
             }
-            ValidationRule::Regex { pattern, message } => match RegexBuilder::new(pattern)
-                .size_limit(1 << 20)
-                .dfa_size_limit(1 << 20)
-                .build()
-            {
+            ValidationRule::Regex { pattern, message } => match compile_cached_regex(pattern) {
                 Ok(re) => {
                     if !re.is_match(s) {
                         diagnostics.push(regex_error(
@@ -541,6 +596,11 @@ fn validate_string_rules(
             ValidationRule::Email => {
                 if !is_valid_email(s) {
                     diagnostics.push(email_error(&ctx.file, field_path, s));
+                }
+            }
+            ValidationRule::Phone => {
+                if !is_valid_phone_number(s) {
+                    diagnostics.push(phone_error(&ctx.file, field_path, s));
                 }
             }
             ValidationRule::Url => {
@@ -666,6 +726,120 @@ fn validate_number_field(
     check_unique_in_collection(field, val, field_path, ctx, diagnostics);
 }
 
+fn validate_time_field(
+    field: &FieldDefinition,
+    val: &FieldValue,
+    field_path: &str,
+    ctx: &ValidationContext<'_>,
+    diagnostics: &mut Vec<ValidationDiagnostic>,
+) {
+    let FieldValue::String(s) = val else {
+        diagnostics.push(type_error(
+            &ctx.file,
+            field_path,
+            "time string (HH:MM or HH:MM:SS)",
+            val.type_name(),
+            summarize_field_value(val),
+        ));
+        return;
+    };
+    if !is_valid_wall_clock_time(s) {
+        diagnostics.push(time_format_error(&ctx.file, field_path, s));
+        return;
+    }
+
+    let normalize_hms = |t: &str| -> String {
+        if t.len() == 5 {
+            format!("{t}:00")
+        } else {
+            t.to_owned()
+        }
+    };
+    let norm = normalize_hms(s);
+    if let Some(min_t) = field.config.get("min_time").and_then(Value::as_str)
+        && is_valid_wall_clock_time(min_t)
+        && norm < normalize_hms(min_t)
+    {
+        diagnostics.push(time_range_error(&ctx.file, field_path, "min_time", min_t, s));
+    }
+    if let Some(max_t) = field.config.get("max_time").and_then(Value::as_str)
+        && is_valid_wall_clock_time(max_t)
+        && norm > normalize_hms(max_t)
+    {
+        diagnostics.push(time_range_error(&ctx.file, field_path, "max_time", max_t, s));
+    }
+    validate_string_rules(s, field, field_path, true, ctx, diagnostics);
+    check_unique_in_collection(field, val, field_path, ctx, diagnostics);
+}
+
+fn validate_file_field(
+    field: &FieldDefinition,
+    val: &FieldValue,
+    field_path: &str,
+    ctx: &ValidationContext<'_>,
+    diagnostics: &mut Vec<ValidationDiagnostic>,
+) {
+    if field.is_multiple() {
+        let FieldValue::List(items) = val else {
+            diagnostics.push(type_error(
+                &ctx.file,
+                field_path,
+                "list of file references",
+                val.type_name(),
+                summarize_field_value(val),
+            ));
+            return;
+        };
+        validate_item_bounds(field, items.len(), field_path, val, ctx, diagnostics);
+        for (idx, item) in items.iter().enumerate() {
+            let item_path = join_index_path(field_path, idx);
+            match item {
+                FieldValue::String(s) if !s.trim().is_empty() => {}
+                FieldValue::String(_) => {
+                    diagnostics.push(required_error(
+                        &ctx.file,
+                        &item_path,
+                        &field.handle,
+                        "non-empty file reference",
+                        "\"\"",
+                    ));
+                }
+                other => {
+                    diagnostics.push(type_error(
+                        &ctx.file,
+                        &item_path,
+                        "file reference string",
+                        other.type_name(),
+                        summarize_field_value(other),
+                    ));
+                }
+            }
+        }
+    } else {
+        match val {
+            FieldValue::String(s) if !s.trim().is_empty() => {}
+            FieldValue::String(_) => {
+                diagnostics.push(required_error(
+                    &ctx.file,
+                    field_path,
+                    &field.handle,
+                    "non-empty file reference",
+                    "\"\"",
+                ));
+            }
+            other => {
+                diagnostics.push(type_error(
+                    &ctx.file,
+                    field_path,
+                    "file reference string",
+                    other.type_name(),
+                    summarize_field_value(other),
+                ));
+            }
+        }
+    }
+}
+
 fn validate_date_field(
     field: &FieldDefinition,
     val: &FieldValue,
@@ -723,7 +897,16 @@ fn validate_date_field(
                 false
             }
             FieldValue::String(s) => {
-                if parse_strict_iso_date(s).is_some() {
+                let is_range_mode =
+                    field.config.get("mode").and_then(Value::as_str) == Some("range");
+                if is_range_mode
+                    && let Some((start_s, end_s)) = s.split_once("..")
+                    && let (Some(start_d), Some(end_d)) =
+                        (parse_strict_iso_date(start_s), parse_strict_iso_date(end_s))
+                    && start_d <= end_d
+                {
+                    true
+                } else if parse_strict_iso_date(s).is_some() {
                     true
                 } else {
                     diagnostics.push(date_format_error(&ctx.file, field_path, false, s));
@@ -1739,11 +1922,21 @@ fn validate_item_bounds(
         .get("min_items")
         .and_then(Value::as_u64)
         .and_then(|v| usize::try_from(v).ok());
-    let mut max_bound: Option<usize> = field
-        .config
-        .get("max_items")
-        .and_then(Value::as_u64)
-        .and_then(|v| usize::try_from(v).ok());
+    let mut max_bound: Option<usize> = match (
+        field
+            .config
+            .get("max_items")
+            .and_then(Value::as_u64)
+            .and_then(|v| usize::try_from(v).ok()),
+        field
+            .config
+            .get("max_files")
+            .and_then(Value::as_u64)
+            .and_then(|v| usize::try_from(v).ok()),
+    ) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, b) => a.or(b),
+    };
 
     for rule in &field.validate {
         match rule {
@@ -1924,6 +2117,7 @@ fn expand_group_entries_into(
                 seen_handles.insert(cloned.handle.clone(), source);
                 out.push(cloned);
             }
+            BlueprintFieldEntry::Presentation(_) => {}
             BlueprintFieldEntry::Import { import, prefix } => {
                 if let Some(pos) = active_fieldsets.iter().position(|h| h == import) {
                     let mut cycle = active_fieldsets[pos..].to_vec();

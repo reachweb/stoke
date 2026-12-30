@@ -47,6 +47,7 @@ laravel-rust = { version = "0.7.0", default-features = false, features = [
     "reverb",
     "s3",
 ] }
+lettre = { version = "0.11", default-features = false, features = ["smtp-transport", "pool", "hostname", "tokio1", "tokio1-rustls", "aws-lc-rs", "webpki-roots"] }
 minijinja = { version = "2.24", features = ["preserve_order", "json", "loader", "loop_controls", "urlencode", "fuel"] }
 notify = "9.0"
 notify-debouncer-full = "0.8"
@@ -224,6 +225,30 @@ path = "tests/agent_benchmark/zero_to_site.rs"
 name = "static_export"
 path = "tests/integration/static_export.rs"
 
+[[test]]
+name = "form_submissions_store"
+path = "tests/integration/form_submissions_store.rs"
+
+[[test]]
+name = "public_forms"
+path = "tests/integration/public_forms.rs"
+
+[[test]]
+name = "form_connect"
+path = "tests/integration/form_connect.rs"
+
+[[test]]
+name = "form_templates_automagic"
+path = "tests/integration/form_templates_automagic.rs"
+
+[[test]]
+name = "cp_forms"
+path = "tests/integration/cp_forms.rs"
+
+[[test]]
+name = "cp_form_submissions"
+path = "tests/integration/cp_form_submissions.rs"
+
 [[bench]]
 name = "content_engine"
 harness = false
@@ -239,6 +264,7 @@ hex.workspace = true
 hmac.workspace = true
 indexmap.workspace = true
 laravel-rust.workspace = true
+lettre.workspace = true
 minijinja.workspace = true
 reqwest.workspace = true
 rusqlite.workspace = true

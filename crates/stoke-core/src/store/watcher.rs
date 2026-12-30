@@ -361,6 +361,7 @@ pub fn classify_relative_path(rel_path: &Path) -> WatchClassification {
         ["content", "trees", ..]
         | ["content", "taxonomies", ..]
         | ["content", "globals", ..]
+        | ["content", "forms", ..]
             if parts.len() >= 3 && filename.ends_with(".yaml") =>
         {
             WatchClassification::FullRebuild
@@ -694,6 +695,12 @@ fn collect_startup_baseline(
         if let Some(rel) = normalize_relative_path(&tree.source_path) {
             baseline.insert(rel, tree.content_hash.clone());
         }
+    }
+    for (handle, etag) in &graph.form_etags {
+        baseline.insert(
+            PathBuf::from(format!("content/forms/{handle}.yaml")),
+            etag.clone(),
+        );
     }
 
     // Hash small config, collection/taxonomy manifests, and schema YAML files.
