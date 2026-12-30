@@ -21,8 +21,8 @@ Update counts and statuses as tasks are completed. Pick the first unchecked task
 | **Phase 6** | End-to-End Agent Benchmark, Security Hardening & Production Readiness | `1R + 5T` | 6 | `6 / 6` | `Complete` |
 | **v0.2** | Visual Click-to-Edit Overlays in Split-Screen Live Preview | `1T` | 1 | `1 / 1` | `Complete` |
 | **Phase 10** | MCP Prompts, `update_asset_meta` & Durable Bulk AI Workflows | `1R + 6T` | 7 | `7 / 7` | `Complete` |
-| **Phase 11** | Forms Engine (Forms 2.0 + Easy Forms), Automagic URLs, Connect, Anti-Spam & MCP | `1R + 9T` | 10 | `1 / 10` | `In Progress` |
-| **Total** | **All Phases + v0.2 + Phases 10–11** | **`11R + 73T`** | **84** | **`75 / 84`** | **`In Progress`** |
+| **Phase 11** | Forms Engine (Forms 2.0 + Easy Forms), Automagic URLs, Connect, Anti-Spam & MCP | `1R + 9T` | 10 | `3 / 10` | `In Progress` |
+| **Total** | **All Phases + v0.2 + Phases 10–11** | **`11R + 73T`** | **84** | **`77 / 84`** | **`In Progress`** |
 
 ---
 
@@ -2119,7 +2119,7 @@ All prompts below follow the locked **`Stoke: Ink and Coral`** Design Guide (`01
 
 ##### Wave 1 — Core Schema, Reuse-First Fieldtypes & Operational Storage
 
-- [ ] **T11.1 — Extend Core Blueprints (`File`, `Time`, `Presentation`, `Accepted`/`Phone`) & Add Flat-File Form Models (`stoke-core`)**
+- [x] **T11.1 — Extend Core Blueprints (`File`, `Time`, `Presentation`, `Accepted`/`Phone`) & Add Flat-File Form Models (`stoke-core`)**
   - **Depends on:** R11.1, T1.4, T1.7
   - **Files:** `crates/stoke-core/src/schema/{blueprint,field_value,validation,json_schema}.rs`, `crates/stoke-core/src/models/{form,mod}.rs`, `crates/stoke-core/src/store/{content_store,graph,watcher}.rs`, `crates/stoke-git/src/repo.rs`, `resources/js/types/blueprint.ts`, `resources/js/lib/fieldTypeIcon.ts`, `resources/js/components/fields/{FieldRenderer,TimeField,FileField}.tsx`, `docs/BLUEPRINT_REFERENCE.md`
   - **Steps:**
@@ -2128,7 +2128,7 @@ All prompts below follow the locked **`Stoke: Ink and Coral`** Design Guide (`01
     3. Add `FormConfig` (`content/forms/<handle>.yaml`), `blueprints/forms/<handle>.yaml` namespace resolution (enforcing the form-safe fieldtype allowlist), atomic `ContentStore::{save_form, delete_form}` (with loader-limit guards from `V2.4`), `ContentGraph` form indexing, `ContentWatcher` hot reload, and `stoke-git` allowlist inclusion for `content/forms/` and `blueprints/forms/` (while keeping `storage/app/private/form-uploads/` strictly excluded).
   - **Verification:** `cargo test -p stoke-core -p stoke-git`, `npm run typecheck && npm test` pass with zero warnings; round-trip YAML tests confirm zero-byte Git diffs and rejection of admin-only fieldtypes inside `blueprints/forms/`.
 
-- [ ] **T11.2 — Add Submissions Operational SQL Tables, Transactional Repository, Private Upload Storage, Retention Pruner & Export**
+- [x] **T11.2 — Add Submissions Operational SQL Tables, Transactional Repository, Private Upload Storage, Retention Pruner & Export**
   - **Depends on:** R11.1, T11.1
   - **Files:** `database/migrations/2026_12_30_000017_create_forms_tables.rs`, `src/models/{form_submission,form_submission_file,form_delivery,form_submission_note,mod}.rs`, `src/services/form_submissions.rs`, `src/services/form_uploads.rs`, `src/console/prune.rs`, `src/console/upgrade.rs`, `tests/integration/form_submissions_store.rs`
   - **Steps:**
