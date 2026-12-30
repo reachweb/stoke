@@ -2273,6 +2273,7 @@ fn find_unknown_config_key(
         "http_path",
         "allowed_origins",
         "draft_only_policy",
+        "allow_submissions_stdio",
         "rate_limit_rpm",
     ];
     const AI_KEYS: &[&str] = &[
