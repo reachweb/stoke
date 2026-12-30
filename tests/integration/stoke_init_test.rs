@@ -987,6 +987,51 @@ async fn stoke_new_aborts_on_non_empty_folder_or_file_before_prompting() {
     file_res.assert_exit_code(1);
     file_res.assert_error_output_contains("not a directory");
     assert_eq!(fs::read_to_string(&file_path).unwrap(), "precious data");
+
+    // 4. `..` through a non-existent segment (`ghost/..`) must abort before prompting and
+    //    must neither create `ghost/` nor scaffold into the non-empty parent directory.
+    let ghost_parent_str = non_empty
+        .path()
+        .join("ghost")
+        .join("..")
+        .to_string_lossy()
+        .into_owned();
+    let ghost_res = cli_app.command_args(["new", &ghost_parent_str]).await;
+    ghost_res.assert_exit_code(1);
+    ghost_res.assert_error_output_contains("non-existent");
+    assert!(!non_empty.path().join("ghost").exists());
+    assert!(!non_empty.path().join("config/stoke.yaml").exists());
+
+    // 5. Broken symlink ancestor (`broken-link/my-site`) and trailing slash (`broken-link/`)
+    //    must abort before prompting.
+    #[cfg(unix)]
+    {
+        let broken = parent.path().join("broken-link");
+        std::os::unix::fs::symlink(parent.path().join("does-not-exist"), &broken).unwrap();
+
+        let under_broken = broken.join("my-site").to_string_lossy().into_owned();
+        let broken_anc_res = cli_app.command_args(["new", &under_broken]).await;
+        broken_anc_res.assert_exit_code(1);
+        broken_anc_res.assert_error_output_contains("broken symlink");
+
+        let broken_trailing = format!("{}/", broken.display());
+        let broken_trail_res = cli_app.command_args(["new", &broken_trailing]).await;
+        broken_trail_res.assert_exit_code(1);
+        broken_trail_res.assert_error_output_contains("broken symlink");
+    }
+
+    // 6. Malformed `--admin-email` rejected by `/cp/login` aborts up front before prompting.
+    let fresh_target = parent
+        .path()
+        .join("never-created")
+        .to_string_lossy()
+        .into_owned();
+    let bad_email_res = cli_app
+        .command_args(["new", &fresh_target, "--admin-email", "ada@-example.com"])
+        .await;
+    bad_email_res.assert_exit_code(1);
+    bad_email_res.assert_error_output_contains("Invalid email address");
+    assert!(!parent.path().join("never-created").exists());
 }
 
 #[tokio::test]

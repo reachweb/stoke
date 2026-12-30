@@ -5,6 +5,8 @@
 //! masked `console.password(...)` when `--password` is omitted to avoid shell-history exposure)
 //! and supporting interactive RBAC role selection via `console.multiselect(...)`.
 
+use std::fmt;
+
 use laravel::console::{Choice, Console, PromptError, clap};
 use laravel::db;
 use laravel::hash::MAX_PASSWORD_BYTES;
@@ -20,7 +22,7 @@ pub const MIN_PASSWORD_LEN: usize = 12;
 pub const MAX_USER_NAME_LEN: usize = 255;
 
 /// CLI command creating a Stoke Control Panel user (`stoke user:create --super`).
-#[derive(Debug, Clone, clap::Parser)]
+#[derive(Clone, clap::Parser)]
 #[command(
     name = "user:create",
     alias = "stoke:user:create",
@@ -56,63 +58,43 @@ pub struct UserCreateCommand {
     pub json: bool,
 }
 
+impl fmt::Debug for UserCreateCommand {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("UserCreateCommand")
+            .field("name", &self.name)
+            .field("email", &self.email)
+            .field("password", &self.password.as_ref().map(|_| "[REDACTED]"))
+            .field("super_admin", &self.super_admin)
+            .field("roles", &self.roles)
+            .field("select_roles", &self.select_roles)
+            .field("json", &self.json)
+            .finish()
+    }
+}
+
 #[laravel::console::command]
 impl UserCreateCommand {
     async fn handle(self, console: &mut Console) -> laravel::Result<u8> {
-        let name = match self.name {
-            Some(raw) => match validate_user_name(&raw) {
-                Ok(valid) => valid,
-                Err(msg) => {
-                    console.error(msg);
-                    return Ok(1);
-                }
-            },
-            None => match console
-                .ask("Name")
-                .placeholder("Ada Lovelace")
-                .required(true)
-                .validate(|value: &String| validate_user_name(value).map(|_| ()))
-                .await
-            {
-                Ok(raw) => raw.trim().to_owned(),
-                Err(PromptError::NonInteractive(_)) => {
-                    console.error("Missing '--name' in non-interactive mode.");
-                    return Ok(1);
-                }
-                Err(err) => return Err(err.into()),
-            },
+        let Some(name) = resolve_user_name(
+            console,
+            self.name,
+            "Name",
+            "Missing '--name' in non-interactive mode.",
+        )
+        .await?
+        else {
+            return Ok(1);
         };
 
-        let email = match self.email {
-            Some(raw) => {
-                let normalized = raw.trim().to_ascii_lowercase();
-                if !is_valid_email(&normalized) {
-                    console.error(format!("Invalid email address '{normalized}'."));
-                    return Ok(1);
-                }
-                normalized
-            }
-            None => match console
-                .ask("Email address")
-                .placeholder("admin@example.com")
-                .required(true)
-                .validate(|value: &String| {
-                    let normalized = value.trim().to_ascii_lowercase();
-                    if is_valid_email(&normalized) {
-                        Ok(())
-                    } else {
-                        Err("Enter a valid email address (e.g. admin@example.com).")
-                    }
-                })
-                .await
-            {
-                Ok(raw) => raw.trim().to_ascii_lowercase(),
-                Err(PromptError::NonInteractive(_)) => {
-                    console.error("Missing '--email' in non-interactive mode.");
-                    return Ok(1);
-                }
-                Err(err) => return Err(err.into()),
-            },
+        let Some(email) = resolve_user_email(
+            console,
+            self.email,
+            "Email address",
+            "Missing '--email' in non-interactive mode.",
+        )
+        .await?
+        else {
+            return Ok(1);
         };
 
         if User::query().filter(User::email.eq(&email)).exists().await? {
@@ -120,27 +102,15 @@ impl UserCreateCommand {
             return Ok(1);
         }
 
-        let password = match self.password {
-            Some(pw) => {
-                if let Err(msg) = validate_password(&pw) {
-                    console.error(msg);
-                    return Ok(1);
-                }
-                pw
-            }
-            None => match console
-                .password("Password")
-                .required(true)
-                .validate(|value: &String| validate_password(value))
-                .await
-            {
-                Ok(pw) => pw,
-                Err(PromptError::NonInteractive(_)) => {
-                    console.error("Missing '--password' in non-interactive mode.");
-                    return Ok(1);
-                }
-                Err(err) => return Err(err.into()),
-            },
+        let Some(password) = resolve_user_password(
+            console,
+            self.password,
+            "Password",
+            "Missing '--password' in non-interactive mode.",
+        )
+        .await?
+        else {
+            return Ok(1);
         };
 
         let mut requested_roles = self.roles;
@@ -269,6 +239,105 @@ impl UserCreateCommand {
     }
 }
 
+pub(crate) async fn resolve_user_name(
+    console: &mut Console,
+    explicit: Option<String>,
+    prompt_label: &str,
+    non_interactive_error: &str,
+) -> laravel::Result<Option<String>> {
+    match explicit {
+        Some(raw) => match validate_user_name(&raw) {
+            Ok(valid) => Ok(Some(valid)),
+            Err(msg) => {
+                console.error(msg);
+                Ok(None)
+            }
+        },
+        None => match console
+            .ask(prompt_label)
+            .placeholder("Ada Lovelace")
+            .required(true)
+            .validate(|value: &String| validate_user_name(value).map(|_| ()))
+            .await
+        {
+            Ok(raw) => Ok(Some(raw.trim().to_owned())),
+            Err(PromptError::NonInteractive(_)) => {
+                console.error(non_interactive_error);
+                Ok(None)
+            }
+            Err(err) => Err(err.into()),
+        },
+    }
+}
+
+pub(crate) async fn resolve_user_email(
+    console: &mut Console,
+    explicit: Option<String>,
+    prompt_label: &str,
+    non_interactive_error: &str,
+) -> laravel::Result<Option<String>> {
+    match explicit {
+        Some(raw) => match validate_user_email(&raw) {
+            Ok(normalized) => Ok(Some(normalized)),
+            Err(msg) => {
+                console.error(msg);
+                Ok(None)
+            }
+        },
+        None => match console
+            .ask(prompt_label)
+            .placeholder("admin@example.com")
+            .required(true)
+            .validate(|value: &String| {
+                let normalized = value.trim().to_ascii_lowercase();
+                if is_valid_email(&normalized) {
+                    Ok(())
+                } else {
+                    Err("Enter a valid email address (e.g. admin@example.com).")
+                }
+            })
+            .await
+        {
+            Ok(raw) => Ok(Some(raw.trim().to_ascii_lowercase())),
+            Err(PromptError::NonInteractive(_)) => {
+                console.error(non_interactive_error);
+                Ok(None)
+            }
+            Err(err) => Err(err.into()),
+        },
+    }
+}
+
+pub(crate) async fn resolve_user_password(
+    console: &mut Console,
+    explicit: Option<String>,
+    prompt_label: &str,
+    non_interactive_error: &str,
+) -> laravel::Result<Option<String>> {
+    match explicit {
+        Some(pw) => {
+            if let Err(msg) = validate_password(&pw) {
+                console.error(msg);
+                return Ok(None);
+            }
+            Ok(Some(pw))
+        }
+        None => match console
+            .password(prompt_label)
+            .required(true)
+            .validate(|value: &String| validate_password(value))
+            .await
+        {
+            Ok(pw) => Ok(Some(pw)),
+            Err(PromptError::NonInteractive(_)) => {
+                console.error(non_interactive_error);
+                Ok(None)
+            }
+            Err(err) => Err(err.into()),
+        },
+    }
+}
+
 pub(crate) fn validate_user_name(raw: &str) -> Result<String, String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -285,6 +354,14 @@ pub(crate) fn validate_user_name(raw: &str) -> Result<String, String> {
     Ok(trimmed.to_owned())
 }
 
+pub(crate) fn validate_user_email(raw: &str) -> Result<String, String> {
+    let normalized = raw.trim().to_ascii_lowercase();
+    if !is_valid_email(&normalized) {
+        return Err(format!("Invalid email address '{normalized}'."));
+    }
+    Ok(normalized)
+}
+
 pub(crate) fn validate_password(raw: &str) -> Result<(), String> {
     if raw.chars().count() < MIN_PASSWORD_LEN {
         return Err(format!(
@@ -299,22 +376,82 @@ pub(crate) fn validate_password(raw: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Validates a normalized email address using RFC 5322 dot-atom local-part rules and strict DNS
+/// domain labels so any CLI-accepted email also passes `/cp/login`'s `#[validate(email)]`.
 pub(crate) fn is_valid_email(email: &str) -> bool {
-    if email.len() > 254 {
+    if email.is_empty() || email.len() > 254 {
+        return false;
+    }
+    if email.chars().any(|ch| ch.is_control() || ch.is_whitespace()) {
         return false;
     }
     let Some((local, domain)) = email.split_once('@') else {
         return false;
     };
-    !local.is_empty()
-        && !domain.is_empty()
-        && !domain.contains('@')
-        && !email.chars().any(char::is_whitespace)
-        && !email.chars().any(char::is_control)
-        && domain.contains('.')
-        && !domain.starts_with('.')
-        && !domain.ends_with('.')
-        && !domain.contains("..")
+    is_valid_email_local_part(local) && is_valid_email_domain(domain)
+}
+
+fn is_valid_email_local_part(local: &str) -> bool {
+    if local.is_empty() || local.len() > 64 {
+        return false;
+    }
+    if local.starts_with('.') || local.ends_with('.') || local.contains("..") {
+        return false;
+    }
+    local.chars().all(|ch| {
+        !ch.is_ascii()
+            || ch.is_ascii_alphanumeric()
+            || matches!(
+                ch,
+                '.' | '!'
+                    | '#'
+                    | '$'
+                    | '%'
+                    | '&'
+                    | '\''
+                    | '*'
+                    | '+'
+                    | '-'
+                    | '/'
+                    | '='
+                    | '?'
+                    | '^'
+                    | '_'
+                    | '`'
+                    | '{'
+                    | '|'
+                    | '}'
+                    | '~'
+            )
+    })
+}
+
+fn is_valid_email_domain(domain: &str) -> bool {
+    if domain.is_empty() || domain.len() > 253 || !domain.contains('.') {
+        return false;
+    }
+    if domain.starts_with('.') || domain.ends_with('.') {
+        return false;
+    }
+    domain.split('.').all(|label| {
+        if label.is_empty() || label.len() > 63 {
+            return false;
+        }
+        if label.starts_with('-') || label.ends_with('-') {
+            return false;
+        }
+        let bytes = label.as_bytes();
+        // Match `idna::domain_to_ascii_strict` (RFC 5891): disallow `--` in positions 3..4
+        // outside punycode (`xn--`), which `/cp/login` rejects.
+        if bytes.len() >= 4
+            && bytes[2] == b'-'
+            && bytes[3] == b'-'
+            && !label[..4].eq_ignore_ascii_case("xn--")
+        {
+            return false;
+        }
+        bytes.iter().all(|b| b.is_ascii_alphanumeric() || *b == b'-')
+    })
 }
 
 #[cfg(test)]
@@ -324,11 +461,26 @@ mod tests {
     #[test]
     fn validators_enforce_email_name_and_password_bounds() {
         assert!(is_valid_email("ada@example.com"));
+        assert!(is_valid_email("ada.lovelace+admin@sub.fieldnotes.test"));
+        assert!(is_valid_email("user_name-1@example.co.uk"));
+
         assert!(!is_valid_email("a@b@c.com"));
         assert!(!is_valid_email("missing-dot@localhost"));
         assert!(!is_valid_email("no-at.example.com"));
         assert!(!is_valid_email("a..b@example..com"));
+        assert!(!is_valid_email("a..b@example.com"));
+        assert!(!is_valid_email(".ada@example.com"));
+        assert!(!is_valid_email("ada.@example.com"));
+        assert!(!is_valid_email("a<b@example.com"));
+        assert!(!is_valid_email("ada@-example.com"));
+        assert!(!is_valid_email("ada@example-.com"));
+        assert!(!is_valid_email("ada@sub_domain.com"));
+        assert!(!is_valid_email("ada@ab--cd.com"));
         assert!(!is_valid_email("ada@example.com\n"));
+        let local_too_long = format!("{}@example.com", "a".repeat(65));
+        assert!(!is_valid_email(&local_too_long));
+        let label_too_long = format!("ada@{}.com", "a".repeat(64));
+        assert!(!is_valid_email(&label_too_long));
         let too_long = format!("{}@example.com", "a".repeat(250));
         assert!(!is_valid_email(&too_long));
 
@@ -340,5 +492,66 @@ mod tests {
         assert!(validate_password("StrongPass12!").is_ok());
         assert!(validate_password("short").is_err());
         assert!(validate_password(&"x".repeat(MAX_PASSWORD_BYTES + 1)).is_err());
+    }
+
+    #[test]
+    fn user_create_command_debug_redacts_password() {
+        let cmd = UserCreateCommand {
+            name: Some("Ada".to_owned()),
+            email: Some("ada@example.com".to_owned()),
+            password: Some("SuperSecretCliPassword2026!".to_owned()),
+            super_admin: true,
+            roles: Vec::new(),
+            select_roles: false,
+            json: false,
+        };
+        let rendered = format!("{cmd:?}");
+        assert!(!rendered.contains("SuperSecretCliPassword2026!"));
+        assert!(rendered.contains("[REDACTED]"));
+    }
+
+    #[tokio::test]
+    async fn cli_accepted_emails_pass_laravel_login_email_rule() {
+        use laravel::validation::{Rule, Rules};
+        use serde_json::{Map, Value};
+
+        let rules = Rules::new().field("email", [Rule::required(), Rule::email()]);
+        let valid_cases = [
+            "ada@example.com",
+            "ada.lovelace+admin@sub.fieldnotes.test",
+            "user_name-1@example.co.uk",
+            "o'brien@example.org",
+            "ädä@example.com",
+        ];
+        for email in valid_cases {
+            assert!(is_valid_email(email), "expected CLI to accept {email}");
+            let mut input = Map::new();
+            input.insert("email".to_owned(), Value::String(email.to_owned()));
+            assert!(
+                rules.validate(&input).await.is_ok(),
+                "CLI accepted {email} but laravel::validation Rule::email() rejected it"
+            );
+        }
+
+        let invalid_cases = [
+            "a..b@example.com",
+            ".ada@example.com",
+            "ada.@example.com",
+            "a<b@example.com",
+            "ada@-example.com",
+            "ada@example-.com",
+            "ada@sub_domain.com",
+            "ada@ab--cd.com",
+            "a@b@c.com",
+        ];
+        for email in invalid_cases {
+            assert!(!is_valid_email(email), "expected CLI to reject {email}");
+            let mut input = Map::new();
+            input.insert("email".to_owned(), Value::String(email.to_owned()));
+            assert!(
+                rules.validate(&input).await.is_err(),
+                "expected Rule::email() to also reject {email}"
+            );
+        }
     }
 }
