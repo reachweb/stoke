@@ -21,8 +21,8 @@ Update counts and statuses as tasks are completed. Pick the first unchecked task
 | **Phase 6** | End-to-End Agent Benchmark, Security Hardening & Production Readiness | `1R + 5T` | 6 | `6 / 6` | `Complete` |
 | **v0.2** | Visual Click-to-Edit Overlays in Split-Screen Live Preview | `1T` | 1 | `1 / 1` | `Complete` |
 | **Phase 10** | MCP Prompts, `update_asset_meta` & Durable Bulk AI Workflows | `1R + 6T` | 7 | `7 / 7` | `Complete` |
-| **Phase 11** | Forms Engine (Forms 2.0 + Easy Forms), Automagic URLs, Connect, Anti-Spam & MCP | `1R + 9T` | 10 | `3 / 10` | `In Progress` |
-| **Total** | **All Phases + v0.2 + Phases 10–11** | **`11R + 73T`** | **84** | **`77 / 84`** | **`In Progress`** |
+| **Phase 11** | Forms Engine (Forms 2.0 + Easy Forms), Automagic URLs, Connect, Anti-Spam & MCP | `1R + 9T` | 10 | `6 / 10` | `In Progress` |
+| **Total** | **All Phases + v0.2 + Phases 10–11** | **`11R + 73T`** | **84** | **`80 / 84`** | **`In Progress`** |
 
 ---
 
@@ -2140,7 +2140,7 @@ All prompts below follow the locked **`Stoke: Ink and Coral`** Design Guide (`01
 
 ##### Wave 2 — Public Submission Pipeline, Anti-Spam, Connect Transports & Templating
 
-- [ ] **T11.3 — Implement Public Submission Endpoints, Precognition, Layered Anti-Spam, Entry Scoping & Webhooks**
+- [x] **T11.3 — Implement Public Submission Endpoints, Precognition, Layered Anti-Spam, Entry Scoping & Webhooks**
   - **Depends on:** R11.1, T11.1, T11.2
   - **Files:** `src/http/handlers/forms.rs`, `src/services/form_spam.rs`, `src/services/webhooks.rs`, `src/events/form.rs`, `src/routes/{web,api,channels}.rs`, `tests/integration/public_forms.rs`
   - **Steps:**
@@ -2150,7 +2150,7 @@ All prompts below follow the locked **`Stoke: Ink and Coral`** Design Guide (`01
     4. Enforce open/close schedule, `require_login`, signed `entry_id` binding for entry-scoped forms, `store: false` pass-through mode (fires Connect deliveries without inserting a submission row), `form.submitted` outgoing HMAC webhooks via `WebhookDispatcher`, and immediate Reverb broadcast `FormSubmitted` on `private-cp.forms` / `private-cp.forms.{handle}`.
   - **Verification:** `cargo test --test public_forms` verifies Zero-JS PRG errors/old-input, JSON API submit, Precognition `204`/`422`, honeypot silent fake-success, fill-time rejection, IPv6 `/64` throttling, mocked Turnstile/hCaptcha/Altcha, entry-scoped cap isolation, `store: false` pass-through, and `StaticHtmlCacheMiddleware` bypass on flash cookie.
 
-- [ ] **T11.4 — Implement Queued Connect Delivery Engine (`laravel::mail` + Custom `lettre` SMTP, Auto-Responders & `laravel::slack`)**
+- [x] **T11.4 — Implement Queued Connect Delivery Engine (`laravel::mail` + Custom `lettre` SMTP, Auto-Responders & `laravel::slack`)**
   - **Depends on:** R11.1, T11.2, T11.3
   - **Files:** `Cargo.toml`, `src/compat/mail.rs`, `src/services/mail_smtp.rs`, `src/services/form_connect.rs`, `src/jobs/deliver_form_connect.rs`, `src/app.rs`, `.env.example`, `tests/integration/form_connect.rs`
   - **Steps:**
@@ -2159,7 +2159,7 @@ All prompts below follow the locked **`Stoke: Ink and Coral`** Design Guide (`01
     3. Support retroactive dispatch when a quarantined spam submission is rescued via **"Not spam"** (guarded by an idempotency key so deliveries never fire twice).
   - **Verification:** `cargo test --test form_connect` uses `laravel::mail::fake()` and mocked Slack/webhook servers to verify conditional admin emails, visitor auto-responders, header-injection rejection, attachment delivery + ephemeral cleanup, Slack Block Kit payloads, and spam-rescue retroactive dispatch.
 
-- [ ] **T11.5 — Build MiniJinja `{{ form(...) }}` Helpers, Accessible Partials, Automagic Standalone URLs (`/f/{handle}`) & Opt-In `stoke-forms.js`**
+- [x] **T11.5 — Build MiniJinja `{{ form(...) }}` Helpers, Accessible Partials, Automagic Standalone URLs (`/f/{handle}`) & Opt-In `stoke-forms.js`**
   - **Depends on:** R11.1, T11.1, T11.3
   - **Files:** `crates/stoke-templates/src/{functions,forms,validator,static_export}.rs`, `crates/stoke-core/src/scaffold/templates.rs`, `src/http/handlers/forms.rs`, `src/routes/web.rs`, `resources/forms/stoke-forms.ts`, `vite.config.ts`, `tests/integration/form_templates_automagic.rs`
   - **Paraframe Frames:** `frame:bvfnjrh69t` (Automagic Form: standalone public page)
