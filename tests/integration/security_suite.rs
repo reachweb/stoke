@@ -3413,7 +3413,7 @@ title: Contact Page
         .expect("create admin");
 
         let own_download = app
-            .get(&format!(
+            .get(format!(
                 "/cp/forms/contact/submissions/{}/files/{}",
                 sub_a.submission_id, safe_pdf.record.file_id
             ))
@@ -3423,7 +3423,7 @@ title: Contact Page
         assert_eq!(own_download.header("x-content-type-options"), Some("nosniff"));
 
         let cross_sub_idor = app
-            .get(&format!(
+            .get(format!(
                 "/cp/forms/contact/submissions/{}/files/{}",
                 sub_b.submission_id, safe_pdf.record.file_id
             ))
@@ -3432,7 +3432,7 @@ title: Contact Page
         cross_sub_idor.assert_status(404);
 
         let cross_form_idor = app
-            .get(&format!(
+            .get(format!(
                 "/cp/forms/other_form/submissions/{}/files/{}",
                 sub_a.submission_id, safe_pdf.record.file_id
             ))

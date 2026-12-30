@@ -226,6 +226,8 @@ pub struct SubmissionNoteDto {
 #[derive(Debug, Clone)]
 pub struct SpamRescueOutcome {
     pub submission: FormSubmission,
+    /// `true` iff the submission actually transitioned out of `"spam"` status.
+    pub was_spam: bool,
     /// `true` iff this call atomically claimed Connect dispatch (`connect_dispatched_at` transitioned `NULL -> now`).
     pub should_dispatch_connect: bool,
 }
@@ -1018,21 +1020,31 @@ impl FormSubmissionService {
                 return Err(laravel::Error::new(404, std::io::Error::other("not_found")));
             };
 
-            let should_dispatch = dispatch_notifications && row.connect_dispatched_at.is_none();
+            let was_spam = row.status == "spam";
+            let next_status = if was_spam {
+                "unread".to_owned()
+            } else {
+                row.status.clone()
+            };
+            let should_dispatch =
+                was_spam && dispatch_notifications && row.connect_dispatched_at.is_none();
             let next_dispatched = if should_dispatch {
                 Some(laravel::now().timestamp())
             } else {
                 row.connect_dispatched_at
             };
 
-            update!(row {
-                status: "unread",
-                connect_dispatched_at: next_dispatched,
-            })
-            .await?;
+            if was_spam || next_dispatched != row.connect_dispatched_at {
+                update!(row {
+                    status: next_status,
+                    connect_dispatched_at: next_dispatched,
+                })
+                .await?;
+            }
 
             Ok(SpamRescueOutcome {
                 submission: row,
+                was_spam,
                 should_dispatch_connect: should_dispatch,
             })
         })

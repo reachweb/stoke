@@ -351,7 +351,13 @@ impl FormsExportCommand {
             {
                 std::fs::create_dir_all(parent)?;
             }
-            std::fs::write(&out_path, rendered.as_bytes())?;
+            stoke_core::fs::atomic_write_string(&out_path, &rendered)
+                .map_err(|e| std::io::Error::other(e.to_string()))?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt as _;
+                let _ = std::fs::set_permissions(&out_path, std::fs::Permissions::from_mode(0o600));
+            }
             console.info(format!(
                 "Exported '{}' submissions to {}.",
                 self.handle,

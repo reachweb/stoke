@@ -216,9 +216,9 @@ impl TokenCreateCommand {
                 created.draft_only,
                 created.rate_limit_rpm,
             ));
-            if scopes.iter().any(|s| s == "mcp:submissions") {
+            if scopes.iter().any(|s| s == "mcp:submissions" || s == "*") {
                 console.warn(
-                    "Warning: This token grants 'mcp:submissions' (read & triage access to visitor form submissions containing PII).",
+                    "Warning: This token grants access to 'mcp:submissions' (read & triage access to visitor form submissions containing PII).",
                 );
             }
             console.info("Store this token securely — it will not be shown again:");

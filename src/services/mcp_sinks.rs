@@ -838,7 +838,7 @@ impl FormSubmissionMcpSink for SqlFormSubmissionMcpSink {
                         }
                         other => McpSubmissionSinkError::Internal(other.to_string()),
                     })?;
-                    rescued_spam = true;
+                    rescued_spam = report.rescued_from_spam;
                     connect_deliveries_queued = report.delivery_ids.len();
                     current_status = Some(sub.status);
                 }

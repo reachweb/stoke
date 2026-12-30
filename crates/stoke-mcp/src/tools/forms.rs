@@ -199,6 +199,74 @@ fn format_wrapped_submission_record(rec: &McpSubmissionRecord) -> Value {
     })
 }
 
+fn is_non_public_ip(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => {
+            v4.is_loopback()
+                || v4.is_private()
+                || v4.is_link_local()
+                || v4.is_broadcast()
+                || v4.is_documentation()
+                || v4.is_unspecified()
+                || v4.is_multicast()
+                // Carrier-grade NAT 100.64.0.0/10
+                || (v4.octets()[0] == 100 && (v4.octets()[1] & 0b1100_0000) == 64)
+        }
+        std::net::IpAddr::V6(v6) => {
+            if let Some(mapped) = v6.to_ipv4_mapped() {
+                return is_non_public_ip(std::net::IpAddr::V4(mapped));
+            }
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_multicast()
+                || v6.is_unique_local()
+                || v6.is_unicast_link_local()
+        }
+    }
+}
+
+/// Defense-in-depth SSRF hygiene on `connect.webhooks[*].url` inside `upsert_form`:
+/// rejects `localhost`, `.localhost`, `.internal`, `.local`, and literal private/loopback/link-local
+/// IP addresses before persisting `content/forms/{handle}.yaml`.
+fn validate_mcp_webhook_urls(connect: &ConnectConfig) -> Result<(), McpToolError> {
+    for rule in &connect.webhooks {
+        let Ok(parsed) = url::Url::parse(rule.url.trim()) else {
+            continue; // `FormConfig::validate()` will emit the canonical URL error.
+        };
+        let Some(host) = parsed.host() else {
+            continue;
+        };
+        let rejected = match host {
+            url::Host::Ipv4(v4) => is_non_public_ip(std::net::IpAddr::V4(v4)),
+            url::Host::Ipv6(v6) => is_non_public_ip(std::net::IpAddr::V6(v6)),
+            url::Host::Domain(domain) => {
+                let lower = domain.trim_end_matches('.').to_ascii_lowercase();
+                lower == "localhost"
+                    || lower.ends_with(".localhost")
+                    || lower.ends_with(".local")
+                    || lower.ends_with(".internal")
+            }
+        };
+        if rejected {
+            return Err(McpToolError::blueprint_validation_failed(
+                format!(
+                    "Webhook rule '{}' targets a non-public or loopback host ('{}'), which is blocked for SSRF safety.",
+                    rule.id, rule.url
+                ),
+                vec![McpErrorDetail {
+                    field_path: format!("connect.webhooks.{}.url", rule.id),
+                    rule: "ssrf_host".to_owned(),
+                    expected: "Public https:// or http:// hostname (no loopback, private, link-local, or metadata IPs)".to_owned(),
+                    actual: rule.url.clone(),
+                    fix_hint: "Configure a public HTTPS webhook endpoint.".to_owned(),
+                }],
+                None,
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn format_metadata_only_file(submission_id: &str, file: &McpSubmissionFileMeta) -> Value {
     // Strictly metadata-only: NEVER expose stored disk paths or file bytes.
     let wrapped_name = wrap_untrusted_submission_text(
@@ -694,7 +762,9 @@ impl StokeMcpServer {
                 config.spam = deserialize_form_section::<SpamConfig>("spam", val)?;
             }
             if let Some(val) = params.connect {
-                config.connect = deserialize_form_section::<ConnectConfig>("connect", val)?;
+                let parsed_connect = deserialize_form_section::<ConnectConfig>("connect", val)?;
+                validate_mcp_webhook_urls(&parsed_connect)?;
+                config.connect = parsed_connect;
             }
             if let Some(val) = params.privacy {
                 config.privacy = deserialize_form_section::<PrivacyConfig>("privacy", val)?;
@@ -1058,6 +1128,38 @@ impl StokeMcpServer {
                     .iter()
                     .map(|f| format_metadata_only_file(&detail.submission.submission_id, f))
                     .collect();
+                let deliveries: Vec<Value> = detail
+                    .deliveries
+                    .iter()
+                    .map(|d| {
+                        let wrapped_target = wrap_untrusted_submission_text(
+                            &detail.submission.submission_id,
+                            &format!("delivery:{}:target_summary", d.delivery_id),
+                            &d.target_summary,
+                        );
+                        let wrapped_err = d.error_message.as_deref().map(|msg| {
+                            wrap_untrusted_submission_text(
+                                &detail.submission.submission_id,
+                                &format!("delivery:{}:error_message", d.delivery_id),
+                                msg,
+                            )
+                        });
+                        json!({
+                            "delivery_id": d.delivery_id,
+                            "channel": d.channel,
+                            "rule_id": d.rule_id,
+                            "rule_name": d.rule_name,
+                            "target_summary": wrapped_target,
+                            "status": d.status,
+                            "attempts": d.attempts,
+                            "http_status": d.http_status,
+                            "provider_message_id": d.provider_message_id,
+                            "error_message": wrapped_err,
+                            "dispatched_at": d.dispatched_at.to_rfc3339(),
+                            "completed_at": d.completed_at.map(|t| t.to_rfc3339()),
+                        })
+                    })
+                    .collect();
 
                 // Audit strictly form handle and submission ID — ZERO raw visitor PII.
                 let audit_summary = format!(
@@ -1065,7 +1167,7 @@ impl StokeMcpServer {
                     detail.submission.submission_id,
                     params.form,
                     files.len(),
-                    detail.deliveries.len()
+                    deliveries.len()
                 );
 
                 Ok(ToolOutcome {
@@ -1075,7 +1177,7 @@ impl StokeMcpServer {
                         "user_agent": wrapped_ua,
                         "connect_dispatched_at": detail.connect_dispatched_at.map(|t| t.to_rfc3339()),
                         "files": files,
-                        "deliveries": detail.deliveries,
+                        "deliveries": deliveries,
                         "notes": detail.notes,
                     }),
                     target_path: Some(format!(
@@ -1786,5 +1888,78 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[tokio::test]
+    async fn upsert_form_blocks_ssrf_webhook_urls_and_read_only_blocks_triage() {
+        let fx = build_rich_fixture(McpPolicy::default()).await;
+
+        // 1. Metadata / loopback webhook URLs rejected at upsert_form time.
+        for bad_url in [
+            "http://169.254.169.254/latest/meta-data/",
+            "http://127.0.0.1:8080/hook",
+            "http://[::1]/hook",
+            "https://localhost/hook",
+        ] {
+            let (is_err, resp) = call_tool_via_mcp(
+                fx.server.clone(),
+                "upsert_form",
+                json!({
+                    "handle": "ssrf_test",
+                    "title": "SSRF Test",
+                    "connect": {
+                        "webhooks": [{
+                            "id": "bad_hook",
+                            "name": "Bad Hook",
+                            "url": bad_url
+                        }]
+                    }
+                }),
+            )
+            .await;
+            assert!(is_err, "SSRF webhook URL '{bad_url}' must fail: {resp}");
+            assert_eq!(resp["error"]["code"], BLUEPRINT_VALIDATION_FAILED);
+        }
+
+        // 2. `--read-only --allow-submissions` permits read-only submission tools while blocking triage.
+        let ro_sub_fx = build_rich_fixture(McpPolicy {
+            read_only: true,
+            draft_only_policy: false,
+            allow_submissions: true,
+        })
+        .await;
+        let (form, bp) =
+            stoke_core::models::FormStarterPreset::Contact.scaffold("contact", "Contact", true);
+        ro_sub_fx
+            .server
+            .content_store()
+            .save_form_with_blueprint(form, Some(bp), None)
+            .await
+            .expect("seed contact form");
+        let ro_srv = ro_sub_fx
+            .server
+            .clone()
+            .with_form_submission_sink(Arc::new(MockSubmissionSink::with_sample()));
+
+        let (is_err, queried) = call_tool_via_mcp(
+            ro_srv.clone(),
+            "query_submissions",
+            json!({ "form": "contact" }),
+        )
+        .await;
+        assert!(!is_err, "read-only + allow-submissions must permit query_submissions: {queried}");
+
+        let (is_err, triage_denied) = call_tool_via_mcp(
+            ro_srv,
+            "triage_submission",
+            json!({
+                "form": "contact",
+                "submission_id": "sub_01TEST000000000000000001",
+                "status": "read"
+            }),
+        )
+        .await;
+        assert!(is_err, "read-only must deny triage_submission: {triage_denied}");
+        assert_eq!(triage_denied["error"]["code"], UNAUTHORIZED_SCOPE);
     }
 }

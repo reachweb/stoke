@@ -174,6 +174,8 @@ pub struct ConnectDispatchReport {
     pub delivery_ids: Vec<String>,
     pub emails_queued: usize,
     pub skipped_rules: usize,
+    /// `true` when produced by a spam rescue that transitioned the row out of `"spam"`.
+    pub rescued_from_spam: bool,
 }
 
 /// Summary returned by a single immediate delivery execution (email, Slack, or webhook).
@@ -871,12 +873,19 @@ impl FormConnectService {
         .map_err(|err| FormConnectError::Database(err.to_string()))?;
 
         if !outcome.should_dispatch_connect {
-            return Ok((outcome.submission, ConnectDispatchReport::default()));
+            return Ok((
+                outcome.submission,
+                ConnectDispatchReport {
+                    rescued_from_spam: outcome.was_spam,
+                    ..ConnectDispatchReport::default()
+                },
+            ));
         }
 
         let data: IndexMap<String, FieldValue> =
             serde_json::from_str(&outcome.submission.data_json).unwrap_or_default();
-        let report = Self::dispatch_for_submission(form, &outcome.submission, &data).await?;
+        let mut report = Self::dispatch_for_submission(form, &outcome.submission, &data).await?;
+        report.rescued_from_spam = outcome.was_spam;
         Ok((outcome.submission, report))
     }
 

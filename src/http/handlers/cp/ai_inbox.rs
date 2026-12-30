@@ -1002,6 +1002,63 @@ fn user_can_view_activity_log(
         return can_view_assets;
     }
 
+    // 3b. Fail-closed Forms & Submissions MCP activity RBAC (`T11.9`):
+    //     Submission reads/triage require `submissions.*` scoped to the form handle;
+    //     form definition tools require `forms.view` or `forms.manage`.
+    if matches!(
+        log.action.as_str(),
+        "mcp.tool.query_submissions"
+            | "mcp.tool.get_submission"
+            | "mcp.tool.triage_submission"
+            | "mcp.tool.summarize_form_submissions"
+    ) || norm_target
+        .as_deref()
+        .is_some_and(|p| p.starts_with("form_submissions/"))
+    {
+        let form_handle = norm_target
+            .as_deref()
+            .and_then(|p| p.strip_prefix("form_submissions/"))
+            .and_then(|rest| rest.split('/').next())
+            .filter(|h| !h.is_empty());
+        return roles_allow_any(
+            user,
+            roles,
+            &[
+                "submissions.view",
+                "submissions.manage",
+                "submissions.export",
+                "submissions.delete",
+            ],
+            form_handle,
+        );
+    }
+
+    if matches!(
+        log.action.as_str(),
+        "mcp.tool.list_forms"
+            | "mcp.tool.get_form"
+            | "mcp.tool.upsert_form"
+            | "mcp.tool.delete_form"
+    ) || norm_target
+        .as_deref()
+        .is_some_and(|p| {
+            p == "content/forms"
+                || p.starts_with("content/forms/")
+                || p.starts_with("stoke://forms/")
+        })
+    {
+        let form_handle = norm_target.as_deref().and_then(|p| {
+            if let Some(rest) = p.strip_prefix("content/forms/") {
+                yaml_leaf_handle(rest)
+            } else if let Some(rest) = p.strip_prefix("stoke://forms/") {
+                rest.split('/').next().filter(|h| !h.is_empty())
+            } else {
+                None
+            }
+        });
+        return roles_allow_any(user, roles, &["forms.view", "forms.manage"], form_handle);
+    }
+
     // 4. Collection / entry paths & trusted built-in AI JSON collection metadata.
     if let Some(col) = norm_target.as_deref().and_then(extract_collection_from_path) {
         return user_can_view_collection(user, roles, col);
