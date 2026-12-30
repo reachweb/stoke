@@ -49,7 +49,7 @@ use crate::tools::{
 /// Input parameters for `get_site_map`.
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
 pub struct GetSiteMapParams {
-    /// Whether collection entry counts include unpublished drafts (default: `true`).
+    /// Include unpublished drafts in counts.
     #[serde(default = "default_true")]
     pub include_drafts: bool,
 }
@@ -79,7 +79,7 @@ pub enum BlueprintNamespaceFilter {
 /// Input parameters for `list_blueprints`.
 #[derive(Debug, Default, Clone, Deserialize, JsonSchema)]
 pub struct ListBlueprintsParams {
-    /// Filter results to a specific schema namespace (default: `"all"`).
+    /// Namespace filter.
     #[serde(default)]
     pub namespace: BlueprintNamespaceFilter,
 }
@@ -87,7 +87,7 @@ pub struct ListBlueprintsParams {
 /// Input parameters for `get_blueprint_json_schema`.
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
 pub struct GetBlueprintJsonSchemaParams {
-    /// Full canonical blueprint key (e.g. `"collections/articles/article"`, `"globals/site"`, `"blocks/hero"`).
+    /// Blueprint key (e.g. `"collections/articles/article"`, `"globals/site"`, `"blocks/hero"`).
     pub blueprint: String,
 }
 
@@ -121,20 +121,20 @@ pub enum WhereOperatorParam {
 /// Single field filter predicate for `query_entries`.
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
 pub struct WhereClauseParam {
-    /// Field handle (or system key such as `"slug"`, `"blueprint"`, `"status"`).
+    /// Field handle or system key.
     pub field: String,
-    /// Comparison operator.
+    /// Operator.
     pub op: WhereOperatorParam,
-    /// Right-hand comparison value.
+    /// Comparison value.
     pub value: Value,
 }
 
 /// Taxonomy term filter predicate for `query_entries`.
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
 pub struct TaxonomyFilterParam {
-    /// Taxonomy handle (e.g. `"tags"`).
+    /// Taxonomy handle.
     pub taxonomy: String,
-    /// Term slug or ID (e.g. `"rust"`).
+    /// Term slug or ID.
     pub term: String,
 }
 
@@ -161,31 +161,31 @@ impl From<SortDirectionParam> for SortDirection {
 pub struct QueryEntriesParams {
     /// Collection handle.
     pub collection: String,
-    /// Site handle filter.
+    /// Site handle.
     #[serde(default)]
     pub site: Option<String>,
-    /// Status filter (default: `"any"`).
+    /// Status filter.
     #[serde(default)]
     pub status: EntryStatusFilterParam,
-    /// Full-text search query (FTS5).
+    /// FTS5 query.
     #[serde(default)]
     pub search: Option<String>,
-    /// Structured field filters (AND-combined).
+    /// Field predicates (AND).
     #[serde(rename = "where", default)]
     pub where_clauses: Vec<WhereClauseParam>,
-    /// Taxonomy term filters (AND-combined).
+    /// Taxonomy filters (AND).
     #[serde(default)]
     pub taxonomy: Vec<TaxonomyFilterParam>,
-    /// Sort field (default: `"updated_at"`, or FTS5 relevance with `search`).
+    /// Sort field (default: `"updated_at"`).
     #[serde(default)]
     pub sort_by: Option<String>,
-    /// Sort direction (default: `"desc"`).
+    /// Sort direction.
     #[serde(default)]
     pub sort_dir: Option<SortDirectionParam>,
     /// Max results (`1..=100`, default `25`).
     #[serde(default)]
     pub limit: Option<usize>,
-    /// Pagination offset (default `0`).
+    /// Offset.
     #[serde(default)]
     pub offset: Option<usize>,
 }
@@ -213,21 +213,21 @@ impl SearchModeParam {
 /// Input parameters for `search_content`.
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
 pub struct SearchContentParams {
-    /// Search query.
+    /// Query.
     pub query: String,
-    /// Search mode.
+    /// Mode.
     #[serde(default)]
     pub mode: SearchModeParam,
-    /// Optional collection filter.
+    /// Collection filter.
     #[serde(default)]
     pub collection: Option<String>,
-    /// Optional site filter.
+    /// Site filter.
     #[serde(default)]
     pub site: Option<String>,
-    /// Include unpublished entries.
+    /// Include drafts.
     #[serde(default)]
     pub include_drafts: bool,
-    /// Minimum cosine similarity (`-1.0..=1.0`, default `0.2`).
+    /// Min cosine similarity (`-1..=1`, default `0.2`).
     #[serde(default)]
     pub min_similarity: Option<f64>,
     /// Max results (`1..=50`, default `10`).
@@ -238,18 +238,18 @@ pub struct SearchContentParams {
 /// Input parameters for `semantic_search`.
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
 pub struct SemanticSearchParams {
-    /// Natural-language query.
+    /// Query.
     pub query: String,
-    /// Optional collection filter.
+    /// Collection filter.
     #[serde(default)]
     pub collection: Option<String>,
-    /// Optional site filter.
+    /// Site filter.
     #[serde(default)]
     pub site: Option<String>,
-    /// Include unpublished entries.
+    /// Include drafts.
     #[serde(default)]
     pub include_drafts: bool,
-    /// Minimum cosine similarity (`-1.0..=1.0`, default `0.2`).
+    /// Min cosine similarity (`-1..=1`, default `0.2`).
     #[serde(default)]
     pub min_similarity: Option<f64>,
     /// Max results (`1..=50`, default `10`).
@@ -260,19 +260,19 @@ pub struct SemanticSearchParams {
 /// Input parameters for `get_entry`.
 #[derive(Debug, Default, Clone, Deserialize, JsonSchema)]
 pub struct GetEntryParams {
-    /// Entry ID (takes precedence).
+    /// Entry ID.
     #[serde(default)]
     pub id: Option<String>,
-    /// Collection handle (with `slug` when `id` omitted).
+    /// Collection handle (with `slug`).
     #[serde(default)]
     pub collection: Option<String>,
-    /// Entry slug (with `collection` when `id` omitted).
+    /// Entry slug (with `collection`).
     #[serde(default)]
     pub slug: Option<String>,
-    /// Site handle (default: default site).
+    /// Site handle.
     #[serde(default)]
     pub site: Option<String>,
-    /// Include hydrated augmented preview data.
+    /// Include augmented fields.
     #[serde(default)]
     pub augmented: bool,
 }
@@ -280,16 +280,16 @@ pub struct GetEntryParams {
 /// Input parameters for `list_assets`.
 #[derive(Debug, Default, Clone, Deserialize, JsonSchema)]
 pub struct ListAssetsParams {
-    /// Storage disk handle.
+    /// Disk handle.
     #[serde(default)]
     pub disk: Option<String>,
-    /// Relative folder prefix.
+    /// Folder prefix.
     #[serde(default)]
     pub folder: Option<String>,
-    /// Substring filter on path, alt, caption, and MIME.
+    /// Substring filter.
     #[serde(default)]
     pub query: Option<String>,
-    /// Maximum number of assets to return (`1..=200`, default: `50`).
+    /// Max assets (`1..=200`, default `50`).
     #[serde(default)]
     pub limit: Option<usize>,
 }
@@ -487,7 +487,7 @@ fn entry_display_title(graph: &ContentGraph, entry: &Entry) -> String {
 impl StokeMcpServer {
     #[tool(
         name = "get_site_map",
-        description = "Return the complete Stoke CMS topology: brand, sites, collections, taxonomies, globals, navigations, templates, blocks, and fieldsets.",
+        description = "Return site topology: brand, sites, collections, taxonomies, globals, navs, forms, templates, blocks, fieldsets.",
         annotations(
             title = "Get Site Map",
             read_only_hint = true,
@@ -523,7 +523,7 @@ impl StokeMcpServer {
 
     #[tool(
         name = "list_blueprints",
-        description = "List all registered Blueprints, Fieldsets, and global reusable Blocks with field counts, required fields, and schema resource URIs.",
+        description = "List Blueprints, Fieldsets, and global Blocks with field counts and schema URIs.",
         annotations(
             title = "List Blueprints",
             read_only_hint = true,
@@ -658,7 +658,7 @@ impl StokeMcpServer {
 
     #[tool(
         name = "get_blueprint_json_schema",
-        description = "Compile a YAML Blueprint, Global Block, or Fieldset into a strict JSON Schema Draft 2020-12 document plus deterministic example frontmatter YAML.",
+        description = "Compile a Blueprint, Block, or Fieldset to Draft 2020-12 JSON Schema and example YAML.",
         annotations(
             title = "Get Blueprint JSON Schema",
             read_only_hint = true,
@@ -714,7 +714,7 @@ impl StokeMcpServer {
 
     #[tool(
         name = "query_entries",
-        description = "Query and filter collection entries by site, status, field predicates, taxonomy terms, full-text search (FTS5), sorting, and pagination.",
+        description = "Query collection entries by site, status, fields, taxonomy, FTS5 search, sort, and page.",
         annotations(
             title = "Query Entries",
             read_only_hint = true,
@@ -897,7 +897,7 @@ impl StokeMcpServer {
 
     #[tool(
         name = "search_content",
-        description = "Search entries across collections in keyword (FTS5), semantic, or hybrid (RRF k=60) mode.",
+        description = "Search entries in keyword (FTS5), semantic, or hybrid (RRF) mode.",
         annotations(
             title = "Search Content",
             read_only_hint = true,
@@ -1088,7 +1088,7 @@ impl StokeMcpServer {
 
     #[tool(
         name = "semantic_search",
-        description = "Vector similarity search over indexed entries (returns AI_NOT_CONFIGURED when embeddings are disabled).",
+        description = "Vector similarity search over indexed entries.",
         annotations(
             title = "Semantic Search",
             read_only_hint = true,
@@ -1164,7 +1164,7 @@ impl StokeMcpServer {
 
     #[tool(
         name = "get_entry",
-        description = "Retrieve a single entry by ID or (collection, slug) with raw data, Markdown body, current BLAKE3 ETag, backlinks, and optional augmented preview fields.",
+        description = "Get an entry by ID or (collection, slug) with data, Markdown, ETag, and backlinks.",
         annotations(
             title = "Get Entry",
             read_only_hint = true,
@@ -1269,7 +1269,7 @@ impl StokeMcpServer {
 
     #[tool(
         name = "list_assets",
-        description = "List media assets on configured disks with dimensions, MIME types, alt text, focal points, and configured image transform presets.",
+        description = "List media assets with dimensions, MIME, alt text, focal points, and presets.",
         annotations(
             title = "List Assets",
             read_only_hint = true,

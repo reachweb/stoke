@@ -71,27 +71,27 @@ pub enum TermSortParam {
 /// Input parameters for `query_terms`.
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
 pub struct QueryTermsParams {
-    /// Taxonomy handle (e.g. `"tags"`).
+    /// Taxonomy handle.
     pub taxonomy: String,
-    /// Site handle (default: the default site).
+    /// Site handle.
     #[serde(default)]
     pub site: Option<String>,
-    /// Text to find in term titles and slugs.
+    /// Title/slug search.
     #[serde(default)]
     pub search: Option<String>,
-    /// Whether entries use the term (default: `"all"`).
+    /// Usage filter.
     #[serde(default)]
     pub usage: TermUsageParam,
-    /// Sort column (default: `"title"`).
+    /// Sort column.
     #[serde(default)]
     pub sort_by: TermSortParam,
-    /// Default: `"asc"` for title and slug, `"desc"` for the others.
+    /// Sort direction.
     #[serde(default)]
     pub sort_dir: Option<SortDirectionParam>,
-    /// Page size (`1..=100`, default: `25`).
+    /// Page size (`1..=100`, default `25`).
     #[serde(default)]
     pub limit: Option<usize>,
-    /// Zero-based offset.
+    /// Offset.
     #[serde(default)]
     pub offset: Option<usize>,
 }
@@ -99,11 +99,11 @@ pub struct QueryTermsParams {
 /// Input parameters for `get_term`.
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
 pub struct GetTermParams {
-    /// Taxonomy handle (e.g. `"tags"`).
+    /// Taxonomy handle.
     pub taxonomy: String,
-    /// Term slug (e.g. `"rust"`).
+    /// Term slug.
     pub slug: String,
-    /// Site handle (default: the default site).
+    /// Site handle.
     #[serde(default)]
     pub site: Option<String>,
 }
@@ -111,18 +111,18 @@ pub struct GetTermParams {
 /// Input parameters for `create_taxonomy`.
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
 pub struct CreateTaxonomyParams {
-    /// Handle (`^[a-z0-9_]+$`, e.g. `"industries"`). Can't be changed later.
+    /// Taxonomy handle.
     pub handle: String,
-    /// Display title. Required for a new taxonomy.
+    /// Display title (required when creating).
     #[serde(default)]
     pub title: Option<String>,
-    /// Route of term pages (tokens `{slug}`, `{taxonomy}`, `{site}`, `{id}`). An empty string resets it to `/{handle}/{slug}`.
+    /// Term route (`""` resets to `/{handle}/{slug}`).
     #[serde(default)]
     pub route: Option<String>,
-    /// All collections that use this taxonomy. Others are unlinked, but keep their field and content.
+    /// Linked collection handles.
     #[serde(default)]
     pub collections: Option<Vec<String>>,
-    /// ETag the taxonomy must still have.
+    /// BLAKE3 ETag.
     #[serde(default)]
     pub expected_etag: Option<String>,
 }
@@ -132,7 +132,7 @@ pub struct CreateTaxonomyParams {
 pub struct DeleteTaxonomyParams {
     /// Taxonomy handle.
     pub handle: String,
-    /// ETag the taxonomy must still have.
+    /// BLAKE3 ETag.
     #[serde(default)]
     pub expected_etag: Option<String>,
 }
@@ -140,23 +140,23 @@ pub struct DeleteTaxonomyParams {
 /// Input parameters for `upsert_term`.
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
 pub struct UpsertTermParams {
-    /// Taxonomy handle (e.g. `"tags"`).
+    /// Taxonomy handle.
     pub taxonomy: String,
-    /// Term slug (lowercase, hyphenated). Updates the term with this slug, or creates it.
+    /// Term slug.
     pub slug: String,
-    /// Site handle (default: the default site).
+    /// Site handle.
     #[serde(default)]
     pub site: Option<String>,
-    /// Display title. Required for a new term.
+    /// Display title (required when creating).
     #[serde(default)]
     pub title: Option<String>,
-    /// Other Blueprint fields. `null` removes one.
+    /// Blueprint fields (`null` clears).
     #[serde(default)]
     pub data: IndexMap<String, Value>,
-    /// Renames the slug. Refused while entries use the term.
+    /// New slug (refused while used).
     #[serde(default)]
     pub new_slug: Option<String>,
-    /// ETag the term must still have.
+    /// BLAKE3 ETag.
     #[serde(default)]
     pub expected_etag: Option<String>,
 }
@@ -164,17 +164,17 @@ pub struct UpsertTermParams {
 /// Input parameters for `delete_term`.
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
 pub struct DeleteTermParams {
-    /// Taxonomy handle (e.g. `"tags"`).
+    /// Taxonomy handle.
     pub taxonomy: String,
-    /// Slug of the term to delete.
+    /// Term slug.
     pub slug: String,
-    /// Site handle (default: the default site).
+    /// Site handle.
     #[serde(default)]
     pub site: Option<String>,
-    /// Delete even when entries use the term.
+    /// Delete even if used.
     #[serde(default)]
     pub force: bool,
-    /// With `force`, also take the term out of those entries. Otherwise they keep a broken reference.
+    /// With `force`, also untag entries.
     #[serde(default)]
     pub remove_links: bool,
 }
@@ -187,7 +187,7 @@ pub struct DeleteTermParams {
 impl StokeMcpServer {
     #[tool(
         name = "query_terms",
-        description = "List and search a taxonomy's terms on one site, with the number of entries using each.",
+        description = "List and search taxonomy terms with entry usage counts.",
         annotations(
             title = "Query Terms",
             read_only_hint = true,
@@ -277,7 +277,7 @@ impl StokeMcpServer {
 
     #[tool(
         name = "get_term",
-        description = "Read a term's raw data, public URI, ETag, and the IDs of the entries that use it.",
+        description = "Get a term's data, public URI, ETag, and referencing entry IDs.",
         annotations(
             title = "Get Term",
             read_only_hint = true,
@@ -327,7 +327,7 @@ impl StokeMcpServer {
 
     #[tool(
         name = "create_taxonomy",
-        description = "Create or update a taxonomy and choose which collections use it. Linking one adds a terms field to its default Blueprint if needed. When updating, anything left out is kept.",
+        description = "Create or update a taxonomy and link collections (adds terms field to Blueprints).",
         annotations(
             title = "Create Taxonomy",
             read_only_hint = false,
@@ -435,7 +435,7 @@ impl StokeMcpServer {
 
     #[tool(
         name = "delete_taxonomy",
-        description = "Delete a taxonomy and all its terms. Refused while entries use its terms or a Blueprint field targets it. Needs mcp:publish.",
+        description = "Delete a taxonomy and its terms if unused (needs mcp:publish).",
         annotations(
             title = "Delete Taxonomy",
             read_only_hint = false,
@@ -500,7 +500,7 @@ impl StokeMcpServer {
 
     #[tool(
         name = "upsert_term",
-        description = "Create or update a taxonomy term. When updating, fields left out are kept. Live at once, so it needs mcp:publish.",
+        description = "Create or update a taxonomy term (needs mcp:publish).",
         annotations(
             title = "Upsert Term",
             read_only_hint = false,
@@ -653,7 +653,7 @@ impl StokeMcpServer {
 
     #[tool(
         name = "delete_term",
-        description = "Delete a taxonomy term. Refused while entries use it, unless force is true. Needs mcp:publish.",
+        description = "Delete a taxonomy term (refused if used unless force: true; needs mcp:publish).",
         annotations(
             title = "Delete Term",
             read_only_hint = false,

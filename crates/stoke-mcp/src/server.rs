@@ -91,15 +91,16 @@ impl fmt::Debug for StokeMcpServer {
 ///   the JSON Schema default.
 /// - Single-use leaf `$defs` entries (with no nested `$ref`) are inlined transitively at their
 ///   sole reference site, keeping recursive `$defs` (such as navigation trees) untouched.
-/// - Nullable `anyOf: [{type: T, ...}, {type: "null"}]` wrappers (without type-agnostic keywords
-///   like `enum`/`const`/`not`/`$ref`) are collapsed to `type: [T, "null"]`.
+/// - Nullable `anyOf: [{type: T, ...}, {type: "null"}]` wrappers (including nullable `enum`s,
+///   where `null` is appended to `enum`, and excluding `const`/`not`/`$ref`/combinators) are
+///   collapsed to `type: [T, "null"]`.
 fn slim_input_schema(schema: &mut serde_json::Map<String, Value>) {
     const RUST_NUMERIC_FORMATS: &[&str] = &[
         "uint", "uint8", "uint16", "uint32", "uint64", "int8", "int16", "int32", "int64", "float",
         "double",
     ];
     const TYPE_AGNOSTIC_KEYWORDS: &[&str] = &[
-        "enum", "const", "not", "anyOf", "oneOf", "allOf", "if", "then", "else", "$ref",
+        "const", "not", "anyOf", "oneOf", "allOf", "if", "then", "else", "$ref",
     ];
 
     fn is_null_only_schema(value: &Value) -> bool {
@@ -111,6 +112,11 @@ fn slim_input_schema(schema: &mut serde_json::Map<String, Value>) {
 
     fn collapse_nullable_any_of(map: &mut serde_json::Map<String, Value>) {
         // Recurse into children first.
+        if map.contains_key("description")
+            && let Some(Value::Object(items_map)) = map.get_mut("items")
+        {
+            items_map.remove("description");
+        }
         for (key, value) in map.iter_mut() {
             if matches!(key.as_str(), "properties" | "$defs") {
                 for sub in value.as_object_mut().into_iter().flat_map(|m| m.values_mut()) {
@@ -169,6 +175,11 @@ fn slim_input_schema(schema: &mut serde_json::Map<String, Value>) {
         let Value::String(ty_owned) = inner_owned.remove("type").expect("checked above") else {
             return;
         };
+        if let Some(Value::Array(variants)) = inner_owned.get_mut("enum")
+            && !variants.contains(&Value::Null)
+        {
+            variants.push(Value::Null);
+        }
         map.insert(
             "type".to_owned(),
             Value::Array(vec![Value::String(ty_owned), Value::String("null".to_owned())]),
@@ -1680,6 +1691,21 @@ mod tests {
         assert!(
             nav_tool.input_schema.contains_key("$defs"),
             "upsert_navigation must retain its recursive navigation node $defs"
+        );
+
+        let form_tool = tools
+            .iter()
+            .find(|t| t.name == "upsert_form")
+            .expect("upsert_form tool");
+        let starter_prop = &form_tool.input_schema["properties"]["starter"];
+        assert!(
+            starter_prop.get("anyOf").is_none(),
+            "nullable enum 'starter' should collapse anyOf: {starter_prop}"
+        );
+        assert_eq!(starter_prop["type"], json!(["string", "null"]));
+        assert_eq!(
+            starter_prop["enum"],
+            json!(["blank", "contact", "event_rsvp", "newsletter_signup", null])
         );
     }
 

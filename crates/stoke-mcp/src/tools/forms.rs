@@ -293,7 +293,7 @@ fn format_metadata_only_file(submission_id: &str, file: &McpSubmissionFileMeta) 
 /// Input parameters for `list_forms`.
 #[derive(Debug, Default, Clone, Deserialize, JsonSchema)]
 pub struct ListFormsParams {
-    /// Include submission counts when the caller also holds `mcp:submissions` (default: `false`).
+    /// Include submission counts (needs `mcp:submissions`).
     #[serde(default)]
     pub include_counts: bool,
 }
@@ -301,9 +301,9 @@ pub struct ListFormsParams {
 /// Input parameters for `get_form`.
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
 pub struct GetFormParams {
-    /// Form handle (`^[a-z0-9_]+$`).
+    /// Form handle.
     pub handle: String,
-    /// Include compiled Draft 2020-12 JSON Schema for the form Blueprint (default: `true`).
+    /// Include JSON Schema.
     #[serde(default = "default_true")]
     pub include_schema: bool,
 }
@@ -332,50 +332,50 @@ impl From<FormStarterParam> for FormStarterPreset {
 /// Input parameters for `upsert_form`.
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
 pub struct UpsertFormParams {
-    /// Form handle (`^[a-z0-9_]+$`).
+    /// Form handle.
     pub handle: String,
     /// Display title.
     pub title: String,
-    /// Optional short description shown in the Control Panel.
+    /// Short description.
     #[serde(default)]
     pub description: Option<String>,
-    /// Submit button label (defaults to `"Submit"` or starter default).
+    /// Submit button label.
     #[serde(default)]
     pub submit_label: Option<String>,
-    /// Persist submissions in SQL (`false` = pass-through to Connect rules only).
+    /// Store submissions in SQL (`false` = pass-through).
     #[serde(default)]
     pub store: Option<bool>,
-    /// Allow attaching this form across multiple entries with isolated per-entry caps.
+    /// Scope submissions per entry.
     #[serde(default)]
     pub entry_scoped: Option<bool>,
-    /// Require an authenticated user session to submit.
+    /// Require login.
     #[serde(default)]
     pub require_login: Option<bool>,
-    /// Starter preset used when creating a new form without explicit `sections`.
+    /// Starter preset (new forms without `sections`).
     #[serde(default)]
     pub starter: Option<FormStarterParam>,
-    /// Automagic standalone URL (`/f/{handle}`) settings.
+    /// Automagic `/f/{handle}` settings.
     #[serde(default)]
     pub automagic: Option<Value>,
-    /// Submission cap and open/close schedule settings.
+    /// Cap & schedule settings.
     #[serde(default)]
     pub limits: Option<Value>,
-    /// 5-layer anti-spam settings (CAPTCHA secrets must reference `.env` var names only).
+    /// Anti-spam settings (env var names only).
     #[serde(default)]
     pub spam: Option<Value>,
-    /// Connect notification rules (`emails`, `slack`, `webhooks`; secrets must be `.env` var names only).
+    /// Email/Slack/webhook rules (env var names only).
     #[serde(default)]
     pub connect: Option<Value>,
-    /// Privacy, retention, and IP storage settings.
+    /// Privacy & retention settings.
     #[serde(default)]
     pub privacy: Option<Value>,
-    /// Optional table column handles shown in the Control Panel Submissions inbox.
+    /// Inbox table column handles.
     #[serde(default)]
     pub columns: Option<Vec<String>>,
-    /// Optional Blueprint `sections` map to write `blueprints/forms/{handle}.yaml` (form-safe fieldtypes only).
+    /// Form-safe Blueprint `sections` map.
     #[serde(default)]
     pub sections: Option<IndexMap<String, Value>>,
-    /// BLAKE3 ETag for optimistic concurrency when updating an existing form.
+    /// BLAKE3 ETag.
     #[serde(default)]
     pub expected_etag: Option<String>,
 }
@@ -383,15 +383,15 @@ pub struct UpsertFormParams {
 /// Input parameters for `delete_form`.
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
 pub struct DeleteFormParams {
-    /// Form handle (`^[a-z0-9_]+$`).
+    /// Form handle.
     pub handle: String,
-    /// Must be `true` to confirm permanent deletion of the form config and dedicated blueprint.
+    /// Must be `true` to delete.
     #[serde(default)]
     pub confirm: bool,
-    /// Also delete stored SQL submissions and private uploads (requires `mcp:submissions`).
+    /// Also purge SQL rows & uploads (needs `mcp:submissions`).
     #[serde(default)]
     pub delete_submissions: bool,
-    /// BLAKE3 ETag for optimistic concurrency.
+    /// BLAKE3 ETag.
     #[serde(default)]
     pub expected_etag: Option<String>,
 }
@@ -399,27 +399,27 @@ pub struct DeleteFormParams {
 /// Input parameters for `query_submissions` (`mcp:submissions`).
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
 pub struct QuerySubmissionsParams {
-    /// Form handle (`^[a-z0-9_]+$`).
+    /// Form handle.
     pub form: String,
-    /// Status filter (`"all"`, `"inbox"`, `"unread"`, `"read"`, `"replied"`, `"archived"`, `"spam"`).
+    /// `all|inbox|unread|read|replied|archived|spam`.
     #[serde(default)]
     pub status: Option<String>,
-    /// Filter by linked entry ID (for entry-scoped forms).
+    /// Linked entry ID.
     #[serde(default)]
     pub entry_id: Option<String>,
-    /// Case-insensitive substring search across flattened submission text or ID.
+    /// Substring search.
     #[serde(default)]
     pub search: Option<String>,
-    /// Inclusive lower bound timestamp (RFC 3339).
+    /// Start RFC 3339 timestamp.
     #[serde(default)]
     pub from: Option<DateTime<Utc>>,
-    /// Inclusive upper bound timestamp (RFC 3339).
+    /// End RFC 3339 timestamp.
     #[serde(default)]
     pub to: Option<DateTime<Utc>>,
-    /// Maximum results to return (`1..=100`, default `25`).
+    /// Max rows (`1..=100`, default `25`).
     #[serde(default)]
     pub limit: Option<usize>,
-    /// Pagination offset (default `0`).
+    /// Pagination offset.
     #[serde(default)]
     pub offset: Option<usize>,
 }
@@ -427,29 +427,29 @@ pub struct QuerySubmissionsParams {
 /// Input parameters for `get_submission` (`mcp:submissions`).
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
 pub struct GetSubmissionParams {
-    /// Form handle (`^[a-z0-9_]+$`).
+    /// Form handle.
     pub form: String,
-    /// Submission public ID (`sub_<ULID>`).
+    /// Submission ID (`sub_<ULID>`).
     pub submission_id: String,
 }
 
 /// Input parameters for `triage_submission` (`mcp:submissions`).
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
 pub struct TriageSubmissionParams {
-    /// Form handle (`^[a-z0-9_]+$`).
+    /// Form handle.
     pub form: String,
-    /// Submission public ID (`sub_<ULID>`).
+    /// Submission ID (`sub_<ULID>`).
     pub submission_id: String,
-    /// Target status (`"unread"`, `"read"`, `"replied"`, `"archived"`, `"spam"`).
+    /// `unread|read|replied|archived|spam`.
     #[serde(default)]
     pub status: Option<String>,
-    /// Rescue a quarantined spam submission ("Not spam") and optionally dispatch missed Connect rules.
+    /// Rescue from spam.
     #[serde(default)]
     pub rescue_spam: bool,
-    /// When `rescue_spam: true`, dispatch missed Connect notifications idempotently (default: `true`).
+    /// Dispatch missed Connect rules on rescue.
     #[serde(default = "default_true")]
     pub dispatch_notifications: bool,
-    /// Optional internal editorial note to append (1..=4000 chars).
+    /// Internal note (`1..=4000` chars).
     #[serde(default)]
     pub note: Option<String>,
 }
@@ -457,7 +457,7 @@ pub struct TriageSubmissionParams {
 /// Input parameters for `summarize_form_submissions` (`mcp:submissions`).
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
 pub struct SummarizeFormSubmissionsParams {
-    /// Form handle (`^[a-z0-9_]+$`).
+    /// Form handle.
     pub form: String,
 }
 
@@ -543,7 +543,7 @@ fn deserialize_form_section<T: serde::de::DeserializeOwned>(
 impl StokeMcpServer {
     #[tool(
         name = "list_forms",
-        description = "List all configured flat-file forms with Automagic URLs, entry-scoping, Blueprint keys, and stoke://forms/* resource URIs.",
+        description = "List forms with Automagic URLs, Blueprint keys, and stoke://forms/* URIs.",
         annotations(
             title = "List Forms",
             read_only_hint = true,
@@ -616,7 +616,7 @@ impl StokeMcpServer {
 
     #[tool(
         name = "get_form",
-        description = "Inspect a single form's configuration, Blueprint fields, BLAKE3 ETag, embed snippet, and compiled Draft 2020-12 JSON Schema.",
+        description = "Inspect a form config, Blueprint, ETag, embed snippet, and JSON Schema.",
         annotations(
             title = "Get Form",
             read_only_hint = true,
@@ -679,7 +679,7 @@ impl StokeMcpServer {
 
     #[tool(
         name = "upsert_form",
-        description = "Create or update a flat-file form config (content/forms/{handle}.yaml) and optional form-safe Blueprint (blueprints/forms/{handle}.yaml), enforcing form-safe fieldtypes and env-var-only secrets.",
+        description = "Create or update content/forms/{handle}.yaml and optional form-safe Blueprint.",
         annotations(
             title = "Upsert Form",
             read_only_hint = false,
@@ -843,7 +843,7 @@ impl StokeMcpServer {
 
     #[tool(
         name = "delete_form",
-        description = "Delete a flat-file form definition (content/forms/{handle}.yaml) and its dedicated Blueprint. Requires confirm: true; pass delete_submissions: true (with mcp:submissions scope) to also purge stored SQL submissions and private upload files.",
+        description = "Delete a form and its Blueprint (needs confirm: true; delete_submissions needs mcp:submissions).",
         annotations(
             title = "Delete Form",
             read_only_hint = false,
@@ -952,7 +952,7 @@ impl StokeMcpServer {
 
     #[tool(
         name = "query_submissions",
-        description = "Query visitor form submissions with status, entry, date, and search filters. Requires opt-in scope mcp:submissions; all visitor fields are wrapped in <untrusted_submission_data> prompt-injection delimiters.",
+        description = "Query form submissions (needs mcp:submissions; visitor text wrapped in <untrusted_submission_data>).",
         annotations(
             title = "Query Form Submissions",
             read_only_hint = true,
@@ -1063,7 +1063,7 @@ impl StokeMcpServer {
 
     #[tool(
         name = "get_submission",
-        description = "Retrieve a single form submission's wrapped answers, metadata-only file attachments, Connect delivery logs, and internal notes. Requires opt-in scope mcp:submissions.",
+        description = "Get a submission's wrapped answers, attachment metadata, deliveries, and notes (needs mcp:submissions).",
         annotations(
             title = "Get Form Submission",
             read_only_hint = true,
@@ -1194,7 +1194,7 @@ impl StokeMcpServer {
 
     #[tool(
         name = "triage_submission",
-        description = "Update a submission's status (unread/read/replied/archived/spam), rescue quarantined spam (Not spam + retroactive Connect dispatch), and/or append an internal editorial note. Requires opt-in scope mcp:submissions and non-read-only policy.",
+        description = "Update status, rescue spam, or add a note on a submission (needs mcp:submissions).",
         annotations(
             title = "Triage Form Submission",
             read_only_hint = false,
@@ -1348,7 +1348,7 @@ impl StokeMcpServer {
 
     #[tool(
         name = "summarize_form_submissions",
-        description = "Return PII-safe aggregate metrics for a form: counts by status, daily volume, entry breakdown, and option histograms (choice/toggle/rating fields only, zero free-text PII). Requires opt-in scope mcp:submissions.",
+        description = "Return PII-safe form aggregates: status counts, daily volume, and option histograms (needs mcp:submissions).",
         annotations(
             title = "Summarize Form Submissions",
             read_only_hint = true,
