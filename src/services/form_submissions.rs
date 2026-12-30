@@ -1158,6 +1158,100 @@ impl FormSubmissionService {
         Ok(deleted)
     }
 
+    /// Deletes ALL submissions, deliveries, notes, and private upload files belonging to `form_handle`.
+    /// Called when deleting a form from the Control Panel or MCP.
+    pub async fn delete_all_for_form(
+        workspace_root: &Path,
+        form_handle: &str,
+    ) -> Result<u64, FormSubmissionError> {
+        let uploads = FormUploadService::new(workspace_root);
+
+        // Delete any standalone/orphaned file records attached to this form first.
+        let all_files = FormSubmissionFile::query()
+            .filter(FormSubmissionFile::form_handle.eq(form_handle))
+            .get()
+            .await
+            .map_err(|e| FormSubmissionError::Database(e.to_string()))?;
+        for f in &all_files {
+            let _ = uploads.delete_upload_file(f).await;
+            let _ = f.clone().delete().await;
+        }
+
+        // Delete pass-through deliveries without a submission row.
+        let orphan_deliveries = FormDelivery::query()
+            .filter(FormDelivery::form_handle.eq(form_handle))
+            .get()
+            .await
+            .map_err(|e| FormSubmissionError::Database(e.to_string()))?;
+        for d in orphan_deliveries {
+            let _ = d.delete().await;
+        }
+
+        // Delete all submissions (cascades remaining files/deliveries/notes via FK).
+        let rows = FormSubmission::query()
+            .filter(FormSubmission::form_handle.eq(form_handle))
+            .get()
+            .await
+            .map_err(|e| FormSubmissionError::Database(e.to_string()))?;
+        let mut deleted = 0u64;
+        for row in rows {
+            row.delete()
+                .await
+                .map_err(|e| FormSubmissionError::Database(e.to_string()))?;
+            deleted += 1;
+        }
+        Ok(deleted)
+    }
+
+    /// Returns the most recent [`SubmissionDeliveryDto`] per `(channel, rule_id)` for `form_handle`
+    /// (used by the Connect tab to display last delivery status badges like `200 OK · 14m ago`).
+    pub async fn latest_deliveries_by_rule(
+        form_handle: &str,
+    ) -> Result<HashMap<(String, String), SubmissionDeliveryDto>, FormSubmissionError> {
+        let rows = FormDelivery::query()
+            .filter(FormDelivery::form_handle.eq(form_handle))
+            .order_by(FormDelivery::id.desc())
+            .limit(200)
+            .get()
+            .await
+            .map_err(|e| FormSubmissionError::Database(e.to_string()))?;
+
+        let mut map = HashMap::new();
+        for d in rows {
+            let key = (d.channel.clone(), d.rule_id.clone());
+            map.entry(key).or_insert_with(|| SubmissionDeliveryDto {
+                delivery_id: d.delivery_id,
+                channel: d.channel,
+                rule_id: d.rule_id,
+                rule_name: d.rule_name,
+                target_summary: d.target_summary,
+                status: d.status,
+                attempts: d.attempts,
+                http_status: d.http_status,
+                provider_message_id: d.provider_message_id,
+                error_message: d.error_message,
+                dispatched_at: jiff_to_chrono(d.dispatched_at).unwrap_or_else(|_| Utc::now()),
+                completed_at: d.completed_at.and_then(|t| jiff_to_chrono(t).ok()),
+            });
+        }
+        Ok(map)
+    }
+
+    /// Counts unread submissions strictly across the given visible form handles.
+    pub async fn unread_count_for_forms(form_handles: &[String]) -> Result<u64, FormSubmissionError> {
+        if form_handles.is_empty() {
+            return Ok(0);
+        }
+        FormSubmission::query()
+            .filter(
+                FormSubmission::form_handle.is_in(form_handles.to_vec())
+                    & FormSubmission::status.eq("unread"),
+            )
+            .count()
+            .await
+            .map_err(|e| FormSubmissionError::Database(e.to_string()))
+    }
+
     /// Records a newly queued Connect delivery row inside a SQL transaction, honoring
     /// `idempotency_key` deduplication (returns `Ok(None)` when the key already exists).
     #[allow(clippy::too_many_arguments)]

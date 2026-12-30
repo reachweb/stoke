@@ -28,9 +28,11 @@ use crate::compat::ai::{
     read_daily_token_usage_readonly,
 };
 use crate::http::handlers::cp::ai_inbox::AI_INBOX_VIEW_PERMISSIONS;
+use crate::http::handlers::cp::forms::{FORMS_VIEW_PERMISSIONS, SUBMISSIONS_VIEW_PERMISSIONS};
 use crate::http::handlers::cp::git::GIT_VIEW_PERMISSIONS;
 use crate::http::handlers::cp::taxonomies::can_view_taxonomy;
 use crate::models::{AiProposal, EditorialReview, User};
+use crate::services::form_submissions::FormSubmissionService;
 use crate::services::git_automation::{LatestGitSyncSnapshot, load_latest_git_sync_snapshot};
 use crate::state::AppState;
 
@@ -229,6 +231,8 @@ pub struct SharedNav {
     pub collections: Vec<SharedNavCollection>,
     pub taxonomies: Vec<SharedNavTaxonomy>,
     pub globals: Vec<SharedNavGlobal>,
+    pub forms_count: usize,
+    pub forms_unread_count: u64,
     pub navigations_count: usize,
     pub assets_count: usize,
     pub git: SharedGitSummary,
@@ -734,6 +738,8 @@ pub async fn build_shared_props(request: &Request) -> laravel::Result<Props> {
                 collections: Vec::new(),
                 taxonomies: Vec::new(),
                 globals: Vec::new(),
+                forms_count: 0,
+                forms_unread_count: 0,
                 navigations_count: 0,
                 assets_count: 0,
                 git: SharedGitSummary::from_live_git(None),
@@ -972,6 +978,8 @@ async fn build_shared_nav(active_site: &str, user: &SharedUser) -> SharedNav {
             collections: Vec::new(),
             taxonomies: Vec::new(),
             globals: Vec::new(),
+            forms_count: 0,
+            forms_unread_count: 0,
             navigations_count: 0,
             assets_count: 0,
             git: fallback_git,
@@ -1055,6 +1063,27 @@ async fn build_shared_nav(active_site: &str, user: &SharedUser) -> SharedNav {
         .collect();
     globals.sort_by(|a, b| a.title.cmp(&b.title).then_with(|| a.handle.cmp(&b.handle)));
 
+    let visible_forms: Vec<String> = graph
+        .forms
+        .keys()
+        .filter(|handle| shared_user_allows_any(user, FORMS_VIEW_PERMISSIONS, Some(handle)))
+        .cloned()
+        .collect();
+    let forms_count = visible_forms.len();
+    let unread_visible_forms: Vec<String> = graph
+        .forms
+        .keys()
+        .filter(|handle| shared_user_allows_any(user, SUBMISSIONS_VIEW_PERMISSIONS, Some(handle)))
+        .cloned()
+        .collect();
+    let forms_unread_count = if unread_visible_forms.is_empty() {
+        0
+    } else {
+        FormSubmissionService::unread_count_for_forms(&unread_visible_forms)
+            .await
+            .unwrap_or(0)
+    };
+
     let navigations_count = graph
         .navigations
         .keys()
@@ -1067,6 +1096,8 @@ async fn build_shared_nav(active_site: &str, user: &SharedUser) -> SharedNav {
         collections,
         taxonomies,
         globals,
+        forms_count,
+        forms_unread_count,
         navigations_count,
         assets_count,
         git,

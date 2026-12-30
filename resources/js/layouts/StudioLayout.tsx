@@ -7,6 +7,7 @@ import {
     GitBranch,
     Globe2,
     Image as ImageIcon,
+    Inbox,
     Layers,
     LayoutTemplate,
     ListTree,
@@ -50,6 +51,7 @@ export type StudioNavSection =
     | 'taxonomies'
     | 'navigations'
     | 'globals'
+    | 'forms'
     | 'assets'
     | 'blueprints'
     | 'git'
@@ -184,6 +186,7 @@ interface NavItemDef {
     href: string;
     icon: typeof Layers;
     count?: number;
+    pillCount?: number;
     ahead?: number;
     gitConflict?: boolean;
     gitSyncing?: boolean;
@@ -352,6 +355,14 @@ export function StudioLayout({
                         : `${cpPrefix}/globals`,
                 icon: Globe2,
                 count: nav.globals.length,
+            },
+            {
+                key: 'forms',
+                label: 'Forms',
+                href: `${cpPrefix}/forms`,
+                icon: Inbox,
+                pillCount: (nav.formsUnreadCount ?? 0) > 0 ? nav.formsUnreadCount : undefined,
+                count: (nav.formsUnreadCount ?? 0) === 0 ? 0 : undefined,
             },
             {
                 key: 'assets',
@@ -563,6 +574,15 @@ export function StudioLayout({
                                         aria-label="Restricted"
                                     />
                                 )}
+
+                                {!collapsed &&
+                                    !item.locked &&
+                                    typeof item.pillCount === 'number' &&
+                                    item.pillCount > 0 && (
+                                        <span className="ml-auto rounded-full bg-subtle px-1.5 py-0.5 text-[11px] font-medium leading-none text-ink-secondary tabular-nums">
+                                            {item.pillCount}
+                                        </span>
+                                    )}
 
                                 {!collapsed && !item.locked && typeof item.count === 'number' && (
                                     <span

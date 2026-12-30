@@ -11,6 +11,8 @@ pub mod blueprints;
 pub mod collections;
 pub mod dashboard;
 pub mod entries;
+pub mod form_submissions;
+pub mod forms;
 pub mod git;
 pub mod globals;
 pub mod navigations;

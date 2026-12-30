@@ -58,6 +58,8 @@ export interface SharedNav {
     collections: SharedNavCollection[];
     taxonomies: SharedNavTaxonomy[];
     globals: SharedNavGlobal[];
+    formsCount?: number;
+    formsUnreadCount?: number;
     navigationsCount: number;
     assetsCount: number;
     git: SharedGitSummary;
