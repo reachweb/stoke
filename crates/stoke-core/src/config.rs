@@ -321,9 +321,14 @@ pub struct SiteConfig {
     /// Human-readable site display name.
     #[serde(default = "default_site_name")]
     pub name: String,
-    /// BCP 47 locale tag (e.g., `"en"`, `"en-US"`, `"fr"`).
+    /// BCP 47 locale tag (e.g., `"en"`, `"en-US"`, `"fr"`, `"el"`). Used for `<html lang>` and `hreflang`.
     #[serde(default = "default_site_locale")]
     pub locale: String,
+    /// Optional Open Graph locale override (e.g., `"el_GR"`, `"en_US"`).
+    ///
+    /// When omitted, `seo_head()` falls back to `locale` formatted with underscores.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub og_locale: Option<String>,
     /// URL path prefix for this site (must start with `/`).
     #[serde(default = "default_site_url_prefix")]
     pub url_prefix: String,
@@ -347,11 +352,24 @@ impl Default for SiteConfig {
             handle: default_site_handle(),
             name: default_site_name(),
             locale: default_site_locale(),
+            og_locale: None,
             url_prefix: default_site_url_prefix(),
             url: default_site_url(),
             default: true,
             fallback_site: None,
         }
+    }
+}
+
+impl SiteConfig {
+    /// Returns the Open Graph locale tag (`og_locale` when configured, falling back to `locale`).
+    #[must_use]
+    pub fn effective_og_locale(&self) -> &str {
+        self.og_locale
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(self.locale.as_str())
     }
 }
 
@@ -1467,6 +1485,24 @@ impl StokeConfig {
                         message: format!("site '{}' locale must not be empty", site.handle),
                     });
                 }
+                if let Some(ref og_locale) = site.og_locale {
+                    let trimmed = og_locale.trim();
+                    let valid = !trimmed.is_empty()
+                        && trimmed.len() <= 32
+                        && trimmed
+                            .chars()
+                            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+                        && trimmed.chars().any(|c| c.is_ascii_alphabetic());
+                    if !valid {
+                        errors.push(ConfigError::InvalidField {
+                            field: "sites[].og_locale",
+                            message: format!(
+                                "site '{}' og_locale '{}' must be a valid locale tag such as 'en_US' or 'el_GR'",
+                                site.handle, og_locale
+                            ),
+                        });
+                    }
+                }
                 if site.url.trim().is_empty() {
                     errors.push(ConfigError::InvalidField {
                         field: "sites[].url",
@@ -2279,6 +2315,7 @@ fn find_unknown_config_key(
         "handle",
         "name",
         "locale",
+        "og_locale",
         "url_prefix",
         "url",
         "default",
@@ -4797,6 +4834,51 @@ git:
             bad_mode,
             ConfigError::InvalidEnvOverride {
                 var: "STOKE_GIT_PUSH_MODE",
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn site_og_locale_parses_validates_and_falls_back_to_locale() {
+        let yaml = r#"
+sites:
+  - handle: el
+    name: Ελληνικά
+    locale: el
+    og_locale: el_GR
+    url_prefix: /
+    url: https://syllaboom.example
+    default: true
+  - handle: en
+    name: English
+    locale: en
+    url_prefix: /en
+    url: https://syllaboom.example
+    fallback_site: el
+"#;
+        let cfg = StokeConfig::load_from_str_with_env(yaml, no_env()).unwrap();
+        assert_eq!(cfg.sites[0].locale, "el");
+        assert_eq!(cfg.sites[0].og_locale.as_deref(), Some("el_GR"));
+        assert_eq!(cfg.sites[0].effective_og_locale(), "el_GR");
+        assert_eq!(cfg.sites[1].og_locale, None);
+        assert_eq!(cfg.sites[1].effective_og_locale(), "en");
+
+        let bad_yaml = r#"
+sites:
+  - handle: el
+    name: Ελληνικά
+    locale: el
+    og_locale: "el GR"
+    url_prefix: /
+    url: https://syllaboom.example
+    default: true
+"#;
+        let err = StokeConfig::load_from_str_with_env(bad_yaml, no_env()).unwrap_err();
+        assert!(matches!(
+            err,
+            ConfigError::InvalidField {
+                field: "sites[].og_locale",
                 ..
             }
         ));

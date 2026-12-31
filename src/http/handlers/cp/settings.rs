@@ -78,6 +78,8 @@ pub struct SettingsSiteDto {
     pub handle: String,
     pub name: String,
     pub locale: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub og_locale: Option<String>,
     pub url_prefix: String,
     pub url: Option<String>,
     pub domain: String,
@@ -136,6 +138,12 @@ struct UpdateSiteInput {
     original_handle: Option<String>,
     name: String,
     locale: String,
+    #[serde(
+        default,
+        alias = "og_locale",
+        deserialize_with = "deserialize_nullable_string"
+    )]
+    og_locale: Option<Option<String>>,
     url_prefix: String,
     #[serde(default)]
     url: Option<String>,
@@ -151,6 +159,8 @@ struct IncomingSiteUpdate {
     original_handle: Option<String>,
     name: String,
     locale: String,
+    /// `None` means the client omitted `ogLocale` (preserve existing); `Some(v)` sets or clears it.
+    og_locale: Option<Option<String>>,
     url_prefix: String,
     /// `None` means the client omitted `url` (untouched); `Some(s)` is the trimmed submitted URL.
     url: Option<String>,
@@ -245,6 +255,11 @@ fn merge_sites_preserving_raw(
                     } else {
                         inc.locale.clone()
                     },
+                    og_locale: match &inc.og_locale {
+                        None => raw.og_locale.clone(),
+                        Some(submitted) if submitted == &eff.og_locale => raw.og_locale.clone(),
+                        Some(submitted) => submitted.clone(),
+                    },
                     url_prefix: if inc.url_prefix == eff.url_prefix {
                         raw.url_prefix.clone()
                     } else {
@@ -263,6 +278,7 @@ fn merge_sites_preserving_raw(
                     handle: inc.handle.clone(),
                     name: inc.name.clone(),
                     locale: inc.locale.clone(),
+                    og_locale: inc.og_locale.clone().flatten(),
                     url_prefix: inc.url_prefix.clone(),
                     url: inc.url.clone().unwrap_or_default(),
                     default: inc.is_default,
@@ -363,6 +379,12 @@ impl<S: Send + Sync> FromRequest<S> for ValidatedSettingsUpdate {
                             .map(str::to_ascii_lowercase),
                         name: s.name.trim().to_owned(),
                         locale: s.locale.trim().to_owned(),
+                        og_locale: s.og_locale.map(|opt| {
+                            opt.as_deref()
+                                .map(str::trim)
+                                .filter(|v| !v.is_empty())
+                                .map(str::to_owned)
+                        }),
                         url_prefix: s.url_prefix.trim().to_owned(),
                         url: s.url.as_deref().map(str::trim).map(str::to_owned),
                         is_default: s.is_default,
@@ -386,10 +408,17 @@ impl<S: Send + Sync> FromRequest<S> for ValidatedSettingsUpdate {
                                 .map(|s| s.url.clone())
                                 .unwrap_or_default()
                         });
+                        let resolved_og_locale = match &inc.og_locale {
+                            Some(v) => v.clone(),
+                            None => matched_idx
+                                .and_then(|i| effective.sites.get(i))
+                                .and_then(|s| s.og_locale.clone()),
+                        };
                         SiteConfig {
                             handle: inc.handle.clone(),
                             name: inc.name.clone(),
                             locale: inc.locale.clone(),
+                            og_locale: resolved_og_locale,
                             url_prefix: inc.url_prefix.clone(),
                             url: resolved_url,
                             default: inc.is_default,
@@ -534,6 +563,7 @@ pub async fn index(
             handle: s.handle.clone(),
             name: s.name.clone(),
             locale: s.locale.clone(),
+            og_locale: s.og_locale.clone(),
             url_prefix: s.url_prefix.clone(),
             url: (!s.url.trim().is_empty()).then(|| s.url.clone()),
             domain: extract_site_domain(s),

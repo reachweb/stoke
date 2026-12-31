@@ -1523,3 +1523,76 @@ Corps.
             .expect("SoftwareApplication node missing from @graph");
         assert_eq!(web_app_node["name"], "Syllaboom Web");
     }
+
+    #[tokio::test]
+    async fn site_og_locale_override_applies_to_open_graph_without_altering_hreflang() {
+        let dir = TempDir::new().unwrap();
+        let config = StokeConfig::load_from_str(
+            r#"
+sites:
+  - handle: el
+    name: Syllaboom
+    locale: el
+    og_locale: el_GR
+    url_prefix: /
+    url: https://syllaboom.example
+    default: true
+  - handle: en
+    name: Syllaboom
+    locale: en
+    og_locale: en_US
+    url_prefix: /en
+    url: https://syllaboom.example
+    fallback_site: el
+"#,
+        )
+        .unwrap();
+
+        write_file(
+            dir.path(),
+            "content/collections/pages/collection.yaml",
+            "title: Pages\nroute: /{slug}\ndated: false\nsites:\n  - el\n  - en\n",
+        );
+        write_file(
+            dir.path(),
+            "content/collections/pages/el/support.md",
+            "---\nid: sup-el\nslug: support\ntitle: Υποστήριξη\nstatus: published\n---\n",
+        );
+        write_file(
+            dir.path(),
+            "content/collections/pages/en/support.md",
+            "---\nid: sup-en\norigin_id: sup-el\nslug: support\ntitle: Support\nstatus: published\n---\n",
+        );
+        write_file(dir.path(), "templates/head.html", "{{ seo_head() }}");
+
+        let graph = Arc::new(ContentGraph::build(dir.path(), config).await.unwrap());
+        let engine = TemplateEngine::new(dir.path().join("templates")).unwrap();
+        let now = fixed_now();
+
+        let el_match = SiteRouter::resolve_at(&graph, "syllaboom.example", "/support", false, now);
+        let el_cascade = DataCascade::assemble_with_options(
+            &stoke_core::augment::Augmenter::new(&graph),
+            &el_match,
+            &CascadeRequest::from_uri("syllaboom.example", "/support"),
+            false,
+            now,
+        );
+        let el_html = engine
+            .render_with_graph(
+                "head.html",
+                el_cascade.to_minijinja_value(),
+                RenderScope::new(Arc::clone(&graph), "el", "/support").with_now(now),
+            )
+            .unwrap();
+
+        // Open Graph uses configured `og_locale` (`el_GR` / `en_US`)
+        assert!(el_html.contains("<meta property=\"og:locale\" content=\"el_GR\">"));
+        assert!(el_html.contains("<meta property=\"og:locale:alternate\" content=\"en_US\">"));
+        // hreflang keeps the bare BCP 47 `locale` (`el` / `en`)
+        assert!(el_html.contains(
+            "<link rel=\"alternate\" hreflang=\"el\" href=\"https://syllaboom.example/support\">"
+        ));
+        assert!(el_html.contains(
+            "<link rel=\"alternate\" hreflang=\"en\" href=\"https://syllaboom.example/en/support\">"
+        ));
+    }

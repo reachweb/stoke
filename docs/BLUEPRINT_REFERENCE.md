@@ -291,7 +291,7 @@ Public pages render server-side from `templates/**/*.html` (or `.jinja`) with `A
 
 Merged from lowest to highest priority (protected keys `config`, `site`, `globals`, `nav`, `navs`, `collection`, `taxonomy`, `term`, `ancestors`, `entry`, `request` cannot be shadowed):
 
-1. `config` / `site` — `config.brand.*` and active `site.*` (`handle`, `name`, `locale`, `url_prefix`, `url`).
+1. `config` / `site` — `config.brand.*` and active `site.*` (`handle`, `name`, `locale`, `og_locale`, `url_prefix`, `url`).
 2. `globals` — `globals.<handle>.<field>` (with `globals.site` merged into `site.*`, protecting routing keys).
 3. `nav` / `navs` — Resolved navigation trees (`nav.<handle>`) with `title`, `url`, `target`, `is_current`, `is_parent`, `children`.
 4. `collection` / `taxonomy` / `term` — Route metadata, default `layout`, and `template`.

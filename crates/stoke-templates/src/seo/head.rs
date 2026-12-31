@@ -892,12 +892,12 @@ fn fn_seo_head(
         if !members.is_empty() {
             hreflang_links = build_hreflang_links(&sc.graph, &cluster_key, &members);
 
-            let current_og_locale = format_og_locale(&ctx.site.locale);
+            let current_og_locale = format_og_locale(ctx.site.effective_og_locale());
             let mut seen_alt_locales: HashSet<String> = HashSet::new();
             seen_alt_locales.insert(current_og_locale);
             for member in &members {
                 if member.site.handle != ctx.site.handle {
-                    let alt_locale = format_og_locale(&member.site.locale);
+                    let alt_locale = format_og_locale(member.site.effective_og_locale());
                     if seen_alt_locales.insert(alt_locale.clone()) {
                         og_locale_alternates.push(alt_locale);
                     }
@@ -960,7 +960,11 @@ fn fn_seo_head(
     if !ctx.site.name.is_empty() {
         push_meta_property(&mut html, "og:site_name", &ctx.site.name);
     }
-    push_meta_property(&mut html, "og:locale", &format_og_locale(&ctx.site.locale));
+    push_meta_property(
+        &mut html,
+        "og:locale",
+        &format_og_locale(ctx.site.effective_og_locale()),
+    );
     for alt_loc in &og_locale_alternates {
         push_meta_property(&mut html, "og:locale:alternate", alt_loc);
     }
@@ -1404,6 +1408,9 @@ fn resolve_effective_site(state: &State<'_, '_>, scope: Option<&RenderScope>) ->
         }
         if let Some(l) = get_string_attr(&site_val, "locale") {
             site.locale = l;
+        }
+        if let Some(og) = get_string_attr(&site_val, "og_locale") {
+            site.og_locale = Some(og);
         }
         if let Some(u) = get_string_attr(&site_val, "url") {
             site.url = u;

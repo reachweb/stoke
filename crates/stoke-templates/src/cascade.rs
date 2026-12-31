@@ -75,7 +75,13 @@ const PROTECTED_NAMESPACE_KEYS: &[&str] = &[
 ];
 
 /// System routing keys on `site` that `content/globals/site.yaml` cannot overwrite.
-const PROTECTED_SITE_CONFIG_KEYS: &[&str] = &["handle", "url_prefix", "default", "fallback_site"];
+const PROTECTED_SITE_CONFIG_KEYS: &[&str] = &[
+    "handle",
+    "url_prefix",
+    "default",
+    "fallback_site",
+    "og_locale",
+];
 
 /// Entry identity/system keys that are never inherited from ancestor tree entries during Layer 5
 /// promotion (each entry owns its own identity metadata in Layer 6).
@@ -585,6 +591,12 @@ fn build_site_object(site: &SiteConfig) -> Map<String, Value> {
     obj.insert("handle".to_owned(), Value::String(site.handle.clone()));
     obj.insert("name".to_owned(), Value::String(site.name.clone()));
     obj.insert("locale".to_owned(), Value::String(site.locale.clone()));
+    obj.insert(
+        "og_locale".to_owned(),
+        site.og_locale
+            .as_ref()
+            .map_or(Value::Null, |s| Value::String(s.clone())),
+    );
     obj.insert(
         "url_prefix".to_owned(),
         Value::String(site.url_prefix.clone()),

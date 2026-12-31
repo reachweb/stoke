@@ -5383,6 +5383,7 @@ ai:
                     handle: "fr".to_owned(),
                     name: "French".to_owned(),
                     locale: "fr".to_owned(),
+                    og_locale: None,
                     url_prefix: "/fr".to_owned(),
                     url: "https://fr.example.com".to_owned(),
                     default: false,
