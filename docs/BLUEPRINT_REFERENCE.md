@@ -81,7 +81,7 @@ Stoke writes Markdown entries with system keys first (`id`, `blueprint`, `title`
 
 Valid `status` values: `draft`, `in_review`, `scheduled`, `published`, `archived`.
 
-For multi-site projects (more than one site under `sites:` in `config/stoke.yaml`), store localized files under `content/collections/<col>/<site>/<slug>.md`, `content/globals/<site>/<handle>.yaml`, and `content/trees/navigations/<site>/<handle>.yaml`. Set `origin_id: <origin_entry_id>` to link translations; fields with `localizable: false` (default) inherit from the origin entry.
+For multi-site projects (more than one site under `sites:` in `config/stoke.yaml`), **every** site — including the `default: true` site (even when its handle is renamed from `default`, e.g., `el`) — writes entries under `content/collections/<col>/<site>/<slug>.md`, globals under `content/globals/<site>/<handle>.yaml`, navigation trees under `content/trees/navigations/<site>/<handle>.yaml`, and structured collection trees under `content/trees/collections/<site>/<col>.yaml` (existing flat root files are still read as the default site and migrated into `<site>/` on save; taxonomy terms stay flat at `content/taxonomies/<tax>/<slug>.yaml` for the default site and `<site>/<slug>.yaml` for secondary sites). Set `origin_id: <origin_entry_id>` to link translations; fields with `localizable: false` (default) inherit from the origin entry.
 
 ## 3. Blueprint structure, sections, and fieldsets
 

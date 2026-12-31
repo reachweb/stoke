@@ -35,12 +35,12 @@ Stoke is a compiled Rust flat-file CMS built on `laravel-rust`. Content, schemas
 ├── fieldsets/<handle>.yaml          # Reusable imported field groups
 ├── blocks/<handle>.yaml             # Global Replicator & Aesop block schemas
 ├── content/
-│   ├── collections/<col>/           # collection.yaml + <slug>.md (or <site>/<slug>.md)
-│   ├── taxonomies/<tax>/            # taxonomy.yaml + <slug>.yaml
-│   ├── globals/<handle>.yaml        # Global variable values
+│   ├── collections/<col>/           # collection.yaml + <slug>.md (single-site) or <site>/<slug>.md (all sites incl. default in multi-site)
+│   ├── taxonomies/<tax>/            # taxonomy.yaml + <slug>.yaml (default site) + <site>/<slug>.yaml (secondary sites)
+│   ├── globals/                     # <handle>.yaml (single-site) or <site>/<handle>.yaml (all sites in multi-site)
 │   └── trees/
-│       ├── collections/<col>.yaml   # Structured collection hierarchy
-│       └── navigations/<nav>.yaml   # Navigation menu trees
+│       ├── collections/             # <col>.yaml (single-site) or <site>/<col>.yaml (multi-site)
+│       └── navigations/             # <nav>.yaml (single-site) or <site>/<nav>.yaml (multi-site)
 ├── templates/                       # Public MiniJinja templates (Tailwind v4 + progressive JS)
 ├── resources/
 │   ├── css/site.css                 # Tailwind CSS v4 entry (@tailwindcss/vite)
