@@ -325,7 +325,7 @@ pub(crate) fn lookup_global_field(
     global_handle: &str,
     field_handle: &str,
 ) -> Option<FieldValue> {
-    let site_chain = graph.resolve_site_fallback_chain(site_handle);
+    let site_chain = graph.global_fallback_chain(site_handle);
     for candidate_site in &site_chain {
         if let Some(global_set) = graph
             .globals

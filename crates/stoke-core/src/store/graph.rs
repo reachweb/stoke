@@ -1111,6 +1111,51 @@ impl ContentGraph {
         merged
     }
 
+    /// Walks `SiteConfig.fallback_site` starting at `site` and appends the configured default site
+    /// as a final fallback when `site` is a secondary site without a path to the default site.
+    ///
+    /// Used for global set inheritance and validation so secondary-site globals consistently inherit
+    /// default-site values both at render time and during `save_global` / `upsert_global` validation.
+    #[must_use]
+    pub fn global_fallback_chain(&self, site: &str) -> Vec<String> {
+        let mut chain = self.resolve_site_fallback_chain(site);
+        if let Some(default_site) = self.config.default_site()
+            && !chain.iter().any(|s| s == &default_site.handle)
+        {
+            chain.push(default_site.handle.clone());
+        }
+        chain
+    }
+
+    /// Builds an effective merged global data map for `global` by layering inherited values from
+    /// [`ContentGraph::global_fallback_chain`] beneath `global.data`.
+    ///
+    /// For nested `group` maps present on both a fallback global and `global.data`, child keys are
+    /// merged so secondary sites can override individual localizable group fields without repeating
+    /// inherited required sibling fields.
+    #[must_use]
+    pub fn build_effective_global_data(
+        &self,
+        global: &GlobalSet,
+    ) -> IndexMap<String, FieldValue> {
+        let chain = self.global_fallback_chain(&global.site);
+        if chain.len() <= 1 {
+            return global.data.clone();
+        }
+
+        let mut merged: IndexMap<String, FieldValue> = IndexMap::new();
+        for fallback_site in chain[1..].iter().rev() {
+            if let Some(fallback_global) = self
+                .globals
+                .get(&(fallback_site.clone(), global.handle.clone()))
+            {
+                merge_global_field_maps(&mut merged, &fallback_global.data);
+            }
+        }
+        merge_global_field_maps(&mut merged, &global.data);
+        merged
+    }
+
     /// Walks `SiteConfig.fallback_site` starting at `site` with cycle protection.
     ///
     /// Always returns at least `[site.to_owned()]`.
@@ -1999,7 +2044,8 @@ impl ContentGraph {
             }
         }
 
-        // 3. Validate all globals that have a matching blueprint.
+        // 3. Validate all globals that have a matching blueprint (merging fallback-site values for
+        //    secondary sites so inherited required fields pass validation).
         let mut global_keys: Vec<&(String, String)> = self.globals.keys().collect();
         global_keys.sort();
         for key in global_keys {
@@ -2010,7 +2056,8 @@ impl ContentGraph {
                     .with_file(file)
                     .with_site(&global.site)
                     .with_referential(&lookup);
-                issues.extend(self.validate_data_for_blueprint(bp, &global.data, &ctx));
+                let effective = self.build_effective_global_data(global);
+                issues.extend(self.validate_data_for_blueprint(bp, &effective, &ctx));
             }
         }
 
@@ -3060,6 +3107,24 @@ fn read_sorted_dir_names(dir: &Path) -> Result<Option<Vec<String>>, StoreError> 
 // =============================================================================
 // Route Normalization, Asset Sidecar, & Field Extraction Helpers
 // =============================================================================
+
+/// Merges `overlay` onto `base`, recursively merging nested `FieldValue::Map` objects so
+/// secondary-site global sets can override individual group keys while inheriting sibling keys.
+fn merge_global_field_maps(
+    base: &mut IndexMap<String, FieldValue>,
+    overlay: &IndexMap<String, FieldValue>,
+) {
+    for (key, val) in overlay {
+        match (base.get_mut(key), val) {
+            (Some(FieldValue::Map(base_map)), FieldValue::Map(overlay_map)) => {
+                merge_global_field_maps(base_map, overlay_map);
+            }
+            _ => {
+                base.insert(key.clone(), val.clone());
+            }
+        }
+    }
+}
 
 /// Prepends a site's `url_prefix` (e.g. `"/en"`) to a site-local URI (e.g. `"/"` or `"/support"`).
 ///

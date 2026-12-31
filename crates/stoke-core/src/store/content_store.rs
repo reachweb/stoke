@@ -2064,7 +2064,8 @@ impl ContentStore {
                 .with_file(&canonical_rel)
                 .with_site(&global.site)
                 .with_referential(current.as_ref());
-            let errors: Vec<ValidationDiagnostic> = validate_data(bp, &global.data, &ctx)
+            let effective_data = current.build_effective_global_data(&global);
+            let errors: Vec<ValidationDiagnostic> = validate_data(bp, &effective_data, &ctx)
                 .into_iter()
                 .filter(|d| d.severity == DiagnosticSeverity::Error)
                 .collect();
@@ -5453,5 +5454,121 @@ ai:
         assert!(reloaded_presets.media.presets.contains_key("hero"));
         assert!(reloaded_presets.media.presets.contains_key("og"));
         assert!(reloaded_presets.media.presets.contains_key("banner"));
+    }
+
+    #[tokio::test]
+    async fn save_global_accepts_inherited_required_fields_on_secondary_site() {
+        let dir = TempDir::new().unwrap();
+        let write = |rel: &str, body: &str| {
+            let p = dir.path().join(rel);
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            fs::write(p, body).unwrap();
+        };
+        write(
+            "config/stoke.yaml",
+            r#"
+sites:
+  - handle: el
+    name: Ελληνικά
+    locale: el
+    url_prefix: /
+    url: https://syllaboom.example
+    default: true
+  - handle: en
+    name: English
+    locale: en
+    url_prefix: /en
+    url: https://syllaboom.example
+"#,
+        );
+        write(
+            "blueprints/globals/site.yaml",
+            r#"
+handle: site
+namespace: globals
+title: Site Settings
+sections:
+  main:
+    display: Main
+    fields:
+      - handle: maker_name
+        display: Maker Name
+        type: text
+        required: true
+        localizable: false
+      - handle: tagline
+        display: Tagline
+        type: text
+        required: true
+        localizable: true
+"#,
+        );
+
+        let cfg =
+            StokeConfig::load_from_file_or_default(dir.path().join("config/stoke.yaml")).unwrap();
+        let store = ContentStore::open(dir.path(), cfg).await.unwrap();
+
+        // 1. Default site MUST still supply required `maker_name`.
+        let mut missing_default = GlobalSet {
+            handle: "site".to_owned(),
+            site: "el".to_owned(),
+            title: None,
+            blueprint: "globals/site".to_owned(),
+            updated_at: Utc::now(),
+            data: IndexMap::from([("tagline".to_owned(), FieldValue::String("Ελληνικά".into()))]),
+            source_path: PathBuf::new(),
+            content_hash: String::new(),
+        };
+        assert!(
+            matches!(
+                store.save_global(missing_default.clone(), None).await,
+                Err(StoreError::ValidationFailed { .. })
+            ),
+            "default site must reject missing required maker_name"
+        );
+
+        // Save complete default-site global.
+        missing_default
+            .data
+            .insert("maker_name".to_owned(), FieldValue::String("Syllaboom".into()));
+        store.save_global(missing_default, None).await.unwrap();
+
+        // 2. Secondary site `en` omits non-localizable required `maker_name` -> inherits from `el` and succeeds!
+        let en_global = GlobalSet {
+            handle: "site".to_owned(),
+            site: "en".to_owned(),
+            title: None,
+            blueprint: "globals/site".to_owned(),
+            updated_at: Utc::now(),
+            data: IndexMap::from([(
+                "tagline".to_owned(),
+                FieldValue::String("Learn Greek syllables".into()),
+            )]),
+            source_path: PathBuf::new(),
+            content_hash: String::new(),
+        };
+        let saved = store
+            .save_global(en_global, None)
+            .await
+            .expect("secondary global inheriting required maker_name should save cleanly");
+        assert!(!saved.data.contains_key("maker_name"));
+
+        // Reload graph and verify zero validation errors + effective merged data.
+        let graph = store.load();
+        let errors: Vec<_> = graph
+            .validation_issues
+            .iter()
+            .filter(|d| d.severity == DiagnosticSeverity::Error)
+            .collect();
+        assert!(errors.is_empty(), "unexpected validation errors: {errors:#?}");
+        let effective = graph.build_effective_global_data(&saved);
+        assert_eq!(
+            effective.get("maker_name"),
+            Some(&FieldValue::String("Syllaboom".into()))
+        );
+        assert_eq!(
+            effective.get("tagline"),
+            Some(&FieldValue::String("Learn Greek syllables".into()))
+        );
     }
 }

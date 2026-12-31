@@ -256,9 +256,10 @@ impl DataCascade {
         variables.insert("site".to_owned(), Value::Object(site_obj.clone()));
 
         // ---------------------------------------------------------------------
-        // Layer 2: `globals` (with site fallback inheritance)
+        // Layer 2: `globals` (with site fallback + default-site inheritance)
         // ---------------------------------------------------------------------
-        let globals_by_handle = collect_merged_globals(graph, &site_chain);
+        let global_chain = graph.global_fallback_chain(&site.handle);
+        let globals_by_handle = collect_merged_globals(graph, &global_chain);
         let mut globals_obj = Map::new();
         for (handle, fields) in &globals_by_handle {
             globals_obj.insert(handle.clone(), Value::Object(fields.clone()));

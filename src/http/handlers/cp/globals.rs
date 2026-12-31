@@ -380,10 +380,13 @@ pub async fn edit(
         .collect();
 
     let mut data_map: Map<String, Value> = build_default_field_data(&all_fields);
-    if let Some(g) = existing {
-        for (k, v) in &g.data {
-            if let Ok(jv) = v.to_json_value() {
-                data_map.insert(k.clone(), jv);
+    let fallback_chain = graph.global_fallback_chain(&site);
+    for candidate_site in fallback_chain.iter().rev() {
+        if let Some(g) = graph.globals.get(&(candidate_site.clone(), handle.clone())) {
+            for (k, v) in &g.data {
+                if let Ok(jv) = v.to_json_value() {
+                    data_map.insert(k.clone(), jv);
+                }
             }
         }
     }

@@ -702,7 +702,7 @@ fn fn_translations(state: &State<'_, '_>, kwargs: Kwargs) -> Result<Value, Error
 /// Returns merged global set fields for the active site across its fallback chain.
 fn fn_global(_state: &State<'_, '_>, handle: &str) -> Result<Value, Error> {
     with_render_scope(|scope| {
-        let site_chain = scope.graph.resolve_site_fallback_chain(&scope.site);
+        let site_chain = scope.graph.global_fallback_chain(&scope.site);
         let mut merged: IndexMap<String, Value> = IndexMap::new();
         let mut found = false;
 

@@ -694,7 +694,8 @@ fn validate_content_graph(
             .with_site(&global.site)
             .with_referential(&lookup)
             .with_strict(true);
-        for diag in validate_data(bp, &global.data, &ctx) {
+        let effective = graph.build_effective_global_data(global);
+        for diag in validate_data(bp, &effective, &ctx) {
             diagnostics.push(normalize_asset_diagnostic(diag));
         }
     }
