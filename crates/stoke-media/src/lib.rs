@@ -11,8 +11,9 @@ pub mod transform;
 
 pub use disk::{
     AssetItem, BoxFuture, LocalMediaDisk, MediaDisk, MediaError, MediaService, StoredObjectMeta,
-    SvgUploadPolicy, find_all_asset_backlinks, find_asset_backlinks, mime_matches_allowlist,
-    sanitize_svg_bytes, sniff_mime_type,
+    SvgUploadPolicy, SyncMetadataOptions, SyncMetadataReport, SyncSkippedAsset,
+    find_all_asset_backlinks, find_asset_backlinks, inspect_svg_dimensions,
+    mime_matches_allowlist, sanitize_svg_bytes, sniff_mime_type,
 };
 pub use stoke_core::media::LocalizedText;
 pub use metadata::{

@@ -244,6 +244,140 @@ pub fn sanitize_svg_bytes(bytes: &[u8]) -> Result<Vec<u8>, MediaError> {
     Ok(cleaned.into_bytes())
 }
 
+/// Extracts intrinsic `(width, height)` pixel dimensions from an SVG's root `<svg>` element,
+/// checking explicit positive numeric `width`/`height` attributes and falling back to `viewBox`.
+#[must_use]
+pub fn inspect_svg_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
+    const MAX_HEADER_SCAN_BYTES: usize = 32 * 1024;
+    let slice = &bytes[..bytes.len().min(MAX_HEADER_SCAN_BYTES)];
+    let text = std::str::from_utf8(slice).ok()?;
+    let lower = text.to_ascii_lowercase();
+
+    let mut search_from = 0usize;
+    while let Some(rel) = lower[search_from..].find("<svg") {
+        let start = search_from + rel;
+        let after = start + 4;
+        if let Some(next_ch) = text[after..].chars().next()
+            && !(next_ch.is_ascii_whitespace() || next_ch == '>' || next_ch == '/')
+        {
+            search_from = after;
+            continue;
+        }
+        let end = find_xml_tag_end(text, start).ok()?;
+        let tag_attrs = text[after..end].trim_end_matches('/').trim();
+
+        let width_attr = extract_svg_attr(tag_attrs, "width").and_then(parse_svg_px_length);
+        let height_attr = extract_svg_attr(tag_attrs, "height").and_then(parse_svg_px_length);
+        let viewbox = extract_svg_attr(tag_attrs, "viewBox").and_then(parse_svg_viewbox);
+
+        let (w_f, h_f) = match (width_attr, height_attr, viewbox) {
+            (Some(w), Some(h), _) => (w, h),
+            (Some(w), None, Some((vb_w, vb_h))) => (w, w * (vb_h / vb_w)),
+            (None, Some(h), Some((vb_w, vb_h))) => (h * (vb_w / vb_h), h),
+            (None, None, Some((vb_w, vb_h))) => (vb_w, vb_h),
+            _ => return None,
+        };
+
+        let w = round_svg_dim(w_f)?;
+        let h = round_svg_dim(h_f)?;
+        return Some((w, h));
+    }
+    None
+}
+
+fn extract_svg_attr<'a>(attrs: &'a str, target: &str) -> Option<&'a str> {
+    let bytes = attrs.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        let name_start = i;
+        while i < bytes.len()
+            && !bytes[i].is_ascii_whitespace()
+            && bytes[i] != b'='
+            && bytes[i] != b'/'
+        {
+            i += 1;
+        }
+        let name = &attrs[name_start..i];
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() || bytes[i] != b'=' {
+            continue;
+        }
+        i += 1;
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        let val = if bytes[i] == b'"' || bytes[i] == b'\'' {
+            let quote = bytes[i];
+            i += 1;
+            let val_start = i;
+            while i < bytes.len() && bytes[i] != quote {
+                i += 1;
+            }
+            let v = &attrs[val_start..i];
+            if i < bytes.len() {
+                i += 1;
+            }
+            v
+        } else {
+            let val_start = i;
+            while i < bytes.len() && !bytes[i].is_ascii_whitespace() && bytes[i] != b'/' {
+                i += 1;
+            }
+            &attrs[val_start..i]
+        };
+        if name.eq_ignore_ascii_case(target) {
+            return Some(val.trim());
+        }
+    }
+    None
+}
+
+fn parse_svg_px_length(raw: &str) -> Option<f64> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.ends_with('%') {
+        return None;
+    }
+    let numeric = trimmed
+        .strip_suffix("px")
+        .or_else(|| trimmed.strip_suffix("PX"))
+        .unwrap_or(trimmed)
+        .trim();
+    let v: f64 = numeric.parse().ok()?;
+    (v.is_finite() && v > 0.0 && v <= 65_535.0).then_some(v)
+}
+
+fn parse_svg_viewbox(raw: &str) -> Option<(f64, f64)> {
+    let nums: Vec<f64> = raw
+        .split(|c: char| c.is_ascii_whitespace() || c == ',')
+        .filter(|s| !s.is_empty())
+        .map(str::parse::<f64>)
+        .collect::<Result<Vec<_>, _>>()
+        .ok()?;
+    if nums.len() != 4 {
+        return None;
+    }
+    let (w, h) = (nums[2], nums[3]);
+    (w.is_finite() && h.is_finite() && w > 0.0 && h > 0.0 && w <= 65_535.0 && h <= 65_535.0)
+        .then_some((w, h))
+}
+
+fn round_svg_dim(v: f64) -> Option<u32> {
+    if !v.is_finite() || v <= 0.0 || v > 65_535.0 {
+        return None;
+    }
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let rounded = v.round() as u32;
+    (rounded > 0).then_some(rounded)
+}
+
 /// Finds the closing `>` of an XML tag starting at `start`, respecting single- and double-quoted
 /// attribute values and rejecting stray `<` or unterminated quotes/tags.
 fn find_xml_tag_end(src: &str, start: usize) -> Result<usize, MediaError> {
