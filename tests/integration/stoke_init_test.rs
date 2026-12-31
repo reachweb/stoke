@@ -829,6 +829,16 @@ async fn cli_fails_gracefully_on_unknown_commands_bad_flags_and_supports_verbose
             "Usage: stoke [OPTIONS] <COMMAND>",
         ),
         (
+            &["bogus", "serve"][..],
+            "unknown command `bogus`",
+            "Usage: stoke [OPTIONS] <COMMAND>",
+        ),
+        (
+            &["bogus", "serve", "--help"][..],
+            "unknown command `bogus`",
+            "Usage: stoke [OPTIONS] <COMMAND>",
+        ),
+        (
             &["serve", "--bogus"][..],
             "unexpected argument `--bogus`",
             "Usage: stoke serve [OPTIONS]",
@@ -946,6 +956,24 @@ async fn cli_fails_gracefully_on_unknown_commands_bad_flags_and_supports_verbose
     assert!(serve_verbose_stderr.contains("Details:"));
     assert!(serve_verbose_stderr.contains("APP_ENV: production (default)"));
     assert!(serve_verbose_stderr.contains("APP_KEY: unset"));
+
+    // `reverb:start --path /ws` passes a URL prefix (not a workspace directory override) and must
+    // still fail closed in production when APP_KEY / STOKE_MEDIA_SIGNING_KEY are unset.
+    let reverb_out = std::process::Command::new(bin)
+        .args(["reverb:start", "--path", "/ws"])
+        .env_remove("APP_ENV")
+        .env_remove("APP_KEY")
+        .env_remove("STOKE_MEDIA_SIGNING_KEY")
+        .env("NO_COLOR", "1")
+        .current_dir(scratch.path())
+        .output()
+        .expect("run stoke reverb:start --path /ws");
+    assert_eq!(reverb_out.status.code(), Some(1));
+    let reverb_stderr = String::from_utf8_lossy(&reverb_out.stderr);
+    assert!(
+        reverb_stderr.contains("STOKE_MEDIA_SIGNING_KEY or APP_KEY must be configured"),
+        "reverb:start --path must remain fail-closed without APP_KEY, got: {reverb_stderr}"
+    );
 
     // 6. Runtime CLI failures (`migrate:status` with unconfigured DB) stay concise by default,
     //    suppress the hint under `-q`, print `Details:` under `-v`, and include `backtrace:` under `-vv`.

@@ -610,6 +610,7 @@ impl ServiceProvider for StokeCoreProvider {
             return Err(StartupConfigError(msg.clone()).into());
         }
         if keyless_cli || readonly_diag_cli || explicit_workspace_path_cli {
+            crate::console::mark_cli_daemon_booted();
             return Ok(());
         }
         if let Some(parent_dir) = self.sqlite_parent_dir.get()
@@ -695,6 +696,7 @@ impl ServiceProvider for StokeCoreProvider {
                     spawn_in_process_git_worker((*state).clone(), (*git_automation).clone(), rx);
             }
         }
+        crate::console::mark_cli_daemon_booted();
         Ok(())
     }
 }

@@ -289,11 +289,10 @@ impl std::error::Error for StartupConfigError {}
 ///   tracing dumps by default (so the user sees only the clean CLI error) and records structured
 ///   diagnostics (and stack frames with `-vv`/`-vvv`) when `-v` / `--verbose` is passed.
 pub fn log_reported_server_error(error: &laravel::Error) {
-    let is_cli = crate::console::is_cli_process();
-    let in_server_or_worker = laravel::context::Context::current()
-        .is_some_and(|_| laravel::foundation::host().is_some());
+    let has_context = laravel::context::Context::current().is_some();
+    let has_host = has_context && laravel::foundation::host().is_some();
 
-    if !is_cli || in_server_or_worker {
+    if crate::console::should_log_structured_server_error(has_context, has_host) {
         if error.is::<StartupConfigError>() {
             return;
         }
