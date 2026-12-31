@@ -155,3 +155,11 @@ declare module '@inertiajs/core' {
         flashDataType: SharedFlash;
     }
 }
+
+declare module 'react' {
+    // eslint-disable-next-line @typescript-eslint/no-unused-vars
+    interface HTMLAttributes<T> {
+        /** Inertia.js scroll-preservation region attribute (`[scroll-region]`). */
+        'scroll-region'?: string;
+    }
+}

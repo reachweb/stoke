@@ -10,7 +10,6 @@ import * as React from 'react';
 import { Link } from '@inertiajs/react';
 import {
     AlertTriangle,
-    ArrowUpRight,
     CheckCircle2,
     Copy,
     Diff,
@@ -45,6 +44,7 @@ export interface LocalizationPanelProps {
     canLocalize?: boolean;
     localizingSite?: string | null;
     onLocalizeSite: (targetSite: string) => void | Promise<void>;
+    onBeforeNavigateLocale?: (locale: EntryLocale) => void;
     onOpenReviewChanges?: () => void;
     /** Enables the AI "Draft missing locales" trigger (`frame:gwlp7turlq`, `frame:y09kmyp1b6`). */
     aiTranslateEnabled?: boolean;
@@ -72,6 +72,7 @@ export function LocalizationPanel({
     canLocalize = true,
     localizingSite = null,
     onLocalizeSite,
+    onBeforeNavigateLocale,
     onOpenReviewChanges,
     aiTranslateEnabled = false,
     draftOnlyPolicy = true,
@@ -121,16 +122,10 @@ export function LocalizationPanel({
                     const exists = Boolean(loc.entryId);
                     const isPublished = loc.status === 'published';
                     const isBusy = localizingSite === loc.site;
+                    const canNavigate = exists && Boolean(loc.editUrl) && !loc.isCurrent;
 
-                    return (
-                        <div
-                            key={loc.site}
-                            data-testid={`localization-row-${loc.site}`}
-                            className={cn(
-                                'flex items-center justify-between gap-2 rounded-md px-2 py-1.5 text-[13px]',
-                                loc.isCurrent && 'bg-subtle',
-                            )}
-                        >
+                    const rowContent = (
+                        <>
                             <div className="flex min-w-0 items-center gap-1.5">
                                 <span className="font-mono text-[11px] font-semibold text-ink-secondary">
                                     {loc.code}
@@ -174,84 +169,29 @@ export function LocalizationPanel({
                                         )}
                                     </>
                                 ) : loc.isOrigin ? (
-                                    <span className="inline-flex items-center gap-1">
-                                        <StatusChip
-                                            status={loc.status ?? 'draft'}
-                                            variant="pill"
-                                            size="sm"
-                                        />
-                                        {loc.editUrl && !loc.isCurrent && (
-                                            <Link
-                                                href={loc.editUrl}
-                                                aria-label={`Open ${loc.name} origin`}
-                                                className="inline-flex h-5 w-5 items-center justify-center rounded-sm text-ink-muted transition-colors hover:bg-subtle hover:text-ink"
-                                            >
-                                                <ArrowUpRight
-                                                    className="h-3.5 w-3.5"
-                                                    strokeWidth={1.75}
-                                                    aria-hidden="true"
-                                                />
-                                            </Link>
-                                        )}
-                                    </span>
+                                    <StatusChip
+                                        status={loc.status ?? 'draft'}
+                                        variant="pill"
+                                        size="sm"
+                                    />
                                 ) : loc.outdatedCount && loc.outdatedCount > 0 && !loc.isCurrent ? (
-                                    loc.editUrl ? (
-                                        <Link
-                                            href={loc.editUrl}
-                                            className="inline-flex items-center gap-1 rounded-sm border border-warning-border bg-warning-soft px-2 py-0.5 text-[11px] font-medium text-draft transition-opacity hover:opacity-85"
-                                        >
-                                            <AlertTriangle
-                                                className="h-3 w-3"
-                                                strokeWidth={1.75}
-                                                aria-hidden="true"
-                                            />
-                                            <span>Outdated ({loc.outdatedCount})</span>
-                                        </Link>
-                                    ) : (
-                                        <span className="inline-flex items-center gap-1 rounded-sm border border-warning-border bg-warning-soft px-2 py-0.5 text-[11px] font-medium text-draft">
-                                            <AlertTriangle
-                                                className="h-3 w-3"
-                                                strokeWidth={1.75}
-                                                aria-hidden="true"
-                                            />
-                                            <span>Outdated ({loc.outdatedCount})</span>
-                                        </span>
-                                    )
-                                ) : isPublished ? (
-                                    loc.editUrl && !loc.isCurrent ? (
-                                        <Link
-                                            href={loc.editUrl}
-                                            className="inline-flex items-center gap-1 rounded-sm border border-published/25 bg-published-soft px-2 py-0.5 text-[11px] font-medium text-published transition-opacity hover:opacity-85"
-                                        >
-                                            <CheckCircle2
-                                                className="h-3 w-3"
-                                                strokeWidth={2}
-                                                aria-hidden="true"
-                                            />
-                                            <span>Published</span>
-                                        </Link>
-                                    ) : (
-                                        <span className="inline-flex items-center gap-1 rounded-sm border border-published/25 bg-published-soft px-2 py-0.5 text-[11px] font-medium text-published">
-                                            <CheckCircle2
-                                                className="h-3 w-3"
-                                                strokeWidth={2}
-                                                aria-hidden="true"
-                                            />
-                                            <span>Published</span>
-                                        </span>
-                                    )
-                                ) : loc.editUrl && !loc.isCurrent ? (
-                                    <Link
-                                        href={loc.editUrl}
-                                        className="inline-flex items-center gap-1 rounded-sm border border-border bg-surface px-2 py-0.5 text-[11px] font-medium text-published transition-colors hover:bg-subtle"
-                                    >
-                                        <Languages
+                                    <span className="inline-flex items-center gap-1 rounded-sm border border-warning-border bg-warning-soft px-2 py-0.5 text-[11px] font-medium text-draft">
+                                        <AlertTriangle
                                             className="h-3 w-3"
                                             strokeWidth={1.75}
                                             aria-hidden="true"
                                         />
-                                        <span>Translated</span>
-                                    </Link>
+                                        <span>Outdated ({loc.outdatedCount})</span>
+                                    </span>
+                                ) : isPublished ? (
+                                    <span className="inline-flex items-center gap-1 rounded-sm border border-published/25 bg-published-soft px-2 py-0.5 text-[11px] font-medium text-published">
+                                        <CheckCircle2
+                                            className="h-3 w-3"
+                                            strokeWidth={2}
+                                            aria-hidden="true"
+                                        />
+                                        <span>Published</span>
+                                    </span>
                                 ) : (
                                     <span className="inline-flex items-center gap-1 rounded-sm border border-border bg-surface px-2 py-0.5 text-[11px] font-medium text-published">
                                         <Languages
@@ -263,6 +203,47 @@ export function LocalizationPanel({
                                     </span>
                                 )}
                             </div>
+                        </>
+                    );
+
+                    if (canNavigate && loc.editUrl) {
+                        return (
+                            <Link
+                                key={loc.site}
+                                href={loc.editUrl}
+                                preserveScroll
+                                data-testid={`localization-row-${loc.site}`}
+                                onClick={(event) => {
+                                    if (
+                                        onBeforeNavigateLocale &&
+                                        !event.defaultPrevented &&
+                                        event.button === 0 &&
+                                        !event.metaKey &&
+                                        !event.ctrlKey &&
+                                        !event.shiftKey &&
+                                        !event.altKey
+                                    ) {
+                                        onBeforeNavigateLocale(loc);
+                                    }
+                                }}
+                                className="flex w-full items-center justify-between gap-2 rounded-md px-2 py-1.5 text-[13px] transition-colors hover:bg-subtle/70 focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-border-focus cursor-pointer"
+                            >
+                                {rowContent}
+                            </Link>
+                        );
+                    }
+
+                    return (
+                        <div
+                            key={loc.site}
+                            data-testid={`localization-row-${loc.site}`}
+                            aria-current={loc.isCurrent ? 'page' : undefined}
+                            className={cn(
+                                'flex items-center justify-between gap-2 rounded-md px-2 py-1.5 text-[13px]',
+                                loc.isCurrent && 'bg-subtle',
+                            )}
+                        >
+                            {rowContent}
                         </div>
                     );
                 })}

@@ -29,9 +29,17 @@ vi.mock('@inertiajs/react', () => ({
     Link: ({
         href,
         children,
+        preserveScroll,
         ...rest
-    }: React.AnchorHTMLAttributes<HTMLAnchorElement> & { href: string }) => (
-        <a href={href} {...rest}>
+    }: React.AnchorHTMLAttributes<HTMLAnchorElement> & {
+        href: string;
+        preserveScroll?: boolean;
+    }) => (
+        <a
+            href={href}
+            data-preserve-scroll={preserveScroll ? 'true' : undefined}
+            {...rest}
+        >
             {children}
         </a>
     ),
@@ -426,6 +434,122 @@ describe('Globals/Edit & Settings/Index (T4.11)', () => {
                 expect.objectContaining({ method: 'PUT' }),
             );
         });
+    });
+
+    it('preserves active tab and main scroll position when switching locales in Globals/Edit', () => {
+        const makeGlobalsPayload = (site: 'default' | 'en'): GlobalsEditPayload => ({
+            empty: false,
+            global: {
+                handle: 'site',
+                title: 'Site Settings',
+                site,
+                blueprint: 'globals/site',
+                sourcePath: `content/globals/${site}/site.yaml`,
+                etag: `g-${site}`,
+                data: { site_name: site === 'default' ? 'Συλλαμπούμ' : 'Syllaboom', seo_title: '' },
+                saveUrl: '/cp/globals/site',
+                blueprintEditUrl: '/cp/blueprints/globals/site',
+            },
+            blueprint: {
+                key: 'globals/site',
+                handle: 'site',
+                namespace: 'globals',
+                title: 'Site Settings',
+                sections: [
+                    {
+                        key: 'identity',
+                        display: 'Identity',
+                        placement: 'main',
+                        fields: [
+                            {
+                                handle: 'site_name',
+                                display: 'Site Name',
+                                type: 'text',
+                                required: true,
+                                localizable: true,
+                                width: 100,
+                                isMultiple: false,
+                                validate: [],
+                                config: {},
+                            },
+                        ],
+                    },
+                    {
+                        key: 'seo',
+                        display: 'SEO',
+                        placement: 'main',
+                        fields: [
+                            {
+                                handle: 'seo_title',
+                                display: 'SEO Title',
+                                type: 'text',
+                                required: false,
+                                localizable: true,
+                                width: 100,
+                                isMultiple: false,
+                                validate: [],
+                                config: {},
+                            },
+                        ],
+                    },
+                ],
+            },
+            jsonSchema: { type: 'object', properties: {} },
+            locales: [
+                {
+                    site: 'default',
+                    locale: 'el',
+                    code: 'EL',
+                    name: 'Συλλαμπούμ',
+                    isDefault: true,
+                    isCurrent: site === 'default',
+                    exists: true,
+                    editUrl: '/cp/globals/site?site=default',
+                },
+                {
+                    site: 'en',
+                    locale: 'en',
+                    code: 'EN',
+                    name: 'Syllaboom',
+                    isDefault: false,
+                    isCurrent: site === 'en',
+                    exists: true,
+                    editUrl: '/cp/globals/site?site=en',
+                },
+            ],
+            globalsNav: [{ handle: 'site', title: 'Site Settings', editUrl: '/cp/globals/site' }],
+            hydratedRelations: { entries: {}, terms: {}, assets: {} },
+            colorPresets: ['#C84E1D'],
+            canEdit: true,
+        });
+
+        mockPageProps = { ...sharedBase, ...makeGlobalsPayload('default') };
+        const firstRender = render(
+            <TooltipProvider>
+                <GlobalsEditPage />
+            </TooltipProvider>,
+        );
+
+        fireEvent.click(screen.getByRole('tab', { name: /SEO/ }));
+        expect(screen.getByRole('tab', { name: /SEO/ })).toHaveAttribute('aria-selected', 'true');
+
+        const mainBefore = document.querySelector<HTMLElement>('main[scroll-region]')!;
+        mainBefore.scrollTop = 275;
+
+        const enLink = screen.getByRole('link', { name: 'EN' });
+        expect(enLink).toHaveAttribute('data-preserve-scroll', 'true');
+        fireEvent.click(enLink);
+
+        firstRender.unmount();
+        mockPageProps = { ...sharedBase, ...makeGlobalsPayload('en') };
+        render(
+            <TooltipProvider>
+                <GlobalsEditPage />
+            </TooltipProvider>,
+        );
+
+        expect(screen.getByRole('tab', { name: /SEO/ })).toHaveAttribute('aria-selected', 'true');
+        expect(document.querySelector<HTMLElement>('main[scroll-region]')!.scrollTop).toBe(275);
     });
 
     it('renders Settings/Index with WCAG AA contrast check and executes Validate Project & Rebuild FTS5 actions', async () => {

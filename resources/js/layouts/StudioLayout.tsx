@@ -86,6 +86,8 @@ export interface StudioLayoutProps {
     collapseRail?: boolean;
     /** Optional specialized top bar renderer (used by `Entries/Edit.tsx`). */
     customTopBar?: (helpers: StudioTopBarHelpers) => React.ReactNode;
+    /** Optional override for left-rail site switcher clicks (e.g., to open a sibling localization). */
+    onSwitchSite?: (site: SharedSite) => void;
     /** Disables outer `<main>` scrolling so split editors can manage independent scroll regions. */
     noMainScroll?: boolean;
     contentClassName?: string;
@@ -214,6 +216,7 @@ export function StudioLayout({
     focusMode = false,
     collapseRail = false,
     customTopBar,
+    onSwitchSite,
     noMainScroll = false,
     contentClassName,
     children,
@@ -431,6 +434,10 @@ export function StudioLayout({
     const currentTitle = breadcrumbs[breadcrumbs.length - 1]?.label ?? 'Home';
 
     const handleSwitchSite = (site: SharedSite): void => {
+        if (onSwitchSite) {
+            onSwitchSite(site);
+            return;
+        }
         if (site.handle === activeSite.handle) return;
         router.post(
             `${cpPrefix}/sites/switch`,
@@ -1187,6 +1194,7 @@ export function StudioLayout({
                 })()}
 
                 <main
+                    scroll-region={!noMainScroll ? '' : undefined}
                     className={cn(
                         noMainScroll
                             ? 'flex min-h-0 flex-1 flex-col overflow-hidden'

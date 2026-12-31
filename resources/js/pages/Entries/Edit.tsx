@@ -128,6 +128,14 @@ import {
 import { copyTextToClipboard } from '@/lib/clipboard';
 import { buildCsrfHeaders, buildJsonHeaders, cpFetch } from '@/lib/csrf';
 import {
+    clearEntryViewportSnapshot,
+    clearEntryViewportSnapshotIfSame,
+    peekEntryViewportSnapshot,
+    resolveEntryClusterRootId,
+    saveEntryViewportSnapshot,
+    type EntryViewportSnapshot,
+} from '@/lib/localeSwitchState';
+import {
     buildFillSeoMcpPrompt,
     buildTranslateLocalesMcpPrompt,
     resolveSiteDisplayUrl,
@@ -432,10 +440,38 @@ function EntryEditorWorkspace(props: EntryEditorPayload) {
         [mainSections],
     );
 
-    const [activeTab, setActiveTab] = React.useState<string>(mainSections[0]?.key ?? '');
-    const [focusMode, setFocusMode] = React.useState(false);
-    const [splitPreviewOpen, setSplitPreviewOpen] = React.useState(false);
-    const [splitDetailsOpen, setSplitDetailsOpen] = React.useState(false);
+    const clusterRootId = React.useMemo(
+        () => resolveEntryClusterRootId(entry, locales, props.localization),
+        [entry, locales, props.localization],
+    );
+
+    const [initialViewport] = React.useState<EntryViewportSnapshot | null>(() =>
+        clusterRootId
+            ? peekEntryViewportSnapshot({
+                  collection: collection.handle,
+                  clusterRootId,
+                  entryId: entry.id ?? null,
+                  site: entry.site,
+              })
+            : null,
+    );
+
+    const [activeTab, setActiveTab] = React.useState<string>(() => {
+        const savedTab = initialViewport?.activeTab;
+        if (savedTab && mainSections.some((section) => section.key === savedTab)) {
+            return savedTab;
+        }
+        return mainSections[0]?.key ?? '';
+    });
+    const [focusMode, setFocusMode] = React.useState<boolean>(
+        () => initialViewport?.focusMode ?? false,
+    );
+    const [splitPreviewOpen, setSplitPreviewOpen] = React.useState<boolean>(
+        () => initialViewport?.splitPreviewOpen ?? false,
+    );
+    const [splitDetailsOpen, setSplitDetailsOpen] = React.useState<boolean>(
+        () => initialViewport?.splitDetailsOpen ?? false,
+    );
     const [clickToEditEnabled, setClickToEditEnabled] = React.useState<boolean>(() =>
         loadClickToEditPreference(),
     );
@@ -660,10 +696,13 @@ function EntryEditorWorkspace(props: EntryEditorPayload) {
         };
     }, []);
     const [pendingNavigationUrl, setPendingNavigationUrl] = React.useState<string | null>(null);
+    const pendingNavigationPreserveScrollRef = React.useRef(false);
     const [savingAndLeaving, setSavingAndLeaving] = React.useState(false);
 
     const canvasRef = React.useRef<HTMLDivElement | null>(null);
+    const inspectorRef = React.useRef<HTMLElement | null>(null);
     const splitDetailsSheetRef = React.useRef<HTMLElement | null>(null);
+    const splitDetailsScrollRef = React.useRef<HTMLDivElement | null>(null);
     const titleTextareaRef = React.useRef<HTMLTextAreaElement | null>(null);
     const blockHostsRef = React.useRef<Map<string, PreviewBlockHostController>>(new Map());
     const suppressEditorFocusSyncUntilRef = React.useRef<number>(0);
@@ -1204,6 +1243,68 @@ function EntryEditorWorkspace(props: EntryEditorPayload) {
         el.style.height = 'auto';
         el.style.height = `${el.scrollHeight}px`;
     }, [displayTitleText, activeTab, focusMode]);
+
+    // Restore preserved scroll positions after switching between sibling localizations.
+    React.useLayoutEffect(() => {
+        if (!initialViewport) {
+            clearEntryViewportSnapshot();
+            return undefined;
+        }
+
+        const applyScroll = () => {
+            if (canvasRef.current) {
+                canvasRef.current.scrollTop = initialViewport.canvasScrollTop;
+                canvasRef.current.scrollLeft = initialViewport.canvasScrollLeft;
+            }
+            if (inspectorRef.current) {
+                inspectorRef.current.scrollTop = initialViewport.inspectorScrollTop;
+            }
+            if (splitDetailsScrollRef.current) {
+                splitDetailsScrollRef.current.scrollTop = initialViewport.splitDetailsScrollTop;
+            }
+            if (
+                typeof window !== 'undefined' &&
+                typeof window.scrollTo === 'function' &&
+                (initialViewport.windowScrollX > 0 || initialViewport.windowScrollY > 0)
+            ) {
+                try {
+                    window.scrollTo(
+                        initialViewport.windowScrollX,
+                        initialViewport.windowScrollY,
+                    );
+                } catch {
+                    // Ignore scrollTo errors in jsdom.
+                }
+            }
+        };
+
+        applyScroll();
+
+        let cancelled = false;
+        let raf2: number | null = null;
+        const raf1 =
+            typeof window !== 'undefined' && typeof window.requestAnimationFrame === 'function'
+                ? window.requestAnimationFrame(() => {
+                      if (cancelled) return;
+                      applyScroll();
+                      raf2 = window.requestAnimationFrame(() => {
+                          if (cancelled) return;
+                          applyScroll();
+                          clearEntryViewportSnapshotIfSame(initialViewport);
+                      });
+                  })
+                : null;
+
+        if (raf1 === null) {
+            clearEntryViewportSnapshotIfSame(initialViewport);
+        }
+
+        return () => {
+            cancelled = true;
+            if (raf1 !== null) window.cancelAnimationFrame(raf1);
+            if (raf2 !== null) window.cancelAnimationFrame(raf2);
+        };
+    }, [initialViewport]);
 
     // Jump to a validation error field, switching tabs or opening Meta Inspector if needed.
     const jumpToErrorPath = React.useCallback(
@@ -1760,6 +1861,45 @@ function EntryEditorWorkspace(props: EntryEditorPayload) {
         [cpPrefix, form, props.activeReview, reloadEntryWorkflowProps, workflowBusy],
     );
 
+    const captureEntryViewport = React.useCallback(
+        (target: { entryId?: string | null; site?: string | null } = {}) => {
+            if (!clusterRootId) return;
+            saveEntryViewportSnapshot({
+                collection: collection.handle,
+                clusterRootId,
+                targetEntryId: target.entryId ?? null,
+                targetSite: target.site ?? null,
+                activeTab,
+                canvasScrollTop: canvasRef.current?.scrollTop ?? 0,
+                canvasScrollLeft: canvasRef.current?.scrollLeft ?? 0,
+                inspectorScrollTop: inspectorRef.current?.scrollTop ?? 0,
+                splitDetailsScrollTop: splitDetailsScrollRef.current?.scrollTop ?? 0,
+                windowScrollX: typeof window !== 'undefined' ? window.scrollX : 0,
+                windowScrollY: typeof window !== 'undefined' ? window.scrollY : 0,
+                splitPreviewOpen,
+                splitDetailsOpen,
+                focusMode,
+            });
+        },
+        [activeTab, clusterRootId, collection.handle, focusMode, splitDetailsOpen, splitPreviewOpen],
+    );
+
+    const navigateToLocale = React.useCallback(
+        (locale: EntryLocale) => {
+            if (!locale.editUrl || locale.isCurrent) return;
+            captureEntryViewport({ entryId: locale.entryId, site: locale.site });
+            router.visit(locale.editUrl, { preserveScroll: true });
+        },
+        [captureEntryViewport],
+    );
+
+    const handleBeforeNavigateLocale = React.useCallback(
+        (locale: EntryLocale) => {
+            captureEntryViewport({ entryId: locale.entryId, site: locale.site });
+        },
+        [captureEntryViewport],
+    );
+
     // T5.8 Multi-Site Localization creation & translation review handlers.
     const handleLocalizeSite = React.useCallback(
         async (targetSite: string) => {
@@ -1793,7 +1933,11 @@ function EntryEditorWorkspace(props: EntryEditorPayload) {
                             ? payload.message
                             : 'Localization already exists — opening it.',
                     );
-                    router.visit(existingUrl);
+                    captureEntryViewport({
+                        entryId: typeof payload.id === 'string' ? payload.id : null,
+                        site: targetSite,
+                    });
+                    router.visit(existingUrl, { preserveScroll: true });
                     return;
                 }
 
@@ -1812,7 +1956,11 @@ function EntryEditorWorkspace(props: EntryEditorPayload) {
                         : `Created ${targetSite.toUpperCase()} localization.`,
                 );
                 if (typeof payload.editUrl === 'string') {
-                    router.visit(payload.editUrl);
+                    captureEntryViewport({
+                        entryId: typeof payload.id === 'string' ? payload.id : null,
+                        site: targetSite,
+                    });
+                    router.visit(payload.editUrl, { preserveScroll: true });
                 } else {
                     reloadEntryWorkflowProps();
                 }
@@ -1822,7 +1970,7 @@ function EntryEditorWorkspace(props: EntryEditorPayload) {
                 setLocalizingSite(null);
             }
         },
-        [cpPrefix, entry.id, localizingSite, reloadEntryWorkflowProps],
+        [captureEntryViewport, cpPrefix, entry.id, localizingSite, reloadEntryWorkflowProps],
     );
 
     const handleSaveTranslationChanges = React.useCallback(
@@ -1964,19 +2112,20 @@ function EntryEditorWorkspace(props: EntryEditorPayload) {
     const handleSelectTopBarSite = React.useCallback(
         (site: SharedSite, matchedLocale?: EntryLocale) => {
             if (matchedLocale?.editUrl && !matchedLocale.isCurrent) {
-                router.visit(matchedLocale.editUrl);
+                navigateToLocale(matchedLocale);
                 return;
             }
             if (site.handle === activeSite?.handle) {
                 return;
             }
+            captureEntryViewport({ entryId: entry.id ?? null, site: entry.site });
             router.post(
                 `${cpPrefix}/sites/switch`,
                 { site: site.handle },
                 { preserveScroll: true, preserveState: false },
             );
         },
-        [activeSite?.handle, cpPrefix],
+        [activeSite?.handle, captureEntryViewport, cpPrefix, entry.id, entry.site, navigateToLocale],
     );
 
     // Register main Entry Editor save scope at priority 0 (`R4.1 §5.4` — Slideouts override at `10 + depth`).
@@ -2363,6 +2512,7 @@ function EntryEditorWorkspace(props: EntryEditorPayload) {
                 return;
             }
             event.preventDefault();
+            pendingNavigationPreserveScrollRef.current = Boolean(event.detail.visit.preserveScroll);
             setPendingNavigationUrl(event.detail.visit.url.toString());
         });
         return () => removeListener();
@@ -2370,10 +2520,13 @@ function EntryEditorWorkspace(props: EntryEditorPayload) {
 
     const handleDiscardAndLeave = () => {
         const target = pendingNavigationUrl;
+        const preserveScroll = pendingNavigationPreserveScrollRef.current;
         setPendingNavigationUrl(null);
+        pendingNavigationPreserveScrollRef.current = false;
         if (!target) return;
         bypassLeaveGuardRef.current = true;
         router.visit(target, {
+            ...(preserveScroll ? { preserveScroll: true } : {}),
             onFinish: () => {
                 bypassLeaveGuardRef.current = false;
             },
@@ -2382,20 +2535,25 @@ function EntryEditorWorkspace(props: EntryEditorPayload) {
 
     const handleSaveAndLeave = async () => {
         const target = pendingNavigationUrl;
+        const preserveScroll = pendingNavigationPreserveScrollRef.current;
         if (!target) return;
         setSavingAndLeaving(true);
         try {
             const ok = await submitEntry();
             if (ok) {
                 setPendingNavigationUrl(null);
+                pendingNavigationPreserveScrollRef.current = false;
                 bypassLeaveGuardRef.current = true;
                 router.visit(target, {
+                    ...(preserveScroll ? { preserveScroll: true } : {}),
                     onFinish: () => {
                         bypassLeaveGuardRef.current = false;
                     },
                 });
             } else {
                 setPendingNavigationUrl(null);
+                pendingNavigationPreserveScrollRef.current = false;
+                clearEntryViewportSnapshot();
             }
         } finally {
             setSavingAndLeaving(false);
@@ -2631,7 +2789,7 @@ function EntryEditorWorkspace(props: EntryEditorPayload) {
                             disabled={loc.isCurrent || !loc.editUrl}
                             onSelect={() => {
                                 if (loc.editUrl) {
-                                    router.visit(loc.editUrl);
+                                    navigateToLocale(loc);
                                 }
                             }}
                             className="flex items-center justify-between gap-2"
@@ -2695,32 +2853,6 @@ function EntryEditorWorkspace(props: EntryEditorPayload) {
                         </p>
                     </div>
                 )}
-
-            {/* Top-positioned Multi-Site Localizations Panel on localized entries (`T5.8`, `frame:1wo4w6opw7`) */}
-            {isLocalizedEntry && locales.length > 0 && (
-                <div className="border-b border-border pb-4">
-                    <LocalizationPanel
-                        locales={locales}
-                        localization={props.localization}
-                        canLocalize={mode === 'edit' && Boolean(entry.id) && canWrite}
-                        localizingSite={localizingSite}
-                        onLocalizeSite={handleLocalizeSite}
-                        onOpenReviewChanges={() => {
-                            if (mobile) setMobileDetailsOpen(false);
-                            setTranslationDrawerOpen(true);
-                        }}
-                        aiTranslateEnabled={aiTextReady}
-                        draftOnlyPolicy={aiConfig?.draftOnlyPolicy ?? true}
-                        draftingMissingLocales={draftingMissingLocales}
-                        onDraftMissingLocales={handleDraftMissingLocales}
-                        onCopyTranslateMcpPrompt={
-                            mode === 'edit' && entry.id && canWrite
-                                ? handleCopyTranslateMcpPrompt
-                                : undefined
-                        }
-                    />
-                </div>
-            )}
 
             {!mobile && (
                 <div className="flex items-center justify-between">
@@ -2892,14 +3024,15 @@ function EntryEditorWorkspace(props: EntryEditorPayload) {
                 />
             )}
 
-            {/* Multi-Site Localizations Panel on origin / non-localized entries (`T5.8`, `frame:gwlp7turlq`) */}
-            {!isLocalizedEntry && locales.length > 0 && (
+            {/* Multi-Site Localizations Panel (fixed sidebar position across origin & localized entries) */}
+            {locales.length > 0 && (
                 <LocalizationPanel
                     locales={locales}
                     localization={props.localization}
                     canLocalize={mode === 'edit' && Boolean(entry.id) && canWrite}
                     localizingSite={localizingSite}
                     onLocalizeSite={handleLocalizeSite}
+                    onBeforeNavigateLocale={handleBeforeNavigateLocale}
                     onOpenReviewChanges={() => {
                         if (mobile) setMobileDetailsOpen(false);
                         setTranslationDrawerOpen(true);
@@ -3153,6 +3286,7 @@ function EntryEditorWorkspace(props: EntryEditorPayload) {
             <div
                 ref={canvasRef}
                 data-editor-canvas=""
+                scroll-region=""
                 className={cn(
                     'flex-1 overflow-y-auto pb-24 pt-6',
                     splitPreviewOpen
@@ -3413,6 +3547,12 @@ function EntryEditorWorkspace(props: EntryEditorPayload) {
             focusMode={focusMode}
             collapseRail={splitPreviewOpen}
             noMainScroll
+            onSwitchSite={(site) =>
+                handleSelectTopBarSite(
+                    site,
+                    locales.find((loc) => loc.site === site.handle),
+                )
+            }
             customTopBar={({ openCommandPalette, userMenu }) => (
                 <>
                     {/* Mobile Top Bar (`frame:av7yt46j02`, <1024px) */}
@@ -3920,7 +4060,11 @@ function EntryEditorWorkspace(props: EntryEditorPayload) {
                                     <X className="h-4 w-4" strokeWidth={1.5} aria-hidden="true" />
                                 </button>
                             </div>
-                            <div className="min-h-0 flex-1 overflow-y-auto">
+                            <div
+                                ref={splitDetailsScrollRef}
+                                scroll-region=""
+                                className="min-h-0 flex-1 overflow-y-auto"
+                            >
                                 {renderInspectorBody(false)}
                             </div>
                         </aside>
@@ -3933,8 +4077,10 @@ function EntryEditorWorkspace(props: EntryEditorPayload) {
                     {/* Collapsible 336px Desktop Right Meta Inspector (`>=1024px`) */}
                     {!focusMode && inspectorOpen && (
                         <aside
+                            ref={inspectorRef}
                             aria-label="Entry details inspector"
                             data-testid="entry-meta-inspector"
+                            scroll-region=""
                             className="hidden w-[var(--inspector-width)] shrink-0 flex-col overflow-y-auto border-l border-border bg-surface lg:flex"
                         >
                             {renderInspectorBody(false)}
@@ -4044,7 +4190,11 @@ function EntryEditorWorkspace(props: EntryEditorPayload) {
             <AlertDialog
                 open={Boolean(pendingNavigationUrl)}
                 onOpenChange={(open) => {
-                    if (!open && !savingAndLeaving) setPendingNavigationUrl(null);
+                    if (!open && !savingAndLeaving) {
+                        setPendingNavigationUrl(null);
+                        pendingNavigationPreserveScrollRef.current = false;
+                        clearEntryViewportSnapshot();
+                    }
                 }}
             >
                 <AlertDialogContent>

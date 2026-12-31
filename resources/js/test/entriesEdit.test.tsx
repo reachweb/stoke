@@ -108,13 +108,19 @@ vi.mock('@inertiajs/react', () => ({
     Link: ({
         href,
         children,
+        preserveScroll,
         ...rest
     }: {
         href: string;
         children: React.ReactNode;
+        preserveScroll?: boolean;
         [key: string]: unknown;
     }) => (
-        <a href={href} {...rest}>
+        <a
+            href={href}
+            data-preserve-scroll={preserveScroll ? 'true' : undefined}
+            {...rest}
+        >
             {children}
         </a>
     ),
@@ -1386,7 +1392,9 @@ describe('Entries/Edit — creating localizations', () => {
         fireEvent.click(screen.getByTestId('localize-btn-fr'));
 
         await waitFor(() =>
-            expect(mocks.visit).toHaveBeenCalledWith('/cp/collections/articles/entries/art-1-fr'),
+            expect(mocks.visit).toHaveBeenCalledWith('/cp/collections/articles/entries/art-1-fr', {
+                preserveScroll: true,
+            }),
         );
         expect(mocks.toastSuccess).toHaveBeenCalledWith('Created FR localization.');
         expect(fetchCallsTo('/localize/fr')[0].init.method).toBe('POST');
@@ -1421,7 +1429,9 @@ describe('Entries/Edit — creating localizations', () => {
 
         fireEvent.click(screen.getByTestId('localize-btn-fr'));
         await waitFor(() =>
-            expect(mocks.visit).toHaveBeenCalledWith('/cp/collections/articles/entries/art-1-fr'),
+            expect(mocks.visit).toHaveBeenCalledWith('/cp/collections/articles/entries/art-1-fr', {
+                preserveScroll: true,
+            }),
         );
         expect(mocks.toast).toHaveBeenCalledWith('Localization already exists — opening it.');
 
@@ -1468,7 +1478,9 @@ describe('Entries/Edit — site and locale switching', () => {
         expect(english).toHaveAttribute('data-disabled');
         fireEvent.click(french!);
 
-        expect(mocks.visit).toHaveBeenCalledWith('/cp/collections/articles/entries/art-1-fr');
+        expect(mocks.visit).toHaveBeenCalledWith('/cp/collections/articles/entries/art-1-fr', {
+            preserveScroll: true,
+        });
     });
 
     it('uses the top-bar site switcher with multiple sites: opens sibling locales or switches site', async () => {
@@ -1484,7 +1496,9 @@ describe('Entries/Edit — site and locale switching', () => {
         };
 
         fireEvent.click(await openSwitcher());
-        expect(mocks.visit).toHaveBeenCalledWith('/cp/collections/articles/entries/art-1-fr');
+        expect(mocks.visit).toHaveBeenCalledWith('/cp/collections/articles/entries/art-1-fr', {
+            preserveScroll: true,
+        });
 
         await openSwitcher();
         fireEvent.click(screen.getByTestId('site-switcher-option-de'));
@@ -1498,6 +1512,156 @@ describe('Entries/Edit — site and locale switching', () => {
         fireEvent.click(screen.getByTestId('site-switcher-option-default'));
         expect(mocks.post).toHaveBeenCalledTimes(1);
         expect(mocks.visit).toHaveBeenCalledTimes(1);
+    });
+
+    it('keeps LocalizationPanel in place in the sidebar and makes the full row a link that preserves tab and scroll across locale switches', () => {
+        const originPayload: EntryEditorPayload = {
+            ...buildPayload(),
+            locales: [LOCALE_EN_CURRENT, LOCALE_FR_EXISTING],
+        };
+        const frPayload: EntryEditorPayload = {
+            ...buildPayload(),
+            entry: {
+                ...buildPayload().entry,
+                id: 'art-1-fr',
+                site: 'fr',
+                originId: 'art-1',
+                etag: 'etag-fr',
+                data: { title: 'Sites sans JS', body: 'Corps traduit.', meta_title: 'Meta FR' },
+            },
+            submitUrl: '/cp/collections/articles/entries/art-1-fr',
+            locales: [
+                { ...LOCALE_EN_CURRENT, isCurrent: false },
+                { ...LOCALE_FR_EXISTING, isCurrent: true },
+            ],
+            localization: {
+                isLocalized: true,
+                originEntryId: 'art-1',
+                originSite: 'default',
+                originCode: 'EN',
+                originName: 'English',
+                nonLocalizableFields: [],
+                outdatedFields: [],
+            },
+        };
+
+        const view = renderEditor(originPayload);
+
+        // On origin entry, LocalizationPanel sits below Slug and Status in the inspector.
+        const inspectorBefore = screen.getByTestId('entry-meta-inspector');
+        const slugBefore = inspectorBefore.querySelector('#entry-slug')!;
+        const panelBefore = within(inspectorBefore).getByTestId('localization-panel');
+        expect(
+            slugBefore.compareDocumentPosition(panelBefore) & Node.DOCUMENT_POSITION_FOLLOWING,
+        ).toBeTruthy();
+
+        // The entire FR row (including its site name) is a link with preserveScroll.
+        const frRow = screen.getByTestId('localization-row-fr');
+        expect(frRow.tagName).toBe('A');
+        expect(frRow).toHaveAttribute('href', '/cp/collections/articles/entries/art-1-fr');
+        expect(frRow).toHaveAttribute('data-preserve-scroll', 'true');
+        expect(frRow.querySelectorAll('a')).toHaveLength(0);
+
+        // Switch to the SEO section tab and scroll both the editor canvas and the right inspector.
+        fireEvent.click(screen.getByRole('tab', { name: /SEO/ }));
+        expect(screen.getByRole('tab', { name: /SEO/ })).toHaveAttribute('aria-selected', 'true');
+
+        const canvasBefore = document.querySelector<HTMLDivElement>('[data-editor-canvas]')!;
+        canvasBefore.scrollTop = 480;
+        inspectorBefore.scrollTop = 160;
+
+        // Click on the site name inside the FR row (not just the Published badge).
+        fireEvent.click(within(frRow).getByText('Français'));
+
+        // Simulate Inertia navigating to the FR localization (remounts via SlideoutStackProvider key).
+        view.rerender(
+            <TooltipProvider>
+                <EntriesEdit {...frPayload} />
+            </TooltipProvider>,
+        );
+
+        // Tab and scroll positions are preserved instead of resetting to tab 0 / top of page.
+        expect(screen.getByRole('tab', { name: /SEO/ })).toHaveAttribute('aria-selected', 'true');
+        const canvasAfter = document.querySelector<HTMLDivElement>('[data-editor-canvas]')!;
+        const inspectorAfter = screen.getByTestId('entry-meta-inspector');
+        expect(canvasAfter.scrollTop).toBe(480);
+        expect(inspectorAfter.scrollTop).toBe(160);
+
+        // LocalizationPanel stays in the exact same sidebar position below Slug (never jumps to top).
+        const slugAfter = inspectorAfter.querySelector('#entry-slug')!;
+        const panelAfter = within(inspectorAfter).getByTestId('localization-panel');
+        expect(
+            slugAfter.compareDocumentPosition(panelAfter) & Node.DOCUMENT_POSITION_FOLLOWING,
+        ).toBeTruthy();
+
+        // Origin row is now also a full-row link (no tiny ArrowUpRight icon) and preserves state going back.
+        const enRow = screen.getByTestId('localization-row-default');
+        expect(enRow.tagName).toBe('A');
+        expect(enRow).toHaveAttribute('href', '/cp/collections/articles/entries/art-1');
+        expect(enRow.querySelectorAll('a')).toHaveLength(0);
+
+        canvasAfter.scrollTop = 310;
+        inspectorAfter.scrollTop = 95;
+        fireEvent.click(within(enRow).getByText('English'));
+
+        view.rerender(
+            <TooltipProvider>
+                <EntriesEdit {...originPayload} />
+            </TooltipProvider>,
+        );
+
+        expect(screen.getByRole('tab', { name: /SEO/ })).toHaveAttribute('aria-selected', 'true');
+        expect(document.querySelector<HTMLDivElement>('[data-editor-canvas]')!.scrollTop).toBe(310);
+        expect(screen.getByTestId('entry-meta-inspector').scrollTop).toBe(95);
+    });
+
+    it('routes the left-rail site switcher to the sibling localization while preserving tab and scroll', async () => {
+        pageProps = { ...baseSharedProps(), sites: [SITE_EN, SITE_FR] };
+        renderEditor({ ...buildPayload(), locales: [LOCALE_EN_CURRENT, LOCALE_FR_EXISTING] });
+
+        fireEvent.click(screen.getByRole('tab', { name: /SEO/ }));
+        const railSwitcher = screen.getByRole('button', { name: 'Switch site: Fieldnotes Journal' });
+        fireEvent.keyDown(railSwitcher, { key: 'Enter' });
+
+        const frItem = await screen.findByRole('menuitem', { name: /Fieldnotes FR/ });
+        fireEvent.click(frItem);
+
+        expect(mocks.visit).toHaveBeenCalledWith('/cp/collections/articles/entries/art-1-fr', {
+            preserveScroll: true,
+        });
+    });
+
+    it('does not leak preserved tab or scroll state when navigating to a different entry', () => {
+        const originPayload: EntryEditorPayload = {
+            ...buildPayload(),
+            locales: [LOCALE_EN_CURRENT, LOCALE_FR_EXISTING],
+        };
+        const unrelatedPayload: EntryEditorPayload = {
+            ...buildPayload(),
+            entry: {
+                ...buildPayload().entry,
+                id: 'art-other',
+                slug: 'another-entry',
+                etag: 'etag-other',
+            },
+            locales: [
+                { ...LOCALE_EN_CURRENT, entryId: 'art-other', editUrl: '/cp/collections/articles/entries/art-other' },
+            ],
+        };
+
+        const view = renderEditor(originPayload);
+        fireEvent.click(screen.getByRole('tab', { name: /SEO/ }));
+        document.querySelector<HTMLDivElement>('[data-editor-canvas]')!.scrollTop = 400;
+        fireEvent.click(screen.getByTestId('localization-row-fr'));
+
+        view.rerender(
+            <TooltipProvider>
+                <EntriesEdit {...unrelatedPayload} />
+            </TooltipProvider>,
+        );
+
+        expect(screen.getByRole('tab', { name: /Content/ })).toHaveAttribute('aria-selected', 'true');
+        expect(document.querySelector<HTMLDivElement>('[data-editor-canvas]')!.scrollTop).toBe(0);
     });
 });
 
