@@ -550,8 +550,8 @@ impl StaticExporter {
             for raw_url in extracted
                 .media_urls
                 .into_iter()
-                .chain(extracted.links.into_iter())
-                .chain(extracted.data_urls.into_iter())
+                .chain(extracted.links)
+                .chain(extracted.data_urls)
             {
                 classify_and_record_media_url(
                     &raw_url,

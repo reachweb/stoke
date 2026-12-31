@@ -625,17 +625,12 @@ fn collect_merged_globals(
     }
 
     let mut out = IndexMap::with_capacity(handles.len());
+    let primary_site = site_chain.first().map(String::as_str).unwrap_or("default");
     for handle in handles {
         let mut merged = Map::new();
-        // Walk from furthest fallback -> primary site so local site overrides fallback values.
-        for site_handle in site_chain.iter().rev() {
-            if let Some(global) = graph
-                .globals
-                .get(&(site_handle.clone(), handle.to_owned()))
-            {
-                for (k, fv) in &global.data {
-                    merged.insert(k.clone(), field_value_to_json(fv));
-                }
+        if let Some(effective) = graph.merged_global_data(primary_site, handle) {
+            for (k, fv) in &effective {
+                merged.insert(k.clone(), field_value_to_json(fv));
             }
         }
         out.insert(handle.to_owned(), merged);

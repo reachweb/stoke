@@ -471,7 +471,7 @@ pub async fn show_global(
         Err(resp) => return resp,
     };
 
-    let fallback_chain = graph.resolve_site_fallback_chain(&site);
+    let fallback_chain = graph.global_fallback_chain(&site);
     let matched = fallback_chain
         .iter()
         .find_map(|candidate_site| graph.globals.get(&(candidate_site.clone(), handle.clone())));
@@ -492,7 +492,11 @@ pub async fn show_global(
         );
     }
 
-    let values = augment_global_values(global, &graph, now);
+    let mut effective_global = (**global).clone();
+    if let Some(merged_data) = graph.merged_global_data(&site, &handle) {
+        effective_global.data = merged_data;
+    }
+    let values = augment_global_values(&effective_global, &graph, now);
 
     api_json_response(
         StatusCode::OK,

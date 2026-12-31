@@ -1134,11 +1134,8 @@ fn check_avif_transform_url_limit(
 ) -> Option<ValidationDiagnostic> {
     let media = &graph.config.media;
     let trimmed = raw_url.trim();
-    let path_and_query = if let Some(idx) = trimmed.find("/img/") {
-        &trimmed[idx..]
-    } else {
-        return None;
-    };
+    let idx = trimmed.find("/img/")?;
+    let path_and_query = &trimmed[idx..];
     let (raw_path, raw_query) = match path_and_query.split_once('?') {
         Some((p, q)) => (p, Some(q.split_once('#').map_or(q, |(before, _)| before))),
         None => (

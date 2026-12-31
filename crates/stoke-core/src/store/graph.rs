@@ -911,10 +911,8 @@ impl ContentGraph {
         depth: usize,
     ) -> Option<FieldValue> {
         if field.localizable {
-            for candidate in local_vals {
-                if let Some(val) = candidate {
-                    return Some((*val).clone());
-                }
+            if let Some(val) = local_vals.iter().flatten().next() {
+                return Some((*val).clone());
             }
             return root_val.cloned().or_else(|| field.default.clone());
         }
@@ -1111,6 +1109,30 @@ impl ContentGraph {
             }
         }
         merged
+    }
+
+    /// Returns deeply merged global field data for `(site, handle)` across
+    /// [`Self::global_fallback_chain`], or `None` when no site in the chain defines `handle`.
+    ///
+    /// Nested `FieldValue::Map` (`group`) values are recursively merged so secondary-site globals
+    /// inherit untouched sibling keys from fallback sites consistently across validation,
+    /// templates, Control Panel editing, and the Content API.
+    #[must_use]
+    pub fn merged_global_data(
+        &self,
+        site: &str,
+        handle: &str,
+    ) -> Option<IndexMap<String, FieldValue>> {
+        let chain = self.global_fallback_chain(site);
+        let mut merged = IndexMap::new();
+        let mut found = false;
+        for candidate_site in chain.iter().rev() {
+            if let Some(g) = self.globals.get(&(candidate_site.clone(), handle.to_owned())) {
+                found = true;
+                merge_global_field_maps(&mut merged, &g.data);
+            }
+        }
+        found.then_some(merged)
     }
 
     /// Walks `SiteConfig.fallback_site` starting at `site` and appends the configured default site
@@ -2434,6 +2456,99 @@ impl ContentGraph {
                                         fix_hint: format!(
                                             "Remove '{}' from localized entry '{}' or mark it localizable: true in blocks/{}.yaml.",
                                             rf.field.handle, entry.id, lb.block_type
+                                        ),
+                                    });
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            (FieldType::Aesop, FieldValue::Aesop(local_nodes)) => {
+                let root_nodes = match root_val {
+                    Some(FieldValue::Aesop(n)) => n.as_slice(),
+                    _ => &[],
+                };
+                for (idx, ln) in local_nodes.iter().enumerate() {
+                    let AesopNode::Set {
+                        id,
+                        block_type,
+                        values,
+                        ..
+                    } = ln
+                    else {
+                        continue;
+                    };
+                    let matched_root = root_nodes.iter().find_map(|rn| match rn {
+                        AesopNode::Set {
+                            id: r_id,
+                            block_type: r_bt,
+                            values: r_vals,
+                            ..
+                        } if r_id == id && r_bt == block_type => Some(r_vals),
+                        _ => None,
+                    });
+                    let block_path = format!("{field_path}[{idx}]");
+                    let Some(rb_values) = matched_root else {
+                        issues.push(ValidationDiagnostic {
+                            severity: DiagnosticSeverity::Warning,
+                            category: DiagnosticCategory::Lineage,
+                            file: file.to_owned(),
+                            field_path: Some(block_path),
+                            rule: "orphaned_block_localization".to_owned(),
+                            expected: format!(
+                                "Block id matching an origin block in '{}'",
+                                direct_origin_id
+                            ),
+                            actual: format!("id={id} (type={block_type})"),
+                            message: format!(
+                                "Localized entry '{}' contains block '{}' (type '{}') that does not exist on origin '{}'; it is ignored at runtime.",
+                                entry.id, id, block_type, direct_origin_id
+                            ),
+                            fix_hint: format!(
+                                "Match block ids with origin '{}', remove the orphaned block, or mark '{}' localizable: true to manage blocks independently per site.",
+                                direct_origin_id, field.handle
+                            ),
+                        });
+                        continue;
+                    };
+                    if let Some(block_bp) = self.blocks.get(block_type)
+                        && let Some(resolved) = self.resolved_fields_for_blueprint(block_bp)
+                    {
+                        for rf in resolved.iter() {
+                            if !rf.field.localizable
+                                && let Some(bv) = values.get(&rf.field.handle)
+                            {
+                                let bv_path = format!("{block_path}.{}", rf.field.handle);
+                                if self.field_has_nested_localizable(&rf.field) {
+                                    self.validate_nested_localizable_overrides(
+                                        entry,
+                                        rb_values.get(&rf.field.handle),
+                                        direct_origin_id,
+                                        file,
+                                        &rf.field,
+                                        bv,
+                                        &bv_path,
+                                        depth + 1,
+                                        issues,
+                                    );
+                                } else {
+                                    issues.push(ValidationDiagnostic {
+                                        severity: DiagnosticSeverity::Warning,
+                                        category: DiagnosticCategory::Lineage,
+                                        file: file.to_owned(),
+                                        field_path: Some(bv_path.clone()),
+                                        rule: "non_localizable_override".to_owned(),
+                                        expected: "Omitted on localized entry (inherited from origin_id)"
+                                            .to_owned(),
+                                        actual: summarize_field_value(bv),
+                                        message: format!(
+                                            "Localized entry '{}' sets non-localizable block field '{}' locally; it is ignored at runtime in favor of origin '{}'.",
+                                            entry.id, bv_path, direct_origin_id
+                                        ),
+                                        fix_hint: format!(
+                                            "Remove '{}' from localized entry '{}' or mark it localizable: true in blocks/{}.yaml.",
+                                            rf.field.handle, entry.id, block_type
                                         ),
                                     });
                                 }
@@ -4573,29 +4688,31 @@ sections:
 "#,
         );
 
-        let mut cfg = StokeConfig::default();
-        cfg.sites = vec![
-            SiteConfig {
-                handle: "el".to_owned(),
-                name: "Greek".to_owned(),
-                locale: "el".to_owned(),
-                og_locale: None,
-                url_prefix: "/".to_owned(),
-                url: "https://example.com".to_owned(),
-                default: true,
-                fallback_site: None,
-            },
-            SiteConfig {
-                handle: "en".to_owned(),
-                name: "English".to_owned(),
-                locale: "en".to_owned(),
-                og_locale: None,
-                url_prefix: "/en".to_owned(),
-                url: "https://example.com".to_owned(),
-                default: false,
-                fallback_site: Some("el".to_owned()),
-            },
-        ];
+        let cfg = StokeConfig {
+            sites: vec![
+                SiteConfig {
+                    handle: "el".to_owned(),
+                    name: "Greek".to_owned(),
+                    locale: "el".to_owned(),
+                    og_locale: None,
+                    url_prefix: "/".to_owned(),
+                    url: "https://example.com".to_owned(),
+                    default: true,
+                    fallback_site: None,
+                },
+                SiteConfig {
+                    handle: "en".to_owned(),
+                    name: "English".to_owned(),
+                    locale: "en".to_owned(),
+                    og_locale: None,
+                    url_prefix: "/en".to_owned(),
+                    url: "https://example.com".to_owned(),
+                    default: false,
+                    fallback_site: Some("el".to_owned()),
+                },
+            ],
+            ..StokeConfig::default()
+        };
 
         let graph = ContentGraph::build(dir.path(), cfg).await.unwrap();
         let errors: Vec<_> = graph

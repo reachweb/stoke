@@ -448,6 +448,11 @@ fn extract_valid_focal_point_opt(payload: &Value) -> Option<[f32; 2]> {
 }
 
 fn proposal_has_non_alt_patch(payload: &Value) -> bool {
+    let has_alt_by_site = payload
+        .get("altBySite")
+        .or_else(|| payload.get("alt_by_site"))
+        .and_then(Value::as_object)
+        .is_some_and(|m| !m.is_empty());
     let has_caption = payload
         .get("caption")
         .and_then(Value::as_str)
@@ -472,7 +477,8 @@ fn proposal_has_non_alt_patch(payload: &Value) -> bool {
         .get("clearCredit")
         .and_then(Value::as_bool)
         .unwrap_or(false);
-    has_caption
+    has_alt_by_site
+        || has_caption
         || has_credit
         || has_focal_point
         || clear_alt
@@ -575,11 +581,15 @@ fn prevalidate_alt_text_input(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_owned);
-    let alt_by_site = if override_alt.is_none()
-        && let Some(obj) = payload
-            .get("altBySite")
-            .or_else(|| payload.get("alt_by_site"))
-            .and_then(Value::as_object)
+    let payload_has_alt_by_site = payload
+        .get("altBySite")
+        .or_else(|| payload.get("alt_by_site"))
+        .and_then(Value::as_object)
+        .is_some_and(|m| !m.is_empty());
+    let alt_by_site = if let Some(obj) = payload
+        .get("altBySite")
+        .or_else(|| payload.get("alt_by_site"))
+        .and_then(Value::as_object)
     {
         let mut map = indexmap::IndexMap::with_capacity(obj.len());
         for (k, v) in obj {
@@ -590,18 +600,53 @@ fn prevalidate_alt_text_input(
                     .bytes()
                     .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
             {
-                continue;
+                return Err(json_no_store_strict(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    json!({
+                        "ok": false,
+                        "error": "invalid_alt",
+                        "message": format!("Invalid site handle '{k}' in localized alt map."),
+                    }),
+                ));
             }
-            if let Some(raw_s) = v.as_str()
-                && let Some(clean_s) =
-                    validate_optional_meta_field(raw_s, "invalid_alt", "Alt text")?
+            let Some(raw_s) = v.as_str() else {
+                return Err(json_no_store_strict(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    json!({
+                        "ok": false,
+                        "error": "invalid_alt",
+                        "message": format!("Localized alt text for site '{trimmed_k}' must be a string."),
+                    }),
+                ));
+            };
+            if let Some(clean_s) =
+                validate_optional_meta_field(raw_s, "invalid_alt", "Alt text")?
             {
                 map.insert(trimmed_k.to_owned(), clean_s);
             }
         }
+        if map.is_empty() {
+            return Err(json_no_store_strict(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                json!({
+                    "ok": false,
+                    "error": "invalid_alt",
+                    "message": "Localized alt map must include at least one non-empty site value.",
+                }),
+            ));
+        }
         Some(map)
     } else {
         None
+    };
+
+    // When a proposal carries `altBySite`, keep the localized map intact unless the reviewer
+    // supplied a distinct non-empty plain override (the UI echoes fallback `proposedAlt` when
+    // approving caption/credit or localized-alt proposals).
+    let effective_override_alt = if payload_has_alt_by_site {
+        None
+    } else {
+        override_alt
     };
 
     let has_other_patch =
@@ -611,7 +656,7 @@ fn prevalidate_alt_text_input(
         .and_then(Value::as_str)
         .is_some_and(|s| !s.trim().is_empty());
 
-    let alt = if let Some(raw_override) = override_alt {
+    let alt = if let Some(raw_override) = effective_override_alt {
         if raw_override.contains('\0') {
             return Err(json_no_store_strict(
                 StatusCode::UNPROCESSABLE_ENTITY,
@@ -724,10 +769,24 @@ async fn apply_validated_alt_text(
         if let Some(site_alt_opt) = validated.alt {
             patch = patch.with_alt_for_site(site_handle, site_alt_opt, default_site_handle);
         }
-    } else {
-        patch.alt = validated
-            .alt
-            .map(|opt| opt.map(stoke_media::LocalizedText::Single));
+    } else if let Some(alt_opt) = validated.alt {
+        let existing_is_localized = state
+            .media_service
+            .get_meta(&validated.norm_path)
+            .await
+            .ok()
+            .flatten()
+            .and_then(|m| m.alt_by_site().cloned())
+            .is_some();
+        if existing_is_localized {
+            // Preserve sibling languages when approving a single-language alt on a localized sidecar.
+            let target_site = default_site_handle
+                .clone()
+                .unwrap_or_else(|| "default".to_owned());
+            patch = patch.with_alt_for_site(target_site, alt_opt, default_site_handle);
+        } else {
+            patch.alt = Some(alt_opt.map(stoke_media::LocalizedText::Single));
+        }
     }
     patch.caption = validated.caption;
     patch.credit = validated.credit;

@@ -274,16 +274,16 @@ pub struct UpsertNavigationParams {
 pub struct UpdateAssetMetaParams {
     /// Asset path.
     pub path: String,
-    /// Alt text (empty clears). When `site` is set, updates only that site's localized alt text.
+    /// Alt text (empty clears).
     #[serde(default)]
     pub alt: Option<String>,
-    /// Per-site localized alt text map (e.g. `{"el": "...", "en": "..."}`). Replaces `alt` with a localized map.
+    /// Per-site alt map.
     #[serde(default)]
     pub alt_by_site: Option<std::collections::BTreeMap<String, String>>,
-    /// Optional site handle scoping `alt` / `clear_alt` to a single language without clobbering other sites.
+    /// Site handle for alt.
     #[serde(default)]
     pub site: Option<String>,
-    /// Clear `alt` (or clear only `site`'s entry when `site` is specified).
+    /// Clear `alt`.
     #[serde(default)]
     pub clear_alt: bool,
     /// Caption (empty clears).

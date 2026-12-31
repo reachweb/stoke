@@ -1716,7 +1716,10 @@ impl MediaService {
 
         if options.prune {
             for sidecar_path in sidecar_paths {
-                let Some(owner_path) = asset_path_from_sidecar(&sidecar_path) else {
+                let Some(raw_owner) = asset_path_from_sidecar(&sidecar_path) else {
+                    continue;
+                };
+                let Ok(owner_path) = normalize_asset_rel_path(&raw_owner) else {
                     continue;
                 };
                 if asset_set.contains(&owner_path) {

@@ -929,8 +929,9 @@ pub fn configure_with_root(root_dir: impl Into<PathBuf>) -> ApplicationBuilder {
                     .with_storage_config(&active_stoke.storage),
                 )
                 .prepend(
-                    crate::http::middleware::response_optimization::ResponseOptimizationMiddleware::new(
+                    crate::http::middleware::response_optimization::ResponseOptimizationMiddleware::with_mcp_path(
                         cp_prefix,
+                        &active_stoke.mcp.http_path,
                     ),
                 )
                 .api(|api| {

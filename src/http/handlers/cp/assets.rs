@@ -1342,15 +1342,14 @@ pub(crate) fn build_asset_dto(
         _ => None,
     };
 
-    let default_site_chain: Vec<&str> = graph
+    let default_site = graph
         .config
         .default_site()
-        .map(|s| vec![s.handle.as_str()])
-        .unwrap_or_default();
+        .map_or("default", |s| s.handle.as_str());
     let alt = item
         .meta
         .as_ref()
-        .and_then(|m| m.alt_for_site(&default_site_chain))
+        .and_then(|m| m.alt_for_exact_site(default_site))
         .filter(|s| !s.trim().is_empty())
         .map(str::to_owned);
     let alt_by_site = item.meta.as_ref().and_then(|m| m.alt_by_site().cloned());

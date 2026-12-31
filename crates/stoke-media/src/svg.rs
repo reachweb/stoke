@@ -250,7 +250,10 @@ pub fn sanitize_svg_bytes(bytes: &[u8]) -> Result<Vec<u8>, MediaError> {
 pub fn inspect_svg_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
     const MAX_HEADER_SCAN_BYTES: usize = 32 * 1024;
     let slice = &bytes[..bytes.len().min(MAX_HEADER_SCAN_BYTES)];
-    let text = std::str::from_utf8(slice).ok()?;
+    let text = match std::str::from_utf8(slice) {
+        Ok(s) => s,
+        Err(err) => std::str::from_utf8(&slice[..err.valid_up_to()]).ok()?,
+    };
     let lower = text.to_ascii_lowercase();
 
     let mut search_from = 0usize;

@@ -75,13 +75,12 @@ pub async fn run_assets_sync_at(
     workspace_root: &Path,
     options: SyncMetadataOptions,
 ) -> Result<(String, SyncMetadataReport), String> {
+    let dotenv = crate::console::workspace_db::parse_dotenv_file(&workspace_root.join(".env"));
     let config_path = workspace_root.join("config/stoke.yaml");
-    let config = if config_path.is_file() {
-        StokeConfig::load_from_file(&config_path)
-            .map_err(|err| format!("failed to load config/stoke.yaml: {err}"))?
-    } else {
-        StokeConfig::default()
-    };
+    let config = StokeConfig::load_from_file_or_default_with_env(&config_path, |key| {
+        std::env::var(key).ok().or_else(|| dotenv.get(key).cloned())
+    })
+    .map_err(|err| format!("failed to load config/stoke.yaml: {err}"))?;
     let disk_name = config.storage.default_disk.clone();
     let local_root_rel = config
         .storage

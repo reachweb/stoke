@@ -173,6 +173,20 @@ pub fn resolve_raw_asset_url_with_prefix(asset_path: &str, url_prefix: &str) -> 
     format!("{prefix_with_slash}/{encoded_path}")
 }
 
+/// Returns `true` when `url` is a safe root-relative (`/assets/...`, never `//...`) or
+/// `http(s)://` URL free of whitespace and control characters.
+#[must_use]
+pub(crate) fn is_safe_raw_asset_url(url: &str) -> bool {
+    let trimmed = url.trim();
+    if trimmed.is_empty()
+        || trimmed.starts_with("//")
+        || trimmed.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
+        return false;
+    }
+    trimmed.starts_with('/') || trimmed.starts_with("http://") || trimmed.starts_with("https://")
+}
+
 /// Returns `true` when an asset is an SVG (by verified `mime_type` or `.svg` extension).
 #[must_use]
 pub(crate) fn is_svg_asset(asset_path: &str, mime_type: Option<&str>) -> bool {
@@ -658,7 +672,7 @@ fn filter_image(
     ) {
         return Ok(extracted
             .url
-            .filter(|u| u.starts_with('/') || u.starts_with("http://") || u.starts_with("https://"))
+            .filter(|u| is_safe_raw_asset_url(u))
             .unwrap_or_else(|| media_resolver.resolve_raw_url(&asset_path)));
     }
 

@@ -37,7 +37,8 @@ use crate::engine::{
     with_optional_render_scope, with_render_scope,
 };
 use crate::filters::{
-    ImageTransformRequest, MediaUrlResolver, extract_asset_input, parse_focal_point_value,
+    ImageTransformRequest, MediaUrlResolver, extract_asset_input, is_safe_raw_asset_url,
+    parse_focal_point_value,
 };
 use crate::lazy_entry::{LazyEntry, raw_field_value_to_minijinja, term_to_value};
 use crate::router::{is_entry_visible, normalize_request_path};
@@ -702,28 +703,13 @@ fn fn_translations(state: &State<'_, '_>, kwargs: Kwargs) -> Result<Value, Error
 /// Returns merged global set fields for the active site across its fallback chain.
 fn fn_global(_state: &State<'_, '_>, handle: &str) -> Result<Value, Error> {
     with_render_scope(|scope| {
-        let site_chain = scope.graph.global_fallback_chain(&scope.site);
-        let mut merged: IndexMap<String, Value> = IndexMap::new();
-        let mut found = false;
-
-        // Walk furthest fallback -> primary site so local site values override fallbacks.
-        for candidate_site in site_chain.iter().rev() {
-            if let Some(global_set) = scope
-                .graph
-                .globals
-                .get(&(candidate_site.clone(), handle.to_owned()))
-            {
-                found = true;
-                for (k, fv) in &global_set.data {
-                    merged.insert(k.clone(), raw_field_value_to_minijinja(fv));
-                }
-            }
-        }
-
-        if !found {
+        let Some(effective) = scope.graph.merged_global_data(&scope.site, handle) else {
             return Value::from(());
-        }
-
+        };
+        let merged: IndexMap<String, Value> = effective
+            .iter()
+            .map(|(k, fv)| (k.clone(), raw_field_value_to_minijinja(fv)))
+            .collect();
         Value::from_iter(merged)
     })
 }
@@ -807,9 +793,7 @@ fn fn_picture(
     ) {
         let raw_src = extracted
             .url
-            .filter(|u| {
-                u.starts_with('/') || u.starts_with("http://") || u.starts_with("https://")
-            })
+            .filter(|u| is_safe_raw_asset_url(u))
             .unwrap_or_else(|| media_resolver.resolve_raw_url(&asset_path));
         if raw_src.is_empty() {
             return Ok(Value::from_safe_string(String::new()));
@@ -1013,7 +997,7 @@ fn fn_picture(
         html.push_str("<source media=\"");
         push_escaped_attr(&mut html, &src_tag.media);
         html.push_str("\" type=\"");
-        push_escaped_attr(&mut html, &src_tag.mime_type);
+        push_escaped_attr(&mut html, src_tag.mime_type);
         html.push_str("\" srcset=\"");
         push_escaped_attr(&mut html, &src_tag.srcset);
         html.push('"');
@@ -1373,9 +1357,7 @@ fn parse_art_direction_sources(
             let raw_url = extracted_opt
                 .as_ref()
                 .and_then(|e| e.url.clone())
-                .filter(|u| {
-                    u.starts_with('/') || u.starts_with("http://") || u.starts_with("https://")
-                })
+                .filter(|u| is_safe_raw_asset_url(u))
                 .unwrap_or_else(|| media_resolver.resolve_raw_url(&src_path));
             if !raw_url.is_empty() {
                 out.push(ArtDirectionSourceTag {
@@ -3702,29 +3684,31 @@ sections:
             "URI={{ entry.uri }}|LOCAL={{ entry.local_uri }}|BYID={{ entry_by_id('home_en').uri }}|SUP={{ collection('pages')[0].uri }}|ABS={{ entry.uri | absolute_url }}|CTA={{ entry.cta.url }}|SEO={{ seo_head() }}",
         );
 
-        let mut cfg = StokeConfig::default();
-        cfg.sites = vec![
-            SiteConfig {
-                handle: "el".to_owned(),
-                name: "Ελληνικά".to_owned(),
-                locale: "el".to_owned(),
-                og_locale: None,
-                url_prefix: "/".to_owned(),
-                url: "https://syllaboom.example".to_owned(),
-                default: true,
-                fallback_site: None,
-            },
-            SiteConfig {
-                handle: "en".to_owned(),
-                name: "English".to_owned(),
-                locale: "en".to_owned(),
-                og_locale: None,
-                url_prefix: "/en".to_owned(),
-                url: "https://syllaboom.example".to_owned(),
-                default: false,
-                fallback_site: Some("el".to_owned()),
-            },
-        ];
+        let cfg = StokeConfig {
+            sites: vec![
+                SiteConfig {
+                    handle: "el".to_owned(),
+                    name: "Ελληνικά".to_owned(),
+                    locale: "el".to_owned(),
+                    og_locale: None,
+                    url_prefix: "/".to_owned(),
+                    url: "https://syllaboom.example".to_owned(),
+                    default: true,
+                    fallback_site: None,
+                },
+                SiteConfig {
+                    handle: "en".to_owned(),
+                    name: "English".to_owned(),
+                    locale: "en".to_owned(),
+                    og_locale: None,
+                    url_prefix: "/en".to_owned(),
+                    url: "https://syllaboom.example".to_owned(),
+                    default: false,
+                    fallback_site: Some("el".to_owned()),
+                },
+            ],
+            ..StokeConfig::default()
+        };
 
         let graph = Arc::new(ContentGraph::build(dir.path(), cfg).await.unwrap());
         let engine = TemplateEngine::new(dir.path().join("templates")).unwrap();
@@ -3839,29 +3823,31 @@ sections:
             "NF=[{% for t in translations(fallback='home') %}{{ t.site }}:{{ t.uri }}:{{ t.is_current }}:{{ t.is_fallback }};{% endfor %}]",
         );
 
-        let mut cfg = StokeConfig::default();
-        cfg.sites = vec![
-            SiteConfig {
-                handle: "el".to_owned(),
-                name: "Ελληνικά".to_owned(),
-                locale: "el".to_owned(),
-                og_locale: None,
-                url_prefix: "/".to_owned(),
-                url: "https://syllaboom.example".to_owned(),
-                default: true,
-                fallback_site: None,
-            },
-            SiteConfig {
-                handle: "en".to_owned(),
-                name: "English".to_owned(),
-                locale: "en".to_owned(),
-                og_locale: None,
-                url_prefix: "/en".to_owned(),
-                url: "https://syllaboom.example".to_owned(),
-                default: false,
-                fallback_site: Some("el".to_owned()),
-            },
-        ];
+        let cfg = StokeConfig {
+            sites: vec![
+                SiteConfig {
+                    handle: "el".to_owned(),
+                    name: "Ελληνικά".to_owned(),
+                    locale: "el".to_owned(),
+                    og_locale: None,
+                    url_prefix: "/".to_owned(),
+                    url: "https://syllaboom.example".to_owned(),
+                    default: true,
+                    fallback_site: None,
+                },
+                SiteConfig {
+                    handle: "en".to_owned(),
+                    name: "English".to_owned(),
+                    locale: "en".to_owned(),
+                    og_locale: None,
+                    url_prefix: "/en".to_owned(),
+                    url: "https://syllaboom.example".to_owned(),
+                    default: false,
+                    fallback_site: Some("el".to_owned()),
+                },
+            ],
+            ..StokeConfig::default()
+        };
 
         let graph = Arc::new(ContentGraph::build(dir.path(), cfg).await.unwrap());
         let engine = TemplateEngine::new(dir.path().join("templates")).unwrap();

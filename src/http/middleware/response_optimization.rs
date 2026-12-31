@@ -44,20 +44,29 @@ pub const PUBLIC_STATIC_CACHE_CONTROL: &str = "public, max-age=3600";
 #[derive(Debug, Clone)]
 pub struct ResponseOptimizationMiddleware {
     cp_prefix: String,
+    mcp_http_path: String,
 }
 
 impl ResponseOptimizationMiddleware {
-    /// Creates a new [`ResponseOptimizationMiddleware`] scoped to exclude `cp_prefix` from
-    /// compression (BREACH mitigation) and static caching.
+    /// Creates a new [`ResponseOptimizationMiddleware`] scoped to exclude `cp_prefix` and the
+    /// configured MCP HTTP path from compression (BREACH / SSE streaming defense) and static caching.
     #[must_use]
     pub fn new(cp_prefix: impl AsRef<str>) -> Self {
+        Self::with_mcp_path(cp_prefix, "/mcp")
+    }
+
+    /// Creates a new [`ResponseOptimizationMiddleware`] with an explicit MCP HTTP mount path.
+    #[must_use]
+    pub fn with_mcp_path(cp_prefix: impl AsRef<str>, mcp_http_path: impl AsRef<str>) -> Self {
         Self {
             cp_prefix: normalize_prefix(cp_prefix.as_ref()),
+            mcp_http_path: normalize_prefix(mcp_http_path.as_ref()),
         }
     }
 
     fn is_excluded_path(&self, path: &str) -> bool {
         path_matches_prefix(path, &self.cp_prefix)
+            || path_matches_prefix(path, &self.mcp_http_path)
             || path_matches_prefix(path, "/mcp")
             || path_matches_prefix(path, "/broadcasting")
             || path_matches_prefix(path, "/up")
@@ -72,12 +81,13 @@ impl Middleware for ResponseOptimizationMiddleware {
     async fn handle(&self, request: Request, next: Next) -> laravel::Result<Response> {
         let method = request.method().clone();
         let req_path = request.uri().path().to_owned();
-        let accepts_gzip = request
-            .headers()
-            .get_all(ACCEPT_ENCODING)
-            .iter()
-            .filter_map(|v| v.to_str().ok())
-            .any(accept_encoding_allows_gzip);
+        let accepts_gzip = accept_encoding_headers_allow_gzip(
+            request
+                .headers()
+                .get_all(ACCEPT_ENCODING)
+                .iter()
+                .filter_map(|v| v.to_str().ok()),
+        );
 
         let mut response = next.run(request).await;
 
@@ -127,9 +137,17 @@ impl Middleware for ResponseOptimizationMiddleware {
 
         let (mut parts, body) = response.into_http().into_parts();
         let Ok(raw_bytes) = to_bytes(body, MAX_COMPRESS_BYTES).await else {
-            return Ok(Response::from_http(
-                laravel::axum::http::Response::from_parts(parts, Body::empty()),
-            ));
+            // Fail closed on stream error / size-hint mismatch rather than emitting a truncated
+            // 200 OK with the original Content-Length and public Cache-Control headers.
+            let mut err_resp = laravel::axum::http::Response::builder()
+                .status(StatusCode::INTERNAL_SERVER_ERROR)
+                .header(CACHE_CONTROL, "no-store")
+                .body(Body::empty())
+                .unwrap_or_else(|_| laravel::axum::http::Response::new(Body::empty()));
+            err_resp
+                .headers_mut()
+                .insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+            return Ok(Response::from_http(err_resp));
         };
 
         if raw_bytes.len() < MIN_COMPRESS_BYTES {
@@ -290,37 +308,41 @@ fn is_compressible_media_type(media_type: &str) -> bool {
     )
 }
 
-/// Parses an RFC 9110 `Accept-Encoding` header value and returns `true` if `gzip` is accepted
-/// with non-zero quality (`q > 0`).
+/// Parses one or more RFC 9110 `Accept-Encoding` header values combined into a single coding list
+/// and returns `true` if `gzip` is accepted with non-zero quality (`q > 0`).
 #[must_use]
-pub fn accept_encoding_allows_gzip(header_value: &str) -> bool {
+pub fn accept_encoding_headers_allow_gzip<'a>(
+    values: impl IntoIterator<Item = &'a str>,
+) -> bool {
     let mut explicit_gzip: Option<f32> = None;
     let mut wildcard_q: Option<f32> = None;
 
-    for part in header_value.split(',') {
-        let mut segments = part.split(';');
-        let Some(coding) = segments.next().map(str::trim) else {
-            continue;
-        };
-        if coding.is_empty() {
-            continue;
-        }
-        let mut q = 1.0_f32;
-        for param in segments {
-            let trimmed = param.trim();
-            if let Some((k, v)) = trimmed.split_once('=')
-                && k.trim().eq_ignore_ascii_case("q")
-                && let Ok(parsed) = v.trim().parse::<f32>()
-                && parsed.is_finite()
-                && (0.0..=1.0).contains(&parsed)
-            {
-                q = parsed;
+    for header_value in values {
+        for part in header_value.split(',') {
+            let mut segments = part.split(';');
+            let Some(coding) = segments.next().map(str::trim) else {
+                continue;
+            };
+            if coding.is_empty() {
+                continue;
             }
-        }
-        if coding.eq_ignore_ascii_case("gzip") || coding.eq_ignore_ascii_case("x-gzip") {
-            explicit_gzip = Some(q);
-        } else if coding == "*" {
-            wildcard_q = Some(q);
+            let mut q = 1.0_f32;
+            for param in segments {
+                let trimmed = param.trim();
+                if let Some((k, v)) = trimmed.split_once('=')
+                    && k.trim().eq_ignore_ascii_case("q")
+                    && let Ok(parsed) = v.trim().parse::<f32>()
+                    && parsed.is_finite()
+                    && (0.0..=1.0).contains(&parsed)
+                {
+                    q = parsed;
+                }
+            }
+            if coding.eq_ignore_ascii_case("gzip") || coding.eq_ignore_ascii_case("x-gzip") {
+                explicit_gzip = Some(q);
+            } else if coding == "*" {
+                wildcard_q = Some(q);
+            }
         }
     }
 
@@ -328,6 +350,13 @@ pub fn accept_encoding_allows_gzip(header_value: &str) -> bool {
         Some(q) => q > 0.0,
         None => wildcard_q.is_some_and(|q| q > 0.0),
     }
+}
+
+/// Parses a single RFC 9110 `Accept-Encoding` header value and returns `true` if `gzip` is
+/// accepted with non-zero quality (`q > 0`).
+#[must_use]
+pub fn accept_encoding_allows_gzip(header_value: &str) -> bool {
+    accept_encoding_headers_allow_gzip(std::iter::once(header_value))
 }
 
 fn append_vary_accept_encoding(headers: &mut HeaderMap) {
@@ -383,6 +412,9 @@ mod tests {
         assert!(!accept_encoding_allows_gzip("gzip;q=0, br"));
         assert!(!accept_encoding_allows_gzip("gzip;q=0, *"));
         assert!(!accept_encoding_allows_gzip("*;q=0"));
+        // Multi-header fold: `gzip;q=0` on header 1 still beats `*` on header 2 (RFC 9110 §5.3).
+        assert!(!accept_encoding_headers_allow_gzip(["gzip;q=0", "*"]));
+        assert!(accept_encoding_headers_allow_gzip(["br", "gzip;q=0.5"]));
     }
 
     #[test]

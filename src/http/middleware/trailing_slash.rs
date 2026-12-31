@@ -24,7 +24,6 @@ use crate::state::AppState;
 /// Must be applied outside `Application::into_router()` (which already embeds `KernelLayer`)
 /// so redirects observe the raw incoming path before `trim_trailing_slashes` mutates the URI and
 /// before `StaticHtmlCacheMiddleware` serves cached entries.
-#[must_use]
 pub fn wrap_public_router(router: Router, state: Arc<AppState>) -> Router {
     router.layer(middleware::from_fn_with_state(
         state,
@@ -49,9 +48,10 @@ async fn redirect_non_canonical_trailing_slash(
     let graph = state.content_store.load();
     let mode = graph.config.trailing_slash;
     let cp_prefix = graph.config.brand.cp_prefix.as_str();
+    let mcp_path = graph.config.mcp.http_path.as_str();
     let asset_prefix = state.config.storage.active_local_public_url_prefix();
 
-    if is_reserved_or_non_cms_path(raw_path, cp_prefix, asset_prefix.as_deref()) {
+    if is_reserved_or_non_cms_path(raw_path, cp_prefix, mcp_path, asset_prefix.as_deref()) {
         return next.run(request).await;
     }
 
@@ -80,11 +80,15 @@ async fn redirect_non_canonical_trailing_slash(
         return next.run(request).await;
     }
 
-    // Defense-in-depth: guarantee a single leading `/` (never protocol-relative `//evil.com`).
-    if !canonical_path.starts_with('/') || canonical_path.starts_with("//") {
+    // Defense-in-depth: guarantee a single leading `/` (never protocol-relative `//evil.com` or `\`).
+    if !canonical_path.starts_with('/')
+        || canonical_path.starts_with("//")
+        || canonical_path.contains('\\')
+    {
         return next.run(request).await;
     }
 
+    let has_query = request.uri().query().is_some_and(|q| !q.is_empty());
     let location = match request.uri().query() {
         Some(q) if !q.is_empty() => format!("{canonical_path}?{q}"),
         _ => canonical_path,
@@ -96,7 +100,13 @@ async fn redirect_non_canonical_trailing_slash(
     let mut resp = StatusCode::MOVED_PERMANENTLY.into_response();
     let headers = resp.headers_mut();
     headers.insert(LOCATION, location_hdr);
-    headers.insert(CACHE_CONTROL, HeaderValue::from_static("public, max-age=3600"));
+    // Never publicly cache redirects carrying query strings (e.g. signed `?preview_token=...`).
+    let cache_ctrl = if has_query {
+        "private, no-store"
+    } else {
+        "public, max-age=3600"
+    };
+    headers.insert(CACHE_CONTROL, HeaderValue::from_static(cache_ctrl));
     headers.insert(X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
     resp
 }
@@ -127,9 +137,10 @@ fn matches_prefix(path: &str, prefix: &str) -> bool {
 fn is_reserved_or_non_cms_path(
     raw_path: &str,
     cp_prefix: &str,
+    mcp_path: &str,
     asset_prefix: Option<&str>,
 ) -> bool {
-    if matches_prefix(raw_path, cp_prefix) {
+    if matches_prefix(raw_path, cp_prefix) || matches_prefix(raw_path, mcp_path) {
         return true;
     }
     if let Some(ap) = asset_prefix
@@ -204,11 +215,12 @@ mod tests {
 
     #[test]
     fn reserved_prefixes_are_not_redirected() {
-        assert!(is_reserved_or_non_cms_path("/cp/", "/cp", Some("/assets")));
-        assert!(is_reserved_or_non_cms_path("/api/v1/", "/cp", Some("/assets")));
-        assert!(is_reserved_or_non_cms_path("/assets/video/", "/cp", Some("/assets")));
-        assert!(is_reserved_or_non_cms_path("/img/thumb/", "/cp", Some("/assets")));
-        assert!(!is_reserved_or_non_cms_path("/en/", "/cp", Some("/assets")));
-        assert!(!is_reserved_or_non_cms_path("/support/", "/cp", Some("/assets")));
+        assert!(is_reserved_or_non_cms_path("/cp/", "/cp", "/mcp", Some("/assets")));
+        assert!(is_reserved_or_non_cms_path("/ai-mcp/", "/cp", "/ai-mcp", Some("/assets")));
+        assert!(is_reserved_or_non_cms_path("/api/v1/", "/cp", "/mcp", Some("/assets")));
+        assert!(is_reserved_or_non_cms_path("/assets/video/", "/cp", "/mcp", Some("/assets")));
+        assert!(is_reserved_or_non_cms_path("/img/thumb/", "/cp", "/mcp", Some("/assets")));
+        assert!(!is_reserved_or_non_cms_path("/en/", "/cp", "/mcp", Some("/assets")));
+        assert!(!is_reserved_or_non_cms_path("/support/", "/cp", "/mcp", Some("/assets")));
     }
 }
