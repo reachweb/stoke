@@ -813,10 +813,17 @@ fn build_environment(templates_root: &Path, config: &TemplateEngineConfig) -> En
     });
 
     // Custom formatter (`R2.1 §4.2`): render `Value::from(())` (`None`) as empty string instead of
-    // literal `"None"` across all `UndefinedBehavior` modes.
+    // literal `"None"` across all `UndefinedBehavior` modes, and escape only `& < > " '` in HTML
+    // contexts (not `/`, avoiding noisy `&#x2f;` entities in URLs like `href="/en/support"`).
     env.set_formatter(|out, state, value| {
         if value.is_none() {
             return Ok(());
+        }
+        if matches!(state.auto_escape(), AutoEscape::Html)
+            && !value.is_safe()
+            && !value.is_undefined()
+        {
+            return write_html_escaped_value(out, value);
         }
         minijinja::escape_formatter(out, state, value)
     });
@@ -848,6 +855,50 @@ fn build_environment(templates_root: &Path, config: &TemplateEngineConfig) -> En
     env.set_loader(move |name| load_template_safe(&root, name));
 
     env
+}
+
+fn write_html_escaped_str(out: &mut minijinja::Output, s: &str) -> std::fmt::Result {
+    let mut last = 0;
+    for (idx, byte) in s.bytes().enumerate() {
+        let replacement = match byte {
+            b'&' => "&amp;",
+            b'<' => "&lt;",
+            b'>' => "&gt;",
+            b'"' => "&quot;",
+            b'\'' => "&#x27;",
+            _ => continue,
+        };
+        if last < idx {
+            out.write_str(&s[last..idx])?;
+        }
+        out.write_str(replacement)?;
+        last = idx + 1;
+    }
+    if last < s.len() {
+        out.write_str(&s[last..])?;
+    }
+    Ok(())
+}
+
+struct HtmlEscapeWriter<'a, 'b>(&'a mut minijinja::Output<'b>);
+
+impl std::fmt::Write for HtmlEscapeWriter<'_, '_> {
+    fn write_str(&mut self, s: &str) -> std::fmt::Result {
+        write_html_escaped_str(self.0, s)
+    }
+}
+
+fn write_html_escaped_value(
+    out: &mut minijinja::Output,
+    value: &Value,
+) -> Result<(), minijinja::Error> {
+    let res = if let Some(s) = value.as_str() {
+        write_html_escaped_str(out, s)
+    } else {
+        use std::fmt::Write as _;
+        write!(HtmlEscapeWriter(out), "{value}")
+    };
+    res.map_err(|_| minijinja::Error::from(MiniJinjaErrorKind::WriteFailure))
 }
 
 fn load_template_safe(root: &Path, name: &str) -> Result<Option<String>, minijinja::Error> {
@@ -1895,7 +1946,7 @@ mod tests {
         assert!(out.contains("RAW_AUTH:auth_en"), "got: {out}");
         // Untrusted `<script>` inside raw markdown is HTML-escaped on bare `.jinja`!
         assert!(
-            out.contains("&lt;script&gt;alert(1)&lt;&#x2f;script&gt;"),
+            out.contains("&lt;script&gt;alert(1)&lt;/script&gt;"),
             "got: {out}"
         );
 
@@ -1999,8 +2050,36 @@ mod tests {
         // `title` promoted from entry overrides base; unset optional `subtitle` preserves inherited default.
         assert_eq!(
             out,
-            "English Title|Inherited Subtitle|Stoke Site|&#x2f;articles&#x2f;hello|hello"
+            "English Title|Inherited Subtitle|Stoke Site|/articles/hello|hello"
         );
+    }
+
+    #[test]
+    fn html_auto_escape_preserves_slashes_while_escaping_html_metacharacters() {
+        let dir = TempDir::new().unwrap();
+        let tpl_dir = dir.path().join("templates");
+        fs::create_dir_all(&tpl_dir).unwrap();
+        fs::write(
+            tpl_dir.join("urls.html"),
+            r#"<a href="{{ url }}">{{ text }}</a>"#,
+        )
+        .unwrap();
+
+        let engine = TemplateEngine::new(&tpl_dir).unwrap();
+        let rendered = engine
+            .render_template(
+                "urls.html",
+                context! {
+                    url => "/en/support?a=1&b=2",
+                    text => r#"<script>"a"&'b'</script>"#,
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            rendered,
+            r#"<a href="/en/support?a=1&amp;b=2">&lt;script&gt;&quot;a&quot;&amp;&#x27;b&#x27;&lt;/script&gt;</a>"#
+        );
+        assert!(!rendered.contains("&#x2f;"));
     }
 
     #[test]

@@ -2140,11 +2140,11 @@ mod tests {
             .unwrap();
 
         assert!(
-            rendered.contains("PRESET=&#x2f;img&#x2f;hero&#x2f;heroes&#x2f;cover.jpg"),
+            rendered.contains("PRESET=/img/hero/heroes/cover.jpg"),
             "got: {rendered}"
         );
         assert!(
-            rendered.contains("CUSTOM=&#x2f;img&#x2f;custom&#x2f;heroes&#x2f;cover.jpg?"),
+            rendered.contains("CUSTOM=/img/custom/heroes/cover.jpg?"),
             "got: {rendered}"
         );
         assert!(
@@ -2165,7 +2165,7 @@ mod tests {
         // Single-axis width override on `hero` (1920x1080) scales height proportionally to 360 (not 1080).
         assert!(
             rendered.contains(
-                "SCALED=&#x2f;img&#x2f;custom&#x2f;heroes&#x2f;cover.jpg?w=640&amp;h=360&amp;"
+                "SCALED=/img/custom/heroes/cover.jpg?w=640&amp;h=360&amp;"
             ),
             "expected proportional height 360: {rendered}"
         );

@@ -2938,8 +2938,8 @@ GLOB:{{ g.tagline }}/{{ g.copyright }}
             )
             .unwrap();
         assert!(
-            rendered.contains("&lt;script&gt;ada&lt;&#x2f;script&gt;")
-                && rendered.contains("&lt;SCRIPT&gt;ADA&lt;&#x2f;SCRIPT&gt;")
+            rendered.contains("&lt;script&gt;ada&lt;/script&gt;")
+                && rendered.contains("&lt;SCRIPT&gt;ADA&lt;/SCRIPT&gt;")
                 && !rendered.contains("<script>"),
             "translated output must remain HTML auto-escaped: {rendered}"
         );
