@@ -324,6 +324,8 @@ async fn rollback_claimed_proposal(proposal_id: i64) {
 struct ValidatedAltTextProposal {
     norm_path: String,
     alt: Option<Option<String>>,
+    alt_by_site: Option<indexmap::IndexMap<String, String>>,
+    site: Option<String>,
     caption: Option<Option<String>>,
     credit: Option<Option<String>>,
     focal_point: Option<[f32; 2]>,
@@ -567,7 +569,43 @@ fn prevalidate_alt_text_input(
         _ => None,
     };
 
-    let has_other_patch = caption.is_some() || credit.is_some() || focal_point.is_some();
+    let site = payload
+        .get("site")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let alt_by_site = if override_alt.is_none()
+        && let Some(obj) = payload
+            .get("altBySite")
+            .or_else(|| payload.get("alt_by_site"))
+            .and_then(Value::as_object)
+    {
+        let mut map = indexmap::IndexMap::with_capacity(obj.len());
+        for (k, v) in obj {
+            let trimmed_k = k.trim();
+            if trimmed_k.is_empty()
+                || trimmed_k.len() > 64
+                || !trimmed_k
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+            {
+                continue;
+            }
+            if let Some(raw_s) = v.as_str()
+                && let Some(clean_s) =
+                    validate_optional_meta_field(raw_s, "invalid_alt", "Alt text")?
+            {
+                map.insert(trimmed_k.to_owned(), clean_s);
+            }
+        }
+        Some(map)
+    } else {
+        None
+    };
+
+    let has_other_patch =
+        caption.is_some() || credit.is_some() || focal_point.is_some() || alt_by_site.is_some();
     let payload_has_alt = payload
         .get("alt")
         .and_then(Value::as_str)
@@ -654,6 +692,8 @@ fn prevalidate_alt_text_input(
     Ok(ValidatedAltTextProposal {
         norm_path,
         alt,
+        alt_by_site,
+        site,
         caption,
         credit,
         focal_point,
@@ -669,7 +709,26 @@ async fn apply_validated_alt_text(
     auto_commit: bool,
 ) -> Result<Vec<String>, Response> {
     let mut patch = AssetMetaUpdate::new();
-    patch.alt = validated.alt;
+    let default_site_handle = state
+        .content_store
+        .config()
+        .default_site()
+        .map(|s| s.handle.clone());
+    if let Some(map) = validated.alt_by_site {
+        patch.alt = Some(if map.is_empty() {
+            None
+        } else {
+            Some(stoke_media::LocalizedText::Localized(map))
+        });
+    } else if let Some(site_handle) = validated.site {
+        if let Some(site_alt_opt) = validated.alt {
+            patch = patch.with_alt_for_site(site_handle, site_alt_opt, default_site_handle);
+        }
+    } else {
+        patch.alt = validated
+            .alt
+            .map(|opt| opt.map(stoke_media::LocalizedText::Single));
+    }
     patch.caption = validated.caption;
     patch.credit = validated.credit;
     patch.focal_point = validated.focal_point;
@@ -822,7 +881,7 @@ pub(crate) async fn load_pending_ai_proposals(
                     None if clear_alt => String::new(),
                     None => meta
                         .as_ref()
-                        .and_then(|m| m.alt.clone())
+                        .and_then(|m| m.alt_text().map(str::to_owned))
                         .unwrap_or_default(),
                 };
                 let model = payload

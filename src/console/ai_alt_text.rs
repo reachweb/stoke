@@ -281,7 +281,7 @@ async fn execute_ai_alt_text(
         let existing_alt = item
             .meta
             .as_ref()
-            .and_then(|m| m.alt.as_deref())
+            .and_then(|m| m.alt_text())
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_owned);

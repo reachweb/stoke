@@ -1085,12 +1085,7 @@ fn requires_asset_meta_approval(
     let meta = existing?;
 
     let mut overwritten = Vec::new();
-    if alt.is_some()
-        && meta
-            .alt
-            .as_deref()
-            .is_some_and(|existing_alt| !existing_alt.trim().is_empty())
-    {
+    if alt.is_some() && meta.has_alt() {
         overwritten.push("alt");
     }
     if caption.is_some()

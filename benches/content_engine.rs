@@ -866,7 +866,9 @@ tree:
         &hero_jpeg,
     );
     let hero_meta = AssetMeta {
-        alt: Some("Architectural editorial studio benchmark hero cover".to_owned()),
+        alt: Some(stoke_media::LocalizedText::from(
+            "Architectural editorial studio benchmark hero cover",
+        )),
         caption: Some("Procedural 1600x900 benchmark raster asset".to_owned()),
         credit: Some("Stoke Benchmark Suite".to_owned()),
         focal_point: [0.5, 0.4],
@@ -893,7 +895,7 @@ tree:
         &avatar_jpeg,
     );
     let avatar_meta = AssetMeta {
-        alt: Some("Author editorial portrait".to_owned()),
+        alt: Some(stoke_media::LocalizedText::from("Author editorial portrait")),
         caption: None,
         credit: None,
         focal_point: DEFAULT_FOCAL_POINT,

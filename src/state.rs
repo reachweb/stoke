@@ -709,7 +709,8 @@ fn parse_resolved_sidecar(buf: &[u8]) -> Option<ResolvedImageMeta> {
     Some(ResolvedImageMeta {
         width: asset_meta.width,
         height: asset_meta.height,
-        alt: asset_meta.alt,
+        alt: asset_meta.alt_text().map(str::to_owned),
+        alt_by_site: asset_meta.alt_by_site().cloned(),
         focal_point: Some(asset_meta.focal_point),
         mime_type: Some(asset_meta.mime),
     })
@@ -2152,7 +2153,7 @@ mod tests {
         let sidecar_abs = asset_root.join(sidecar_rel);
         fs::create_dir_all(sidecar_abs.parent().unwrap()).unwrap();
         let meta = AssetMeta {
-            alt: Some("Mountain sunrise".to_owned()),
+            alt: Some(stoke_media::LocalizedText::from("Mountain sunrise")),
             caption: None,
             credit: None,
             focal_point: DEFAULT_FOCAL_POINT,
@@ -2349,7 +2350,7 @@ mod tests {
 
     fn remote_sidecar_resolver_with_disk() -> (SignedMediaUrlResolver, Arc<RemoteOnlySidecarDisk>) {
         let meta = AssetMeta {
-            alt: Some("Remote S3 sunrise".to_owned()),
+            alt: Some(stoke_media::LocalizedText::from("Remote S3 sunrise")),
             caption: None,
             credit: None,
             focal_point: [0.3, 0.7],
@@ -2415,7 +2416,7 @@ mod tests {
 
         // Invalidation forces the next lookup to re-read updated metadata.
         let updated = AssetMeta {
-            alt: Some("Updated S3 sunset".to_owned()),
+            alt: Some(stoke_media::LocalizedText::from("Updated S3 sunset")),
             caption: None,
             credit: None,
             focal_point: [0.5, 0.5],

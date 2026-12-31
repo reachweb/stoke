@@ -540,8 +540,8 @@ pub async fn search(
             let alt_matches = item
                 .meta
                 .as_ref()
-                .and_then(|m| m.alt.as_deref())
-                .is_some_and(|alt| alt.to_ascii_lowercase().contains(&query_lower));
+                .and_then(|m| m.alt.as_ref())
+                .is_some_and(|alt| alt.contains_ascii_case_insensitive(&query_lower));
 
             if filename.to_ascii_lowercase().contains(&query_lower)
                 || item.path.to_ascii_lowercase().contains(&query_lower)

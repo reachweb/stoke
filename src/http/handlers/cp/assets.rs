@@ -131,6 +131,8 @@ pub struct AssetItemDto {
     pub height: Option<u32>,
     pub dimensions: Option<String>,
     pub alt: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub alt_by_site: Option<indexmap::IndexMap<String, String>>,
     pub caption: Option<String>,
     pub credit: Option<String>,
     pub missing_alt: bool,
@@ -243,6 +245,10 @@ struct UpdateAssetMetaPayload {
     path: String,
     #[serde(default)]
     alt: Option<String>,
+    #[serde(default, alias = "alt_by_site")]
+    alt_by_site: Option<indexmap::IndexMap<String, String>>,
+    #[serde(default)]
+    site: Option<String>,
     #[serde(default)]
     caption: Option<String>,
     #[serde(default)]
@@ -1336,11 +1342,18 @@ pub(crate) fn build_asset_dto(
         _ => None,
     };
 
+    let default_site_chain: Vec<&str> = graph
+        .config
+        .default_site()
+        .map(|s| vec![s.handle.as_str()])
+        .unwrap_or_default();
     let alt = item
         .meta
         .as_ref()
-        .and_then(|m| m.alt.clone())
-        .filter(|s| !s.trim().is_empty());
+        .and_then(|m| m.alt_for_site(&default_site_chain))
+        .filter(|s| !s.trim().is_empty())
+        .map(str::to_owned);
+    let alt_by_site = item.meta.as_ref().and_then(|m| m.alt_by_site().cloned());
     let caption = item
         .meta
         .as_ref()
@@ -1391,8 +1404,9 @@ pub(crate) fn build_asset_dto(
         width,
         height,
         dimensions,
-        missing_alt: is_image && alt.is_none(),
+        missing_alt: is_image && !item.meta.as_ref().is_some_and(stoke_media::AssetMeta::has_alt),
         alt,
+        alt_by_site,
         caption,
         credit,
         focal_point: normalized_to_percent_dto(focal_norm),
@@ -2955,7 +2969,7 @@ pub async fn crop(
     let mut core_patch = AssetMetaUpdate::new().with_focal_point(projected_focal);
     let mut custom_to_copy = None;
     if let Some(meta) = source_meta {
-        if let Some(alt) = meta.alt.filter(|s| !s.trim().is_empty()) {
+        if let Some(alt) = meta.alt.filter(|a| !a.is_empty()) {
             core_patch = core_patch.with_alt(Some(alt));
         }
         if let Some(caption) = meta.caption.filter(|s| !s.trim().is_empty()) {
@@ -3158,8 +3172,65 @@ pub async fn update_meta(
     }
 
     let mut patch = AssetMetaUpdate::new();
+    let default_site_handle = config.default_site().map(|s| s.handle.clone());
+    let target_site = payload
+        .site
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
 
-    if let Some(raw_alt) = payload.alt {
+    if let Some(ref site_handle) = target_site
+        && config.site(site_handle).is_none()
+    {
+        return Err(to_invalid_input(
+            &[FieldError::new(
+                "site",
+                format!("Unknown site handle '{site_handle}'."),
+            )],
+            None,
+        )
+        .into());
+    }
+
+    if let Some(raw_map) = payload.alt_by_site {
+        let mut clean_map = indexmap::IndexMap::with_capacity(raw_map.len());
+        for (site_k, raw_v) in raw_map {
+            let trimmed_k = site_k.trim();
+            if trimmed_k.is_empty()
+                || trimmed_k.len() > 64
+                || !trimmed_k
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+            {
+                return Err(to_invalid_input(
+                    &[FieldError::new(
+                        "altBySite",
+                        format!("Invalid site key '{site_k}'."),
+                    )],
+                    None,
+                )
+                .into());
+            }
+            let trimmed_v = raw_v.trim();
+            if trimmed_v.chars().count() > MAX_META_TEXT_CHARS {
+                return Err(to_invalid_input(
+                    &[FieldError::new(
+                        "altBySite",
+                        format!("Alt text cannot exceed {MAX_META_TEXT_CHARS} characters."),
+                    )],
+                    None,
+                )
+                .into());
+            }
+            if !trimmed_v.is_empty() {
+                clean_map.insert(trimmed_k.to_owned(), trimmed_v.to_owned());
+            }
+        }
+        patch = patch.with_alt(
+            (!clean_map.is_empty()).then_some(stoke_media::LocalizedText::Localized(clean_map)),
+        );
+    } else if let Some(raw_alt) = payload.alt {
         let trimmed = raw_alt.trim();
         if trimmed.chars().count() > MAX_META_TEXT_CHARS {
             return Err(to_invalid_input(
@@ -3171,7 +3242,33 @@ pub async fn update_meta(
             )
             .into());
         }
-        patch = patch.with_alt((!trimmed.is_empty()).then(|| trimmed.to_owned()));
+        let existing_is_localized = state
+            .media_service
+            .get_meta(clean_path)
+            .await
+            .ok()
+            .flatten()
+            .and_then(|m| m.alt_by_site().cloned())
+            .is_some();
+        if let Some(site_handle) = target_site {
+            patch = patch.with_alt_for_site(
+                site_handle,
+                (!trimmed.is_empty()).then(|| trimmed.to_owned()),
+                default_site_handle,
+            );
+        } else if existing_is_localized {
+            // Preserve sibling languages when CP edits a localized sidecar without specifying `site`.
+            let fallback_site = default_site_handle
+                .clone()
+                .unwrap_or_else(|| "default".to_owned());
+            patch = patch.with_alt_for_site(
+                fallback_site,
+                (!trimmed.is_empty()).then(|| trimmed.to_owned()),
+                default_site_handle,
+            );
+        } else {
+            patch = patch.with_alt((!trimmed.is_empty()).then(|| trimmed.to_owned()));
+        }
     }
 
     if let Some(raw_caption) = payload.caption {

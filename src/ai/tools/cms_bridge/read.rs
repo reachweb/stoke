@@ -851,7 +851,7 @@ pub async fn list_assets(
     let mut filtered = Vec::new();
     for item in items {
         let alt = item.meta.as_ref().and_then(|m| m.alt.clone());
-        let has_alt = alt.as_deref().is_some_and(|s| !s.trim().is_empty());
+        let has_alt = item.meta.as_ref().is_some_and(stoke_media::AssetMeta::has_alt);
         if missing_alt_only && has_alt {
             continue;
         }

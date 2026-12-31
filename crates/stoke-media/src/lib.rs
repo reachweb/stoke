@@ -14,6 +14,7 @@ pub use disk::{
     SvgUploadPolicy, find_all_asset_backlinks, find_asset_backlinks, mime_matches_allowlist,
     sanitize_svg_bytes, sniff_mime_type,
 };
+pub use stoke_core::media::LocalizedText;
 pub use metadata::{
     AssetMeta, AssetMetaUpdate, DEFAULT_FOCAL_POINT, MAX_SIDECAR_BYTES, SIDECAR_DIR_NAME,
     asset_meta_etag, is_sidecar_path, normalize_asset_rel_path, parse_sidecar_yaml,

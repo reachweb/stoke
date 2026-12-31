@@ -491,7 +491,8 @@ impl LazyEntry {
                     let augmenter = Augmenter::new(&self.graph);
                     return match value {
                         FieldValue::String(path) => {
-                            let asset_ref = augmenter.resolve_asset(disk, path);
+                            let asset_ref =
+                                augmenter.resolve_asset_for_site(disk, path, Some(&self.entry.site));
                             Value::from_serialize(&asset_ref)
                         }
                         FieldValue::List(items) => Value::from(
@@ -499,7 +500,11 @@ impl LazyEntry {
                                 .iter()
                                 .map(|item| match item {
                                     FieldValue::String(path) => {
-                                        let asset_ref = augmenter.resolve_asset(disk, path);
+                                        let asset_ref = augmenter.resolve_asset_for_site(
+                                            disk,
+                                            path,
+                                            Some(&self.entry.site),
+                                        );
                                         Value::from_serialize(&asset_ref)
                                     }
                                     other => self.hydrate_untyped_value(other, None),

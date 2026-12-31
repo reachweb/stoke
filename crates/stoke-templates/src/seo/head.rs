@@ -506,11 +506,19 @@ impl<'a> SeoContext<'a> {
             candidates.push(c);
         }
 
+        let site_chain_owned: Vec<String> = if let Some(g) = self.graph() {
+            g.global_fallback_chain(&self.site.handle)
+        } else {
+            vec![self.site.handle.clone()]
+        };
+        let site_chain: Vec<&str> = site_chain_owned.iter().map(String::as_str).collect();
+
         for (raw_path, inline_alt) in candidates {
             if let Some(resolved) = resolve_single_og_image(
                 &raw_path,
                 inline_alt,
                 &self.site,
+                &site_chain,
                 media_resolver,
                 fallback_alt,
             ) {
@@ -1109,6 +1117,7 @@ fn resolve_single_og_image(
     raw_path: &str,
     inline_alt: Option<String>,
     site: &SiteConfig,
+    site_chain: &[&str],
     media_resolver: &dyn MediaUrlResolver,
     fallback_alt: &str,
 ) -> Option<ResolvedSeoImage> {
@@ -1142,7 +1151,7 @@ fn resolve_single_og_image(
 
     let sidecar_alt = media_resolver
         .resolve_metadata(trimmed)
-        .and_then(|m| m.alt)
+        .and_then(|m| m.alt_for_sites(site_chain).map(str::to_owned))
         .and_then(|s| non_empty_trimmed(Some(&s)).map(str::to_owned));
 
     let alt = inline_alt

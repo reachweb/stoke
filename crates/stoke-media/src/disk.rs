@@ -1930,7 +1930,7 @@ mod tests {
             )
             .await
             .unwrap();
-        assert_eq!(updated.alt.as_deref(), Some("Hero cover image"));
+        assert_eq!(updated.alt_text(), Some("Hero cover image"));
         assert_eq!(updated.focal_point, [0.2, 0.8]);
         assert_eq!(updated.width, Some(1920));
         assert_eq!(updated.height, Some(1080));
@@ -1939,7 +1939,7 @@ mod tests {
         // Reload via `get_meta`.
         let reloaded = svc.get_meta("heroes/cover.jpg").await.unwrap().unwrap();
         assert_eq!(reloaded.focal_point, [0.2, 0.8]);
-        assert_eq!(reloaded.alt.as_deref(), Some("Hero cover image"));
+        assert_eq!(reloaded.alt_text(), Some("Hero cover image"));
 
         // Non-recursive root listing only returns `root.png` (no `.meta/*.yaml`).
         let root_items = svc.list_folder("", false).await.unwrap();
@@ -2220,7 +2220,7 @@ sections:
         assert_eq!(moved.path, "archive/cover-v2.png");
         assert_eq!(moved.url, "/assets/archive/cover-v2.png");
         assert_eq!(
-            moved.meta.as_ref().unwrap().alt.as_deref(),
+            moved.meta.as_ref().unwrap().alt_text(),
             Some("Keep this alt")
         );
         assert_eq!(moved.meta.as_ref().unwrap().focal_point, [0.3, 0.7]);
@@ -2305,7 +2305,7 @@ sections:
         assert_eq!(updated.mime, "image/png");
         assert_eq!(updated.width, Some(640));
         assert_eq!(updated.height, Some(360));
-        assert_eq!(updated.alt.as_deref(), Some("Legacy photo"));
+        assert_eq!(updated.alt_text(), Some("Legacy photo"));
         assert_eq!(updated.focal_point, [0.1, 0.9]);
 
         assert!(matches!(
@@ -2583,7 +2583,7 @@ sections:
             .await
             .unwrap();
         let meta = replaced.meta.unwrap();
-        assert_eq!(meta.alt.as_deref(), Some("Editorial Alt"));
+        assert_eq!(meta.alt_text(), Some("Editorial Alt"));
         assert_eq!(meta.credit.as_deref(), Some("Studio"));
         assert_eq!(meta.focal_point, [0.2, 0.8]);
         assert_eq!(meta.width, Some(1280));
@@ -2596,7 +2596,7 @@ sections:
             .unwrap();
         assert_eq!(renamed.path, "heroes/banner.jpg");
         assert_eq!(
-            renamed.meta.as_ref().unwrap().alt.as_deref(),
+            renamed.meta.as_ref().unwrap().alt_text(),
             Some("Editorial Alt")
         );
         assert!(svc.disk().exists("heroes/banner.jpg").await.unwrap());
@@ -2977,7 +2977,7 @@ sections:
             )
             .await
             .unwrap();
-        assert_eq!(updated.alt.as_deref(), Some("Atomic alt update"));
+        assert_eq!(updated.alt_text(), Some("Atomic alt update"));
         let new_etag = asset_meta_etag(&updated).expect("new etag");
         assert_ne!(new_etag, initial_etag);
 

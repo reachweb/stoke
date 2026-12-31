@@ -785,6 +785,14 @@ fn fn_picture(
     };
 
     let resolved_meta = media_resolver.resolve_metadata(&asset_path);
+    let site_chain_owned: Vec<String> =
+        with_optional_render_scope(|sc| sc.graph.global_fallback_chain(&sc.site))
+            .unwrap_or_default();
+    let site_chain_refs: Vec<&str> = site_chain_owned.iter().map(String::as_str).collect();
+    let sidecar_alt = resolved_meta
+        .as_ref()
+        .and_then(|m| m.alt_for_sites(&site_chain_refs))
+        .map(str::to_owned);
     let loading_attr = loading.as_deref().unwrap_or("lazy");
     let decoding_attr = decoding.as_deref().unwrap_or("async");
 
@@ -808,7 +816,7 @@ fn fn_picture(
         }
         let alt_text = alt_kw
             .or(extracted.alt)
-            .or_else(|| resolved_meta.as_ref().and_then(|m| m.alt.clone()))
+            .or(sidecar_alt)
             .unwrap_or_default();
         let svg_w = w
             .or(width_kw)
@@ -904,7 +912,7 @@ fn fn_picture(
 
     let alt_text = alt_kw
         .or(extracted.alt)
-        .or_else(|| resolved_meta.as_ref().and_then(|m| m.alt.clone()))
+        .or(sidecar_alt)
         .unwrap_or_default();
 
     // Only pass explicit focal point overrides (from kwarg or AssetRef) in the transform request;
@@ -2608,6 +2616,7 @@ mod tests {
                     width: Some(1600),
                     height: Some(900),
                     alt: Some("Meta \"quoted\" <alt>".to_owned()),
+                    alt_by_site: None,
                     focal_point: Some([0.4, 0.6]),
                     mime_type: Some("image/jpeg".to_owned()),
                 })
@@ -3947,6 +3956,7 @@ sections:
                     width: Some(2640),
                     height: Some(1088),
                     alt: Some("Wide banner".to_owned()),
+                    alt_by_site: None,
                     focal_point: None,
                     mime_type: Some("image/png".to_owned()),
                 })

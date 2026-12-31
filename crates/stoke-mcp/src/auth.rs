@@ -520,8 +520,14 @@ impl EditorialReviewSink for NoopEditorialReviewSink {
 pub struct AssetMetaReviewRequest {
     /// Normalized asset-relative POSIX path (e.g., `"heroes/banner.png"`).
     pub path: String,
-    /// Optional replacement alt text.
+    /// Optional replacement alt text (single string, or per-site text when `site` is set).
     pub alt: Option<String>,
+    /// Optional per-site localized alt text map (`{ "el": "...", "en": "..." }`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub alt_by_site: Option<indexmap::IndexMap<String, String>>,
+    /// Optional site handle scoping `alt` / `clear_alt` to a single language.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub site: Option<String>,
     /// Optional replacement editorial caption.
     pub caption: Option<String>,
     /// Optional replacement photographer / attribution credit.

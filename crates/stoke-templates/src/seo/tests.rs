@@ -34,6 +34,7 @@
                     width: Some(1920),
                     height: Some(1080),
                     alt: Some("Diagram of linear sRGB image pipeline".to_owned()),
+                    alt_by_site: None,
                     focal_point: Some([0.5, 0.5]),
                     mime_type: Some("image/jpeg".to_owned()),
                 })
@@ -42,8 +43,21 @@
                     width: Some(512),
                     height: Some(512),
                     alt: Some("Brand logo".to_owned()),
+                    alt_by_site: None,
                     focal_point: Some([0.5, 0.5]),
                     mime_type: Some("image/png".to_owned()),
+                })
+            } else if asset_path.contains("bilingual.jpg") {
+                let mut map = indexmap::IndexMap::new();
+                map.insert("el".to_owned(), "Εικόνα ήρωα στα ελληνικά".to_owned());
+                map.insert("en".to_owned(), "Hero image in English".to_owned());
+                Some(ResolvedImageMeta {
+                    width: Some(1200),
+                    height: Some(630),
+                    alt: Some("Εικόνα ήρωα στα ελληνικά".to_owned()),
+                    alt_by_site: Some(map),
+                    focal_point: Some([0.5, 0.5]),
+                    mime_type: Some("image/jpeg".to_owned()),
                 })
             } else {
                 None
@@ -1595,4 +1609,94 @@ sites:
         assert!(el_html.contains(
             "<link rel=\"alternate\" hreflang=\"en\" href=\"https://syllaboom.example/en/support\">"
         ));
+    }
+
+    #[tokio::test]
+    async fn localized_asset_alt_resolves_per_site_in_seo_head_and_picture() {
+        let dir = TempDir::new().unwrap();
+        let config = StokeConfig::load_from_str(
+            r#"
+sites:
+  - handle: el
+    name: Syllaboom
+    locale: el
+    url_prefix: /
+    url: https://syllaboom.example
+    default: true
+  - handle: en
+    name: Syllaboom
+    locale: en
+    url_prefix: /en
+    url: https://syllaboom.example
+    fallback_site: el
+"#,
+        )
+        .unwrap();
+
+        write_file(
+            dir.path(),
+            "content/collections/pages/collection.yaml",
+            "title: Pages\nroute: /{slug}\ndated: false\nsites:\n  - el\n  - en\n",
+        );
+        write_file(
+            dir.path(),
+            "content/collections/pages/el/home.md",
+            "---\nid: home-el\nslug: home\ntitle: Αρχική\nfeatured_image: heroes/bilingual.jpg\nstatus: published\n---\n",
+        );
+        write_file(
+            dir.path(),
+            "content/collections/pages/en/home.md",
+            "---\nid: home-en\norigin_id: home-el\nslug: home\ntitle: Home\nfeatured_image: heroes/bilingual.jpg\nstatus: published\n---\n",
+        );
+        write_file(
+            dir.path(),
+            "templates/page.html",
+            "{{ seo_head() }}\n{{ picture('heroes/bilingual.jpg', widths=[640]) }}",
+        );
+
+        let graph = Arc::new(ContentGraph::build(dir.path(), config).await.unwrap());
+        let engine = TemplateEngine::with_config(
+            dir.path().join("templates"),
+            TemplateEngineConfig::default().with_media_resolver(Arc::new(MockMetaResolver)),
+        )
+        .unwrap();
+        let now = fixed_now();
+
+        let el_match = SiteRouter::resolve_at(&graph, "syllaboom.example", "/home", false, now);
+        let el_cascade = DataCascade::assemble_with_options(
+            &stoke_core::augment::Augmenter::new(&graph),
+            &el_match,
+            &CascadeRequest::from_uri("syllaboom.example", "/home"),
+            false,
+            now,
+        );
+        let el_html = engine
+            .render_with_graph(
+                "page.html",
+                el_cascade.to_minijinja_value(),
+                RenderScope::new(Arc::clone(&graph), "el", "/home").with_now(now),
+            )
+            .unwrap();
+        assert!(el_html.contains("<meta property=\"og:image:alt\" content=\"Εικόνα ήρωα στα ελληνικά\">"));
+        assert!(el_html.contains("<meta name=\"twitter:image:alt\" content=\"Εικόνα ήρωα στα ελληνικά\">"));
+        assert!(el_html.contains("alt=\"Εικόνα ήρωα στα ελληνικά\""));
+
+        let en_match = SiteRouter::resolve_at(&graph, "syllaboom.example", "/en/home", false, now);
+        let en_cascade = DataCascade::assemble_with_options(
+            &stoke_core::augment::Augmenter::new(&graph),
+            &en_match,
+            &CascadeRequest::from_uri("syllaboom.example", "/en/home"),
+            false,
+            now,
+        );
+        let en_html = engine
+            .render_with_graph(
+                "page.html",
+                en_cascade.to_minijinja_value(),
+                RenderScope::new(Arc::clone(&graph), "en", "/home").with_now(now),
+            )
+            .unwrap();
+        assert!(en_html.contains("<meta property=\"og:image:alt\" content=\"Hero image in English\">"));
+        assert!(en_html.contains("<meta name=\"twitter:image:alt\" content=\"Hero image in English\">"));
+        assert!(en_html.contains("alt=\"Hero image in English\""));
     }

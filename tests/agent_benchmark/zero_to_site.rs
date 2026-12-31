@@ -344,7 +344,7 @@ fn seed_studio_assets(workspace_root: &Path) {
         fs::write(&abs, &bytes).expect("write asset file");
 
         let meta = AssetMeta {
-            alt: Some(alt.to_owned()),
+            alt: Some(stoke_media::LocalizedText::from(alt)),
             caption: None,
             credit: Some("Fieldnotes Studio".to_owned()),
             focal_point,

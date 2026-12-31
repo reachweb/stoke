@@ -67,13 +67,39 @@ pub struct ResolvedImageMeta {
     pub width: Option<u32>,
     /// Intrinsic pixel height.
     pub height: Option<u32>,
-    /// Alternative text from asset sidecar metadata.
+    /// Alternative text from asset sidecar metadata (single-language or default fallback).
     pub alt: Option<String>,
+    /// Optional per-site localized alt text (`alt: { el: "...", en: "..." }`) from sidecar metadata.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub alt_by_site: Option<indexmap::IndexMap<String, String>>,
     /// Optional normalized focal point `[x, y]`.
     pub focal_point: Option<[f32; 2]>,
     /// Optional verified MIME type from asset sidecar metadata (e.g. `"image/svg+xml"`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mime_type: Option<String>,
+}
+
+impl ResolvedImageMeta {
+    /// Resolves alt text for the given ordered `site_chain` (e.g., `["en", "el"]`),
+    /// checking [`Self::alt_by_site`] first and falling back to [`Self::alt`].
+    #[must_use]
+    pub fn alt_for_sites(&self, site_chain: &[&str]) -> Option<&str> {
+        if let Some(ref map) = self.alt_by_site {
+            for site in site_chain {
+                if let Some(val) = map.get(*site)
+                    && !val.trim().is_empty()
+                {
+                    return Some(val.as_str());
+                }
+            }
+            if let Some(first) = map.values().find(|v| !v.trim().is_empty()) {
+                return Some(first.as_str());
+            }
+        }
+        self.alt
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+    }
 }
 
 /// Decoupled resolver turning asset paths + [`ImageTransformRequest`] into served image URLs.

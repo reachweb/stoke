@@ -1873,7 +1873,7 @@ async fn wave6_ai_proposals_alt_text_and_seo_respect_rbac_and_defer_disk_writes(
             .await
             .expect("read meta")
             .expect("sidecar created");
-        assert_eq!(meta.alt.as_deref(), Some("Edited accessible alt text"));
+        assert_eq!(meta.alt_text(), Some("Edited accessible alt text"));
 
         // Batch `approve-all` honors `overrides` and rejects unsupported kinds with 422.
         app.post("/cp/ai/proposals/approve-all")
@@ -1917,7 +1917,7 @@ async fn wave6_ai_proposals_alt_text_and_seo_respect_rbac_and_defer_disk_writes(
             .unwrap()
             .unwrap();
         assert_eq!(
-            meta_after_bulk.alt.as_deref(),
+            meta_after_bulk.alt_text(),
             Some("Human override from Approve all")
         );
 
@@ -3974,7 +3974,7 @@ async fn mcp_update_asset_meta_stages_in_ai_inbox_enforces_etag_and_applies_full
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(after_approve.alt.as_deref(), Some("Editorial studio hero"));
+        assert_eq!(after_approve.alt_text(), Some("Editorial studio hero"));
         assert_eq!(after_approve.credit.as_deref(), Some("Photo by Samira"));
         assert_eq!(after_approve.focal_point, [0.25, 0.75]);
         assert_eq!(after_approve.caption, None);
@@ -4291,7 +4291,7 @@ async fn wave1_security_and_correctness_regressions_activity_rbac_and_safe_propo
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(credit_meta.alt.as_deref(), Some("Keep existing alt"));
+        assert_eq!(credit_meta.alt_text(), Some("Keep existing alt"));
         assert_eq!(credit_meta.credit.as_deref(), Some("Photo by Nadia"));
         assert_eq!(credit_meta.focal_point, [0.3, 0.7]);
 

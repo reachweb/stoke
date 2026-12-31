@@ -30,9 +30,10 @@ mime_type: image/webp
 bytes: 184320
 ```
 
+- `alt`: Plain string (`alt: "..."`) for single-language sites, OR a per-site YAML map (`alt: { el: "...", en: "..." }`) for multi-site projects. `picture()`, augmented `AssetRef.alt`, and `seo_head()` (`og:image:alt` / `twitter:image:alt`) automatically resolve the active site's localized alt text along its fallback chain.
 - `focal_point`: `[x, y]` normalized in `0.0..=1.0` (default `[0.5, 0.5]`); controls focal-aware crops for `fit: cover`.
 - `mime_type`: Canonical key written by `stoke-media` (legacy `mime` alias accepted on read).
-- Discover available assets, dimensions, alt text, focal points, and preset names with `list_assets`, inspect missing alt text via `stoke://assets/missing-alt` or a single sidecar via `stoke://assets/{path}/meta`, and update sidecars safely with `update_asset_meta` (`expected_etag` optimistic locking; stages `ai_proposals` for `/cp/ai-inbox` under `draft_only_policy` or without `mcp:publish`).
+- Discover available assets, dimensions, alt text, focal points, and preset names with `list_assets`, inspect missing alt text via `stoke://assets/missing-alt` or a single sidecar via `stoke://assets/{path}/meta`, and update sidecars safely with `update_asset_meta` (`alt`, `alt_by_site`, or `site` + `alt` for per-language edits; `expected_etag` optimistic locking; stages `ai_proposals` for `/cp/ai-inbox` under `draft_only_policy` or without `mcp:publish`).
 
 ## Responsive Image Transforms (`/img/*`)
 

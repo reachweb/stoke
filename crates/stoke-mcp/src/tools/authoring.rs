@@ -274,10 +274,16 @@ pub struct UpsertNavigationParams {
 pub struct UpdateAssetMetaParams {
     /// Asset path.
     pub path: String,
-    /// Alt text (empty clears).
+    /// Alt text (empty clears). When `site` is set, updates only that site's localized alt text.
     #[serde(default)]
     pub alt: Option<String>,
-    /// Clear `alt`.
+    /// Per-site localized alt text map (e.g. `{"el": "...", "en": "..."}`). Replaces `alt` with a localized map.
+    #[serde(default)]
+    pub alt_by_site: Option<std::collections::BTreeMap<String, String>>,
+    /// Optional site handle scoping `alt` / `clear_alt` to a single language without clobbering other sites.
+    #[serde(default)]
+    pub site: Option<String>,
+    /// Clear `alt` (or clear only `site`'s entry when `site` is specified).
     #[serde(default)]
     pub clear_alt: bool,
     /// Caption (empty clears).
@@ -1243,6 +1249,101 @@ impl StokeMcpServer {
                     params.clear_alt,
                     "clear_alt",
                 )?;
+                let target_site = params
+                    .site
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned);
+                if let Some(ref site_handle) = target_site {
+                    let cfg = self.content_store().config();
+                    if cfg.site(site_handle).is_none() {
+                        return Err(McpToolError::blueprint_validation_failed(
+                            format!("Unknown site '{site_handle}' for localized alt update."),
+                            vec![McpErrorDetail {
+                                field_path: "site".to_owned(),
+                                rule: "exists".to_owned(),
+                                expected: "Configured site handle from config/stoke.yaml".to_owned(),
+                                actual: site_handle.clone(),
+                                fix_hint: "Pass a valid site handle from `get_site_config`.".to_owned(),
+                            }],
+                            None,
+                        ));
+                    }
+                }
+                let alt_by_site_patch: Option<indexmap::IndexMap<String, String>> =
+                    if let Some(raw_map) = params.alt_by_site {
+                        if alt_patch.is_some() || target_site.is_some() {
+                            return Err(McpToolError::blueprint_validation_failed(
+                                "Cannot combine 'alt_by_site' with 'alt', 'clear_alt', or 'site'.",
+                                vec![McpErrorDetail {
+                                    field_path: "alt_by_site".to_owned(),
+                                    rule: "exclusive".to_owned(),
+                                    expected: "Either `alt_by_site` alone, or `alt`/`clear_alt` (optionally with `site`)".to_owned(),
+                                    actual: "both supplied".to_owned(),
+                                    fix_hint: "Pass `alt_by_site` to set the full localized map, or pass `site` + `alt` to update one language.".to_owned(),
+                                }],
+                                None,
+                            ));
+                        }
+                        let mut clean_map = indexmap::IndexMap::with_capacity(raw_map.len());
+                        for (k, v) in raw_map {
+                            let site_k = k.trim();
+                            if site_k.is_empty()
+                                || site_k.len() > 64
+                                || !site_k
+                                    .bytes()
+                                    .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+                            {
+                                return Err(McpToolError::blueprint_validation_failed(
+                                    format!("Invalid site key '{k}' in 'alt_by_site'."),
+                                    vec![McpErrorDetail {
+                                        field_path: format!("alt_by_site.{k}"),
+                                        rule: "format".to_owned(),
+                                        expected: "Valid site handle matching [a-zA-Z0-9_-]+".to_owned(),
+                                        actual: k,
+                                        fix_hint: "Use configured site handles such as 'el' or 'en'.".to_owned(),
+                                    }],
+                                    None,
+                                ));
+                            }
+                            if v.contains('\0') {
+                                return Err(McpToolError::blueprint_validation_failed(
+                                    format!("Alt text for site '{site_k}' must not contain NUL bytes."),
+                                    vec![McpErrorDetail {
+                                        field_path: format!("alt_by_site.{site_k}"),
+                                        rule: "no_nul".to_owned(),
+                                        expected: "UTF-8 string without NUL bytes".to_owned(),
+                                        actual: "<contains NUL>".to_owned(),
+                                        fix_hint: "Remove NUL characters.".to_owned(),
+                                    }],
+                                    None,
+                                ));
+                            }
+                            let trimmed_v = v.trim();
+                            if trimmed_v.chars().count() > MAX_ASSET_META_TEXT_CHARS {
+                                return Err(McpToolError::blueprint_validation_failed(
+                                    format!(
+                                        "Alt text for site '{site_k}' exceeds {MAX_ASSET_META_TEXT_CHARS} characters."
+                                    ),
+                                    vec![McpErrorDetail {
+                                        field_path: format!("alt_by_site.{site_k}"),
+                                        rule: "max_length".to_owned(),
+                                        expected: format!("At most {MAX_ASSET_META_TEXT_CHARS} characters"),
+                                        actual: format!("{} characters", trimmed_v.chars().count()),
+                                        fix_hint: "Shorten the localized alt text.".to_owned(),
+                                    }],
+                                    None,
+                                ));
+                            }
+                            if !trimmed_v.is_empty() {
+                                clean_map.insert(site_k.to_owned(), trimmed_v.to_owned());
+                            }
+                        }
+                        Some(clean_map)
+                    } else {
+                        None
+                    };
                 let caption_patch = resolve_asset_meta_text_patch(
                     "caption",
                     params.caption.as_deref(),
@@ -1274,6 +1375,7 @@ impl StokeMcpServer {
                 }
 
                 if alt_patch.is_none()
+                    && alt_by_site_patch.is_none()
                     && caption_patch.is_none()
                     && credit_patch.is_none()
                     && params.focal_point.is_none()
@@ -1373,6 +1475,8 @@ impl StokeMcpServer {
                             Some(Some(val)) => Some(val.clone()),
                             _ => None,
                         },
+                        alt_by_site: alt_by_site_patch.clone(),
+                        site: target_site.clone(),
                         caption: match &caption_patch {
                             Some(Some(val)) => Some(val.clone()),
                             _ => None,
@@ -1427,8 +1531,29 @@ impl StokeMcpServer {
                     .as_ref()
                     .and_then(asset_meta_etag);
 
+                let default_site_handle = self
+                    .content_store()
+                    .config()
+                    .default_site()
+                    .map(|s| s.handle.clone());
                 let mut patch = AssetMetaUpdate::new();
-                patch.alt = alt_patch;
+                if let Some(map) = alt_by_site_patch {
+                    patch.alt = Some(if map.is_empty() {
+                        None
+                    } else {
+                        Some(stoke_media::LocalizedText::Localized(map))
+                    });
+                } else if let Some(site_handle) = target_site {
+                    if let Some(site_alt_opt) = alt_patch {
+                        patch = patch.with_alt_for_site(
+                            site_handle,
+                            site_alt_opt,
+                            default_site_handle,
+                        );
+                    }
+                } else {
+                    patch.alt = alt_patch.map(|opt| opt.map(stoke_media::LocalizedText::Single));
+                }
                 patch.caption = caption_patch;
                 patch.credit = credit_patch;
                 patch.focal_point = params.focal_point;
@@ -3075,7 +3200,7 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(untouched.alt.as_deref(), Some("Studio hero banner"));
+        assert_eq!(untouched.alt_text(), Some("Studio hero banner"));
 
         // 2. With AssetMetaReviewSink -> stages proposal without touching .meta/*.yaml.
         let meta_sink = std::sync::Arc::new(RecordingAssetMetaSink::default());
@@ -3128,7 +3253,7 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(still_untouched.alt.as_deref(), Some("Studio hero banner"));
+        assert_eq!(still_untouched.alt_text(), Some("Studio hero banner"));
         assert_eq!(still_untouched.caption.as_deref(), Some("Primary banner"));
     }
 
