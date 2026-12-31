@@ -750,12 +750,30 @@ fn fn_picture(
     let quality_kw: Option<u8> = kwargs.get("quality")?;
     let sizes: Option<String> = kwargs.get("sizes")?;
     let class: Option<String> = kwargs.get("class")?;
+    let style: Option<String> = kwargs.get("style")?;
+    let picture_class: Option<String> = kwargs.get("picture_class")?;
     let loading: Option<String> = kwargs.get("loading")?;
     let decoding: Option<String> = kwargs.get("decoding")?;
+    let fetchpriority: Option<String> = kwargs.get("fetchpriority")?;
     let alt_kw: Option<String> = kwargs.get("alt")?;
     let widths_val: Option<Value> = kwargs.get("widths")?;
     let focal_kw: Option<Value> = kwargs.get("focal")?;
+    let sources_val: Option<Value> = kwargs.get("sources")?;
     kwargs.assert_all_used()?;
+
+    if let Some(ref fp) = fetchpriority
+        && !matches!(
+            fp.trim().to_ascii_lowercase().as_str(),
+            "high" | "low" | "auto"
+        )
+    {
+        return Err(Error::new(
+            ErrorKind::InvalidOperation,
+            format!(
+                "picture() 'fetchpriority' must be \"high\", \"low\", or \"auto\" (got `{fp}`)"
+            ),
+        ));
+    }
 
     if asset.is_undefined() || asset.is_none() {
         return Ok(Value::from_safe_string(String::new()));
@@ -820,6 +838,16 @@ fn fn_picture(
             push_escaped_attr(&mut html, cls);
             html.push('"');
         }
+        if let Some(st) = style.as_deref().filter(|s| !s.trim().is_empty()) {
+            html.push_str(" style=\"");
+            push_escaped_attr(&mut html, st);
+            html.push('"');
+        }
+        if let Some(fp) = fetchpriority.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            html.push_str(" fetchpriority=\"");
+            push_escaped_attr(&mut html, &fp.to_ascii_lowercase());
+            html.push('"');
+        }
         html.push_str(" loading=\"");
         push_escaped_attr(&mut html, loading_attr);
         html.push_str("\" decoding=\"");
@@ -846,8 +874,33 @@ fn fn_picture(
         .or_else(|| resolved_meta.as_ref().and_then(|m| m.height))
         .filter(|&v| v > 0);
 
-    let (intrinsic_width, intrinsic_height) =
-        compute_picture_intrinsic_dims(explicit_w, explicit_h, preset_dims, src_w, src_h);
+    let widths = parse_widths_list(widths_val.as_ref())?;
+    // When called without a preset and without explicit width/height, constrain the fallback
+    // `<img src>` to a sensible width (largest requested width <= 1600px, or smallest requested
+    // width, or 1600px if the known source exceeds 1600px) so legacy browsers never download a
+    // full-size 3200px original.
+    let fallback_width = if preset.is_none() && explicit_w.is_none() && explicit_h.is_none() {
+        if !widths.is_empty() {
+            widths
+                .iter()
+                .copied()
+                .filter(|&cw| cw <= 1600)
+                .max()
+                .or_else(|| widths.iter().copied().min())
+        } else {
+            src_w.filter(|&sw| sw > 1600).map(|_| 1600)
+        }
+    } else {
+        None
+    };
+
+    let (intrinsic_width, intrinsic_height) = compute_picture_intrinsic_dims(
+        explicit_w.or(fallback_width),
+        explicit_h,
+        preset_dims,
+        src_w,
+        src_h,
+    );
 
     let alt_text = alt_kw
         .or(extracted.alt)
@@ -870,7 +923,6 @@ fn fn_picture(
         });
 
     let quality = q.or(quality_kw);
-    let widths = parse_widths_list(widths_val.as_ref())?;
     let target_aspect = match (intrinsic_width, intrinsic_height) {
         (Some(tw), Some(th)) if tw > 0 && th > 0 => Some((tw, th)),
         _ => None,
@@ -886,7 +938,12 @@ fn fn_picture(
         focal_point,
     };
 
-    let fallback_src = media_resolver.resolve_url(&asset_path, &base_request);
+    let mut fallback_request = base_request.clone();
+    if let Some(fw) = fallback_width {
+        fallback_request.width = Some(fw);
+    }
+
+    let fallback_src = media_resolver.resolve_url(&asset_path, &fallback_request);
     if fallback_src.is_empty() {
         return Ok(Value::from_safe_string(String::new()));
     }
@@ -895,9 +952,17 @@ fn fn_picture(
         (Some(sw), Some(sh)) => Some((sw, sh)),
         _ => None,
     };
-    let avif_srcset = build_srcset(
+    let art_sources = parse_art_direction_sources(
+        sources_val.as_ref(),
         &asset_path,
         &base_request,
+        sizes.as_deref(),
+        media_resolver,
+    )?;
+
+    let avif_srcset = build_srcset(
+        &asset_path,
+        &fallback_request,
         "avif",
         &widths,
         target_aspect,
@@ -906,7 +971,7 @@ fn fn_picture(
     );
     let webp_srcset = build_srcset(
         &asset_path,
-        &base_request,
+        &fallback_request,
         "webp",
         &widths,
         target_aspect,
@@ -927,7 +992,30 @@ fn fn_picture(
     };
 
     let mut html = String::with_capacity(256);
-    html.push_str("<picture>");
+    html.push_str("<picture");
+    if let Some(pcls) = picture_class.as_deref().filter(|s| !s.trim().is_empty()) {
+        html.push_str(" class=\"");
+        push_escaped_attr(&mut html, pcls);
+        html.push('"');
+    }
+    html.push('>');
+
+    // Art-direction `<source media="...">` elements first (HTML matches top-to-bottom).
+    for src_tag in &art_sources {
+        html.push_str("<source media=\"");
+        push_escaped_attr(&mut html, &src_tag.media);
+        html.push_str("\" type=\"");
+        push_escaped_attr(&mut html, &src_tag.mime_type);
+        html.push_str("\" srcset=\"");
+        push_escaped_attr(&mut html, &src_tag.srcset);
+        html.push('"');
+        if let Some(sz) = src_tag.sizes.as_deref() {
+            html.push_str(" sizes=\"");
+            push_escaped_attr(&mut html, sz);
+            html.push('"');
+        }
+        html.push('>');
+    }
 
     // AVIF source
     if !avif_srcset.is_empty() {
@@ -984,6 +1072,16 @@ fn fn_picture(
     if let Some(cls) = class.as_deref() {
         html.push_str(" class=\"");
         push_escaped_attr(&mut html, cls);
+        html.push('"');
+    }
+    if let Some(st) = style.as_deref().filter(|s| !s.trim().is_empty()) {
+        html.push_str(" style=\"");
+        push_escaped_attr(&mut html, st);
+        html.push('"');
+    }
+    if let Some(fp) = fetchpriority.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        html.push_str(" fetchpriority=\"");
+        push_escaped_attr(&mut html, &fp.to_ascii_lowercase());
         html.push('"');
     }
 
@@ -1197,6 +1295,214 @@ fn build_srcset_unformatted(
         })
         .collect::<Vec<_>>()
         .join(", ")
+}
+
+struct ArtDirectionSourceTag {
+    media: String,
+    mime_type: &'static str,
+    srcset: String,
+    sizes: Option<String>,
+}
+
+fn parse_art_direction_sources(
+    sources_val: Option<&Value>,
+    default_asset_path: &str,
+    outer_base: &ImageTransformRequest,
+    outer_sizes: Option<&str>,
+    media_resolver: &dyn MediaUrlResolver,
+) -> Result<Vec<ArtDirectionSourceTag>, Error> {
+    let Some(v) = sources_val else {
+        return Ok(Vec::new());
+    };
+    if v.is_undefined() || v.is_none() {
+        return Ok(Vec::new());
+    }
+    let iter = v.try_iter().map_err(|_| {
+        Error::new(
+            ErrorKind::InvalidOperation,
+            "picture() 'sources' must be a sequence of source objects with 'media'",
+        )
+    })?;
+
+    let mut out = Vec::new();
+    for item in iter {
+        if item.kind() != ValueKind::Map {
+            return Err(Error::new(
+                ErrorKind::InvalidOperation,
+                "each entry in picture() 'sources' must be a map/object",
+            ));
+        }
+        let media = item
+            .get_attr("media")
+            .ok()
+            .and_then(|m| m.as_str().map(str::trim).map(str::to_owned))
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                Error::new(
+                    ErrorKind::InvalidOperation,
+                    "each entry in picture() 'sources' requires a non-empty 'media' query",
+                )
+            })?;
+
+        let src_val = item.get_attr("src").ok().filter(|s| !s.is_undefined() && !s.is_none());
+        let (src_path, extracted_opt) = if let Some(ref sv) = src_val {
+            let ext = extract_asset_input(sv);
+            let Some(p) = ext.path.clone() else {
+                continue;
+            };
+            (p, Some(ext))
+        } else {
+            (default_asset_path.to_owned(), None)
+        };
+
+        let resolved_meta = media_resolver.resolve_metadata(&src_path);
+        let src_mime = extracted_opt
+            .as_ref()
+            .and_then(|e| e.mime_type.as_deref())
+            .or_else(|| resolved_meta.as_ref().and_then(|m| m.mime_type.as_deref()));
+
+        if crate::filters::is_svg_asset(&src_path, src_mime) {
+            let raw_url = extracted_opt
+                .as_ref()
+                .and_then(|e| e.url.clone())
+                .filter(|u| {
+                    u.starts_with('/') || u.starts_with("http://") || u.starts_with("https://")
+                })
+                .unwrap_or_else(|| media_resolver.resolve_raw_url(&src_path));
+            if !raw_url.is_empty() {
+                out.push(ArtDirectionSourceTag {
+                    media,
+                    mime_type: "image/svg+xml",
+                    srcset: raw_url,
+                    sizes: None,
+                });
+            }
+            continue;
+        }
+
+        let str_attr = |k: &str| -> Option<String> {
+            item.get_attr(k)
+                .ok()
+                .and_then(|v| v.as_str().map(str::trim).map(str::to_owned))
+                .filter(|s| !s.is_empty())
+        };
+        let u32_attr = |k: &str| -> Option<u32> {
+            item.get_attr(k)
+                .ok()
+                .and_then(|v| v.as_i64())
+                .and_then(|n| u32::try_from(n).ok())
+                .filter(|&v| v > 0)
+        };
+        let u8_attr = |k: &str| -> Option<u8> {
+            item.get_attr(k)
+                .ok()
+                .and_then(|v| v.as_i64())
+                .and_then(|n| u8::try_from(n).ok())
+        };
+
+        let preset = str_attr("preset").or_else(|| {
+            if src_val.is_none() {
+                outer_base.preset.clone()
+            } else {
+                None
+            }
+        });
+        let w = u32_attr("w").or_else(|| u32_attr("width"));
+        let h = u32_attr("h").or_else(|| u32_attr("height"));
+        let fit = str_attr("fit").or_else(|| outer_base.fit.clone());
+        let quality = u8_attr("q")
+            .or_else(|| u8_attr("quality"))
+            .or(outer_base.quality);
+        let sizes = str_attr("sizes").or_else(|| outer_sizes.map(str::to_owned));
+        let focal = item
+            .get_attr("focal")
+            .ok()
+            .and_then(|v| parse_focal_point_value(&v))
+            .or_else(|| extracted_opt.as_ref().and_then(|e| e.focal_point))
+            .or_else(|| {
+                if preset.is_some() {
+                    None
+                } else {
+                    resolved_meta.as_ref().and_then(|m| m.focal_point)
+                }
+            });
+        let widths_v = item
+            .get_attr("widths")
+            .ok()
+            .filter(|v| !v.is_undefined() && !v.is_none());
+        let widths = parse_widths_list(widths_v.as_ref())?;
+
+        let preset_dims = preset.as_deref().and_then(|name| {
+            media_resolver
+                .preset_dimensions(name)
+                .or_else(|| lookup_preset_dimensions(name))
+        });
+        let src_w = extracted_opt
+            .as_ref()
+            .and_then(|e| e.width)
+            .or_else(|| resolved_meta.as_ref().and_then(|m| m.width))
+            .filter(|&v| v > 0);
+        let src_h = extracted_opt
+            .as_ref()
+            .and_then(|e| e.height)
+            .or_else(|| resolved_meta.as_ref().and_then(|m| m.height))
+            .filter(|&v| v > 0);
+        let (iw, ih) = compute_picture_intrinsic_dims(w, h, preset_dims, src_w, src_h);
+        let target_aspect = match (iw, ih) {
+            (Some(tw), Some(th)) if tw > 0 && th > 0 => Some((tw, th)),
+            _ => None,
+        };
+        let src_dims = match (src_w, src_h) {
+            (Some(sw), Some(sh)) => Some((sw, sh)),
+            _ => None,
+        };
+
+        let req = ImageTransformRequest {
+            width: w,
+            height: h,
+            preset,
+            fit,
+            format: None,
+            quality,
+            focal_point: focal,
+        };
+
+        let avif_srcset = build_srcset(
+            &src_path,
+            &req,
+            "avif",
+            &widths,
+            target_aspect,
+            src_dims,
+            media_resolver,
+        );
+        if !avif_srcset.is_empty() {
+            out.push(ArtDirectionSourceTag {
+                media: media.clone(),
+                mime_type: "image/avif",
+                srcset: avif_srcset,
+                sizes: sizes.clone(),
+            });
+        }
+        let webp_srcset = build_srcset(
+            &src_path,
+            &req,
+            "webp",
+            &widths,
+            target_aspect,
+            src_dims,
+            media_resolver,
+        );
+        if !webp_srcset.is_empty() {
+            out.push(ArtDirectionSourceTag {
+                media,
+                mime_type: "image/webp",
+                srcset: webp_srcset,
+                sizes,
+            });
+        }
+    }
+    Ok(out)
 }
 
 fn parse_widths_list(val: Option<&Value>) -> Result<Vec<u32>, Error> {
@@ -3700,5 +4006,39 @@ sections:
         let html_high = engine_high.render_template("wide.html", context! {}).unwrap();
         let avif_end_high = html_high.find("<source type=\"image/webp\"").unwrap();
         assert!(html_high[..avif_end_high].contains("2640w"));
+    }
+
+    #[test]
+    fn picture_caps_fallback_src_width_and_supports_style_fetchpriority_and_art_direction() {
+        let dir = TempDir::new().unwrap();
+        let tpl_dir = dir.path().join("templates");
+        fs::create_dir_all(&tpl_dir).unwrap();
+        fs::write(
+            tpl_dir.join("art.html"),
+            r#"{{ picture('hero-desktop.jpg', widths=[800, 1400, 2400], sizes='100vw', q=88, style='object-position: top', fetchpriority='high', picture_class='hero-wrap', sources=[{'media': '(max-width: 767px)', 'src': 'hero-mobile.jpg', 'widths': [400, 760], 'sizes': '100vw'}]) }}"#,
+        )
+        .unwrap();
+
+        let engine = TemplateEngine::new(&tpl_dir).unwrap();
+        let html = engine.render_template("art.html", context! {}).unwrap();
+
+        // Fallback `<img src>` without preset uses largest width <= 1600 (1400), NOT unconstrained original!
+        assert!(
+            html.contains(r#"<img src="/img/custom/hero-desktop.jpg?w=1400&amp;q=88""#),
+            "expected constrained fallback width 1400 with q=88: {html}"
+        );
+        assert!(html.contains(r#"<picture class="hero-wrap">"#), "got: {html}");
+        assert!(html.contains(r#"style="object-position: top""#), "got: {html}");
+        assert!(html.contains(r#"fetchpriority="high""#), "got: {html}");
+
+        // Art-direction mobile `<source media="(max-width: 767px)">` appears BEFORE desktop sources.
+        let mobile_avif = html
+            .find(r#"<source media="(max-width: 767px)" type="image/avif""#)
+            .expect("mobile avif source");
+        let desktop_webp = html
+            .find(r#"<source type="image/webp""#)
+            .expect("desktop webp source");
+        assert!(mobile_avif < desktop_webp, "mobile art direction must precede desktop: {html}");
+        assert!(html.contains("hero-mobile.jpg?w=400&amp;fm=avif&amp;q=88 400w"));
     }
 }
