@@ -54,12 +54,21 @@ vi.mock('@inertiajs/react', () => ({
         href,
         children,
         className,
+        preserveScroll,
+        ...rest
     }: {
         href: string;
         children: React.ReactNode;
         className?: string;
+        preserveScroll?: boolean;
+        [key: string]: unknown;
     }) => (
-        <a href={href} className={className}>
+        <a
+            href={href}
+            className={className}
+            data-preserve-scroll={preserveScroll ? 'true' : undefined}
+            {...rest}
+        >
             {children}
         </a>
     ),
@@ -880,6 +889,7 @@ describe('T5.8 Multi-Site Switcher, LocalizationPanel, Inherited Field Indicator
     it('renders SiteSwitcher pill and LocalizationPanel with Translated, Missing (+ Localize), and Outdated vs. Origin states', () => {
         const onLocalizeSite = vi.fn();
         const onOpenReviewChanges = vi.fn();
+        const onBeforeNavigateLocale = vi.fn();
 
         render(
             <div>
@@ -893,6 +903,7 @@ describe('T5.8 Multi-Site Switcher, LocalizationPanel, Inherited Field Indicator
                     localization={localizationMeta}
                     canLocalize
                     onLocalizeSite={onLocalizeSite}
+                    onBeforeNavigateLocale={onBeforeNavigateLocale}
                     onOpenReviewChanges={onOpenReviewChanges}
                 />
             </div>,
@@ -907,6 +918,21 @@ describe('T5.8 Multi-Site Switcher, LocalizationPanel, Inherited Field Indicator
         expect(screen.getByTestId('localization-outdated-notice')).toHaveTextContent(
             'Outdated vs. Origin · 2 fields',
         );
+
+        // Non-current origin row is a full-row link with preserveScroll and fires onBeforeNavigateLocale on plain clicks only.
+        const originRow = screen.getByTestId('localization-row-en');
+        expect(originRow.tagName).toBe('A');
+        expect(originRow).toHaveAttribute('href', '/cp/collections/articles/entries/01JORIGIN');
+        expect(originRow).toHaveAttribute('data-preserve-scroll', 'true');
+        fireEvent.click(originRow, { metaKey: true });
+        expect(onBeforeNavigateLocale).not.toHaveBeenCalled();
+        fireEvent.click(originRow);
+        expect(onBeforeNavigateLocale).toHaveBeenCalledWith(entryLocales[0]);
+
+        // Current row is not a link and carries aria-current="page".
+        const currentRow = screen.getByTestId('localization-row-fr');
+        expect(currentRow.tagName).toBe('DIV');
+        expect(currentRow).toHaveAttribute('aria-current', 'page');
 
         fireEvent.click(screen.getByTestId('localize-btn-de'));
         expect(onLocalizeSite).toHaveBeenCalledWith('de');

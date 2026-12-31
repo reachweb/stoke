@@ -86,6 +86,10 @@ export interface StudioLayoutProps {
     collapseRail?: boolean;
     /** Optional specialized top bar renderer (used by `Entries/Edit.tsx`). */
     customTopBar?: (helpers: StudioTopBarHelpers) => React.ReactNode;
+    /** Optional site shown as active in the left-rail site switcher (e.g., the current entry or global locale). */
+    activeSiteOverride?: SharedSite;
+    /** Optional override for left-rail site switcher clicks (e.g., to open a sibling localization). */
+    onSwitchSite?: (site: SharedSite) => void;
     /** Disables outer `<main>` scrolling so split editors can manage independent scroll regions. */
     noMainScroll?: boolean;
     contentClassName?: string;
@@ -214,6 +218,8 @@ export function StudioLayout({
     focusMode = false,
     collapseRail = false,
     customTopBar,
+    activeSiteOverride,
+    onSwitchSite,
     noMainScroll = false,
     contentClassName,
     children,
@@ -431,6 +437,10 @@ export function StudioLayout({
     const currentTitle = breadcrumbs[breadcrumbs.length - 1]?.label ?? 'Home';
 
     const handleSwitchSite = (site: SharedSite): void => {
+        if (onSwitchSite) {
+            onSwitchSite(site);
+            return;
+        }
         if (site.handle === activeSite.handle) return;
         router.post(
             `${cpPrefix}/sites/switch`,
@@ -682,13 +692,14 @@ export function StudioLayout({
 
     const renderSiteSwitcher = (mobile: boolean) => {
         const collapsed = !mobile && effectiveRailCollapsed;
+        const displayedSite = activeSiteOverride ?? activeSite;
         return (
             <div className={cn('mx-3 mt-3 mb-1', collapsed && 'mx-2')}>
                 <DropdownMenu>
                     <DropdownMenuTrigger asChild>
                         <button
                             type="button"
-                            aria-label={`Switch site: ${activeSite.name}`}
+                            aria-label={`Switch site: ${displayedSite.name}`}
                             className={cn(
                                 'flex w-full items-center gap-2.5 rounded-md border border-border bg-surface text-left shadow-sm transition-colors hover:bg-subtle cursor-pointer',
                                 mobile ? 'h-12 px-3' : 'h-10 px-2.5',
@@ -702,7 +713,7 @@ export function StudioLayout({
                                 )}
                                 aria-hidden="true"
                             >
-                                {activeSite.monogram}
+                                {displayedSite.monogram}
                             </span>
                             {!collapsed && (
                                 <>
@@ -713,10 +724,10 @@ export function StudioLayout({
                                                 mobile ? 'text-sm' : 'text-[13px]',
                                             )}
                                         >
-                                            {activeSite.name}
+                                            {displayedSite.name}
                                         </span>
                                         <span className="block truncate font-mono text-[11px] text-ink-muted">
-                                            {activeSite.domain}
+                                            {displayedSite.domain}
                                         </span>
                                     </div>
                                     <ChevronsUpDown
@@ -751,13 +762,13 @@ export function StudioLayout({
                                             {site.domain}
                                         </div>
                                     </div>
-                                    {site.handle === activeSite.handle && (
+                                    {site.handle === displayedSite.handle && (
                                         <Check className="h-3.5 w-3.5 text-signal-strong" aria-hidden="true" />
                                     )}
                                 </DropdownMenuItem>
                             ))
                         ) : (
-                            <DropdownMenuItem disabled>{activeSite.name}</DropdownMenuItem>
+                            <DropdownMenuItem disabled>{displayedSite.name}</DropdownMenuItem>
                         )}
                     </DropdownMenuContent>
                 </DropdownMenu>
@@ -1187,6 +1198,7 @@ export function StudioLayout({
                 })()}
 
                 <main
+                    scroll-region={!noMainScroll ? '' : undefined}
                     className={cn(
                         noMainScroll
                             ? 'flex min-h-0 flex-1 flex-col overflow-hidden'

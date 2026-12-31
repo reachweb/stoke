@@ -53,9 +53,17 @@ vi.mock('@inertiajs/react', () => ({
     Link: ({
         href,
         children,
+        preserveScroll,
         ...rest
-    }: React.AnchorHTMLAttributes<HTMLAnchorElement> & { href: string }) => (
-        <a href={href} {...rest}>
+    }: React.AnchorHTMLAttributes<HTMLAnchorElement> & {
+        href: string;
+        preserveScroll?: boolean;
+    }) => (
+        <a
+            href={href}
+            data-preserve-scroll={preserveScroll ? 'true' : undefined}
+            {...rest}
+        >
             {children}
         </a>
     ),

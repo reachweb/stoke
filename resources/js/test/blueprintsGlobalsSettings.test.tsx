@@ -24,23 +24,34 @@ vi.mock('sonner', () => ({
     }),
 }));
 
+const mockRouter = vi.hoisted(() => ({
+    get: vi.fn(),
+    post: vi.fn(),
+    visit: vi.fn(),
+    reload: vi.fn(),
+    on: vi.fn(() => () => {}),
+}));
+
 vi.mock('@inertiajs/react', () => ({
     Head: ({ title }: { title?: string }) => <title>{title}</title>,
     Link: ({
         href,
         children,
+        preserveScroll,
         ...rest
-    }: React.AnchorHTMLAttributes<HTMLAnchorElement> & { href: string }) => (
-        <a href={href} {...rest}>
+    }: React.AnchorHTMLAttributes<HTMLAnchorElement> & {
+        href: string;
+        preserveScroll?: boolean;
+    }) => (
+        <a
+            href={href}
+            data-preserve-scroll={preserveScroll ? 'true' : undefined}
+            {...rest}
+        >
             {children}
         </a>
     ),
-    router: {
-        get: vi.fn(),
-        visit: vi.fn(),
-        reload: vi.fn(),
-        on: vi.fn(() => () => {}),
-    },
+    router: mockRouter,
     usePage: () => ({ props: mockPageProps }),
 }));
 
@@ -426,6 +437,247 @@ describe('Globals/Edit & Settings/Index (T4.11)', () => {
                 expect.objectContaining({ method: 'PUT' }),
             );
         });
+    });
+
+    it('preserves active tab and main scroll position when switching locales in Globals/Edit', () => {
+        const makeGlobalsPayload = (site: 'default' | 'en'): GlobalsEditPayload => ({
+            empty: false,
+            global: {
+                handle: 'site',
+                title: 'Site Settings',
+                site,
+                blueprint: 'globals/site',
+                sourcePath: `content/globals/${site}/site.yaml`,
+                etag: `g-${site}`,
+                data: { site_name: site === 'default' ? 'Συλλαμπούμ' : 'Syllaboom', seo_title: '' },
+                saveUrl: '/cp/globals/site',
+                blueprintEditUrl: '/cp/blueprints/globals/site',
+            },
+            blueprint: {
+                key: 'globals/site',
+                handle: 'site',
+                namespace: 'globals',
+                title: 'Site Settings',
+                sections: [
+                    {
+                        key: 'identity',
+                        display: 'Identity',
+                        placement: 'main',
+                        fields: [
+                            {
+                                handle: 'site_name',
+                                display: 'Site Name',
+                                type: 'text',
+                                required: true,
+                                localizable: true,
+                                width: 100,
+                                isMultiple: false,
+                                validate: [],
+                                config: {},
+                            },
+                        ],
+                    },
+                    {
+                        key: 'seo',
+                        display: 'SEO',
+                        placement: 'main',
+                        fields: [
+                            {
+                                handle: 'seo_title',
+                                display: 'SEO Title',
+                                type: 'text',
+                                required: false,
+                                localizable: true,
+                                width: 100,
+                                isMultiple: false,
+                                validate: [],
+                                config: {},
+                            },
+                        ],
+                    },
+                ],
+            },
+            jsonSchema: { type: 'object', properties: {} },
+            locales: [
+                {
+                    site: 'default',
+                    locale: 'el',
+                    code: 'EL',
+                    name: 'Συλλαμπούμ',
+                    isDefault: true,
+                    isCurrent: site === 'default',
+                    exists: true,
+                    editUrl: '/cp/globals/site?site=default',
+                },
+                {
+                    site: 'en',
+                    locale: 'en',
+                    code: 'EN',
+                    name: 'Syllaboom',
+                    isDefault: false,
+                    isCurrent: site === 'en',
+                    exists: true,
+                    editUrl: '/cp/globals/site?site=en',
+                },
+            ],
+            globalsNav: [{ handle: 'site', title: 'Site Settings', editUrl: '/cp/globals/site' }],
+            hydratedRelations: { entries: {}, terms: {}, assets: {} },
+            colorPresets: ['#C84E1D'],
+            canEdit: true,
+        });
+
+        mockPageProps = { ...sharedBase, ...makeGlobalsPayload('default') };
+        const firstRender = render(
+            <TooltipProvider>
+                <GlobalsEditPage />
+            </TooltipProvider>,
+        );
+
+        fireEvent.click(screen.getByRole('tab', { name: /SEO/ }));
+        expect(screen.getByRole('tab', { name: /SEO/ })).toHaveAttribute('aria-selected', 'true');
+
+        const mainBefore = document.querySelector<HTMLElement>('main[scroll-region]')!;
+        mainBefore.scrollTop = 275;
+
+        const enLink = screen.getByRole('link', { name: 'EN' });
+        expect(enLink).toHaveAttribute('data-preserve-scroll', 'true');
+        fireEvent.click(enLink);
+
+        firstRender.unmount();
+        mockPageProps = { ...sharedBase, ...makeGlobalsPayload('en') };
+        render(
+            <TooltipProvider>
+                <GlobalsEditPage />
+            </TooltipProvider>,
+        );
+
+        expect(screen.getByRole('tab', { name: /SEO/ })).toHaveAttribute('aria-selected', 'true');
+        expect(document.querySelector<HTMLElement>('main[scroll-region]')!.scrollTop).toBe(275);
+    });
+
+    it('routes Globals/Edit left-rail site switching to sibling locales and falls back to POST /cp/sites/switch', async () => {
+        mockRouter.visit.mockReset();
+        mockRouter.post.mockReset();
+
+        const sites = [
+            {
+                handle: 'default',
+                name: 'Συλλαμπούμ',
+                locale: 'el',
+                urlPrefix: '/',
+                domain: 'syllaboom.gr',
+                monogram: 'SY',
+                isDefault: true,
+            },
+            {
+                handle: 'en',
+                name: 'Syllaboom',
+                locale: 'en',
+                urlPrefix: '/en',
+                domain: 'syllaboom.gr',
+                monogram: 'EN',
+                isDefault: false,
+            },
+        ];
+
+        // Viewing the `en` global while session activeSite is still `default`.
+        const globalsPayload: GlobalsEditPayload = {
+            empty: false,
+            global: {
+                handle: 'site',
+                title: 'Site Settings',
+                site: 'en',
+                blueprint: 'globals/site',
+                sourcePath: 'content/globals/en/site.yaml',
+                etag: 'g-en',
+                data: { site_name: 'Syllaboom' },
+                saveUrl: '/cp/globals/site',
+                blueprintEditUrl: '/cp/blueprints/globals/site',
+            },
+            blueprint: {
+                key: 'globals/site',
+                handle: 'site',
+                namespace: 'globals',
+                title: 'Site Settings',
+                sections: [
+                    {
+                        key: 'identity',
+                        display: 'Identity',
+                        placement: 'main',
+                        fields: [
+                            {
+                                handle: 'site_name',
+                                display: 'Site Name',
+                                type: 'text',
+                                required: true,
+                                localizable: true,
+                                width: 100,
+                                isMultiple: false,
+                                validate: [],
+                                config: {},
+                            },
+                        ],
+                    },
+                ],
+            },
+            jsonSchema: { type: 'object', properties: {} },
+            locales: [
+                {
+                    site: 'default',
+                    locale: 'el',
+                    code: 'EL',
+                    name: 'Συλλαμπούμ',
+                    isDefault: true,
+                    isCurrent: false,
+                    exists: true,
+                    editUrl: '/cp/globals/site?site=default',
+                },
+                {
+                    site: 'en',
+                    locale: 'en',
+                    code: 'EN',
+                    name: 'Syllaboom',
+                    isDefault: false,
+                    isCurrent: true,
+                    exists: true,
+                    editUrl: '/cp/globals/site?site=en',
+                },
+            ],
+            globalsNav: [{ handle: 'site', title: 'Site Settings', editUrl: '/cp/globals/site' }],
+            hydratedRelations: { entries: {}, terms: {}, assets: {} },
+            colorPresets: ['#C84E1D'],
+            canEdit: true,
+        };
+
+        mockPageProps = {
+            ...sharedBase,
+            sites,
+            activeSite: sites[0],
+            ...globalsPayload,
+        };
+
+        render(
+            <TooltipProvider>
+                <GlobalsEditPage />
+            </TooltipProvider>,
+        );
+
+        // Left rail displays the current global's site (`Syllaboom`), not the stale session site.
+        const railBtn = screen.getByRole('button', { name: 'Switch site: Syllaboom' });
+        fireEvent.keyDown(railBtn, { key: 'Enter' });
+        fireEvent.click(await screen.findByRole('menuitem', { name: /Συλλαμπούμ/ }));
+        expect(mockRouter.visit).toHaveBeenCalledWith('/cp/globals/site?site=default', {
+            preserveScroll: true,
+        });
+
+        // Choosing `en` (already current global locale, but differs from session activeSite `default`) syncs session site.
+        fireEvent.keyDown(railBtn, { key: 'Enter' });
+        fireEvent.click(await screen.findByRole('menuitem', { name: /Syllaboom/ }));
+        expect(mockRouter.post).toHaveBeenCalledWith(
+            '/cp/sites/switch',
+            { site: 'en' },
+            { preserveScroll: true, preserveState: false },
+        );
     });
 
     it('renders Settings/Index with WCAG AA contrast check and executes Validate Project & Rebuild FTS5 actions', async () => {

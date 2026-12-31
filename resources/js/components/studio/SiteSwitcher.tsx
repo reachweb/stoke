@@ -63,7 +63,7 @@ export function SiteSwitcher({
             return;
         }
         if (matchedLocale?.editUrl && !matchedLocale.isCurrent) {
-            router.visit(matchedLocale.editUrl);
+            router.visit(matchedLocale.editUrl, { preserveScroll: true });
             return;
         }
         if (site.handle === activeSite.handle) {
