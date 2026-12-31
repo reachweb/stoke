@@ -118,6 +118,7 @@ import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip
 import { useEntryAiActions } from '@/hooks/useEntryAiActions';
 import { useEntryPresence } from '@/hooks/useEntryPresence';
 import { useHotkeys, useSaveScope } from '@/hooks/useHotkeys';
+import { useRestoreViewportScroll } from '@/hooks/useRestoreViewportScroll';
 import { SplitPreviewLayout } from '@/layouts/SplitPreviewLayout';
 import { StudioLayout } from '@/layouts/StudioLayout';
 import {
@@ -128,11 +129,14 @@ import {
 import { copyTextToClipboard } from '@/lib/clipboard';
 import { buildCsrfHeaders, buildJsonHeaders, cpFetch } from '@/lib/csrf';
 import {
+    capturePendingInertiaVisit,
     clearEntryViewportSnapshot,
     clearEntryViewportSnapshotIfSame,
     peekEntryViewportSnapshot,
+    replayPendingInertiaVisit,
     resolveEntryClusterRootId,
     saveEntryViewportSnapshot,
+    type CapturedPendingVisit,
     type EntryViewportSnapshot,
 } from '@/lib/localeSwitchState';
 import {
@@ -695,8 +699,8 @@ function EntryEditorWorkspace(props: EntryEditorPayload) {
             activePrecognition.clear();
         };
     }, []);
-    const [pendingNavigationUrl, setPendingNavigationUrl] = React.useState<string | null>(null);
-    const pendingNavigationPreserveScrollRef = React.useRef(false);
+    const [pendingNavigationVisit, setPendingNavigationVisit] =
+        React.useState<CapturedPendingVisit | null>(null);
     const [savingAndLeaving, setSavingAndLeaving] = React.useState(false);
 
     const canvasRef = React.useRef<HTMLDivElement | null>(null);
@@ -1245,66 +1249,34 @@ function EntryEditorWorkspace(props: EntryEditorPayload) {
     }, [displayTitleText, activeTab, focusMode]);
 
     // Restore preserved scroll positions after switching between sibling localizations.
-    React.useLayoutEffect(() => {
-        if (!initialViewport) {
-            clearEntryViewportSnapshot();
-            return undefined;
-        }
-
-        const applyScroll = () => {
+    useRestoreViewportScroll(
+        initialViewport,
+        (snapshot) => {
             if (canvasRef.current) {
-                canvasRef.current.scrollTop = initialViewport.canvasScrollTop;
-                canvasRef.current.scrollLeft = initialViewport.canvasScrollLeft;
+                canvasRef.current.scrollTop = snapshot.canvasScrollTop;
+                canvasRef.current.scrollLeft = snapshot.canvasScrollLeft;
             }
             if (inspectorRef.current) {
-                inspectorRef.current.scrollTop = initialViewport.inspectorScrollTop;
+                inspectorRef.current.scrollTop = snapshot.inspectorScrollTop;
             }
             if (splitDetailsScrollRef.current) {
-                splitDetailsScrollRef.current.scrollTop = initialViewport.splitDetailsScrollTop;
+                splitDetailsScrollRef.current.scrollTop = snapshot.splitDetailsScrollTop;
             }
             if (
                 typeof window !== 'undefined' &&
                 typeof window.scrollTo === 'function' &&
-                (initialViewport.windowScrollX > 0 || initialViewport.windowScrollY > 0)
+                (snapshot.windowScrollX > 0 || snapshot.windowScrollY > 0)
             ) {
                 try {
-                    window.scrollTo(
-                        initialViewport.windowScrollX,
-                        initialViewport.windowScrollY,
-                    );
+                    window.scrollTo(snapshot.windowScrollX, snapshot.windowScrollY);
                 } catch {
                     // Ignore scrollTo errors in jsdom.
                 }
             }
-        };
-
-        applyScroll();
-
-        let cancelled = false;
-        let raf2: number | null = null;
-        const raf1 =
-            typeof window !== 'undefined' && typeof window.requestAnimationFrame === 'function'
-                ? window.requestAnimationFrame(() => {
-                      if (cancelled) return;
-                      applyScroll();
-                      raf2 = window.requestAnimationFrame(() => {
-                          if (cancelled) return;
-                          applyScroll();
-                          clearEntryViewportSnapshotIfSame(initialViewport);
-                      });
-                  })
-                : null;
-
-        if (raf1 === null) {
-            clearEntryViewportSnapshotIfSame(initialViewport);
-        }
-
-        return () => {
-            cancelled = true;
-            if (raf1 !== null) window.cancelAnimationFrame(raf1);
-            if (raf2 !== null) window.cancelAnimationFrame(raf2);
-        };
-    }, [initialViewport]);
+        },
+        clearEntryViewportSnapshotIfSame,
+        clearEntryViewportSnapshot,
+    );
 
     // Jump to a validation error field, switching tabs or opening Meta Inspector if needed.
     const jumpToErrorPath = React.useCallback(
@@ -1933,8 +1905,14 @@ function EntryEditorWorkspace(props: EntryEditorPayload) {
                             ? payload.message
                             : 'Localization already exists — opening it.',
                     );
+                    const existingEntryId =
+                        typeof payload.existingEntryId === 'string'
+                            ? payload.existingEntryId
+                            : typeof payload.id === 'string'
+                              ? payload.id
+                              : null;
                     captureEntryViewport({
-                        entryId: typeof payload.id === 'string' ? payload.id : null,
+                        entryId: existingEntryId,
                         site: targetSite,
                     });
                     router.visit(existingUrl, { preserveScroll: true });
@@ -2512,47 +2490,35 @@ function EntryEditorWorkspace(props: EntryEditorPayload) {
                 return;
             }
             event.preventDefault();
-            pendingNavigationPreserveScrollRef.current = Boolean(event.detail.visit.preserveScroll);
-            setPendingNavigationUrl(event.detail.visit.url.toString());
+            setPendingNavigationVisit(capturePendingInertiaVisit(event.detail.visit));
         });
         return () => removeListener();
     }, [hasUnsaved]);
 
     const handleDiscardAndLeave = () => {
-        const target = pendingNavigationUrl;
-        const preserveScroll = pendingNavigationPreserveScrollRef.current;
-        setPendingNavigationUrl(null);
-        pendingNavigationPreserveScrollRef.current = false;
-        if (!target) return;
+        const pending = pendingNavigationVisit;
+        setPendingNavigationVisit(null);
+        if (!pending) return;
         bypassLeaveGuardRef.current = true;
-        router.visit(target, {
-            ...(preserveScroll ? { preserveScroll: true } : {}),
-            onFinish: () => {
-                bypassLeaveGuardRef.current = false;
-            },
+        replayPendingInertiaVisit(pending, () => {
+            bypassLeaveGuardRef.current = false;
         });
     };
 
     const handleSaveAndLeave = async () => {
-        const target = pendingNavigationUrl;
-        const preserveScroll = pendingNavigationPreserveScrollRef.current;
-        if (!target) return;
+        const pending = pendingNavigationVisit;
+        if (!pending) return;
         setSavingAndLeaving(true);
         try {
             const ok = await submitEntry();
             if (ok) {
-                setPendingNavigationUrl(null);
-                pendingNavigationPreserveScrollRef.current = false;
+                setPendingNavigationVisit(null);
                 bypassLeaveGuardRef.current = true;
-                router.visit(target, {
-                    ...(preserveScroll ? { preserveScroll: true } : {}),
-                    onFinish: () => {
-                        bypassLeaveGuardRef.current = false;
-                    },
+                replayPendingInertiaVisit(pending, () => {
+                    bypassLeaveGuardRef.current = false;
                 });
             } else {
-                setPendingNavigationUrl(null);
-                pendingNavigationPreserveScrollRef.current = false;
+                setPendingNavigationVisit(null);
                 clearEntryViewportSnapshot();
             }
         } finally {
@@ -2736,6 +2702,7 @@ function EntryEditorWorkspace(props: EntryEditorPayload) {
     );
     const allSites = page.props.sites ?? [];
     const showTopBarSiteSwitcher = allSites.length > 1 && Boolean(activeSite);
+    const entrySiteObj = allSites.find((s) => s.handle === entry.site) ?? activeSite;
     const isLocalizedEntry = Boolean(props.localization?.isLocalized);
 
     const currentLocale: EntryLocale | undefined =
@@ -3547,6 +3514,7 @@ function EntryEditorWorkspace(props: EntryEditorPayload) {
             focusMode={focusMode}
             collapseRail={splitPreviewOpen}
             noMainScroll
+            activeSiteOverride={entrySiteObj}
             onSwitchSite={(site) =>
                 handleSelectTopBarSite(
                     site,
@@ -4188,11 +4156,10 @@ function EntryEditorWorkspace(props: EntryEditorPayload) {
 
             {/* Unsaved-Changes Leave Confirm Dialog (`frame:mi2f83c8z3`, 480px, no blur) */}
             <AlertDialog
-                open={Boolean(pendingNavigationUrl)}
+                open={Boolean(pendingNavigationVisit)}
                 onOpenChange={(open) => {
                     if (!open && !savingAndLeaving) {
-                        setPendingNavigationUrl(null);
-                        pendingNavigationPreserveScrollRef.current = false;
+                        setPendingNavigationVisit(null);
                         clearEntryViewportSnapshot();
                     }
                 }}

@@ -23,6 +23,7 @@ import {
 import { Button } from '@/components/ui/button';
 import { Kbd } from '@/components/ui/kbd';
 import { useSaveScope } from '@/hooks/useHotkeys';
+import { useRestoreViewportScroll } from '@/hooks/useRestoreViewportScroll';
 import { StudioLayout } from '@/layouts/StudioLayout';
 import {
     applyServerErrorsToForm,
@@ -31,10 +32,14 @@ import {
 } from '@/lib/blueprintResolver';
 import { buildJsonHeaders, cpFetch } from '@/lib/csrf';
 import {
+    capturePendingInertiaVisit,
     clearGlobalViewportSnapshot,
     clearGlobalViewportSnapshotIfSame,
+    isPlainPrimaryClick,
     peekGlobalViewportSnapshot,
+    replayPendingInertiaVisit,
     saveGlobalViewportSnapshot,
+    type CapturedPendingVisit,
     type GlobalViewportSnapshot,
 } from '@/lib/localeSwitchState';
 import { cn } from '@/lib/utils';
@@ -143,65 +148,32 @@ function GlobalsEditContent() {
         () => props.hydratedRelations?.assets ?? {},
     );
 
-    const [pendingNavUrl, setPendingNavUrl] = React.useState<string | null>(null);
-    const pendingNavPreserveScrollRef = React.useRef(false);
+    const [pendingNavVisit, setPendingNavVisit] = React.useState<CapturedPendingVisit | null>(null);
     const bypassGuardRef = React.useRef(false);
 
-    React.useLayoutEffect(() => {
-        if (!initialViewport) {
-            clearGlobalViewportSnapshot();
-            return undefined;
-        }
-
-        const applyScroll = () => {
+    useRestoreViewportScroll(
+        initialViewport,
+        (snapshot) => {
             const scrollMain = document.querySelector<HTMLElement>('main[scroll-region]');
             if (scrollMain) {
-                scrollMain.scrollTop = initialViewport.mainScrollTop;
-                scrollMain.scrollLeft = initialViewport.mainScrollLeft;
+                scrollMain.scrollTop = snapshot.mainScrollTop;
+                scrollMain.scrollLeft = snapshot.mainScrollLeft;
             }
             if (
                 typeof window !== 'undefined' &&
                 typeof window.scrollTo === 'function' &&
-                (initialViewport.windowScrollX > 0 || initialViewport.windowScrollY > 0)
+                (snapshot.windowScrollX > 0 || snapshot.windowScrollY > 0)
             ) {
                 try {
-                    window.scrollTo(
-                        initialViewport.windowScrollX,
-                        initialViewport.windowScrollY,
-                    );
+                    window.scrollTo(snapshot.windowScrollX, snapshot.windowScrollY);
                 } catch {
                     // Ignore scrollTo errors in jsdom.
                 }
             }
-        };
-
-        applyScroll();
-
-        let cancelled = false;
-        let raf2: number | null = null;
-        const raf1 =
-            typeof window !== 'undefined' && typeof window.requestAnimationFrame === 'function'
-                ? window.requestAnimationFrame(() => {
-                      if (cancelled) return;
-                      applyScroll();
-                      raf2 = window.requestAnimationFrame(() => {
-                          if (cancelled) return;
-                          applyScroll();
-                          clearGlobalViewportSnapshotIfSame(initialViewport);
-                      });
-                  })
-                : null;
-
-        if (raf1 === null) {
-            clearGlobalViewportSnapshotIfSame(initialViewport);
-        }
-
-        return () => {
-            cancelled = true;
-            if (raf1 !== null) window.cancelAnimationFrame(raf1);
-            if (raf2 !== null) window.cancelAnimationFrame(raf2);
-        };
-    }, [initialViewport]);
+        },
+        clearGlobalViewportSnapshotIfSame,
+        clearGlobalViewportSnapshot,
+    );
 
     const captureGlobalViewport = React.useCallback(
         (targetSite: string) => {
@@ -273,11 +245,9 @@ function GlobalsEditContent() {
         };
         window.addEventListener('beforeunload', onBeforeUnload);
         const removeInertia = router.on('before', (event) => {
-            if (bypassGuardRef.current) return;
-            const nextUrl = event.detail.visit.url.toString();
+            if (bypassGuardRef.current || event.detail.visit.prefetch) return;
             event.preventDefault();
-            pendingNavPreserveScrollRef.current = Boolean(event.detail.visit.preserveScroll);
-            setPendingNavUrl(nextUrl);
+            setPendingNavVisit(capturePendingInertiaVisit(event.detail.visit));
         });
         return () => {
             window.removeEventListener('beforeunload', onBeforeUnload);
@@ -421,12 +391,27 @@ function GlobalsEditContent() {
 
             <StudioLayout
                 activeSection="globals"
+                activeSiteOverride={
+                    (props.sites ?? []).find((s) => s.handle === globalMeta.site) ??
+                    props.activeSite
+                }
                 onSwitchSite={(site) => {
                     const matched = locales.find((loc) => loc.site === site.handle);
                     if (matched && !matched.isCurrent) {
                         captureGlobalViewport(matched.site);
                         router.visit(matched.editUrl, { preserveScroll: true });
+                        return;
                     }
+                    if (site.handle === props.activeSite?.handle) {
+                        return;
+                    }
+                    const cpPrefix = (props.brand?.cpPrefix || '/cp').replace(/\/+$/, '');
+                    captureGlobalViewport(globalMeta.site);
+                    router.post(
+                        `${cpPrefix}/sites/switch`,
+                        { site: site.handle },
+                        { preserveScroll: true, preserveState: false },
+                    );
                 }}
                 customTopBar={({ userMenu }) => (
                     <div className="flex h-[52px] w-full flex-1 items-center justify-between gap-3">
@@ -529,15 +514,7 @@ function GlobalsEditContent() {
                                         href={loc.editUrl}
                                         preserveScroll
                                         onClick={(event) => {
-                                            if (
-                                                !loc.isCurrent &&
-                                                !event.defaultPrevented &&
-                                                event.button === 0 &&
-                                                !event.metaKey &&
-                                                !event.ctrlKey &&
-                                                !event.shiftKey &&
-                                                !event.altKey
-                                            ) {
+                                            if (!loc.isCurrent && isPlainPrimaryClick(event)) {
                                                 captureGlobalViewport(loc.site);
                                             }
                                         }}
@@ -632,11 +609,10 @@ function GlobalsEditContent() {
 
                 {/* Unsaved Changes Leave Dialog (`480px`, no blur) */}
                 <AlertDialog
-                    open={Boolean(pendingNavUrl)}
+                    open={Boolean(pendingNavVisit)}
                     onOpenChange={(open) => {
                         if (!open) {
-                            setPendingNavUrl(null);
-                            pendingNavPreserveScrollRef.current = false;
+                            setPendingNavVisit(null);
                             clearGlobalViewportSnapshot();
                         }
                     }}
@@ -654,17 +630,12 @@ function GlobalsEditContent() {
                             <button
                                 type="button"
                                 onClick={() => {
-                                    const target = pendingNavUrl;
-                                    const preserveScroll = pendingNavPreserveScrollRef.current;
-                                    setPendingNavUrl(null);
-                                    pendingNavPreserveScrollRef.current = false;
-                                    if (!target) return;
+                                    const pending = pendingNavVisit;
+                                    setPendingNavVisit(null);
+                                    if (!pending) return;
                                     bypassGuardRef.current = true;
-                                    router.visit(target, {
-                                        ...(preserveScroll ? { preserveScroll: true } : {}),
-                                        onFinish: () => {
-                                            bypassGuardRef.current = false;
-                                        },
+                                    replayPendingInertiaVisit(pending, () => {
+                                        bypassGuardRef.current = false;
                                     });
                                 }}
                                 className="inline-flex h-9 items-center rounded-md px-3 text-sm font-medium text-danger hover:bg-danger-soft cursor-pointer"
@@ -677,22 +648,17 @@ function GlobalsEditContent() {
                                     onClick={(e) => {
                                         e.preventDefault();
                                         void (async () => {
+                                            const pending = pendingNavVisit;
                                             const ok = await submitGlobal();
-                                            if (ok && pendingNavUrl) {
-                                                const target = pendingNavUrl;
-                                                const preserveScroll =
-                                                    pendingNavPreserveScrollRef.current;
-                                                setPendingNavUrl(null);
-                                                pendingNavPreserveScrollRef.current = false;
+                                            if (ok && pending) {
+                                                setPendingNavVisit(null);
                                                 bypassGuardRef.current = true;
-                                                router.visit(target, {
-                                                    ...(preserveScroll
-                                                        ? { preserveScroll: true }
-                                                        : {}),
-                                                    onFinish: () => {
-                                                        bypassGuardRef.current = false;
-                                                    },
+                                                replayPendingInertiaVisit(pending, () => {
+                                                    bypassGuardRef.current = false;
                                                 });
+                                            } else if (!ok) {
+                                                setPendingNavVisit(null);
+                                                clearGlobalViewportSnapshot();
                                             }
                                         })();
                                     }}

@@ -31,6 +31,7 @@ import { Checkbox } from '@/components/ui/checkbox';
 import { Kbd } from '@/components/ui/kbd';
 import { Sheet, SheetContent, SheetDescription, SheetTitle } from '@/components/ui/sheet';
 import { Textarea } from '@/components/ui/textarea';
+import { isPlainPrimaryClick } from '@/lib/localeSwitchState';
 import { cn } from '@/lib/utils';
 import type {
     EntryLocale,
@@ -214,15 +215,7 @@ export function LocalizationPanel({
                                 preserveScroll
                                 data-testid={`localization-row-${loc.site}`}
                                 onClick={(event) => {
-                                    if (
-                                        onBeforeNavigateLocale &&
-                                        !event.defaultPrevented &&
-                                        event.button === 0 &&
-                                        !event.metaKey &&
-                                        !event.ctrlKey &&
-                                        !event.shiftKey &&
-                                        !event.altKey
-                                    ) {
+                                    if (onBeforeNavigateLocale && isPlainPrimaryClick(event)) {
                                         onBeforeNavigateLocale(loc);
                                     }
                                 }}

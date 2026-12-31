@@ -1,22 +1,38 @@
+import * as React from 'react';
+import { act, render } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+
+const routerMock = vi.hoisted(() => ({
+    visit: vi.fn(),
+}));
+
+vi.mock('@inertiajs/react', () => ({
+    router: routerMock,
+}));
+
+import { useRestoreViewportScroll } from '@/hooks/useRestoreViewportScroll';
 import {
+    capturePendingInertiaVisit,
     clearEntryViewportSnapshot,
     clearEntryViewportSnapshotIfSame,
     clearGlobalViewportSnapshot,
     clearGlobalViewportSnapshotIfSame,
+    isPlainPrimaryClick,
     peekEntryViewportSnapshot,
     peekGlobalViewportSnapshot,
+    replayPendingInertiaVisit,
     resolveEntryClusterRootId,
     saveEntryViewportSnapshot,
     saveGlobalViewportSnapshot,
 } from '@/lib/localeSwitchState';
 import type { EntryLocale } from '@/types/blueprint';
 
-describe('localeSwitchState', () => {
+describe('localeSwitchState & useRestoreViewportScroll', () => {
     beforeEach(() => {
         clearEntryViewportSnapshot();
         clearGlobalViewportSnapshot();
         window.sessionStorage.clear();
+        routerMock.visit.mockReset();
         vi.useRealTimers();
     });
 
@@ -90,7 +106,6 @@ describe('localeSwitchState', () => {
             focusMode: false,
         });
 
-        // StrictMode double peek returns the same snapshot twice without clearing it.
         const peek1 = peekEntryViewportSnapshot({
             collection: 'pages',
             clusterRootId: '01EL',
@@ -106,7 +121,6 @@ describe('localeSwitchState', () => {
         expect(peek1?.token).toBe(first.token);
         expect(peek2?.token).toBe(first.token);
 
-        // Non-matching collection, cluster, entryId, or site returns null.
         expect(
             peekEntryViewportSnapshot({
                 collection: 'articles',
@@ -140,7 +154,6 @@ describe('localeSwitchState', () => {
             }),
         ).toBeNull();
 
-        // Saving a newer snapshot prevents clearing the newer one via the stale token.
         const second = saveEntryViewportSnapshot({
             collection: 'pages',
             clusterRootId: '01EL',
@@ -177,6 +190,41 @@ describe('localeSwitchState', () => {
                 site: 'el',
             }),
         ).toBeNull();
+    });
+
+    it('discards malformed or outdated sessionStorage snapshots cleanly', () => {
+        window.sessionStorage.setItem(
+            'stoke:locale-switch:entry-viewport',
+            JSON.stringify({
+                token: 'corrupt',
+                savedAt: Date.now(),
+                collection: 'pages',
+                clusterRootId: '01EL',
+                canvasScrollTop: 'not-a-number',
+            }),
+        );
+        expect(
+            peekEntryViewportSnapshot({
+                collection: 'pages',
+                clusterRootId: '01EL',
+                entryId: '01EN',
+                site: 'en',
+            }),
+        ).toBeNull();
+        expect(window.sessionStorage.getItem('stoke:locale-switch:entry-viewport')).toBeNull();
+
+        window.sessionStorage.setItem(
+            'stoke:locale-switch:global-viewport',
+            JSON.stringify({
+                token: 'corrupt-global',
+                savedAt: Date.now(),
+                handle: 'site',
+                targetSite: 'en',
+                mainScrollTop: null,
+            }),
+        );
+        expect(peekGlobalViewportSnapshot({ handle: 'site', site: 'en' })).toBeNull();
+        expect(window.sessionStorage.getItem('stoke:locale-switch:global-viewport')).toBeNull();
     });
 
     it('expires stale entry and global snapshots after TTL', () => {
@@ -254,5 +302,122 @@ describe('localeSwitchState', () => {
         );
         clearGlobalViewportSnapshotIfSame(second);
         expect(peekGlobalViewportSnapshot({ handle: 'site', site: 'el' })).toBeNull();
+    });
+
+    it('identifies plain unmodified left-button clicks accurately', () => {
+        const base = {
+            defaultPrevented: false,
+            button: 0,
+            metaKey: false,
+            ctrlKey: false,
+            shiftKey: false,
+            altKey: false,
+        } as unknown as React.MouseEvent;
+
+        expect(isPlainPrimaryClick(base)).toBe(true);
+        expect(isPlainPrimaryClick({ ...base, defaultPrevented: true } as React.MouseEvent)).toBe(
+            false,
+        );
+        expect(isPlainPrimaryClick({ ...base, button: 1 } as React.MouseEvent)).toBe(false);
+        expect(isPlainPrimaryClick({ ...base, metaKey: true } as React.MouseEvent)).toBe(false);
+        expect(isPlainPrimaryClick({ ...base, ctrlKey: true } as React.MouseEvent)).toBe(false);
+        expect(isPlainPrimaryClick({ ...base, shiftKey: true } as React.MouseEvent)).toBe(false);
+        expect(isPlainPrimaryClick({ ...base, altKey: true } as React.MouseEvent)).toBe(false);
+    });
+
+    it('captures and replays both GET and POST Inertia visits with method, data, and scroll/state options', () => {
+        const onFinish = vi.fn();
+
+        const getPending = capturePendingInertiaVisit({
+            url: new URL('http://localhost/cp/collections/pages/entries/01EN'),
+            method: 'get',
+            preserveScroll: true,
+        });
+        replayPendingInertiaVisit(getPending, onFinish);
+        expect(routerMock.visit).toHaveBeenLastCalledWith(
+            'http://localhost/cp/collections/pages/entries/01EN',
+            { preserveScroll: true, onFinish },
+        );
+
+        const postPending = capturePendingInertiaVisit({
+            url: new URL('http://localhost/cp/sites/switch'),
+            method: 'post',
+            data: { site: 'de' },
+            preserveScroll: true,
+            preserveState: false,
+        });
+        replayPendingInertiaVisit(postPending, onFinish);
+        expect(routerMock.visit).toHaveBeenLastCalledWith('http://localhost/cp/sites/switch', {
+            method: 'post',
+            data: { site: 'de' },
+            preserveScroll: true,
+            preserveState: false,
+            onFinish,
+        });
+    });
+
+    it('stops deferred scroll re-application when user input occurs during RAF frames', () => {
+        const rafQueue: FrameRequestCallback[] = [];
+        vi.spyOn(window, 'requestAnimationFrame').mockImplementation((cb) => {
+            rafQueue.push(cb);
+            return rafQueue.length;
+        });
+        vi.spyOn(window, 'cancelAnimationFrame').mockImplementation(() => {});
+
+        const applyScroll = vi.fn();
+        const clearIfSame = vi.fn();
+        const clearStale = vi.fn();
+        const snap = { top: 400 };
+
+        function Harness() {
+            useRestoreViewportScroll(snap, applyScroll, clearIfSame, clearStale);
+            return null;
+        }
+
+        render(React.createElement(Harness));
+        expect(applyScroll).toHaveBeenCalledTimes(1);
+        expect(rafQueue).toHaveLength(1);
+
+        // User scrolls manually before RAF1 runs; deferred re-apply must not overwrite their scroll.
+        act(() => {
+            window.dispatchEvent(new Event('wheel'));
+            rafQueue.shift()?.(16);
+        });
+
+        expect(applyScroll).toHaveBeenCalledTimes(1);
+        expect(clearIfSame).toHaveBeenCalledWith(snap);
+    });
+
+    it('preserves the snapshot across React StrictMode remounts and clears on real unmount before RAF fires', async () => {
+        const rafQueue: FrameRequestCallback[] = [];
+        vi.spyOn(window, 'requestAnimationFrame').mockImplementation((cb) => {
+            rafQueue.push(cb);
+            return rafQueue.length;
+        });
+        vi.spyOn(window, 'cancelAnimationFrame').mockImplementation(() => {});
+
+        const applyScroll = vi.fn();
+        const clearIfSame = vi.fn();
+        const clearStale = vi.fn();
+        const snap = { top: 250 };
+
+        function Harness() {
+            useRestoreViewportScroll(snap, applyScroll, clearIfSame, clearStale);
+            return null;
+        }
+
+        const view = render(
+            React.createElement(React.StrictMode, null, React.createElement(Harness)),
+        );
+
+        // Microtask after StrictMode synthetic mount -> cleanup -> remount must NOT clear snap.
+        await Promise.resolve();
+        expect(clearIfSame).not.toHaveBeenCalled();
+
+        // Real unmount before RAF fires schedules microtask cleanup so snap never leaks.
+        view.unmount();
+        await Promise.resolve();
+        expect(clearIfSame).toHaveBeenCalledTimes(1);
+        expect(clearIfSame).toHaveBeenCalledWith(snap);
     });
 });

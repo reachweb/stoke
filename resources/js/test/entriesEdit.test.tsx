@@ -29,7 +29,16 @@ const mocks = vi.hoisted(() => ({
 
 type BeforeListener = (event: {
     preventDefault: () => void;
-    detail: { visit: { url: URL; method: string; prefetch?: boolean } };
+    detail: {
+        visit: {
+            url: URL;
+            method: string;
+            data?: Record<string, unknown>;
+            preserveScroll?: boolean;
+            preserveState?: boolean;
+            prefetch?: boolean;
+        };
+    };
 }) => void;
 const beforeListeners = new Set<BeforeListener>();
 
@@ -347,13 +356,31 @@ function publishSplitButton(): HTMLElement {
     return within(trigger.parentElement as HTMLElement).getAllByRole('button')[0];
 }
 
-function navigateAway(url: string, prefetch = false): ReturnType<typeof vi.fn> {
+function navigateAway(
+    url: string,
+    prefetch = false,
+    extra: {
+        method?: string;
+        data?: Record<string, unknown>;
+        preserveScroll?: boolean;
+        preserveState?: boolean;
+    } = {},
+): ReturnType<typeof vi.fn> {
     const preventDefault = vi.fn();
     act(() => {
         for (const listener of beforeListeners) {
             listener({
                 preventDefault,
-                detail: { visit: { url: new URL(url), method: 'get', prefetch } },
+                detail: {
+                    visit: {
+                        url: new URL(url),
+                        method: extra.method ?? 'get',
+                        data: extra.data,
+                        preserveScroll: extra.preserveScroll,
+                        preserveState: extra.preserveState,
+                        prefetch,
+                    },
+                },
             });
         }
     });
@@ -1662,6 +1689,96 @@ describe('Entries/Edit — site and locale switching', () => {
 
         expect(screen.getByRole('tab', { name: /Content/ })).toHaveAttribute('aria-selected', 'true');
         expect(document.querySelector<HTMLDivElement>('[data-editor-canvas]')!.scrollTop).toBe(0);
+    });
+
+    it('replays a blocked POST /cp/sites/switch visit with method and payload after confirming leave', () => {
+        renderEditor({ ...buildPayload(), locales: [LOCALE_EN_CURRENT, LOCALE_FR_EXISTING] });
+        editTitle('Unsaved title edit');
+
+        const prevented = navigateAway('http://localhost/cp/sites/switch', false, {
+            method: 'post',
+            data: { site: 'de' },
+            preserveScroll: true,
+            preserveState: false,
+        });
+        expect(prevented).toHaveBeenCalledTimes(1);
+
+        fireEvent.click(screen.getByRole('button', { name: 'Discard changes' }));
+        expect(mocks.visit).toHaveBeenCalledWith('http://localhost/cp/sites/switch', {
+            method: 'post',
+            data: { site: 'de' },
+            preserveScroll: true,
+            preserveState: false,
+            onFinish: expect.any(Function),
+        });
+    });
+
+    it('displays the localized entry site in the left-rail site switcher instead of the stale session site', () => {
+        pageProps = { ...baseSharedProps(), sites: [SITE_EN, SITE_FR], activeSite: SITE_EN };
+        const frPayload: EntryEditorPayload = {
+            ...buildPayload(),
+            entry: {
+                ...buildPayload().entry,
+                id: 'art-1-fr',
+                site: 'fr',
+                originId: 'art-1',
+            },
+            locales: [
+                { ...LOCALE_EN_CURRENT, isCurrent: false },
+                { ...LOCALE_FR_EXISTING, isCurrent: true },
+            ],
+        };
+
+        renderEditor(frPayload);
+
+        expect(
+            screen.getByRole('button', { name: 'Switch site: Fieldnotes FR' }),
+        ).toBeInTheDocument();
+    });
+
+    it('binds 409 existingEntryId on duplicate localization creation so viewport state targets only that entry', async () => {
+        fetchHandler = (url) =>
+            url.endsWith('/localize/fr')
+                ? jsonResponse(409, {
+                      existingEntryId: 'art-1-fr',
+                      editUrl: '/cp/collections/articles/entries/art-1-fr',
+                  })
+                : jsonResponse(404, {});
+
+        const view = renderEditor({
+            ...buildPayload(),
+            locales: [LOCALE_EN_CURRENT, LOCALE_FR_MISSING],
+        });
+        fireEvent.click(screen.getByRole('tab', { name: /SEO/ }));
+        document.querySelector<HTMLDivElement>('[data-editor-canvas]')!.scrollTop = 260;
+
+        fireEvent.click(screen.getByTestId('localize-btn-fr'));
+        await waitFor(() =>
+            expect(mocks.visit).toHaveBeenCalledWith('/cp/collections/articles/entries/art-1-fr', {
+                preserveScroll: true,
+            }),
+        );
+
+        // Rendering the matching existingEntryId restores the SEO tab and scroll offset.
+        view.rerender(
+            <TooltipProvider>
+                <EntriesEdit
+                    {...buildPayload()}
+                    entry={{
+                        ...buildPayload().entry,
+                        id: 'art-1-fr',
+                        site: 'fr',
+                        originId: 'art-1',
+                    }}
+                    locales={[
+                        { ...LOCALE_EN_CURRENT, isCurrent: false },
+                        { ...LOCALE_FR_EXISTING, isCurrent: true },
+                    ]}
+                />
+            </TooltipProvider>,
+        );
+        expect(screen.getByRole('tab', { name: /SEO/ })).toHaveAttribute('aria-selected', 'true');
+        expect(document.querySelector<HTMLDivElement>('[data-editor-canvas]')!.scrollTop).toBe(260);
     });
 });
 

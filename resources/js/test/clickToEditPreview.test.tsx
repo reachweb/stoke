@@ -81,13 +81,15 @@ vi.mock('@inertiajs/react', () => ({
     Link: ({
         href,
         children,
+        preserveScroll,
         ...rest
     }: {
         href: string;
         children: React.ReactNode;
+        preserveScroll?: boolean;
         [key: string]: unknown;
     }) => (
-        <a href={href} {...rest}>
+        <a href={href} data-preserve-scroll={preserveScroll ? 'true' : undefined} {...rest}>
             {children}
         </a>
     ),
