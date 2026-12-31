@@ -1108,6 +1108,7 @@ const STARTER_GITIGNORE: &str = r#"# Environment & Local Secrets
 # OS & Editors
 .DS_Store
 Thumbs.db
+.claude/settings.local.json
 "#;
 
 const STARTER_FAVICON_SVG: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" fill="none">
@@ -1165,6 +1166,7 @@ export default defineConfig({
       'config/**',
       'templates/**',
       '.agents/**',
+      '.claude/**',
       'AGENTS.md',
       'CLAUDE.md',
       'herd.yml',
@@ -1174,7 +1176,7 @@ export default defineConfig({
     ],
   },
   lint: {
-    ignorePatterns: ['public/build/**', 'dist/**', 'storage/**'],
+    ignorePatterns: ['.agents/**', '.claude/**', 'public/build/**', 'dist/**', 'storage/**'],
   },
 });
 "#;

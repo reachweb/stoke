@@ -557,6 +557,19 @@ async fn cloned_starter_without_vite_manifest_shows_local_diagnostic_and_generic
         "^22.18.0 || ^24.11.0 || >=26.0.0"
     );
 
+    // Starter vite.config.js ignores `.claude/**` (and `.agents/**`) for both fmt and lint,
+    // and `.gitignore` ignores `.claude/settings.local.json`.
+    let vite_cfg =
+        fs::read_to_string(workspace.path().join("vite.config.js")).expect("read vite.config.js");
+    assert_eq!(
+        vite_cfg.matches("'.claude/**'").count(),
+        2,
+        "vite.config.js must ignore .claude/** in both fmt and lint"
+    );
+    let gitignore =
+        fs::read_to_string(workspace.path().join(".gitignore")).expect("read .gitignore");
+    assert!(gitignore.contains(".claude/settings.local.json"));
+
     // Simulate a fresh `git clone` where gitignored `public/build/` is absent.
     fs::remove_dir_all(workspace.path().join("public/build")).expect("remove public/build");
 
