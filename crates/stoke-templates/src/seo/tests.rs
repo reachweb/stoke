@@ -35,6 +35,7 @@
                     height: Some(1080),
                     alt: Some("Diagram of linear sRGB image pipeline".to_owned()),
                     focal_point: Some([0.5, 0.5]),
+                    mime_type: Some("image/jpeg".to_owned()),
                 })
             } else {
                 None

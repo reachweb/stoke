@@ -465,6 +465,7 @@ pub struct SignedMediaUrlResolver {
     disk: Arc<dyn MediaDisk>,
     media_config: Arc<MediaConfig>,
     signing_key: Arc<[u8]>,
+    raw_url_prefix: String,
     remote_sidecar_cache: RemoteSidecarCache,
 }
 
@@ -504,8 +505,20 @@ impl SignedMediaUrlResolver {
             disk,
             media_config,
             signing_key,
+            raw_url_prefix: "/assets".to_owned(),
             remote_sidecar_cache: Arc::new(RwLock::new(HashMap::new())),
         }
+    }
+
+    /// Configures the public URL prefix used by [`MediaUrlResolver::resolve_raw_url`]
+    /// (e.g., `"/assets"` or an S3 CDN URL prefix).
+    #[must_use]
+    pub fn with_raw_url_prefix(mut self, prefix: impl Into<String>) -> Self {
+        let p = prefix.into();
+        if !p.trim().is_empty() {
+            self.raw_url_prefix = p.trim().trim_end_matches('/').to_owned();
+        }
+        self
     }
 
     /// Invalidates cached remote sidecar metadata for a single normalized `asset_path`, or clears
@@ -621,6 +634,13 @@ impl MediaUrlResolver for SignedMediaUrlResolver {
         signed_custom_url(&self.signing_key, &clean_path, &params)
     }
 
+    fn resolve_raw_url(&self, asset_path: &str) -> String {
+        stoke_templates::filters::resolve_raw_asset_url_with_prefix(
+            asset_path,
+            &self.raw_url_prefix,
+        )
+    }
+
     fn resolve_metadata(&self, asset_path: &str) -> Option<ResolvedImageMeta> {
         let clean = sanitize_asset_rel_path(asset_path)?;
         let sidecar_rel = sidecar_path_for(&clean).ok()?;
@@ -687,6 +707,7 @@ fn parse_resolved_sidecar(buf: &[u8]) -> Option<ResolvedImageMeta> {
         height: asset_meta.height,
         alt: asset_meta.alt,
         focal_point: Some(asset_meta.focal_point),
+        mime_type: Some(asset_meta.mime),
     })
 }
 
@@ -1658,11 +1679,25 @@ impl AppState {
         let media_transform_state =
             MediaTransformState::new(Arc::clone(&image_transformer), signing_key.as_ref());
 
-        let media_resolver = Arc::new(SignedMediaUrlResolver::with_disk(
-            disk,
-            Arc::new(config.media.clone()),
-            Arc::clone(&signing_key),
-        ));
+        let raw_url_prefix = config
+            .storage
+            .active_local_public_url_prefix()
+            .or_else(|| {
+                config
+                    .storage
+                    .disks
+                    .get(&config.storage.default_disk)
+                    .and_then(|d| d.url.clone())
+            })
+            .unwrap_or_else(|| "/assets".to_owned());
+        let media_resolver = Arc::new(
+            SignedMediaUrlResolver::with_disk(
+                disk,
+                Arc::new(config.media.clone()),
+                Arc::clone(&signing_key),
+            )
+            .with_raw_url_prefix(raw_url_prefix),
+        );
         let template_config = TemplateEngineConfig::default()
             .with_media_resolver(Arc::clone(&media_resolver) as Arc<dyn MediaUrlResolver>)
             .with_translator(Arc::new(LaravelTemplateTranslator::new(root_dir.clone())))

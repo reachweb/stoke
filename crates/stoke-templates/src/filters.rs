@@ -71,6 +71,9 @@ pub struct ResolvedImageMeta {
     pub alt: Option<String>,
     /// Optional normalized focal point `[x, y]`.
     pub focal_point: Option<[f32; 2]>,
+    /// Optional verified MIME type from asset sidecar metadata (e.g. `"image/svg+xml"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mime_type: Option<String>,
 }
 
 /// Decoupled resolver turning asset paths + [`ImageTransformRequest`] into served image URLs.
@@ -82,6 +85,12 @@ pub trait MediaUrlResolver: Send + Sync {
     /// Resolves a transform URL for `asset_path` and `request`.
     fn resolve_url(&self, asset_path: &str, request: &ImageTransformRequest) -> String;
 
+    /// Resolves the raw public asset URL (e.g. `"/assets/icons/logo.svg"`), bypassing raster
+    /// image transforms (used for SVGs, `organization_logo`, and non-raster assets).
+    fn resolve_raw_url(&self, asset_path: &str) -> String {
+        resolve_raw_asset_url_with_prefix(asset_path, "/assets")
+    }
+
     /// Optionally resolves intrinsic dimensions, alt text, and focal point for `asset_path`.
     fn resolve_metadata(&self, _asset_path: &str) -> Option<ResolvedImageMeta> {
         None
@@ -91,6 +100,64 @@ pub trait MediaUrlResolver: Send + Sync {
     fn preset_dimensions(&self, _preset: &str) -> Option<(Option<u32>, Option<u32>)> {
         None
     }
+}
+
+/// Resolves a raw public asset URL under `url_prefix` (default `"/assets"`), stripping any
+/// redundant leading `url_prefix` so both `"logo.svg"` and `"/assets/logo.svg"` emit
+/// `"/assets/logo.svg"`.
+#[must_use]
+pub fn resolve_raw_asset_url_with_prefix(asset_path: &str, url_prefix: &str) -> String {
+    let trimmed = asset_path.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let clean_prefix = url_prefix.trim().trim_end_matches('/');
+    let prefix_with_slash = if clean_prefix.is_empty() || clean_prefix == "/" {
+        "/assets".to_owned()
+    } else if clean_prefix.starts_with('/')
+        || clean_prefix.starts_with("http://")
+        || clean_prefix.starts_with("https://")
+    {
+        clean_prefix.to_owned()
+    } else {
+        format!("/{clean_prefix}")
+    };
+
+    let prefix_strip_rel = prefix_with_slash.trim_start_matches('/');
+    let without_dup_prefix = if let Some(rest) = trimmed.strip_prefix(&format!("{prefix_with_slash}/")) {
+        rest
+    } else if !prefix_strip_rel.is_empty()
+        && let Some(rest) = trimmed.strip_prefix(&format!("{prefix_strip_rel}/"))
+    {
+        rest
+    } else {
+        trimmed
+    };
+
+    let Some(clean_path) = sanitize_asset_path(without_dup_prefix) else {
+        return String::new();
+    };
+    let encoded_path = percent_encode_path_segments(&clean_path);
+    format!("{prefix_with_slash}/{encoded_path}")
+}
+
+/// Returns `true` when an asset is an SVG (by verified `mime_type` or `.svg` extension).
+#[must_use]
+pub(crate) fn is_svg_asset(asset_path: &str, mime_type: Option<&str>) -> bool {
+    if mime_type.is_some_and(|m| {
+        m.split(';')
+            .next()
+            .unwrap_or("")
+            .trim()
+            .eq_ignore_ascii_case("image/svg+xml")
+    }) {
+        return true;
+    }
+    let path_without_query = asset_path.split(['?', '#']).next().unwrap_or(asset_path);
+    Path::new(path_without_query)
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("svg"))
 }
 
 /// Default unsigned URL resolver used when no custom HMAC signer is attached.
@@ -549,6 +616,20 @@ fn filter_image(
         return Ok(String::new());
     };
 
+    // SVGs cannot be raster-transformed; return the raw public asset URL directly.
+    let sidecar_mime = media_resolver
+        .resolve_metadata(&asset_path)
+        .and_then(|m| m.mime_type);
+    if is_svg_asset(
+        &asset_path,
+        extracted.mime_type.as_deref().or(sidecar_mime.as_deref()),
+    ) {
+        return Ok(extracted
+            .url
+            .filter(|u| u.starts_with('/') || u.starts_with("http://") || u.starts_with("https://"))
+            .unwrap_or_else(|| media_resolver.resolve_raw_url(&asset_path)));
+    }
+
     let focal_point = focal_kw
         .as_ref()
         .and_then(parse_focal_point_value)
@@ -574,10 +655,12 @@ fn filter_image(
 #[derive(Debug, Default)]
 pub(crate) struct ExtractedAsset {
     pub path: Option<String>,
+    pub url: Option<String>,
     pub alt: Option<String>,
     pub width: Option<u32>,
     pub height: Option<u32>,
     pub focal_point: Option<[f32; 2]>,
+    pub mime_type: Option<String>,
 }
 
 pub(crate) fn extract_asset_input(value: &Value) -> ExtractedAsset {
@@ -590,18 +673,17 @@ pub(crate) fn extract_asset_input(value: &Value) -> ExtractedAsset {
     }
 
     if value.kind() == ValueKind::Map {
+        let url = value
+            .get_attr("url")
+            .ok()
+            .and_then(|v| v.as_str().map(str::trim).map(str::to_owned))
+            .filter(|s| !s.is_empty());
         let path = value
             .get_attr("path")
             .ok()
             .and_then(|v| v.as_str().map(str::trim).map(str::to_owned))
             .filter(|s| !s.is_empty())
-            .or_else(|| {
-                value
-                    .get_attr("url")
-                    .ok()
-                    .and_then(|v| v.as_str().map(str::trim).map(str::to_owned))
-                    .filter(|s| !s.is_empty())
-            });
+            .or_else(|| url.clone());
         let alt = value
             .get_attr("alt")
             .ok()
@@ -618,13 +700,20 @@ pub(crate) fn extract_asset_input(value: &Value) -> ExtractedAsset {
             .get_attr("focal_point")
             .ok()
             .and_then(|v| parse_focal_point_value(&v));
+        let mime_type = value
+            .get_attr("mime_type")
+            .ok()
+            .and_then(|v| v.as_str().map(str::trim).map(str::to_owned))
+            .filter(|s| !s.is_empty());
 
         return ExtractedAsset {
             path,
+            url,
             alt,
             width,
             height,
             focal_point,
+            mime_type,
         };
     }
 

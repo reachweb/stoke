@@ -767,6 +767,67 @@ fn fn_picture(
     };
 
     let resolved_meta = media_resolver.resolve_metadata(&asset_path);
+    let loading_attr = loading.as_deref().unwrap_or("lazy");
+    let decoding_attr = decoding.as_deref().unwrap_or("async");
+
+    // SVG assets cannot be raster-transformed to AVIF/WebP; emit a plain `<img>` pointing to
+    // the raw public asset URL instead of broken `/img/*` `<source>` elements.
+    if crate::filters::is_svg_asset(
+        &asset_path,
+        extracted
+            .mime_type
+            .as_deref()
+            .or_else(|| resolved_meta.as_ref().and_then(|m| m.mime_type.as_deref())),
+    ) {
+        let raw_src = extracted
+            .url
+            .filter(|u| {
+                u.starts_with('/') || u.starts_with("http://") || u.starts_with("https://")
+            })
+            .unwrap_or_else(|| media_resolver.resolve_raw_url(&asset_path));
+        if raw_src.is_empty() {
+            return Ok(Value::from_safe_string(String::new()));
+        }
+        let alt_text = alt_kw
+            .or(extracted.alt)
+            .or_else(|| resolved_meta.as_ref().and_then(|m| m.alt.clone()))
+            .unwrap_or_default();
+        let svg_w = w
+            .or(width_kw)
+            .filter(|&v| v > 0)
+            .or(extracted.width)
+            .or_else(|| resolved_meta.as_ref().and_then(|m| m.width));
+        let svg_h = h
+            .or(height_kw)
+            .filter(|&v| v > 0)
+            .or(extracted.height)
+            .or_else(|| resolved_meta.as_ref().and_then(|m| m.height));
+
+        let mut html = String::with_capacity(128);
+        html.push_str("<img src=\"");
+        push_escaped_attr(&mut html, &raw_src);
+        html.push_str("\" alt=\"");
+        push_escaped_attr(&mut html, &alt_text);
+        html.push('"');
+        if let Some(iw) = svg_w {
+            html.push_str(&format!(" width=\"{iw}\""));
+        }
+        if let Some(ih) = svg_h {
+            html.push_str(&format!(" height=\"{ih}\""));
+        }
+        if let Some(cls) = class.as_deref() {
+            html.push_str(" class=\"");
+            push_escaped_attr(&mut html, cls);
+            html.push('"');
+        }
+        html.push_str(" loading=\"");
+        push_escaped_attr(&mut html, loading_attr);
+        html.push_str("\" decoding=\"");
+        push_escaped_attr(&mut html, decoding_attr);
+        html.push_str("\">");
+        return Ok(Value::from_safe_string(html));
+    }
+
     let preset_dims = preset.as_deref().and_then(|name| {
         media_resolver
             .preset_dimensions(name)
@@ -858,9 +919,6 @@ fn fn_picture(
         );
         (!s.is_empty()).then_some(s)
     };
-
-    let loading_attr = loading.as_deref().unwrap_or("lazy");
-    let decoding_attr = decoding.as_deref().unwrap_or("async");
 
     let mut html = String::with_capacity(256);
     html.push_str("<picture>");
@@ -2182,6 +2240,7 @@ mod tests {
                     height: Some(900),
                     alt: Some("Meta \"quoted\" <alt>".to_owned()),
                     focal_point: Some([0.4, 0.6]),
+                    mime_type: Some("image/jpeg".to_owned()),
                 })
             } else {
                 None
@@ -3471,5 +3530,30 @@ sections:
         // 3. 404 page with fallback='home' returns site home links.
         let nf_html = render("/en/nope", "en", "/nope", "errors/404.html");
         assert_eq!(nf_html, "NF=[el:/:False:True;en:/en:True:True;]");
+    }
+
+    #[test]
+    fn svg_in_picture_emits_plain_img_and_image_filter_returns_raw_asset_url() {
+        let dir = TempDir::new().unwrap();
+        let tpl_dir = dir.path().join("templates");
+        fs::create_dir_all(&tpl_dir).unwrap();
+        fs::write(
+            tpl_dir.join("svg.html"),
+            concat!(
+                "PIC={{ picture('icons/logo.svg', class='brand', alt='Brand Logo', widths=[200, 400]) }}|",
+                "FILT={{ 'icons/logo.svg' | image(preset='card') }}"
+            ),
+        )
+        .unwrap();
+
+        let engine = TemplateEngine::new(&tpl_dir).unwrap();
+        let out = engine.render_template("svg.html", context! {}).unwrap();
+        assert_eq!(
+            out,
+            r#"PIC=<img src="/assets/icons/logo.svg" alt="Brand Logo" class="brand" loading="lazy" decoding="async">|FILT=/assets/icons/logo.svg"#
+        );
+        assert!(!out.contains("<picture>"));
+        assert!(!out.contains("image/avif"));
+        assert!(!out.contains("image/webp"));
     }
 }
