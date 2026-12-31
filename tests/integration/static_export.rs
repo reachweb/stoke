@@ -202,6 +202,7 @@ Do not leak before 2099.
 <article>
   <h1 {{ stoke_field('title') }}>{{ entry.title }}</h1>
   <img src="{{ 'heroes/studio.png' | image(preset='thumb') }}" alt="Studio thumbnail" loading="lazy">
+  <img src="{{ 'heroes/studio.png' | image(w=180, fm='webp', q=80) }}" alt="Studio custom filter" loading="lazy">
   {{ picture('heroes/studio.png', preset='card', widths=[160, 240], sizes='(min-width: 768px) 240px, 160px') }}
   <div class="prose">{{ entry.body_html | safe }}</div>
   <p><a href="/articles">Back to articles</a> | <a href="/rss/articles.xml">RSS Feed</a></p>

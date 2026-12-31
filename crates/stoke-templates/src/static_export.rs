@@ -2141,21 +2141,46 @@ fn build_custom_static_rel_path(
 }
 
 fn apply_custom_url_rewrites(html: &str, rewrites: &[(String, String)]) -> String {
+    let mut sorted: Vec<&(String, String)> = rewrites.iter().collect();
+    sorted.sort_by(|a, b| b.0.len().cmp(&a.0.len()).then_with(|| a.0.cmp(&b.0)));
+
     let mut out = html.to_owned();
-    for (original, replacement) in rewrites {
-        if out.contains(original.as_str()) {
-            out = out.replace(original.as_str(), replacement);
-        }
-        let html_escaped = original.replace('&', "&amp;");
-        if html_escaped != *original && out.contains(html_escaped.as_str()) {
-            out = out.replace(html_escaped.as_str(), replacement);
-        }
-        let json_ld_escaped = original.replace('&', "\\u0026");
-        if json_ld_escaped != *original && out.contains(json_ld_escaped.as_str()) {
-            out = out.replace(json_ld_escaped.as_str(), replacement);
+    for (original, replacement) in sorted {
+        for variant in custom_url_rewrite_variants(original) {
+            if out.contains(variant.as_str()) {
+                out = out.replace(variant.as_str(), replacement);
+            }
         }
     }
     out
+}
+
+fn custom_url_rewrite_variants(original: &str) -> Vec<String> {
+    let mut variants = Vec::with_capacity(11);
+    let mut push_unique = |candidate: String| {
+        if !variants.contains(&candidate) {
+            variants.push(candidate);
+        }
+    };
+
+    push_unique(original.to_owned());
+    let amp = original.replace('&', "&amp;");
+    push_unique(amp.clone());
+    push_unique(original.replace('&', "\\u0026"));
+
+    // Defense in depth: also rewrite HTML-entity-encoded slashes (`&#x2f;`, `&#X2F;`, `&#47;`)
+    // and JSON-escaped slashes (`\/`) if upstream markup produced entity-escaped URLs.
+    for slash_entity in ["&#x2f;", "&#X2F;", "&#47;"] {
+        let encoded_raw = original.replace('/', slash_entity);
+        let encoded_amp = amp.replace('/', slash_entity);
+        push_unique(encoded_amp);
+        push_unique(encoded_raw);
+    }
+    let json_slash_raw = original.replace('/', "\\/");
+    push_unique(json_slash_raw.replace('&', "\\u0026"));
+    push_unique(json_slash_raw);
+
+    variants
 }
 
 fn is_safe_preset_token(s: &str) -> bool {
@@ -2796,5 +2821,21 @@ sites:
             sentinel.is_file(),
             "must not modify or clean files outside workspace"
         );
+    }
+
+    #[test]
+    fn custom_url_rewrites_handle_html_entity_encoded_slashes_and_amps() {
+        let original = "/img/custom/heroes/studio.png?w=180&fm=webp&q=80&s=abc123";
+        let replacement = "/img/custom/heroes/studio-deadbeef01234567.webp";
+        let html = r#"
+            <img src="&#x2f;img&#x2f;custom&#x2f;heroes&#x2f;studio.png?w=180&amp;fm=webp&amp;q=80&amp;s=abc123">
+            <img src="&#47;img&#47;custom&#47;heroes&#47;studio.png?w=180&amp;fm=webp&amp;q=80&amp;s=abc123">
+            <img src="/img/custom/heroes/studio.png?w=180&amp;fm=webp&amp;q=80&amp;s=abc123">
+            <script type="application/ld+json">{"image":"\/img\/custom\/heroes\/studio.png?w=180\u0026fm=webp\u0026q=80\u0026s=abc123"}</script>
+        "#;
+        let rewritten =
+            apply_custom_url_rewrites(html, &[(original.to_owned(), replacement.to_owned())]);
+        assert_eq!(rewritten.matches(replacement).count(), 4, "got: {rewritten}");
+        assert!(!rewritten.contains("s=abc123"), "got: {rewritten}");
     }
 }
