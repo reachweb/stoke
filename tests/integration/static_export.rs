@@ -1082,6 +1082,12 @@ sites:
 </html>"#,
     );
 
+    write_file(
+        root,
+        "templates/errors/404.html",
+        r#"<!doctype html><html lang="{{ site.locale }}"><head>{{ seo_head() }}</head><body><h1>404 {{ site.name }}</h1></body></html>"#,
+    );
+
     // 1. Default `trailing_slash: never` + `--html-style file` (Cloudflare Pages flat HTML).
     let cfg_never =
         stoke_core::config::StokeConfig::load_from_file_or_default(root.join("config/stoke.yaml"))
@@ -1113,6 +1119,18 @@ sites:
     assert!(file_dist.join("support.html").is_file());
     assert!(file_dist.join("en.html").is_file());
     assert!(file_dist.join("en/support.html").is_file());
+    assert!(file_dist.join("404.html").is_file());
+    assert!(file_dist.join("en/404.html").is_file());
+    assert!(
+        fs::read_to_string(file_dist.join("404.html"))
+            .unwrap()
+            .contains(r#"<html lang="el">"#)
+    );
+    assert!(
+        fs::read_to_string(file_dist.join("en/404.html"))
+            .unwrap()
+            .contains(r#"<html lang="en">"#)
+    );
     assert!(!file_dist.join("support/index.html").exists());
     let en_sup_file_html = fs::read_to_string(file_dist.join("en/support.html")).unwrap();
     assert!(

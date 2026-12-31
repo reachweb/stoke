@@ -503,35 +503,39 @@ impl StaticExporter {
             });
         }
 
-        // 4. Optional `404.html` error page when `errors/404.html` or `404.html` exists.
+        // 4. Optional localized `404.html` error pages (root `404.html` plus `{prefix}/404.html`
+        //    for each path-prefixed site) when `errors/404.html` or `404.html` exists.
         if self.options.export_404
             && let Some(template) = NOT_FOUND_TEMPLATES
                 .iter()
                 .copied()
                 .find(|cand| self.templates.has_template(cand))
         {
-            let default_site = export_config
-                .default_site()
-                .or_else(|| export_config.sites.first())
-                .cloned()
-                .unwrap_or_default();
-            let host = normalize_host(&default_site.url);
-            let html = render_404_html(
-                &export_graph,
-                &self.templates,
-                &default_site,
-                &host,
-                template,
-                now,
-                self.options.base_url.as_deref(),
-            )?;
-            claimed_html_paths.insert("404.html".to_owned(), "/404.html".to_owned());
-            rendered_pages.push(RenderedPage {
-                uri: "/404.html".to_owned(),
-                rel_path: "404.html".to_owned(),
-                site: default_site,
-                html,
-            });
+            for site in ordered_sites(&export_config) {
+                let uri_404 = join_site_prefix(&site.url_prefix, "/404.html");
+                let rel_404 = uri_to_static_html_path_with_style(&uri_404, self.options.html_style)?;
+                if claimed_html_paths.contains_key(&rel_404) {
+                    continue;
+                }
+                let host = normalize_host(&site.url);
+                let html = render_404_html(
+                    &export_graph,
+                    &self.templates,
+                    &site,
+                    &host,
+                    template,
+                    &uri_404,
+                    now,
+                    self.options.base_url.as_deref(),
+                )?;
+                claimed_html_paths.insert(rel_404.clone(), uri_404.clone());
+                rendered_pages.push(RenderedPage {
+                    uri: uri_404,
+                    rel_path: rel_404,
+                    site,
+                    html,
+                });
+            }
         }
 
         // 5. Discover all `/img/*` derivatives and local `/assets/*` references across rendered HTML.
@@ -1633,12 +1637,14 @@ fn render_matched_route_html(
         })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_404_html(
     graph: &Arc<ContentGraph>,
     templates: &TemplateEngine,
     site: &SiteConfig,
     host: &str,
     template: &str,
+    uri_404: &str,
     now: DateTime<Utc>,
     base_url: Option<&str>,
 ) -> Result<String, StaticExportError> {
@@ -1648,7 +1654,7 @@ fn render_404_html(
         template: template.to_owned(),
         template_candidates: NOT_FOUND_TEMPLATES.iter().map(|s| (*s).to_owned()).collect(),
     };
-    let cascade_req = CascadeRequest::from_uri(host, "/404.html");
+    let cascade_req = CascadeRequest::from_uri(host, uri_404);
     let augmenter = Augmenter::new(graph);
     let cascade = DataCascade::assemble_with_options(&augmenter, &route_match, &cascade_req, false, now);
 
@@ -1672,7 +1678,7 @@ fn render_404_html(
     templates
         .render_with_graph(template, MiniJinjaValue::from_object(ctx), scope)
         .map_err(|source| StaticExportError::TemplateRender {
-            uri: "/404.html".to_owned(),
+            uri: uri_404.to_owned(),
             source,
         })
 }
