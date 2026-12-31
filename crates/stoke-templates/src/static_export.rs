@@ -16,7 +16,7 @@
 //! - Enforces strict [`SafePath`] containment and atomic file writes on every output path,
 //!   followed by a post-export on-disk link & asset integrity verification pass.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::fs;
@@ -107,6 +107,12 @@ pub trait StaticImageRenderer: Send + Sync {
     ) -> BoxFuture<'a, Result<Option<Vec<u8>>, String>> {
         Box::pin(async { Ok(None) })
     }
+
+    /// Optionally lists all non-hidden raw asset relative paths on the active media disk
+    /// (used when `StaticExportOptions::include_all_assets` is enabled).
+    fn list_raw_assets<'a>(&'a self) -> BoxFuture<'a, Result<Vec<String>, String>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
 }
 
 // =============================================================================
@@ -132,6 +138,9 @@ pub struct StaticExportOptions {
     /// When provided and any exported HTML page references it, written automatically to
     /// `out_dir/vendor/stoke-forms/forms.js` so static link verification and progressive forms succeed.
     pub forms_js_bytes: Option<Vec<u8>>,
+    /// Copy every non-hidden asset on the active local public disk into `out_dir`, even if not
+    /// directly referenced in static HTML attributes (default `false`).
+    pub include_all_assets: bool,
 }
 
 impl Default for StaticExportOptions {
@@ -144,6 +153,7 @@ impl Default for StaticExportOptions {
             export_404: true,
             verify_links: true,
             forms_js_bytes: None,
+            include_all_assets: false,
         }
     }
 }
@@ -153,6 +163,13 @@ impl StaticExportOptions {
     #[must_use]
     pub const fn with_clean(mut self, clean: bool) -> Self {
         self.clean = clean;
+        self
+    }
+
+    /// Copies every non-hidden asset from the active local public disk into `out_dir`.
+    #[must_use]
+    pub const fn with_include_all_assets(mut self, include_all_assets: bool) -> Self {
+        self.include_all_assets = include_all_assets;
         self
     }
 
@@ -496,7 +513,12 @@ impl StaticExporter {
 
         for page in &rendered_pages {
             let extracted = extract_export_html_refs(&page.html);
-            for raw_url in extracted.media_urls {
+            for raw_url in extracted
+                .media_urls
+                .into_iter()
+                .chain(extracted.links.into_iter())
+                .chain(extracted.data_urls.into_iter())
+            {
                 classify_and_record_media_url(
                     &raw_url,
                     &page.uri,
@@ -505,6 +527,28 @@ impl StaticExporter {
                     &mut discovered_images,
                     &mut discovered_raw_assets,
                 )?;
+            }
+        }
+
+        if self.options.include_all_assets
+            && let Some(renderer) = &self.image_renderer
+            && let Some(primary_prefix) = disk_url_prefixes.first()
+        {
+            match renderer.list_raw_assets().await {
+                Ok(all_assets) => {
+                    let prefix_rel = primary_prefix.trim_start_matches('/');
+                    for asset_rel in all_assets {
+                        if let Ok(clean) = validate_safe_asset_rel_path(&asset_rel, &asset_rel) {
+                            let out_rel = format!("{prefix_rel}/{clean}");
+                            discovered_raw_assets.entry(out_rel).or_insert(clean);
+                        }
+                    }
+                }
+                Err(err) => {
+                    warnings.push(format!(
+                        "Failed to enumerate assets for --include-all-assets: {err}"
+                    ));
+                }
             }
         }
 
@@ -735,7 +779,12 @@ impl StaticExporter {
 
         // 9. Post-export on-disk internal link & asset integrity verification pass.
         let broken_links = if self.options.verify_links {
-            verify_exported_links(&canonical_out_dir, &rendered_pages, &site_origins)?
+            verify_exported_links(
+                &canonical_out_dir,
+                &rendered_pages,
+                &site_origins,
+                &disk_url_prefixes,
+            )?
         } else {
             Vec::new()
         };
@@ -1653,17 +1702,51 @@ fn term_resolved_uri(taxonomy: &TaxonomyConfig, term: &Term) -> String {
 struct ExtractedExportHtml {
     links: Vec<String>,
     media_urls: Vec<String>,
+    /// Candidate URLs discovered inside `data-*` attributes and `<script type="application/ld+json">`
+    /// blocks. Only entries targeting `/img/*` or a configured local asset prefix (`/assets/*`)
+    /// are exported and verified so arbitrary non-media `data-*` values never cause false positives.
+    data_urls: Vec<String>,
 }
 
 struct ExportHtmlSink {
     extracted: RefCell<ExtractedExportHtml>,
+    in_json_ld_script: Cell<bool>,
+    json_ld_buf: RefCell<String>,
 }
 
 impl ExportHtmlSink {
     fn new() -> Self {
         Self {
             extracted: RefCell::new(ExtractedExportHtml::default()),
+            in_json_ld_script: Cell::new(false),
+            json_ld_buf: RefCell::new(String::new()),
         }
+    }
+}
+
+fn collect_json_string_urls(val: &serde_json::Value, out: &mut Vec<String>) {
+    match val {
+        serde_json::Value::String(s) => {
+            let trimmed = s.trim();
+            if !trimmed.is_empty()
+                && (trimmed.starts_with('/')
+                    || trimmed.starts_with("http://")
+                    || trimmed.starts_with("https://"))
+            {
+                out.push(trimmed.to_owned());
+            }
+        }
+        serde_json::Value::Array(items) => {
+            for item in items {
+                collect_json_string_urls(item, out);
+            }
+        }
+        serde_json::Value::Object(map) => {
+            for v in map.values() {
+                collect_json_string_urls(v, out);
+            }
+        }
+        _ => {}
     }
 }
 
@@ -1671,9 +1754,60 @@ impl TokenSink for ExportHtmlSink {
     type Handle = ();
 
     fn process_token(&self, token: Token, _line_number: u64) -> TokenSinkResult<Self::Handle> {
+        if self.in_json_ld_script.get() {
+            match &token {
+                Token::CharacterTokens(text) => {
+                    let mut buf = self.json_ld_buf.borrow_mut();
+                    if buf.len() + text.len() <= 512 * 1024 {
+                        buf.push_str(text);
+                    }
+                    return TokenSinkResult::Continue;
+                }
+                Token::TagToken(tag) if tag.kind == TagKind::EndTag && &*tag.name == "script" => {
+                    self.in_json_ld_script.set(false);
+                    let raw_json = std::mem::take(&mut *self.json_ld_buf.borrow_mut());
+                    if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&raw_json) {
+                        collect_json_string_urls(
+                            &parsed,
+                            &mut self.extracted.borrow_mut().data_urls,
+                        );
+                    }
+                    return TokenSinkResult::Continue;
+                }
+                _ => {}
+            }
+        }
+
         if let Token::TagToken(tag) = token
             && tag.kind == TagKind::StartTag
         {
+            // Scan `data-*` attributes on every element for `/assets/*` or `/img/*` references
+            // (e.g. `data-wide="/assets/video/hero.mp4"` or `data-srcset="..."`).
+            {
+                let mut out = self.extracted.borrow_mut();
+                for attr in &tag.attrs {
+                    let name = &*attr.name.local;
+                    if let Some(rest) = name.strip_prefix("data-") {
+                        let val = attr.value.trim();
+                        if val.is_empty() {
+                            continue;
+                        }
+                        if rest.eq_ignore_ascii_case("srcset")
+                            || rest.to_ascii_lowercase().ends_with("-srcset")
+                        {
+                            for candidate in parse_srcset_urls(val) {
+                                out.data_urls.push(candidate);
+                            }
+                        } else if val.starts_with('/')
+                            || val.starts_with("http://")
+                            || val.starts_with("https://")
+                        {
+                            out.data_urls.push(val.to_owned());
+                        }
+                    }
+                }
+            }
+
             match &*tag.name {
                 "a" => {
                     for attr in &tag.attrs {
@@ -1702,6 +1836,39 @@ impl TokenSink for ExportHtmlSink {
                                 }
                             }
                             _ => {}
+                        }
+                    }
+                }
+                "audio" | "track" | "embed" => {
+                    let mut out = self.extracted.borrow_mut();
+                    for attr in &tag.attrs {
+                        if &*attr.name.local == "src" {
+                            let val = attr.value.trim();
+                            if !val.is_empty() {
+                                out.media_urls.push(val.to_owned());
+                            }
+                        }
+                    }
+                }
+                "video" => {
+                    let mut out = self.extracted.borrow_mut();
+                    for attr in &tag.attrs {
+                        if matches!(&*attr.name.local, "src" | "poster") {
+                            let val = attr.value.trim();
+                            if !val.is_empty() {
+                                out.media_urls.push(val.to_owned());
+                            }
+                        }
+                    }
+                }
+                "object" => {
+                    let mut out = self.extracted.borrow_mut();
+                    for attr in &tag.attrs {
+                        if &*attr.name.local == "data" {
+                            let val = attr.value.trim();
+                            if !val.is_empty() {
+                                out.media_urls.push(val.to_owned());
+                            }
                         }
                     }
                 }
@@ -1777,17 +1944,36 @@ impl TokenSink for ExportHtmlSink {
                     return TokenSinkResult::RawData(html5ever::tokenizer::states::RawKind::Rcdata);
                 }
                 "script" => {
+                    let mut is_json_ld = false;
                     for attr in &tag.attrs {
-                        if &*attr.name.local == "src" {
-                            let val = attr.value.trim();
-                            if !val.is_empty() {
-                                self.extracted
-                                    .borrow_mut()
-                                    .media_urls
-                                    .push(val.to_owned());
+                        match &*attr.name.local {
+                            "src" => {
+                                let val = attr.value.trim();
+                                if !val.is_empty() {
+                                    self.extracted
+                                        .borrow_mut()
+                                        .media_urls
+                                        .push(val.to_owned());
+                                }
                             }
-                            break;
+                            "type" => {
+                                let ty = attr
+                                    .value
+                                    .split(';')
+                                    .next()
+                                    .unwrap_or("")
+                                    .trim()
+                                    .to_ascii_lowercase();
+                                if ty == "application/ld+json" {
+                                    is_json_ld = true;
+                                }
+                            }
+                            _ => {}
                         }
+                    }
+                    if is_json_ld {
+                        self.json_ld_buf.borrow_mut().clear();
+                        self.in_json_ld_script.set(true);
                     }
                     return TokenSinkResult::RawData(
                         html5ever::tokenizer::states::RawKind::ScriptData,
@@ -2277,6 +2463,7 @@ fn verify_exported_links(
     canonical_out_dir: &Path,
     pages: &[RenderedPage],
     site_origins: &[Url],
+    disk_url_prefixes: &[String],
 ) -> Result<Vec<StaticBrokenLink>, StaticExportError> {
     let mut broken = Vec::new();
 
@@ -2312,8 +2499,29 @@ fn verify_exported_links(
             }
         }
 
-        // 2. Verify every local/same-origin image/asset URL exists on disk inside `out_dir`.
-        for raw_media in extracted.media_urls {
+        // 2. Verify every local/same-origin image/asset URL exists on disk inside `out_dir`,
+        //    plus any `data-*` or JSON-LD URLs targeting `/img/*` or configured disk prefixes.
+        let mut media_candidates = extracted.media_urls;
+        for raw_data_url in extracted.data_urls {
+            let Some(local_path_and_query) =
+                extract_local_path_and_query(&raw_data_url, &page.uri, site_origins)
+            else {
+                continue;
+            };
+            let clean_path = local_path_and_query
+                .split_once('?')
+                .map_or(local_path_and_query.as_str(), |(p, _)| p);
+            let clean_path = clean_path.split_once('#').map_or(clean_path, |(p, _)| p);
+            let targets_media = clean_path.starts_with("/img/")
+                || disk_url_prefixes
+                    .iter()
+                    .any(|prefix| clean_path.starts_with(&format!("{prefix}/")));
+            if targets_media {
+                media_candidates.push(raw_data_url);
+            }
+        }
+
+        for raw_media in media_candidates {
             let Some(local_path_and_query) =
                 extract_local_path_and_query(&raw_media, &page.uri, site_origins)
             else {

@@ -523,8 +523,28 @@ impl LinkChecker {
             }
             }
 
-            // Check local `<link rel="stylesheet|icon|apple-touch-icon|modulepreload">` and `<script src>`.
-            for asset_ref in extracted.public_assets {
+            // Check local `<link ...>`, `<script src>`, `<audio src>`, `<video src|poster>`,
+            // `<source src|srcset>`, `<track src>`, and `data-*` attributes targeting local assets.
+            let mut public_assets = extracted.public_assets;
+            for raw_data_url in extracted.data_assets {
+                let Some(resolved_uri) =
+                    resolve_internal_href(&raw_data_url, &route.uri, site_origin_url.as_ref())
+                else {
+                    continue;
+                };
+                let targets_media = resolved_uri.starts_with("/img/")
+                    || disk_url_prefixes
+                        .iter()
+                        .any(|prefix| resolved_uri.starts_with(&format!("{prefix}/")));
+                if targets_media {
+                    public_assets.push(HtmlPublicAssetTag {
+                        tag: "data-*",
+                        url: raw_data_url,
+                    });
+                }
+            }
+
+            for asset_ref in public_assets {
                 let Some(resolved_uri) =
                     resolve_internal_href(&asset_ref.url, &route.uri, site_origin_url.as_ref())
                 else {
@@ -533,6 +553,12 @@ impl LinkChecker {
                 links_checked += 1;
 
                 let exists = public_static_file_exists(&public_dir, &resolved_uri)
+                    || extract_local_asset_path_from_src(
+                        &resolved_uri,
+                        &route.uri,
+                        &disk_url_prefixes,
+                    )
+                    .is_some_and(|rel| asset_checker.asset_exists(&rel))
                     || extract_asset_path_from_uri(&resolved_uri, &disk_url_prefixes)
                         .is_some_and(|rel| asset_checker.asset_exists(&rel));
 
@@ -865,6 +891,7 @@ struct ExtractedHtml {
     links: Vec<String>,
     images: Vec<HtmlImageTag>,
     public_assets: Vec<HtmlPublicAssetTag>,
+    data_assets: Vec<String>,
 }
 
 struct HtmlLinkSink {
@@ -883,6 +910,34 @@ impl TokenSink for HtmlLinkSink {
     type Handle = ();
 
     fn process_token(&self, token: Token, _line_number: u64) -> TokenSinkResult<Self::Handle> {
+        // Check `data-*` attributes on every element for `/assets/*` or `/img/*` references.
+        if let Token::TagToken(ref tag) = token
+            && tag.kind == TagKind::StartTag
+        {
+            let mut out = self.extracted.borrow_mut();
+            for attr in &tag.attrs {
+                let name = &*attr.name.local;
+                if let Some(rest) = name.strip_prefix("data-") {
+                    let val = attr.value.trim();
+                    if val.is_empty() {
+                        continue;
+                    }
+                    if rest.eq_ignore_ascii_case("srcset")
+                        || rest.to_ascii_lowercase().ends_with("-srcset")
+                    {
+                        for candidate in crate::static_export::parse_srcset_urls(val) {
+                            out.data_assets.push(candidate);
+                        }
+                    } else if val.starts_with('/')
+                        || val.starts_with("http://")
+                        || val.starts_with("https://")
+                    {
+                        out.data_assets.push(val.to_owned());
+                    }
+                }
+            }
+        }
+
         if let Token::TagToken(tag) = token
             && tag.kind == TagKind::StartTag
         {
@@ -916,6 +971,79 @@ impl TokenSink for HtmlLinkSink {
                         .borrow_mut()
                         .images
                         .push(HtmlImageTag { src, has_alt });
+                }
+                "source" => {
+                    let mut out = self.extracted.borrow_mut();
+                    for attr in &tag.attrs {
+                        match &*attr.name.local {
+                            "src" => {
+                                let val = attr.value.trim();
+                                if !val.is_empty() {
+                                    out.public_assets.push(HtmlPublicAssetTag {
+                                        tag: "source",
+                                        url: val.to_owned(),
+                                    });
+                                }
+                            }
+                            "srcset" => {
+                                for candidate in crate::static_export::parse_srcset_urls(&attr.value)
+                                {
+                                    out.public_assets.push(HtmlPublicAssetTag {
+                                        tag: "source",
+                                        url: candidate,
+                                    });
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                "audio" | "track" | "embed" => {
+                    let tag_name: &'static str = match &*tag.name {
+                        "audio" => "audio",
+                        "track" => "track",
+                        _ => "embed",
+                    };
+                    let mut out = self.extracted.borrow_mut();
+                    for attr in &tag.attrs {
+                        if &*attr.name.local == "src" {
+                            let val = attr.value.trim();
+                            if !val.is_empty() {
+                                out.public_assets.push(HtmlPublicAssetTag {
+                                    tag: tag_name,
+                                    url: val.to_owned(),
+                                });
+                            }
+                        }
+                    }
+                }
+                "video" => {
+                    let mut out = self.extracted.borrow_mut();
+                    for attr in &tag.attrs {
+                        if matches!(&*attr.name.local, "src" | "poster") {
+                            let val = attr.value.trim();
+                            if !val.is_empty() {
+                                out.public_assets.push(HtmlPublicAssetTag {
+                                    tag: "video",
+                                    url: val.to_owned(),
+                                });
+                            }
+                        }
+                    }
+                }
+                "object" => {
+                    let mut out = self.extracted.borrow_mut();
+                    for attr in &tag.attrs {
+                        if &*attr.name.local == "data" {
+                            let val = attr.value.trim();
+                            if !val.is_empty() {
+                                out.public_assets.push(HtmlPublicAssetTag {
+                                    tag: "object",
+                                    url: val.to_owned(),
+                                });
+                            }
+                        }
+                    }
                 }
                 "link" => {
                     let mut is_static_asset = false;

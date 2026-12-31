@@ -66,6 +66,11 @@ pub struct BuildCommand {
     #[arg(long, alias = "root")]
     pub path: Option<PathBuf>,
 
+    /// Copy every non-hidden asset on the active local public disk into the output directory,
+    /// even when referenced dynamically from JavaScript.
+    #[arg(long)]
+    pub include_all_assets: bool,
+
     /// Emit structured JSON summary only to stdout (zero non-JSON bytes on stdout).
     #[arg(long)]
     pub json: bool,
@@ -138,15 +143,29 @@ async fn execute_build(cmd: BuildCommand, console: &mut Console) -> laravel::Res
         }
     };
 
-    let report = run_static_build(
+    let report = run_static_build_with_options(
         &workspace_root,
         &cmd.out,
-        cmd.clean,
-        cmd.base_url.as_deref(),
+        StaticBuildParams {
+            clean: cmd.clean,
+            base_url: cmd.base_url.as_deref(),
+            include_all_assets: cmd.include_all_assets,
+        },
     )
     .await;
 
     emit_result(console, cmd.json, report)
+}
+
+/// Optional parameters controlling [`run_static_build_with_options`].
+#[derive(Debug, Default, Clone, Copy)]
+pub struct StaticBuildParams<'a> {
+    /// Wipe existing files inside the output directory safely before exporting.
+    pub clean: bool,
+    /// Optional canonical base URL override.
+    pub base_url: Option<&'a str>,
+    /// Copy every non-hidden asset from the active local public disk into `out_dir`.
+    pub include_all_assets: bool,
 }
 
 /// Executes a standalone static build for `workspace_root` into `out_arg`.
@@ -156,6 +175,26 @@ pub async fn run_static_build(
     clean: bool,
     base_url: Option<&str>,
 ) -> BuildCommandReport {
+    run_static_build_with_options(
+        workspace_root,
+        out_arg,
+        StaticBuildParams {
+            clean,
+            base_url,
+            include_all_assets: false,
+        },
+    )
+    .await
+}
+
+/// Executes a standalone static build for `workspace_root` into `out_arg` with full options.
+pub async fn run_static_build_with_options(
+    workspace_root: &Path,
+    out_arg: &Path,
+    params: StaticBuildParams<'_>,
+) -> BuildCommandReport {
+    let clean = params.clean;
+    let base_url = params.base_url;
     // Reject `..` traversal in `--out` before resolving relative paths against `workspace_root`.
     let target_out_dir = match resolve_target_out_dir(workspace_root, out_arg) {
         Ok(dir) => dir,
@@ -240,6 +279,7 @@ pub async fn run_static_build(
 
     let mut options = StaticExportOptions::default()
         .with_clean(clean)
+        .with_include_all_assets(params.include_all_assets)
         .with_workspace_root(workspace_root);
     if let Some(forms_js) = crate::embedded_cp::embedded_forms_script() {
         options = options.with_forms_js_bytes(forms_js);
@@ -477,13 +517,35 @@ impl StaticImageRenderer for MediaImageRenderer {
         asset_path: &'a str,
     ) -> stoke_templates::static_export::BoxFuture<'a, Result<Option<Vec<u8>>, String>> {
         Box::pin(async move {
-            let max_bytes = self.transformer.config().max_upload_bytes;
+            let max_bytes = self
+                .transformer
+                .config()
+                .max_upload_bytes
+                .max(64 * 1024 * 1024);
             self.transformer
                 .media_service()
                 .disk()
                 .get_bytes(asset_path, max_bytes)
                 .await
                 .map_err(|err| err.to_string())
+        })
+    }
+
+    fn list_raw_assets<'a>(
+        &'a self,
+    ) -> stoke_templates::static_export::BoxFuture<'a, Result<Vec<String>, String>> {
+        Box::pin(async move {
+            let items = self
+                .transformer
+                .media_service()
+                .list_folder("", true)
+                .await
+                .map_err(|err| err.to_string())?;
+            Ok(items
+                .into_iter()
+                .map(|item| item.path)
+                .filter(|path| !path.split('/').any(|seg| seg.starts_with('.')))
+                .collect())
         })
     }
 }

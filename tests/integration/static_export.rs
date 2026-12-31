@@ -870,3 +870,145 @@ async fn static_export_omits_templateless_archives_reports_broken_links_and_erro
         "expected MissingTemplate for /notes/broken, got: {err:?}"
     );
 }
+
+#[tokio::test]
+async fn static_export_discovers_audio_video_data_attrs_download_links_json_ld_and_include_all_assets()
+{
+    let workspace = TempDir::new().expect("workspace");
+    let root = workspace.path();
+    let dist_dir = TempDir::new().expect("dist dir");
+
+    write_file(
+        root,
+        "config/stoke.yaml",
+        "sites:\n  - handle: default\n    name: Media Site\n    url: https://media.example.com\n    locale: en\n    url_prefix: /\n    default: true\n",
+    );
+    write_file(
+        root,
+        "content/collections/home/collection.yaml",
+        "title: Home\nroute: /\ntemplate: pages/home.html\n",
+    );
+    write_file(
+        root,
+        "content/collections/home/home.md",
+        "---\nid: home_1\nslug: home\nstatus: published\ntitle: Media Home\n---\n",
+    );
+
+    // Raw assets referenced across `<audio src>`, `<video data-wide poster>`, `<a href>`, JSON-LD,
+    // plus one unreferenced asset tested via `--include-all-assets`.
+    let assets_dir = root.join("storage/app/public/assets");
+    fs::create_dir_all(assets_dir.join("audio")).unwrap();
+    fs::create_dir_all(assets_dir.join("video")).unwrap();
+    fs::create_dir_all(assets_dir.join("docs")).unwrap();
+    fs::write(assets_dir.join("audio/clip.m4a"), b"fake-m4a").unwrap();
+    fs::write(assets_dir.join("video/hero.mp4"), b"fake-mp4").unwrap();
+    fs::write(assets_dir.join("video/poster.png"), generate_test_png(64, 64)).unwrap();
+    fs::write(assets_dir.join("docs/brochure.pdf"), b"%PDF-1.4\n").unwrap();
+    fs::write(assets_dir.join("brand-logo.png"), generate_test_png(64, 64)).unwrap();
+    fs::write(assets_dir.join("js-only.json"), br#"{"ok":true}"#).unwrap();
+
+    write_file(
+        root,
+        "templates/pages/home.html",
+        r#"<!doctype html>
+<html>
+<head>
+  <script type="application/ld+json">{"@context":"https://schema.org","@type":"Organization","logo":"https://media.example.com/assets/brand-logo.png"}</script>
+</head>
+<body>
+  <audio src="/assets/audio/clip.m4a" controls></audio>
+  <video data-wide="/assets/video/hero.mp4" poster="/assets/video/poster.png" data-state="idle" data-route="/not-an-asset"></video>
+  <a href="/assets/docs/brochure.pdf">Download Brochure</a>
+</body>
+</html>"#,
+    );
+
+    let config =
+        stoke_core::config::StokeConfig::load_from_file_or_default(root.join("config/stoke.yaml"))
+            .unwrap();
+    let state = AppState::from_config(root, config);
+    let renderer = Arc::new(MediaImageRenderer::new(
+        Arc::clone(&state.image_transformer),
+        app::state::resolve_media_signing_key(),
+    ));
+
+    let dist = dist_dir.path().join("dist");
+    let report = StaticExporter::new(
+        state.content_store.load(),
+        Arc::clone(&state.templates),
+        Arc::clone(&state.site_router),
+        Arc::clone(&state.config),
+        &dist,
+    )
+    .with_image_renderer(renderer.clone())
+    .with_options(StaticExportOptions::default().with_clean(true).with_workspace_root(root))
+    .export()
+    .await
+    .expect("export should succeed");
+
+    assert!(
+        report.broken_links.is_empty(),
+        "expected zero broken links (non-asset data-* ignored): {:#?}",
+        report.broken_links
+    );
+    assert!(dist.join("assets/audio/clip.m4a").is_file());
+    assert!(dist.join("assets/video/hero.mp4").is_file());
+    assert!(dist.join("assets/video/poster.png").is_file());
+    assert!(dist.join("assets/docs/brochure.pdf").is_file());
+    assert!(dist.join("assets/brand-logo.png").is_file());
+    assert!(
+        !dist.join("assets/js-only.json").exists(),
+        "unreferenced asset should not be copied without include_all_assets"
+    );
+
+    // Enabling `include_all_assets` copies unreferenced assets as well.
+    let report_all = StaticExporter::new(
+        state.content_store.load(),
+        Arc::clone(&state.templates),
+        Arc::clone(&state.site_router),
+        Arc::clone(&state.config),
+        &dist,
+    )
+    .with_image_renderer(renderer.clone())
+    .with_options(
+        StaticExportOptions::default()
+            .with_clean(true)
+            .with_include_all_assets(true)
+            .with_workspace_root(root),
+    )
+    .export()
+    .await
+    .expect("export with include_all_assets should succeed");
+    assert!(report_all.broken_links.is_empty());
+    assert!(dist.join("assets/js-only.json").is_file());
+
+    // Missing asset in `data-wide` or `<audio src>` is reported (never silently omitted).
+    write_file(
+        root,
+        "templates/pages/home.html",
+        r#"<!doctype html><html><body><audio src="/assets/audio/missing.m4a"></audio><video data-wide="/assets/video/missing.mp4"></video></body></html>"#,
+    );
+    state.templates.reload().unwrap();
+    let report_missing = StaticExporter::new(
+        state.content_store.load(),
+        Arc::clone(&state.templates),
+        Arc::clone(&state.site_router),
+        Arc::clone(&state.config),
+        &dist,
+    )
+    .with_image_renderer(renderer)
+    .with_options(StaticExportOptions::default().with_clean(true).with_workspace_root(root))
+    .export()
+    .await
+    .expect("export returns broken_links report");
+    let broken_targets: Vec<&str> = report_missing
+        .broken_links
+        .iter()
+        .map(|b| b.resolved_target.as_str())
+        .collect();
+    assert!(
+        broken_targets.contains(&"/assets/audio/missing.m4a")
+            && broken_targets.contains(&"/assets/video/missing.mp4"),
+        "expected missing audio and data-wide assets to be reported, got: {broken_targets:?}"
+    );
+}
