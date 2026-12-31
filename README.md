@@ -93,7 +93,7 @@ Measured on an Apple M4 Pro (12 cores, 24 GiB RAM, `rustc 1.100.1`, release buil
 
 | Benchmark (2,050-entry corpus) | Median | `p99` | Target |
 | :--- | :---: | :---: | :---: |
-| Cold boot (`ContentGraph::build`) | **646.9 ms** | 892.2 ms | — |
+| Cold boot (`ContentGraph::build`) | **77.4 ms** | — | — |
 | Uncached rich article SSR (relations + `<picture>` + Replicator + `seo_head()`) | **778.6 µs** | **0.923 ms** | `< 2.0 ms` |
 | Uncached nested structured page SSR | **324.5 µs** | **0.350 ms** | `< 2.0 ms` |
 | Uncached articles archive (1,200 entries) | **246.6 µs** | **0.320 ms** | `< 2.0 ms` |

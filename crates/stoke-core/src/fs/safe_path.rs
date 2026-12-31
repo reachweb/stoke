@@ -188,6 +188,37 @@ impl SafePath {
         })
     }
 
+    /// Resolves `name`, as returned by [`std::fs::read_dir`] on `dir`, inside `root`.
+    ///
+    /// Gives the same answer as `SafePath::resolve(root, "{dir_rel}/{name}")` without
+    /// canonicalizing `root` and every parent directory again for each file in a listing. `dir`
+    /// must be the result of resolving `dir_rel` against the same `root`.
+    ///
+    /// `dir` is already canonical and inside `root`, so an existing child that is not a symlink
+    /// is too. Everything else (symlinks, missing files, names that are not one plain path
+    /// segment) goes through [`Self::resolve`] and its checks.
+    pub fn resolve_listed(
+        root: &Path,
+        dir: &Self,
+        dir_rel: &str,
+        name: &str,
+    ) -> Result<Self, SafePathError> {
+        let is_plain_segment = validate_and_normalize_rel(name)
+            .is_ok_and(|segments| segments.as_slice() == [OsStr::new(name)]);
+        if is_plain_segment {
+            let candidate = dir.resolved.join(name);
+            if std::fs::symlink_metadata(&candidate)
+                .is_ok_and(|meta| !meta.file_type().is_symlink())
+            {
+                return Ok(Self {
+                    resolved: candidate,
+                    relative: dir.relative.join(name),
+                });
+            }
+        }
+        Self::resolve(root, &format!("{dir_rel}/{name}"))
+    }
+
     /// Returns the full resolved filesystem path inside the sandbox root.
     #[must_use]
     pub fn as_path(&self) -> &Path {
@@ -526,6 +557,67 @@ mod tests {
             SafePath::resolve(dir.path(), "foo/bar:ads"),
             Err(SafePathError::InvalidSeparatorOrPrefix { .. })
         ));
+    }
+
+    #[test]
+    fn resolve_listed_matches_resolve_for_files_directories_and_missing_names() {
+        let sandbox = TempDir::new().unwrap();
+        let root = sandbox.path();
+        fs::create_dir_all(root.join("content/articles/nested")).unwrap();
+        fs::write(root.join("content/articles/a.md"), "a").unwrap();
+
+        let dir = SafePath::resolve(root, "content/articles").unwrap();
+        for name in ["a.md", "nested", "missing.md"] {
+            assert_eq!(
+                SafePath::resolve_listed(root, &dir, "content/articles", name).unwrap(),
+                SafePath::resolve(root, &format!("content/articles/{name}")).unwrap(),
+                "{name}"
+            );
+        }
+        assert!(matches!(
+            SafePath::resolve_listed(root, &dir, "content/articles", "../../secret.md"),
+            Err(SafePathError::PathTraversal { .. })
+        ));
+        assert!(matches!(
+            SafePath::resolve_listed(root, &dir, "content/articles", "a:b.md"),
+            Err(SafePathError::InvalidSeparatorOrPrefix { .. })
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resolve_listed_follows_in_root_symlinks_and_rejects_escaping_ones() {
+        use std::os::unix::fs::symlink;
+
+        let sandbox = TempDir::new().unwrap();
+        let outside = TempDir::new().unwrap();
+        let root = sandbox.path();
+        fs::create_dir_all(root.join("content/real")).unwrap();
+        fs::write(root.join("content/real/a.md"), "a").unwrap();
+        fs::write(outside.path().join("secret.md"), "s").unwrap();
+        symlink(root.join("content/real"), root.join("content/linked")).unwrap();
+        symlink(root.join("content/real/a.md"), root.join("content/real/alias.md")).unwrap();
+        symlink(outside.path().join("secret.md"), root.join("content/real/escape.md")).unwrap();
+        symlink(outside.path().join("nope.md"), root.join("content/real/dangling.md")).unwrap();
+
+        // A directory reached through a symlink resolves its children to the real location.
+        for dir_rel in ["content/real", "content/linked"] {
+            let dir = SafePath::resolve(root, dir_rel).unwrap();
+            for name in ["a.md", "alias.md"] {
+                let listed = SafePath::resolve_listed(root, &dir, dir_rel, name).unwrap();
+                assert_eq!(listed.relative(), Path::new("content/real/a.md"));
+                assert_eq!(
+                    listed,
+                    SafePath::resolve(root, &format!("{dir_rel}/{name}")).unwrap()
+                );
+            }
+            for name in ["escape.md", "dangling.md"] {
+                assert!(matches!(
+                    SafePath::resolve_listed(root, &dir, dir_rel, name),
+                    Err(SafePathError::SymlinkEscape { .. })
+                ));
+            }
+        }
     }
 
     #[test]

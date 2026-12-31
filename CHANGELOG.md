@@ -8,6 +8,13 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Changed
+
+- **Faster startup on large sites:** Loading the 2,050-entry benchmark corpus drops from 433 ms to 77 ms on an Apple M4 Pro. Starting `stoke serve` on 2,050 articles and serving the first page drops from 230 ms to 96 ms, or from 563 ms to 303 ms when every article has its own image.
+  - Collection scans no longer canonicalize the workspace root and every parent directory again for each file (`SafePath::resolve_listed`). Symlinks and unusual names still go through the full `SafePath::resolve` checks.
+  - Collections of 128 or more files are read, parsed and validated on up to 8 threads. Entry order, diagnostic order and the first reported load error are unchanged.
+  - An asset referenced by many entries is no longer read again for each of them during a validation pass.
+
 ---
 
 ## [0.4.3] — 2026-12-30

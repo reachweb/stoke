@@ -17,6 +17,7 @@ use crate::models::{
     CollectionConfig, Entry, is_effectively_empty_yaml, parse_flexible_datetime,
     parse_strict_naive_date, validate_site_handle, validate_snake_handle,
 };
+use crate::parallel::map_in_parallel;
 use crate::schema::{EntryStatus, FieldValue};
 
 /// Hard raw-file read cap before parsing a content entry (4 MiB).
@@ -295,29 +296,27 @@ impl FilesystemLoader {
             };
             names.push(name.to_owned());
         }
+        names.retain(|name| {
+            name != "collection.yaml" && (name.ends_with(".md") || name.ends_with(".yaml"))
+        });
         names.sort();
 
-        let mut entries = Vec::new();
-        for name in names {
-            if name == "collection.yaml" {
-                continue;
-            }
-            if !name.ends_with(".md") && !name.ends_with(".yaml") {
-                continue;
-            }
-            let entry_rel = format!("{dir_rel}/{name}");
-            let safe_entry = SafePath::resolve(&self.root, &entry_rel)?;
+        let load_one = |name: &String| -> Result<Option<Entry>, LoaderError> {
+            let safe_entry = SafePath::resolve_listed(&self.root, &dir_safe, dir_rel, name)?;
             let meta = std::fs::metadata(safe_entry.as_path()).map_err(|source| LoaderError::Io {
                 path: safe_entry.as_path().to_path_buf(),
                 source,
             })?;
             if meta.is_dir() {
-                continue;
+                return Ok(None);
             }
-            let entry = load_entry_from_safe_path(&safe_entry, collection, site, default_blueprint)?;
-            entries.push(entry);
-        }
+            load_entry_from_safe_path(&safe_entry, collection, site, default_blueprint).map(Some)
+        };
 
+        let mut entries = Vec::with_capacity(names.len());
+        for loaded in map_in_parallel(&names, load_one) {
+            entries.extend(loaded?);
+        }
         Ok(entries)
     }
 
@@ -1197,6 +1196,43 @@ sites:
             loader.load_collection(&cfg).await,
             Err(LoaderError::SafePath(SafePathError::SymlinkEscape { .. }))
         ));
+    }
+
+    #[tokio::test]
+    async fn large_collection_loads_every_entry_in_order_and_reports_the_first_bad_file() {
+        let dir = TempDir::new().unwrap();
+        let articles_dir = dir.path().join("content/collections/articles");
+        fs::create_dir_all(articles_dir.join("folder.md")).unwrap();
+        for i in 0..600 {
+            fs::write(
+                articles_dir.join(format!("note-{i:04}.md")),
+                format!("---\ntitle: Note {i}\n---\n"),
+            )
+            .unwrap();
+        }
+
+        let loader = FilesystemLoader::new(dir.path());
+        let cfg = articles_config(false, vec![]);
+        let slugs: Vec<String> = loader
+            .load_collection(&cfg)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|entry| entry.slug)
+            .collect();
+        let expected: Vec<String> = (0..600).map(|i| format!("note-{i:04}")).collect();
+        assert_eq!(slugs, expected);
+
+        // Two bad files in different batches: the first by name wins, as in a sequential scan.
+        for i in [90, 580] {
+            fs::write(
+                articles_dir.join(format!("note-{i:04}.md")),
+                format!("---\nid: [bad, {i}]\ntitle: Bad\n---\n"),
+            )
+            .unwrap();
+        }
+        let err = loader.load_collection(&cfg).await.unwrap_err();
+        assert!(err.to_string().contains("note-0090.md"), "{err}");
     }
 
     #[tokio::test]
