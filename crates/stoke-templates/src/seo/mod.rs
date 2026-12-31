@@ -10,7 +10,7 @@
 
 mod feeds;
 mod head;
-mod hreflang;
+pub(crate) mod hreflang;
 mod json_ld;
 
 #[cfg(test)]

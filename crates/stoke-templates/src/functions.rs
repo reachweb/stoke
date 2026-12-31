@@ -256,6 +256,7 @@ pub(crate) fn register_functions(
     env.add_function("nav", fn_nav);
     env.add_function("taxonomy", fn_taxonomy);
     env.add_function("global", fn_global);
+    env.add_function("translations", fn_translations);
     env.add_function("stoke_field", fn_stoke_field);
     env.add_function("stoke_block", fn_stoke_block);
 
@@ -537,6 +538,164 @@ fn fn_taxonomy(_state: &State<'_, '_>, handle: &str) -> Result<Value, Error> {
             ),
             ("terms".to_owned(), Value::from(term_values)),
         ])
+    })
+}
+
+/// Returns a deterministic list of localized links for the current page (or an explicit `entry`),
+/// ordered by `config.sites`.
+///
+/// Supports optional `entry=...` and `fallback="home"` (include sites lacking a translation by
+/// linking to their site home with `is_fallback: true` and `exists: false`).
+fn fn_translations(state: &State<'_, '_>, kwargs: Kwargs) -> Result<Value, Error> {
+    let explicit_entry: Option<Value> = kwargs.get("entry")?;
+    let fallback: Option<String> = kwargs.get("fallback")?;
+    kwargs.assert_all_used()?;
+
+    let fallback_home = match fallback.as_deref().map(str::trim) {
+        None | Some("") => false,
+        Some(mode) if mode.eq_ignore_ascii_case("home") => true,
+        Some(other) => {
+            return Err(Error::new(
+                ErrorKind::InvalidOperation,
+                format!("unsupported translations() fallback `{other}` (expected `\"home\"`)"),
+            ));
+        }
+    };
+
+    with_render_scope(|scope| {
+        let now = scope.effective_now();
+        let active_site = scope.site.as_str();
+
+        // 1. Explicit `entry` kwarg takes precedence.
+        if let Some(ref ev) = explicit_entry
+            && !ev.is_undefined()
+            && !ev.is_none()
+        {
+            if let Some(id) = ev
+                .get_attr("id")
+                .ok()
+                .and_then(|v| v.as_str().map(str::to_owned))
+                && let Some(entry) = scope.graph.entry(&id)
+            {
+                let items: Vec<Value> = crate::seo::hreflang::collect_entry_translations(
+                    &scope.graph,
+                    entry,
+                    active_site,
+                    scope.include_drafts,
+                    now,
+                    fallback_home,
+                )
+                .into_iter()
+                .map(crate::seo::hreflang::ResolvedTranslation::into_minijinja_value)
+                .collect();
+                return Value::from(items);
+            }
+            return Value::from(Vec::<Value>::new());
+        }
+
+        // 2. Current page entry from template state.
+        if let Some(ev) = state.lookup("entry")
+            && !ev.is_undefined()
+            && !ev.is_none()
+            && let Some(id) = ev
+                .get_attr("id")
+                .ok()
+                .and_then(|v| v.as_str().map(str::to_owned))
+            && let Some(entry) = scope.graph.entry(&id)
+        {
+            let items: Vec<Value> = crate::seo::hreflang::collect_entry_translations(
+                &scope.graph,
+                entry,
+                active_site,
+                scope.include_drafts,
+                now,
+                fallback_home,
+            )
+            .into_iter()
+            .map(crate::seo::hreflang::ResolvedTranslation::into_minijinja_value)
+            .collect();
+            return Value::from(items);
+        }
+
+        // 3. Taxonomy term archive page.
+        if let Some(tv) = state.lookup("term")
+            && !tv.is_undefined()
+            && !tv.is_none()
+            && let (Some(tax_handle), Some(slug)) = (
+                tv.get_attr("taxonomy")
+                    .ok()
+                    .and_then(|v| v.as_str().map(str::to_owned)),
+                tv.get_attr("slug")
+                    .ok()
+                    .and_then(|v| v.as_str().map(str::to_owned)),
+            )
+        {
+            let items: Vec<Value> = crate::seo::hreflang::collect_term_translations(
+                &scope.graph,
+                &tax_handle,
+                &slug,
+                active_site,
+                fallback_home,
+            )
+            .into_iter()
+            .map(crate::seo::hreflang::ResolvedTranslation::into_minijinja_value)
+            .collect();
+            return Value::from(items);
+        }
+
+        // 4. Collection archive page.
+        if let Some(cv) = state.lookup("collection")
+            && !cv.is_undefined()
+            && !cv.is_none()
+            && let Some(col_handle) = cv
+                .get_attr("handle")
+                .ok()
+                .and_then(|v| v.as_str().map(str::to_owned))
+        {
+            let items: Vec<Value> = crate::seo::hreflang::collect_collection_archive_translations(
+                &scope.graph,
+                &col_handle,
+                active_site,
+                fallback_home,
+            )
+            .into_iter()
+            .map(crate::seo::hreflang::ResolvedTranslation::into_minijinja_value)
+            .collect();
+            return Value::from(items);
+        }
+
+        // 5. Taxonomy index page.
+        if let Some(tv) = state.lookup("taxonomy")
+            && !tv.is_undefined()
+            && !tv.is_none()
+            && let Some(tax_handle) = tv
+                .get_attr("handle")
+                .ok()
+                .and_then(|v| v.as_str().map(str::to_owned))
+        {
+            let items: Vec<Value> = crate::seo::hreflang::collect_taxonomy_index_translations(
+                &scope.graph,
+                &tax_handle,
+                active_site,
+                fallback_home,
+            )
+            .into_iter()
+            .map(crate::seo::hreflang::ResolvedTranslation::into_minijinja_value)
+            .collect();
+            return Value::from(items);
+        }
+
+        // 6. Error / custom page without a matched CMS resource.
+        if fallback_home {
+            let items: Vec<Value> =
+                crate::seo::hreflang::collect_site_home_translations(&scope.graph, active_site)
+                    .into_iter()
+                    .map(crate::seo::hreflang::ResolvedTranslation::into_minijinja_value)
+                    .collect();
+            Value::from(items)
+        } else {
+            Value::from(Vec::<Value>::new())
+        }
     })
 }
 
@@ -3177,5 +3336,140 @@ sections:
                 .contains(r#"<link rel="canonical" href="https://syllaboom.example/en/support">"#),
             "got: {en_sup_html}"
         );
+    }
+
+    #[tokio::test]
+    async fn entry_translations_and_translations_helper_support_different_slugs_and_fallbacks() {
+        let dir = TempDir::new().unwrap();
+        let write = |rel: &str, body: &str| {
+            let p = dir.path().join(rel);
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            fs::write(p, body).unwrap();
+        };
+
+        write(
+            "blueprints/collections/pages/page.yaml",
+            r#"
+handle: page
+namespace: collections/pages
+title: Page
+sections:
+  main:
+    display: Main
+    fields:
+      - handle: title
+        display: Title
+        type: text
+        required: true
+        localizable: true
+"#,
+        );
+        write(
+            "content/collections/pages/collection.yaml",
+            "title: Pages\nroute: /{slug}\ntemplate: page.html\ndefault_blueprint: collections/pages/page\n",
+        );
+        write(
+            "content/collections/pages/el/ypostirixi.md",
+            "---\nid: sup_el\nblueprint: collections/pages/page\ntitle: Υποστήριξη\nslug: ypostirixi\nstatus: published\n---\n",
+        );
+        write(
+            "content/collections/pages/en/support.md",
+            "---\nid: sup_en\norigin_id: sup_el\nblueprint: collections/pages/page\ntitle: Support\nslug: support\nstatus: published\n---\n",
+        );
+        // Untranslated Greek-only page + draft English sibling (must stay hidden on public requests).
+        write(
+            "content/collections/pages/el/only-el.md",
+            "---\nid: only_el\nblueprint: collections/pages/page\ntitle: Μόνο Ελληνικά\nslug: only-el\nstatus: published\n---\n",
+        );
+        write(
+            "content/collections/pages/en/only-en-draft.md",
+            "---\nid: only_en_draft\norigin_id: only_el\nblueprint: collections/pages/page\ntitle: English Draft\nslug: only-en-draft\nstatus: draft\n---\n",
+        );
+        write(
+            "templates/page.html",
+            concat!(
+                "ENTRY=[{% for t in entry.translations %}{{ t.site }}:{{ t.locale }}:{{ t.uri }}:{{ t.is_current }}:{{ t.exists }}:{{ t.title }};{% endfor %}]|",
+                "FN=[{% for t in translations() %}{{ t.site }}:{{ t.uri }}:{{ t.is_current }};{% endfor %}]|",
+                "FB=[{% for t in translations(fallback='home') %}{{ t.site }}:{{ t.uri }}:{{ t.exists }}:{{ t.is_fallback }};{% endfor %}]"
+            ),
+        );
+        write(
+            "templates/errors/404.html",
+            "NF=[{% for t in translations(fallback='home') %}{{ t.site }}:{{ t.uri }}:{{ t.is_current }}:{{ t.is_fallback }};{% endfor %}]",
+        );
+
+        let mut cfg = StokeConfig::default();
+        cfg.sites = vec![
+            SiteConfig {
+                handle: "el".to_owned(),
+                name: "Ελληνικά".to_owned(),
+                locale: "el".to_owned(),
+                url_prefix: "/".to_owned(),
+                url: "https://syllaboom.example".to_owned(),
+                default: true,
+                fallback_site: None,
+            },
+            SiteConfig {
+                handle: "en".to_owned(),
+                name: "English".to_owned(),
+                locale: "en".to_owned(),
+                url_prefix: "/en".to_owned(),
+                url: "https://syllaboom.example".to_owned(),
+                default: false,
+                fallback_site: Some("el".to_owned()),
+            },
+        ];
+
+        let graph = Arc::new(ContentGraph::build(dir.path(), cfg).await.unwrap());
+        let engine = TemplateEngine::new(dir.path().join("templates")).unwrap();
+        let router = crate::SiteRouter::new();
+
+        let render = |path: &str, site: &str, local: &str, tpl: &str| -> String {
+            let resolved = router.resolve_request(&graph, "syllaboom.example", path, false);
+            let req = crate::CascadeRequest::from_uri("syllaboom.example", path);
+            let cascade = crate::DataCascade::assemble(&graph, &resolved, &req);
+            let mut base = IndexMap::new();
+            for (k, v) in cascade.variables() {
+                base.insert(k.clone(), Value::from_serialize(v));
+            }
+            let lazy_entry = match &resolved {
+                crate::RouteMatch::Entry { entry, .. } => Some(Arc::new(
+                    crate::lazy_entry::LazyEntry::new(Arc::clone(&graph), Arc::clone(entry)),
+                )),
+                _ => None,
+            };
+            let ctx = Value::from_object(crate::LazyCascadeContext::new(base, lazy_entry));
+            engine
+                .render_with_graph(tpl, ctx, RenderScope::new(Arc::clone(&graph), site, local))
+                .unwrap()
+        };
+
+        // 1. Translated page with different slugs across el (`/ypostirixi`) and en (`/en/support`).
+        let en_html = render("/en/support", "en", "/support", "page.html");
+        assert!(
+            en_html.contains(
+                "ENTRY=[el:el:/ypostirixi:False:True:Υποστήριξη;en:en:/en/support:True:True:Support;]"
+            ),
+            "got: {en_html}"
+        );
+        assert!(
+            en_html.contains("FN=[el:/ypostirixi:False;en:/en/support:True;]"),
+            "got: {en_html}"
+        );
+
+        // 2. Untranslated entry (draft English sibling hidden on public render); fallback='home' links `/en`.
+        let only_el_html = render("/only-el", "el", "/only-el", "page.html");
+        assert!(
+            only_el_html.contains("FN=[el:/only-el:True;]"),
+            "draft sibling must not appear in public translations(): {only_el_html}"
+        );
+        assert!(
+            only_el_html.contains("FB=[el:/only-el:True:False;en:/en:False:True;]"),
+            "fallback='home' should fall back to /en: {only_el_html}"
+        );
+
+        // 3. 404 page with fallback='home' returns site home links.
+        let nf_html = render("/en/nope", "en", "/nope", "errors/404.html");
+        assert_eq!(nf_html, "NF=[el:/:False:True;en:/en:True:True;]");
     }
 }

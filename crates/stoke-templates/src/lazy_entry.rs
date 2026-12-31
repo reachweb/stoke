@@ -982,6 +982,28 @@ impl Object for LazyEntry {
             )),
             "updated_by" => Some(opt_str(self.entry.updated_by.as_deref())),
             "content_hash" => Some(Value::from(self.entry.content_hash.as_str())),
+            "translations" => {
+                let (active_site, include_drafts, now) = with_optional_render_scope(|scope| {
+                    (
+                        scope.site.clone(),
+                        scope.include_drafts,
+                        scope.effective_now(),
+                    )
+                })
+                .unwrap_or_else(|| (self.entry.site.clone(), false, chrono::Utc::now()));
+                let items: Vec<Value> = crate::seo::hreflang::collect_entry_translations(
+                    &self.graph,
+                    &self.entry,
+                    &active_site,
+                    include_drafts,
+                    now,
+                    false,
+                )
+                .into_iter()
+                .map(crate::seo::hreflang::ResolvedTranslation::into_minijinja_value)
+                .collect();
+                Some(Value::from(items))
+            }
             "title" => Some(match self.graph.resolve_entry_field(&self.entry, "title") {
                 FieldValue::String(s) if !s.is_empty() => Value::from(s),
                 _ => Value::from(()),
@@ -1469,8 +1491,10 @@ impl Object for LazyCascadeContext {
             return self.base.get(key).cloned();
         }
 
-        // 4. Promoted entry fields (skipping `"raw"` which stays scoped at `entry.raw`).
+        // 4. Promoted entry fields (skipping `"raw"` and `"translations"` which stay scoped on
+        //    `entry.*` so the global `translations()` helper is never shadowed).
         if key != "raw"
+            && key != "translations"
             && let Some(entry) = &self.entry
             && let Some(val) = entry.get_value_by_str(key)
         {
@@ -1488,7 +1512,7 @@ impl Object for LazyCascadeContext {
             // non-inheritable system metadata owned exclusively by the entry itself.
             let is_non_inheritable_system_key = matches!(
                 key,
-                "body_html" | "uri" | "published_at" | "origin_id" | "updated_by"
+                "body_html" | "uri" | "local_uri" | "published_at" | "origin_id" | "updated_by"
             );
             if !is_non_inheritable_system_key
                 && val.is_none()

@@ -331,6 +331,7 @@ Merged from lowest to highest priority (protected keys `config`, `site`, `global
 | `nav` | `nav(handle)` | Returns resolved navigation nodes with `is_current` / `is_parent` |
 | `taxonomy` | `taxonomy(handle)` | Returns taxonomy metadata and terms with visible entry counts |
 | `global` | `global(handle)` | Returns the resolved global set map |
+| `translations` | `translations(entry=none, fallback=none)` | Returns sibling language links in `config.sites` order (`site`, `locale`, `name`, `uri`, `url`, `is_current`, `exists`, `is_fallback`, `title`, `slug`); also exposed as `entry.translations` |
 | `picture` | `picture(asset, preset="hero", sizes="100vw", class="", loading="lazy", alt=none, widths=[...])` | Emits responsive `<picture>` with AVIF & WebP `<source>`, fallback `<img>`, intrinsic dimensions, and sidecar `alt` |
 | `render_blocks` | `render_blocks(entry.blocks)` | Dispatches enabled Replicator/Aesop blocks to `templates/blocks/<type>.html` (read block fields as `values.<field>`); auto-instruments root tags during CP Live Preview |
 | `stoke_field` | `stoke_field(path, label=none)` | Emits preview-only `data-stoke-field` (and optional `data-stoke-label`) in CP Live Preview; nothing on public SSR, static export, or MCP previews |
