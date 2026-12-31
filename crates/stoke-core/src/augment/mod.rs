@@ -1029,7 +1029,7 @@ fn read_asset_sidecar_from_safe(
         caption: lookup_str("caption"),
         width: lookup_u32("width"),
         height: lookup_u32("height"),
-        mime_type: lookup_str("mime_type"),
+        mime_type: lookup_str("mime_type").or_else(|| lookup_str("mime")),
         focal_point: focal_val.and_then(parse_focal_point),
     })
 }
@@ -1070,34 +1070,7 @@ fn parse_focal_point(val: &Value) -> Option<(f64, f64)> {
 }
 
 fn infer_mime_from_extension(path: &Path) -> Option<String> {
-    let ext = path.extension()?.to_str()?.to_ascii_lowercase();
-    let mime = match ext.as_str() {
-        "jpg" | "jpeg" => "image/jpeg",
-        "png" => "image/png",
-        "gif" => "image/gif",
-        "webp" => "image/webp",
-        "avif" => "image/avif",
-        "svg" => "image/svg+xml",
-        "ico" => "image/x-icon",
-        "pdf" => "application/pdf",
-        "mp4" => "video/mp4",
-        "webm" => "video/webm",
-        "mp3" => "audio/mpeg",
-        "wav" => "audio/wav",
-        "json" => "application/json",
-        "txt" => "text/plain",
-        "md" => "text/markdown",
-        "html" | "htm" => "text/html",
-        "css" => "text/css",
-        "js" | "mjs" => "application/javascript",
-        "xml" => "application/xml",
-        "zip" => "application/zip",
-        "csv" => "text/csv",
-        "woff" => "font/woff",
-        "woff2" => "font/woff2",
-        _ => return None,
-    };
-    Some(mime.to_owned())
+    crate::media::infer_mime_from_extension(path).map(str::to_owned)
 }
 
 fn extract_string_array_config(config: &IndexMap<String, Value>, key: &str) -> Vec<String> {

@@ -93,36 +93,7 @@ pub(crate) fn is_raster_image_mime(mime: &str) -> bool {
 }
 
 pub(crate) fn guess_content_type(path: &str) -> Option<&'static str> {
-    let ext = Path::new(path)
-        .extension()
-        .and_then(|ext| ext.to_str())?
-        .to_ascii_lowercase();
-
-    match ext.as_str() {
-        "avif" => Some("image/avif"),
-        "css" => Some("text/css"),
-        "flac" => Some("audio/flac"),
-        "gif" => Some("image/gif"),
-        "html" | "htm" => Some("text/html"),
-        "jpg" | "jpeg" => Some("image/jpeg"),
-        "js" | "mjs" => Some("text/javascript"),
-        "json" => Some("application/json"),
-        "m4a" => Some("audio/mp4"),
-        "md" | "markdown" => Some("text/markdown"),
-        "mp3" => Some("audio/mpeg"),
-        "mp4" | "m4v" => Some("video/mp4"),
-        "ogg" | "oga" | "opus" => Some("audio/ogg"),
-        "pdf" => Some("application/pdf"),
-        "png" => Some("image/png"),
-        "svg" => Some("image/svg+xml"),
-        "txt" => Some("text/plain"),
-        "wav" => Some("audio/wav"),
-        "weba" => Some("audio/webm"),
-        "webm" => Some("video/webm"),
-        "webp" => Some("image/webp"),
-        "xml" => Some("application/xml"),
-        _ => None,
-    }
+    stoke_core::media::infer_mime_from_extension(Path::new(path))
 }
 
 fn detect_executable_or_script(bytes: &[u8]) -> Option<&'static str> {
@@ -196,7 +167,7 @@ fn detect_supported_magic(bytes: &[u8], file_name: &str) -> Option<&'static str>
     if let Some(webm_mime) = detect_ebml_webm(bytes, file_name) {
         return Some(webm_mime);
     }
-    if let Some(bmff_mime) = detect_iso_bmff(bytes) {
+    if let Some(bmff_mime) = detect_iso_bmff(bytes, file_name) {
         return Some(bmff_mime);
     }
     if bytes.starts_with(b"%PDF-") {
@@ -660,7 +631,7 @@ fn decode_ebml_uint(slice: &[u8]) -> Option<u64> {
     Some(val)
 }
 
-fn detect_iso_bmff(bytes: &[u8]) -> Option<&'static str> {
+fn detect_iso_bmff(bytes: &[u8], file_name: &str) -> Option<&'static str> {
     if bytes.len() < 12 || &bytes[4..8] != b"ftyp" {
         return None;
     }
@@ -687,11 +658,22 @@ fn detect_iso_bmff(bytes: &[u8]) -> Option<&'static str> {
         return Some("image/avif");
     }
     // FFmpeg / iOS / TTS `.m4a` files frequently use major brand `isom`/`mp42` with compatible
-    // brand `M4A ` and no video codec/container brands.
-    if brands.iter().any(|b| matches!(*b, b"M4A " | b"M4B "))
-        && !brands
+    // brand `M4A ` (or only `isom`/`iso2`/`mp42`) and no video codec/container brands.
+    let has_video_brand = brands
+        .iter()
+        .any(|b| matches!(*b, b"M4V " | b"avc1" | b"hvc1" | b"hev1" | b"qt  "));
+    if brands.iter().any(|b| matches!(*b, b"M4A " | b"M4B ")) && !has_video_brand {
+        return Some("audio/mp4");
+    }
+    let ext_is_m4a = Path::new(file_name)
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("m4a") || e.eq_ignore_ascii_case("m4b"));
+    if ext_is_m4a
+        && !has_video_brand
+        && brands
             .iter()
-            .any(|b| matches!(*b, b"M4V " | b"avc1" | b"hvc1" | b"hev1" | b"qt  "))
+            .any(|b| matches!(*b, b"isom" | b"mp41" | b"mp42" | b"iso2"))
     {
         return Some("audio/mp4");
     }
@@ -833,9 +815,36 @@ fn extension_matches_mime(ext: &str, mime: &str) -> bool {
         "audio/ogg" => matches!(ext, "ogg" | "oga" | "opus"),
         "audio/flac" => ext == "flac",
         "audio/mpeg" => ext == "mp3",
-        "audio/mp4" => matches!(ext, "m4a" | "mp4"),
+        "audio/mp4" => matches!(ext, "m4a" | "m4b" | "mp4"),
         "audio/webm" => matches!(ext, "weba" | "webm"),
         "video/webm" => ext == "webm",
         _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sniffs_isom_branded_m4a_as_audio_mp4() {
+        // ftyp box with major brand `isom` and compatible brands `isom`, `iso2`, `mp41` (no video brands).
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&28u32.to_be_bytes());
+        bytes.extend_from_slice(b"ftyp");
+        bytes.extend_from_slice(b"isom");
+        bytes.extend_from_slice(&512u32.to_be_bytes());
+        bytes.extend_from_slice(b"isom");
+        bytes.extend_from_slice(b"iso2");
+        bytes.extend_from_slice(b"mp41");
+
+        assert_eq!(
+            sniff_mime_type(&bytes, "voice.m4a").unwrap(),
+            "audio/mp4"
+        );
+        assert_eq!(
+            sniff_mime_type(&bytes, "clip.mp4").unwrap(),
+            "video/mp4"
+        );
     }
 }

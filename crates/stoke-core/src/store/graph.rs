@@ -2746,42 +2746,15 @@ fn read_asset_sidecar_mime(disk_root: &Path, asset_rel: &Path) -> Option<String>
     }
     let text = String::from_utf8(buf).ok()?;
     let parsed: Value = serde_saphyr::from_str_with_options(&text, model_yaml_options()).ok()?;
-    parsed
-        .as_object()?
-        .get("mime_type")
+    let obj = parsed.as_object()?;
+    obj.get("mime_type")
+        .or_else(|| obj.get("mime"))
         .and_then(Value::as_str)
         .map(str::to_owned)
 }
 
 fn infer_mime_from_extension(path: &Path) -> Option<String> {
-    let ext = path.extension()?.to_str()?.to_ascii_lowercase();
-    let mime = match ext.as_str() {
-        "jpg" | "jpeg" => "image/jpeg",
-        "png" => "image/png",
-        "gif" => "image/gif",
-        "webp" => "image/webp",
-        "avif" => "image/avif",
-        "svg" => "image/svg+xml",
-        "ico" => "image/x-icon",
-        "pdf" => "application/pdf",
-        "mp4" => "video/mp4",
-        "webm" => "video/webm",
-        "mp3" => "audio/mpeg",
-        "wav" => "audio/wav",
-        "json" => "application/json",
-        "txt" => "text/plain",
-        "md" => "text/markdown",
-        "html" | "htm" => "text/html",
-        "css" => "text/css",
-        "js" | "mjs" => "application/javascript",
-        "xml" => "application/xml",
-        "zip" => "application/zip",
-        "csv" => "text/csv",
-        "woff" => "font/woff",
-        "woff2" => "font/woff2",
-        _ => return None,
-    };
-    Some(mime.to_owned())
+    crate::media::infer_mime_from_extension(path).map(str::to_owned)
 }
 
 #[cfg(test)]
@@ -3310,9 +3283,18 @@ Hello body!
             );
         }
 
-        // ReferentialLookup::asset_info checks sidecar & extension fallback
+        // ReferentialLookup::asset_info checks sidecar & extension fallback (including audio like .m4a)
         let info = graph.asset_info("public", "heroes/cover.jpg").unwrap();
         assert_eq!(info.mime_type.as_deref(), Some("image/jpeg"));
+        write(
+            dir.path(),
+            "storage/app/public/assets/audio/pronunciation.m4a",
+            "dummy-m4a",
+        );
+        let audio_info = graph
+            .asset_info("public", "audio/pronunciation.m4a")
+            .unwrap();
+        assert_eq!(audio_info.mime_type.as_deref(), Some("audio/mp4"));
         assert!(graph.asset_info("public", "../outside.jpg").is_none());
         assert!(graph.asset_info("public", "heroes/missing.jpg").is_none());
 
@@ -3694,6 +3676,72 @@ sections:
                 Some("prod_a"),
             ),
             Some("prod_b".to_owned())
+        );
+    }
+
+    #[tokio::test]
+    async fn audio_asset_without_sidecar_passes_allowed_mime_types_wildcard() {
+        let dir = TempDir::new().unwrap();
+        write(
+            dir.path(),
+            "blueprints/collections/lessons/lesson.yaml",
+            r#"
+handle: lesson
+namespace: collections/lessons
+title: Lesson
+sections:
+  main:
+    display: Main
+    fields:
+      - handle: title
+        display: Title
+        type: text
+        required: true
+      - handle: pronunciation
+        display: Pronunciation
+        type: asset
+        required: true
+        validate:
+          - rule: allowed_mime_types
+            types:
+              - "audio/*"
+"#,
+        );
+        write(
+            dir.path(),
+            "content/collections/lessons/collection.yaml",
+            "title: Lessons\nroute: /lessons/{slug}\ndefault_blueprint: collections/lessons/lesson\n",
+        );
+        write(
+            dir.path(),
+            "storage/app/public/assets/audio/word.m4a",
+            "dummy-m4a-without-sidecar",
+        );
+        write(
+            dir.path(),
+            "content/collections/lessons/alpha.md",
+            r#"---
+id: 01JAUDIO000000000000000001
+blueprint: collections/lessons/lesson
+title: Alpha
+slug: alpha
+status: published
+pronunciation: audio/word.m4a
+---
+"#,
+        );
+
+        let graph = ContentGraph::build(dir.path(), StokeConfig::default())
+            .await
+            .unwrap();
+        let errors: Vec<_> = graph
+            .validation_issues
+            .iter()
+            .filter(|d| d.severity == DiagnosticSeverity::Error)
+            .collect();
+        assert!(
+            errors.is_empty(),
+            "expected .m4a without sidecar to satisfy allowed_mime_types [audio/*], got: {errors:#?}"
         );
     }
 }

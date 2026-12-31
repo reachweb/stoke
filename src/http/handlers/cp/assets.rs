@@ -403,34 +403,11 @@ fn asset_category_for_mime(mime: &str) -> &'static str {
 }
 
 pub(crate) fn guess_mime_from_filename(filename: &str) -> &'static str {
-    let ext = Path::new(filename)
-        .extension()
-        .and_then(|e| e.to_str())
-        .map(str::to_ascii_lowercase);
-    match ext.as_deref() {
-        Some("jpg" | "jpeg") => "image/jpeg",
-        Some("png") => "image/png",
-        Some("webp") => "image/webp",
-        Some("avif") => "image/avif",
-        Some("gif") => "image/gif",
-        Some("svg") => "image/svg+xml",
-        Some("ico") => "image/x-icon",
-        Some("pdf") => "application/pdf",
-        Some("txt") => "text/plain; charset=utf-8",
-        Some("csv") => "text/csv; charset=utf-8",
-        Some("json") => "application/json",
-        Some("zip") => "application/zip",
-        Some("woff") => "font/woff",
-        Some("woff2") => "font/woff2",
-        Some("mp4") => "video/mp4",
-        Some("webm") => "video/webm",
-        Some("mov") => "video/quicktime",
-        Some("mp3") => "audio/mpeg",
-        Some("wav") => "audio/wav",
-        Some("m4a") => "audio/mp4",
-        Some("ogg") => "audio/ogg",
-        Some("flac") => "audio/flac",
-        _ => "application/octet-stream",
+    match stoke_core::media::infer_mime_from_extension(Path::new(filename)) {
+        Some("text/plain") => "text/plain; charset=utf-8",
+        Some("text/csv") => "text/csv; charset=utf-8",
+        Some(mime) => mime,
+        None => "application/octet-stream",
     }
 }
 
