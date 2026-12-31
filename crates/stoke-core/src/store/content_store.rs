@@ -1055,17 +1055,27 @@ impl ContentStore {
                 }
             }
 
-            // Per R1.1 §1.3, strip local overrides on non-localizable fields when saving a
-            // localized entry (`origin_id.is_some()`). `slug` is always per-site/localizable.
+            // Per R1.1 §1.3, strip local overrides on non-localizable fields (and non-localizable
+            // child/block fields inside partially localizable containers) when saving a localized
+            // entry (`origin_id.is_some()`). `slug` is always per-site/localizable.
             if input.origin_id.is_some()
                 && let Some(resolved) = current.resolved_fields_for_blueprint(bp)
             {
-                let non_localizable: HashSet<&str> = resolved
+                let field_map: HashMap<&str, &crate::schema::FieldDefinition> = resolved
                     .iter()
-                    .filter(|rf| !rf.field.localizable && rf.field.handle != "slug")
-                    .map(|rf| rf.field.handle.as_str())
+                    .map(|rf| (rf.field.handle.as_str(), &rf.field))
                     .collect();
-                data.retain(|k, _| !non_localizable.contains(k.as_str()));
+                let mut next_data = IndexMap::with_capacity(data.len());
+                for (k, v) in data {
+                    if let Some(def) = field_map.get(k.as_str()) {
+                        if let Some(kept) = current.strip_non_localizable_override(def, &v) {
+                            next_data.insert(k, kept);
+                        }
+                    } else {
+                        next_data.insert(k, v);
+                    }
+                }
+                data = next_data;
             }
 
             data

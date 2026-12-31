@@ -2051,7 +2051,23 @@ async fn build_editor_payload(
             origin_updated_by: None,
             non_localizable_fields: all_fields
                 .iter()
-                .filter(|f| !f.localizable && f.handle != "slug")
+                .filter(|f| {
+                    !f.localizable
+                        && f.handle != "slug"
+                        && !graph
+                            .blueprints
+                            .get(&blueprint_dto.key)
+                            .and_then(|bp| {
+                                bp.resolve_fields(&graph.fieldsets, &graph.blocks)
+                                    .ok()
+                                    .and_then(|r| {
+                                        r.into_iter()
+                                            .find(|rf| rf.field.handle == f.handle)
+                                            .map(|rf| graph.field_has_nested_localizable(&rf.field))
+                                    })
+                            })
+                            .unwrap_or(false)
+                })
                 .map(|f| f.handle.clone())
                 .collect(),
             outdated_fields: Vec::new(),

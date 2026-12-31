@@ -508,9 +508,20 @@ pub(crate) async fn load_localization_context_for_entry(
     cp_prefix: &str,
 ) -> EntryLocalizationDto {
     let config = state.content_store.config();
+    let nested_localizable: std::collections::HashSet<String> = graph
+        .blueprint_for_entry(entry)
+        .and_then(|bp| bp.resolve_fields(&graph.fieldsets, &graph.blocks).ok())
+        .map(|resolved| {
+            resolved
+                .into_iter()
+                .filter(|rf| graph.field_has_nested_localizable(&rf.field))
+                .map(|rf| rf.field.handle)
+                .collect()
+        })
+        .unwrap_or_default();
     let non_localizable_fields: Vec<String> = fields
         .iter()
-        .filter(|f| !f.localizable && f.handle != "slug")
+        .filter(|f| !f.localizable && f.handle != "slug" && !nested_localizable.contains(&f.handle))
         .map(|f| f.handle.clone())
         .collect();
 

@@ -474,7 +474,7 @@ pub fn extract_localizable_source(
                 blueprint_declares_slug = true;
                 continue;
             }
-            if !rf.field.localizable {
+            if !graph.field_is_effectively_localizable(&rf.field) {
                 continue;
             }
             localizable_handles.push(handle.clone());

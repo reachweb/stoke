@@ -723,6 +723,129 @@ pub struct ResolvedField {
 }
 
 impl FieldDefinition {
+    /// Resolves inline and fieldset-imported child fields of a [`FieldType::Group`] field.
+    ///
+    /// Returns an empty `Vec` for non-group fields or malformed configs.
+    #[must_use]
+    pub fn resolve_group_children(
+        &self,
+        fieldsets: &HashMap<String, Arc<Fieldset>>,
+        blocks: &HashMap<String, Arc<Blueprint>>,
+    ) -> Vec<Self> {
+        if self.field_type != FieldType::Group {
+            return Vec::new();
+        }
+        let Ok(raw_entries) = parse_group_entries(&self.handle, &self.config) else {
+            return Vec::new();
+        };
+        let mut resolved = Vec::new();
+        let mut seen = HashMap::new();
+        let mut active_fieldsets = Vec::new();
+        let mut active_blocks = Vec::new();
+        let group_scope = format!("group '{}'", self.handle);
+        let source = format!("group '{}' (inline)", self.handle);
+        if expand_entries_into(
+            &raw_entries,
+            &group_scope,
+            &self.handle,
+            SectionPlacement::Main,
+            "",
+            &source,
+            fieldsets,
+            blocks,
+            &mut active_fieldsets,
+            &mut active_blocks,
+            0,
+            1,
+            &mut seen,
+            &mut resolved,
+        )
+        .is_err()
+        {
+            return Vec::new();
+        }
+        resolved.into_iter().map(|rf| rf.field).collect()
+    }
+
+    /// Returns `true` when this container field (`group`, `replicator`, or `aesop`) has at least
+    /// one nested descendant field marked `localizable: true`.
+    #[must_use]
+    pub fn has_nested_localizable(
+        &self,
+        fieldsets: &HashMap<String, Arc<Fieldset>>,
+        blocks: &HashMap<String, Arc<Blueprint>>,
+    ) -> bool {
+        let mut visited_blocks = HashSet::new();
+        self.has_nested_localizable_inner(fieldsets, blocks, 0, &mut visited_blocks)
+    }
+
+    fn has_nested_localizable_inner(
+        &self,
+        fieldsets: &HashMap<String, Arc<Fieldset>>,
+        blocks: &HashMap<String, Arc<Blueprint>>,
+        depth: usize,
+        visited_blocks: &mut HashSet<String>,
+    ) -> bool {
+        if depth >= MAX_NESTING_DEPTH {
+            return false;
+        }
+        match self.field_type {
+            FieldType::Group => self
+                .resolve_group_children(fieldsets, blocks)
+                .iter()
+                .any(|child| {
+                    child.localizable
+                        || child.has_nested_localizable_inner(
+                            fieldsets,
+                            blocks,
+                            depth + 1,
+                            visited_blocks,
+                        )
+                }),
+            FieldType::Replicator | FieldType::Aesop => {
+                let key = if self.field_type == FieldType::Replicator {
+                    "blocks"
+                } else {
+                    "sets"
+                };
+                let allowed: Vec<String> = match extract_handle_list(&self.handle, &self.config, key)
+                {
+                    Ok(Some(list)) => list,
+                    Ok(None) => blocks.keys().cloned().collect(),
+                    Err(_) => return false,
+                };
+                for handle in allowed {
+                    let Some(block_bp) = blocks.get(&handle) else {
+                        continue;
+                    };
+                    if !visited_blocks.insert(handle.clone()) {
+                        continue;
+                    }
+                    let found = block_bp
+                        .resolve_fields(fieldsets, blocks)
+                        .ok()
+                        .is_some_and(|fields| {
+                            fields.iter().any(|rf| {
+                                rf.field.localizable
+                                    || rf.field.has_nested_localizable_inner(
+                                        fieldsets,
+                                        blocks,
+                                        depth + 1,
+                                        visited_blocks,
+                                    )
+                            })
+                        });
+                    visited_blocks.remove(&handle);
+                    if found {
+                        return true;
+                    }
+                }
+                false
+            }
+            _ => false,
+        }
+    }
+
     /// Evaluates field visibility (`show_when` && `!hide_when`) against a root data map.
     #[must_use]
     pub fn is_visible(&self, data: &IndexMap<String, FieldValue>) -> bool {
