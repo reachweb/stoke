@@ -1005,7 +1005,7 @@ export default function BlueprintEditPage() {
                 activeSection="blueprints"
                 noMainScroll
                 contentClassName="p-0"
-                customTopBar={({ userMenu }) => (
+                customTopBar={({ userMenu, viewSiteLink }) => (
                     <div className="flex h-[52px] w-full flex-1 items-center justify-between gap-3">
                         <div className="flex min-w-0 items-center gap-2.5">
                             <Link
@@ -1100,6 +1100,8 @@ export default function BlueprintEditPage() {
                                 </Kbd>
                             </Button>
 
+                            {/* The builder bar already fills a phone-width screen. */}
+                            <div className="hidden md:flex">{viewSiteLink}</div>
                             {userMenu}
                         </div>
                     </div>

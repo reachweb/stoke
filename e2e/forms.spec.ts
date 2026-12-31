@@ -27,6 +27,9 @@ test('creates a form, configures Automagic URL, submits publicly, triages & expo
     expect(existsSync(sitePath('blueprints/forms/e2e_contact.yaml'))).toBe(true);
     expect(siteFile('content/forms/e2e_contact.yaml')).toContain('handle: e2e_contact');
 
+    // The workspace's own top bar keeps the link to the public homepage.
+    await expect(page.getByRole('link', { name: /^View site,/ })).toBeInViewport({ ratio: 1 });
+
     // 3. Save from the 3-panel Builder.
     await page.getByRole('button', { name: /^Save/ }).first().click();
     await expect(
