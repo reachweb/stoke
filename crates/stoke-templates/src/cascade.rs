@@ -687,13 +687,21 @@ pub(crate) fn resolve_nav_node(
             entry
                 .uri
                 .as_deref()
-                .map(|uri| prefix_site_url(&site.url_prefix, uri))
+                .map(|uri| {
+                    let prefixed = prefix_site_url(&site.url_prefix, uri);
+                    stoke_core::store::graph::apply_trailing_slash(
+                        &prefixed,
+                        graph.config.trailing_slash,
+                    )
+                })
                 .or_else(|| node.url.clone())
         } else {
             node.url.clone()
         }
     } else {
-        node.url.clone()
+        node.url.as_deref().map(|raw| {
+            apply_trailing_slash_to_nav_url(raw, graph.config.trailing_slash)
+        })
     };
 
     let is_current = resolved_url
@@ -738,6 +746,23 @@ pub(crate) fn resolve_nav_node(
         is_parent,
         children,
     })
+}
+
+fn apply_trailing_slash_to_nav_url(
+    raw: &str,
+    mode: stoke_core::config::TrailingSlashMode,
+) -> String {
+    if mode == stoke_core::config::TrailingSlashMode::Never {
+        return raw.to_owned();
+    }
+    let trimmed = raw.trim();
+    if !trimmed.starts_with('/') || trimmed.starts_with("//") {
+        return raw.to_owned();
+    }
+    let split_idx = trimmed.find(['?', '#']).unwrap_or(trimmed.len());
+    let (path, suffix) = trimmed.split_at(split_idx);
+    let formatted = stoke_core::store::graph::apply_trailing_slash(path, mode);
+    format!("{formatted}{suffix}")
 }
 
 pub(crate) fn prefix_site_url(site_url_prefix: &str, entry_uri: &str) -> String {

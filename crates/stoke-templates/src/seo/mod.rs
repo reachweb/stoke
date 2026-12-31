@@ -146,8 +146,12 @@ pub(crate) fn site_origin(site: &SiteConfig) -> String {
 }
 
 /// Joins a site's canonical URL + `url_prefix` + site-local path into an absolute URL without
-/// double slashes or double prefixes.
-pub(crate) fn join_site_page_url(site: &SiteConfig, raw_local_path: &str) -> String {
+/// double slashes or double prefixes, applying `trailing_slash` policy.
+pub(crate) fn join_site_page_url_with_mode(
+    site: &SiteConfig,
+    raw_local_path: &str,
+    trailing_slash: stoke_core::config::TrailingSlashMode,
+) -> String {
     let origin = site_origin(site);
     let local_path = normalize_request_path(raw_local_path);
     let prefix = normalize_uri(&site.url_prefix);
@@ -160,12 +164,19 @@ pub(crate) fn join_site_page_url(site: &SiteConfig, raw_local_path: &str) -> Str
     } else {
         prefix_site_url(&prefix, &local_path)
     };
+    let formatted_path = stoke_core::store::graph::apply_trailing_slash(&full_path, trailing_slash);
 
     if origin.is_empty() {
-        full_path
+        formatted_path
     } else {
-        format!("{origin}{full_path}")
+        format!("{origin}{formatted_path}")
     }
+}
+
+/// Joins a site's canonical URL + `url_prefix` + site-local path into an absolute URL without
+/// double slashes or double prefixes (default `Never` trailing-slash policy).
+pub(crate) fn join_site_page_url(site: &SiteConfig, raw_local_path: &str) -> String {
+    join_site_page_url_with_mode(site, raw_local_path, stoke_core::config::TrailingSlashMode::Never)
 }
 
 /// Joins a root-mounted asset URL (`/img/og/...`) with the site origin, leaving already-absolute

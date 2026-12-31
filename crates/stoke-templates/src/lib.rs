@@ -50,8 +50,9 @@ pub use seo::{
 };
 pub use static_export::{
     RenderedStaticImage, StaticBrokenLink, StaticExportError, StaticExportOptions,
-    StaticExportReport, StaticExporter, StaticImageRenderer, StaticImageRequest,
-    parse_srcset_urls, uri_to_static_html_path, validate_and_prepare_out_dir,
+    StaticExportReport, StaticExporter, StaticHtmlStyle, StaticImageRenderer, StaticImageRequest,
+    parse_srcset_urls, uri_to_static_html_path, uri_to_static_html_path_with_style,
+    validate_and_prepare_out_dir,
 };
 pub use vite::{
     DEFAULT_SITE_BUILD_DIR, SiteViteResolver, VITE_MANIFEST_MISSING_PREFIX,

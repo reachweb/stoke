@@ -1012,3 +1012,179 @@ async fn static_export_discovers_audio_video_data_attrs_download_links_json_ld_a
         "expected missing audio and data-wide assets to be reported, got: {broken_targets:?}"
     );
 }
+
+#[tokio::test]
+async fn static_export_supports_file_html_style_and_trailing_slash_always_consistently() {
+    let workspace = TempDir::new().expect("workspace");
+    let root = workspace.path();
+    let dist_dir = TempDir::new().expect("dist dir");
+
+    write_file(
+        root,
+        "config/stoke.yaml",
+        r#"
+sites:
+  - handle: el
+    name: Ελληνικά
+    locale: el
+    url_prefix: /
+    url: https://pages.example.com
+    default: true
+  - handle: en
+    name: English
+    locale: en
+    url_prefix: /en
+    url: https://pages.example.com
+    fallback_site: el
+"#,
+    );
+    write_file(
+        root,
+        "content/collections/home/collection.yaml",
+        "title: Home\nroute: /\ntemplate: page.html\n",
+    );
+    write_file(
+        root,
+        "content/collections/pages/collection.yaml",
+        "title: Pages\nroute: /{slug}\ntemplate: page.html\n",
+    );
+    write_file(
+        root,
+        "content/collections/home/el/home.md",
+        "---\nid: h_el\nslug: home\nstatus: published\ntitle: Αρχική\n---\n",
+    );
+    write_file(
+        root,
+        "content/collections/home/en/home.md",
+        "---\nid: h_en\norigin_id: h_el\nslug: home\nstatus: published\ntitle: Home\n---\n",
+    );
+    write_file(
+        root,
+        "content/collections/pages/el/support.md",
+        "---\nid: s_el\nslug: support\nstatus: published\ntitle: Υποστήριξη\n---\n",
+    );
+    write_file(
+        root,
+        "content/collections/pages/en/support.md",
+        "---\nid: s_en\norigin_id: s_el\nslug: support\nstatus: published\ntitle: Support\n---\n",
+    );
+    write_file(
+        root,
+        "templates/page.html",
+        r#"<!doctype html>
+<html>
+<head>{{ seo_head() }}</head>
+<body>
+  <h1>{{ entry.title }}</h1>
+  {% for p in collection('pages') %}<a class="page-link" href="{{ p.uri }}">{{ p.title }}</a>{% endfor %}
+  {% for t in translations() %}<a class="lang-link" href="{{ t.uri }}">{{ t.name }}</a>{% endfor %}
+</body>
+</html>"#,
+    );
+
+    // 1. Default `trailing_slash: never` + `--html-style file` (Cloudflare Pages flat HTML).
+    let cfg_never =
+        stoke_core::config::StokeConfig::load_from_file_or_default(root.join("config/stoke.yaml"))
+            .unwrap();
+    let state_never = AppState::from_config(root, cfg_never);
+    let file_dist = dist_dir.path().join("dist-file");
+    let report_file = StaticExporter::new(
+        state_never.content_store.load(),
+        Arc::clone(&state_never.templates),
+        Arc::clone(&state_never.site_router),
+        Arc::clone(&state_never.config),
+        &file_dist,
+    )
+    .with_options(
+        StaticExportOptions::default()
+            .with_clean(true)
+            .with_html_style(stoke_templates::StaticHtmlStyle::File)
+            .with_workspace_root(root),
+    )
+    .export()
+    .await
+    .expect("file-style export should succeed");
+    assert!(
+        report_file.broken_links.is_empty(),
+        "unexpected broken links in file style: {:#?}",
+        report_file.broken_links
+    );
+    assert!(file_dist.join("index.html").is_file());
+    assert!(file_dist.join("support.html").is_file());
+    assert!(file_dist.join("en.html").is_file());
+    assert!(file_dist.join("en/support.html").is_file());
+    assert!(!file_dist.join("support/index.html").exists());
+    let en_sup_file_html = fs::read_to_string(file_dist.join("en/support.html")).unwrap();
+    assert!(
+        en_sup_file_html.contains(r#"<link rel="canonical" href="https://pages.example.com/en/support">"#),
+        "got: {en_sup_file_html}"
+    );
+
+    // 2. `trailing_slash: always` + default `directory` style: links, canonicals, hreflang, sitemap, and files all agree.
+    write_file(
+        root,
+        "config/stoke.yaml",
+        r#"
+trailing_slash: always
+sites:
+  - handle: el
+    name: Ελληνικά
+    locale: el
+    url_prefix: /
+    url: https://pages.example.com
+    default: true
+  - handle: en
+    name: English
+    locale: en
+    url_prefix: /en
+    url: https://pages.example.com
+    fallback_site: el
+"#,
+    );
+    let cfg_always =
+        stoke_core::config::StokeConfig::load_from_file_or_default(root.join("config/stoke.yaml"))
+            .unwrap();
+    let state_always = AppState::from_config(root, cfg_always);
+    let dir_dist = dist_dir.path().join("dist-dir");
+    let report_dir = StaticExporter::new(
+        state_always.content_store.load(),
+        Arc::clone(&state_always.templates),
+        Arc::clone(&state_always.site_router),
+        Arc::clone(&state_always.config),
+        &dir_dist,
+    )
+    .with_options(StaticExportOptions::default().with_clean(true).with_workspace_root(root))
+    .export()
+    .await
+    .expect("directory-style export with trailing_slash: always should succeed");
+    assert!(
+        report_dir.broken_links.is_empty(),
+        "unexpected broken links with trailing_slash: always: {:#?}",
+        report_dir.broken_links
+    );
+    assert!(dir_dist.join("support/index.html").is_file());
+    assert!(dir_dist.join("en/index.html").is_file());
+    assert!(dir_dist.join("en/support/index.html").is_file());
+
+    let en_sup_dir_html = fs::read_to_string(dir_dist.join("en/support/index.html")).unwrap();
+    assert!(
+        en_sup_dir_html.contains(r#"<link rel="canonical" href="https://pages.example.com/en/support/">"#),
+        "expected trailing-slash canonical: {en_sup_dir_html}"
+    );
+    assert!(
+        en_sup_dir_html.contains(r#"href="https://pages.example.com/support/""#),
+        "expected trailing-slash hreflang: {en_sup_dir_html}"
+    );
+    assert!(
+        en_sup_dir_html.contains(r#"href="/en/support/""#),
+        "expected trailing-slash entry.uri / translations link: {en_sup_dir_html}"
+    );
+
+    let sitemap = fs::read_to_string(dir_dist.join("sitemap.xml")).unwrap();
+    assert!(
+        sitemap.contains("<loc>https://pages.example.com/support/</loc>")
+            && sitemap.contains("<loc>https://pages.example.com/en/</loc>")
+            && sitemap.contains("<loc>https://pages.example.com/en/support/</loc>"),
+        "expected trailing-slash sitemap locs: {sitemap}"
+    );
+}

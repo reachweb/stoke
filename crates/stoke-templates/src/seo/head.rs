@@ -24,7 +24,7 @@ use super::json_ld::{JsonLdInput, build_json_ld_graph};
 use super::{
     DEFAULT_OG_HEIGHT, DEFAULT_OG_WIDTH, MAX_DESCRIPTION_CHARS, OG_MIME_TYPE, collapse_whitespace,
     collection_allows_site, entry_is_seo_noindex, format_og_locale, get_string_attr,
-    is_unsafe_url_scheme, join_site_asset_url, join_site_page_url, lookup_global_field,
+    is_unsafe_url_scheme, join_site_asset_url, join_site_page_url_with_mode, lookup_global_field,
     lookup_global_string, lookup_seo_global_str, markdown_to_meta_description, non_empty_trimmed,
     push_escaped_html, push_meta_name, push_meta_property, resolve_entry_title, rss_feed_url,
     serialize_json_ld_safe, static_prefix_before_placeholder, strip_html_tags,
@@ -521,14 +521,22 @@ impl<'a> SeoContext<'a> {
         None
     }
 
+    fn trailing_slash(&self) -> stoke_core::config::TrailingSlashMode {
+        self.graph()
+            .map_or(stoke_core::config::TrailingSlashMode::Never, |g| {
+                g.config.trailing_slash
+            })
+    }
+
     fn build_breadcrumbs(&self, page_kind: PageKind, current_label: &str) -> Vec<BreadcrumbItem> {
         if matches!(page_kind, PageKind::Homepage | PageKind::Error) {
             return Vec::new();
         }
+        let ts = self.trailing_slash();
 
         let mut crumbs = vec![BreadcrumbItem {
             name: "Home".to_owned(),
-            url: Some(join_site_page_url(&self.site, "/")),
+            url: Some(join_site_page_url_with_mode(&self.site, "/", ts)),
         }];
 
         match page_kind {
@@ -564,7 +572,8 @@ impl<'a> SeoContext<'a> {
                             }
                             crumbs.push(BreadcrumbItem {
                                 name,
-                                url: anc_uri.map(|u| join_site_page_url(&self.site, &u)),
+                                url: anc_uri
+                                    .map(|u| join_site_page_url_with_mode(&self.site, &u, ts)),
                             });
                             added_ancestors = true;
                         }
@@ -578,7 +587,7 @@ impl<'a> SeoContext<'a> {
                 {
                     crumbs.push(BreadcrumbItem {
                         name: col_title,
-                        url: Some(join_site_page_url(&self.site, &archive_path)),
+                        url: Some(join_site_page_url_with_mode(&self.site, &archive_path, ts)),
                     });
                 }
 
@@ -617,7 +626,8 @@ impl<'a> SeoContext<'a> {
                         .or_else(|| tax_handle.map(|h| format!("/{h}")));
                     crumbs.push(BreadcrumbItem {
                         name: tax_title,
-                        url: tax_index_path.map(|p| join_site_page_url(&self.site, &p)),
+                        url: tax_index_path
+                            .map(|p| join_site_page_url_with_mode(&self.site, &p, ts)),
                     });
                 }
                 crumbs.push(BreadcrumbItem {
@@ -802,7 +812,7 @@ fn fn_seo_head(
     // -------------------------------------------------------------------------
     let description = ctx.resolve_description(kw_description.as_deref());
 
-    let self_url = join_site_page_url(&ctx.site, &local_path);
+    let self_url = join_site_page_url_with_mode(&ctx.site, &local_path, ctx.trailing_slash());
     let kw_canonical_valid = kw_canonical.as_deref().and_then(validate_http_url);
     let entry_canonical_valid = ctx
         .resolve_entry_seo_string("seo_canonical")
@@ -1287,7 +1297,7 @@ fn resolve_author_string(
         let url = author_entry
             .uri
             .as_deref()
-            .map(|uri| join_site_page_url(site, uri));
+            .map(|uri| join_site_page_url_with_mode(site, uri, g.config.trailing_slash));
         return Some(AuthorInfo { name, url });
     }
     Some(AuthorInfo {

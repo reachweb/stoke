@@ -212,6 +212,36 @@ fn format_unknown_key_error(key: &str, path: Option<&Path>) -> String {
 }
 
 /// Top-level Stoke CMS configuration (`config/stoke.yaml`).
+/// Canonical trailing-slash policy for public URLs, links, canonicals, sitemaps, and redirects.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TrailingSlashMode {
+    /// Strip trailing slashes on non-root paths (`/support`, `/en`, `/en/support`). Default.
+    #[default]
+    Never,
+    /// Append trailing slashes on non-root page paths (`/support/`, `/en/`, `/en/support/`),
+    /// matching directory-index static exports (`support/index.html`) without redirects.
+    Always,
+}
+
+impl TrailingSlashMode {
+    /// Returns `true` when set to the default (`Never`) mode.
+    #[must_use]
+    pub const fn is_default(&self) -> bool {
+        matches!(self, Self::Never)
+    }
+
+    /// Lowercase YAML/CLI representation (`"never"` or `"always"`).
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Never => "never",
+            Self::Always => "always",
+        }
+    }
+}
+
+/// Top-level Stoke CMS configuration loaded from `config/stoke.yaml`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct StokeConfig {
@@ -220,6 +250,9 @@ pub struct StokeConfig {
     /// Multi-site definitions (at least one site, exactly one default).
     #[serde(default = "default_sites")]
     pub sites: Vec<SiteConfig>,
+    /// Canonical trailing-slash policy (`never` or `always`, default `never`).
+    #[serde(default, skip_serializing_if = "TrailingSlashMode::is_default")]
+    pub trailing_slash: TrailingSlashMode,
     /// Asset disks and cache directories.
     pub storage: StorageConfig,
     /// Media upload constraints and responsive image presets.
@@ -241,6 +274,7 @@ impl Default for StokeConfig {
         Self {
             brand: BrandConfig::default(),
             sites: default_sites(),
+            trailing_slash: TrailingSlashMode::Never,
             storage: StorageConfig::default(),
             media: MediaConfig::default(),
             git: GitConfig::default(),
@@ -2193,7 +2227,16 @@ fn find_unknown_config_key(
     preferred_leaf: Option<&str>,
 ) -> Option<String> {
     const ROOT_KEYS: &[&str] = &[
-        "brand", "sites", "storage", "media", "git", "cache", "auth", "mcp", "ai",
+        "brand",
+        "sites",
+        "trailing_slash",
+        "storage",
+        "media",
+        "git",
+        "cache",
+        "auth",
+        "mcp",
+        "ai",
     ];
     const BRAND_KEYS: &[&str] = &["name", "logo_svg", "accent_hex", "cp_prefix"];
     const SITE_KEYS: &[&str] = &[

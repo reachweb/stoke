@@ -10,8 +10,8 @@ use stoke_core::schema::EntryStatus;
 use stoke_core::store::{ContentGraph, MAX_LINEAGE_HOPS};
 
 use super::{
-    collection_allows_site, entry_is_seo_noindex, entry_seo_canonical, join_site_page_url,
-    normalize_bcp47_locale,
+    collection_allows_site, entry_is_seo_noindex, entry_seo_canonical,
+    join_site_page_url_with_mode, normalize_bcp47_locale,
 };
 
 #[derive(Debug, Clone)]
@@ -85,7 +85,7 @@ pub(crate) fn is_entry_indexable_for_cluster(
         return None;
     }
     let uri = entry.uri.as_deref().filter(|u| !u.trim().is_empty())?;
-    let self_url = join_site_page_url(site, uri);
+    let self_url = join_site_page_url_with_mode(site, uri, graph.config.trailing_slash);
 
     // Exclude entries with a valid `seo_canonical` pointing to a different URL.
     if let Some(override_url) = entry_seo_canonical(entry)
@@ -297,7 +297,7 @@ fn site_home_fallback(
         name: site.name.clone(),
         uri: graph.public_uri_for_site(&site.handle, "/"),
         local_uri: "/".to_owned(),
-        url: join_site_page_url(site, "/"),
+        url: join_site_page_url_with_mode(site, "/", graph.config.trailing_slash),
         is_current: site.handle == active_site,
         is_default: site.default,
         is_fallback: true,
@@ -358,7 +358,7 @@ pub(crate) fn collect_entry_translations(
         if let Some(member) = by_site.get(site.handle.as_str()) {
             let local_uri = member.uri.clone().unwrap_or_else(|| "/".to_owned());
             let uri = graph.public_uri_for_site(&site.handle, &local_uri);
-            let url = join_site_page_url(site, &local_uri);
+            let url = join_site_page_url_with_mode(site, &local_uri, graph.config.trailing_slash);
             let title = match graph.resolve_entry_field(member, "title") {
                 stoke_core::schema::FieldValue::String(s) if !s.is_empty() => Some(s),
                 _ => None,
@@ -421,7 +421,7 @@ pub(crate) fn collect_term_translations(
                 ))
             });
             let uri = graph.public_uri_for_site(&site.handle, &local_uri);
-            let url = join_site_page_url(site, &local_uri);
+            let url = join_site_page_url_with_mode(site, &local_uri, graph.config.trailing_slash);
             out.push(ResolvedTranslation {
                 site: site.handle.clone(),
                 locale: normalize_bcp47_locale(&site.locale),
@@ -470,7 +470,7 @@ pub(crate) fn collect_collection_archive_translations(
                 name: site.name.clone(),
                 uri: graph.public_uri_for_site(&site.handle, &local_uri),
                 local_uri: local_uri.clone(),
-                url: join_site_page_url(site, &local_uri),
+                url: join_site_page_url_with_mode(site, &local_uri, graph.config.trailing_slash),
                 is_current: site.handle == active_site,
                 is_default: site.default,
                 is_fallback: false,
@@ -509,7 +509,7 @@ pub(crate) fn collect_taxonomy_index_translations(
                 name: site.name.clone(),
                 uri: graph.public_uri_for_site(&site.handle, &local_uri),
                 local_uri: local_uri.clone(),
-                url: join_site_page_url(site, &local_uri),
+                url: join_site_page_url_with_mode(site, &local_uri, graph.config.trailing_slash),
                 is_current: site.handle == active_site,
                 is_default: site.default,
                 is_fallback: false,

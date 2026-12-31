@@ -14,7 +14,7 @@ use crate::filters::{ImageTransformRequest, MediaUrlResolver};
 
 use super::head::{AuthorInfo, BreadcrumbItem, PageKind, ResolvedSeoImage};
 use super::{
-    get_string_attr, join_site_asset_url, join_site_page_url, lookup_global_field,
+    get_string_attr, join_site_asset_url, join_site_page_url_with_mode, lookup_global_field,
     lookup_global_string, lookup_seo_global_str, normalize_bcp47_locale, validate_http_url,
 };
 
@@ -37,7 +37,12 @@ pub(crate) struct JsonLdInput<'a> {
 }
 
 pub(crate) fn build_json_ld_graph(input: JsonLdInput<'_>) -> JsonValue {
-    let site_home_url = join_site_page_url(input.site, "/");
+    let trailing_slash = input
+        .graph
+        .map_or(stoke_core::config::TrailingSlashMode::Never, |g| {
+            g.config.trailing_slash
+        });
+    let site_home_url = join_site_page_url_with_mode(input.site, "/", trailing_slash);
     let site_id_base = site_home_url.trim_end_matches('/');
     let org_id = format!("{site_id_base}/#organization");
     let website_id = format!("{site_id_base}/#website");

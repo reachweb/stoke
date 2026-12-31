@@ -707,7 +707,8 @@ impl ContentGraph {
     }
 
     /// Returns the public site-prefixed URI for a site-local path (e.g. `("/en", "/")` -> `"/en"`,
-    /// `("/en", "/support")` -> `"/en/support"`).
+    /// `("/en", "/support")` -> `"/en/support"`, or `"/en/"` / `"/en/support/"` when
+    /// `trailing_slash: always`).
     ///
     /// Idempotent when `local_uri` already carries the site's `url_prefix`.
     #[must_use]
@@ -716,7 +717,8 @@ impl ContentGraph {
             .config
             .site(site_handle)
             .map_or("/", |s| s.url_prefix.as_str());
-        prefix_site_url_path(prefix, local_uri)
+        let prefixed = prefix_site_url_path(prefix, local_uri);
+        apply_trailing_slash(&prefixed, self.config.trailing_slash)
     }
 
     /// Returns the public site-prefixed URI for `entry`, if routed.
@@ -3124,6 +3126,26 @@ fn merge_global_field_maps(
             }
         }
     }
+}
+
+/// Applies [`crate::config::TrailingSlashMode`] to a normalized URI path.
+///
+/// Root `"/"` always stays `"/"`, and file paths whose final segment carries a file extension
+/// (e.g. `"/sitemap.xml"`, `"/404.html"`, `"/assets/file.pdf"`) never gain a trailing slash.
+#[must_use]
+pub fn apply_trailing_slash(path: &str, mode: crate::config::TrailingSlashMode) -> String {
+    let normalized = normalize_uri(path);
+    if mode == crate::config::TrailingSlashMode::Never || normalized == "/" {
+        return normalized;
+    }
+    let last_segment = normalized.rsplit('/').next().unwrap_or("");
+    if last_segment
+        .rsplit_once('.')
+        .is_some_and(|(stem, ext)| !stem.is_empty() && !ext.is_empty())
+    {
+        return normalized;
+    }
+    format!("{normalized}/")
 }
 
 /// Prepends a site's `url_prefix` (e.g. `"/en"`) to a site-local URI (e.g. `"/"` or `"/support"`).

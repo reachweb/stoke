@@ -119,6 +119,18 @@ pub trait StaticImageRenderer: Send + Sync {
 // Options, Report & Error Types
 // =============================================================================
 
+/// Output layout for exported static HTML files.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StaticHtmlStyle {
+    /// Directory-index layout: `/support` -> `support/index.html`, `/en` -> `en/index.html`.
+    #[default]
+    Directory,
+    /// Flat-file layout for Cloudflare Pages / Netlify pretty URLs:
+    /// `/support` -> `support.html`, `/en` -> `en.html`, `/en/support` -> `en/support.html`, `/` -> `index.html`.
+    File,
+}
+
 /// Configuration options controlling [`StaticExporter::export`].
 #[derive(Debug, Clone)]
 pub struct StaticExportOptions {
@@ -141,6 +153,8 @@ pub struct StaticExportOptions {
     /// Copy every non-hidden asset on the active local public disk into `out_dir`, even if not
     /// directly referenced in static HTML attributes (default `false`).
     pub include_all_assets: bool,
+    /// HTML output filename layout (`directory` -> `about/index.html`, `file` -> `about.html`).
+    pub html_style: StaticHtmlStyle,
 }
 
 impl Default for StaticExportOptions {
@@ -154,6 +168,7 @@ impl Default for StaticExportOptions {
             verify_links: true,
             forms_js_bytes: None,
             include_all_assets: false,
+            html_style: StaticHtmlStyle::Directory,
         }
     }
 }
@@ -170,6 +185,13 @@ impl StaticExportOptions {
     #[must_use]
     pub const fn with_include_all_assets(mut self, include_all_assets: bool) -> Self {
         self.include_all_assets = include_all_assets;
+        self
+    }
+
+    /// Sets the exported HTML filename style (`Directory` -> `about/index.html`, `File` -> `about.html`).
+    #[must_use]
+    pub const fn with_html_style(mut self, html_style: StaticHtmlStyle) -> Self {
+        self.html_style = html_style;
         self
     }
 
@@ -405,6 +427,13 @@ impl StaticExporter {
         )?;
 
         let mut warnings: Vec<String> = Vec::new();
+        if export_config.trailing_slash == stoke_core::config::TrailingSlashMode::Always
+            && self.options.html_style == StaticHtmlStyle::File
+        {
+            warnings.push(
+                "Config sets `trailing_slash: always` while `--html-style file` emits flat `.html` files; use `--html-style directory` (default) so exported paths match trailing-slash canonicals.".to_owned(),
+            );
+        }
         let mut written_files: BTreeSet<String> = BTreeSet::new();
         let mut pages_written = 0usize;
         let mut seo_files_written = 0usize;
@@ -430,7 +459,8 @@ impl StaticExporter {
                 continue;
             }
 
-            let rel_html_path = uri_to_static_html_path(&route.uri)?;
+            let rel_html_path =
+                uri_to_static_html_path_with_style(&route.uri, self.options.html_style)?;
             if let Some(existing_uri) = claimed_html_paths.get(&rel_html_path) {
                 warnings.push(format!(
                     "Route '{}' (site '{}') maps to '{}' already written by '{}'; skipping duplicate output path.",
@@ -1327,12 +1357,21 @@ fn should_skip_public_export_path(rel_posix: &str) -> bool {
 // Clean URL Mapping & Route Discovery
 // =============================================================================
 
-/// Maps a normalized public route URI to its clean static HTML relative path inside `out_dir`:
-/// - `/` -> `index.html`
-/// - `/about` -> `about/index.html`
-/// - `/articles/hello` -> `articles/hello/index.html`
-/// - `/404.html` -> `404.html`
+/// Maps a normalized public route URI to its clean static HTML relative path inside `out_dir`
+/// using directory-index layout (`/` -> `index.html`, `/about` -> `about/index.html`).
 pub fn uri_to_static_html_path(uri: &str) -> Result<String, StaticExportError> {
+    uri_to_static_html_path_with_style(uri, StaticHtmlStyle::Directory)
+}
+
+/// Maps a normalized public route URI to its static HTML relative path inside `out_dir`
+/// honoring [`StaticHtmlStyle`]:
+/// - `Directory`: `/` -> `index.html`, `/support` -> `support/index.html`, `/en` -> `en/index.html`
+/// - `File`: `/` -> `index.html`, `/support` -> `support.html`, `/en` -> `en.html`, `/en/support` -> `en/support.html`
+/// - Explicit `.html` / `.htm` paths (e.g. `/404.html`, `/en/404.html`) always stay direct files.
+pub fn uri_to_static_html_path_with_style(
+    uri: &str,
+    style: StaticHtmlStyle,
+) -> Result<String, StaticExportError> {
     if uri.contains('\0') || uri.contains('\\') || uri.chars().any(char::is_control) {
         return Err(StaticExportError::UnsafePath {
             path: uri.to_owned(),
@@ -1363,7 +1402,10 @@ pub fn uri_to_static_html_path(uri: &str) -> Result<String, StaticExportError> {
     if lower.ends_with(".html") || lower.ends_with(".htm") {
         Ok(trimmed.to_owned())
     } else {
-        Ok(format!("{trimmed}/index.html"))
+        match style {
+            StaticHtmlStyle::Directory => Ok(format!("{trimmed}/index.html")),
+            StaticHtmlStyle::File => Ok(format!("{trimmed}.html")),
+        }
     }
 }
 
@@ -2658,14 +2700,15 @@ fn exported_target_exists_on_disk(
         return true;
     }
 
-    // 2. Clean URL directory index match (e.g., `/about` -> `about/index.html`).
+    // 2. Clean URL directory index or flat-file match (`/about` -> `about/index.html` or `about.html`).
     if allow_clean_url_index {
-        let index_rel = format!("{rel}/index.html");
-        if let Ok(safe) = SafePath::resolve(canonical_out_dir, &index_rel)
-            && safe.as_path().is_file()
-            && fs::metadata(safe.as_path()).is_ok_and(|m| m.len() > 0)
-        {
-            return true;
+        for candidate in [format!("{rel}/index.html"), format!("{rel}.html")] {
+            if let Ok(safe) = SafePath::resolve(canonical_out_dir, &candidate)
+                && safe.as_path().is_file()
+                && fs::metadata(safe.as_path()).is_ok_and(|m| m.len() > 0)
+            {
+                return true;
+            }
         }
     }
 
