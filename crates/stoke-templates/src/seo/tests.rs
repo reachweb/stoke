@@ -37,6 +37,14 @@
                     focal_point: Some([0.5, 0.5]),
                     mime_type: Some("image/jpeg".to_owned()),
                 })
+            } else if asset_path.contains("logo.png") {
+                Some(ResolvedImageMeta {
+                    width: Some(512),
+                    height: Some(512),
+                    alt: Some("Brand logo".to_owned()),
+                    focal_point: Some([0.5, 0.5]),
+                    mime_type: Some("image/png".to_owned()),
+                })
             } else {
                 None
             }
@@ -1398,4 +1406,120 @@ Corps.
             "expected <= 160-char truncated excerpt, got ({} chars): {excerpt_desc}",
             excerpt_desc.chars().count()
         );
+    }
+
+    #[tokio::test]
+    async fn json_ld_unifies_multisite_org_and_website_keeps_raw_logo_and_accepts_extra_nodes() {
+        let dir = TempDir::new().unwrap();
+        let (graph, engine) = build_multi_site_fixture(&dir).await;
+        let now = fixed_now();
+
+        write_file(
+            dir.path(),
+            "content/globals/en/seo.yaml",
+            "organization_name: Syllaboom\norganization_logo: brand/logo.png\n",
+        );
+        write_file(
+            dir.path(),
+            "templates/head_with_app.html",
+            r#"{{ seo_head(json_ld={
+                "@context": "https://schema.org",
+                "@type": "MobileApplication",
+                "@id": "https://example.com/#app",
+                "name": "Syllaboom",
+                "operatingSystem": "iOS",
+                "publisher": { "@id": "https://example.com/#organization" }
+            }) }}"#,
+        );
+        write_file(
+            dir.path(),
+            "templates/head_with_var.html",
+            r#"{% set seo_json_ld = [{ "@type": "SoftwareApplication", "name": "Syllaboom Web" }] %}{{ seo_head() }}"#,
+        );
+        engine.reload().unwrap();
+
+        let graph = Arc::new(
+            ContentGraph::build(dir.path(), (*graph.config).clone())
+                .await
+                .unwrap(),
+        );
+
+        let en_match =
+            SiteRouter::resolve_at(&graph, "example.com", "/articles/rust-seo", false, now);
+        let en_cascade = DataCascade::assemble_with_options(
+            &stoke_core::augment::Augmenter::new(&graph),
+            &en_match,
+            &CascadeRequest::from_uri("example.com", "/articles/rust-seo"),
+            false,
+            now,
+        );
+        let en_html = engine
+            .render_with_graph(
+                "head_with_app.html",
+                en_cascade.to_minijinja_value(),
+                RenderScope::new(Arc::clone(&graph), "en", "/articles/rust-seo").with_now(now),
+            )
+            .unwrap();
+
+        let fr_match =
+            SiteRouter::resolve_at(&graph, "example.com", "/fr/articles/guide-seo-rust", false, now);
+        let fr_cascade = DataCascade::assemble_with_options(
+            &stoke_core::augment::Augmenter::new(&graph),
+            &fr_match,
+            &CascadeRequest::from_uri("example.com", "/fr/articles/guide-seo-rust"),
+            false,
+            now,
+        );
+        let fr_html = engine
+            .render_with_graph(
+                "head_with_var.html",
+                fr_cascade.to_minijinja_value(),
+                RenderScope::new(Arc::clone(&graph), "fr", "/articles/guide-seo-rust").with_now(now),
+            )
+            .unwrap();
+
+        // Exactly ONE JSON-LD script tag per page, even with custom nodes added.
+        assert_eq!(en_html.matches("<script type=\"application/ld+json\">").count(), 1);
+        assert_eq!(fr_html.matches("<script type=\"application/ld+json\">").count(), 1);
+
+        let en_ld = extract_json_ld(&en_html);
+        let fr_ld = extract_json_ld(&fr_html);
+        let en_nodes = en_ld["@graph"].as_array().unwrap();
+        let fr_nodes = fr_ld["@graph"].as_array().unwrap();
+
+        let en_org = en_nodes.iter().find(|n| n["@type"] == "Organization").unwrap();
+        let fr_org = fr_nodes.iter().find(|n| n["@type"] == "Organization").unwrap();
+        // Both languages share the single root Organization @id and URL.
+        assert_eq!(en_org["@id"], "https://example.com/#organization");
+        assert_eq!(fr_org["@id"], "https://example.com/#organization");
+        assert_eq!(en_org["url"], "https://example.com/");
+        assert_eq!(fr_org["url"], "https://example.com/");
+        // Organization logo uses the raw uncropped asset URL (never `/img/og/`), preserving square dims.
+        assert_eq!(en_org["logo"]["url"], "https://example.com/assets/brand/logo.png");
+        assert_eq!(en_org["logo"]["width"], 512);
+        assert_eq!(en_org["logo"]["height"], 512);
+        assert!(!en_html.contains("/img/og/brand/logo.png"));
+
+        let en_site = en_nodes.iter().find(|n| n["@type"] == "WebSite").unwrap();
+        let fr_site = fr_nodes.iter().find(|n| n["@type"] == "WebSite").unwrap();
+        // Both languages on the same origin share one WebSite node listing both locales.
+        assert_eq!(en_site["@id"], "https://example.com/#website");
+        assert_eq!(fr_site["@id"], "https://example.com/#website");
+        assert_eq!(en_site["inLanguage"], json!(["en-US", "fr-FR"]));
+        assert_eq!(fr_site["inLanguage"], json!(["en-US", "fr-FR"]));
+
+        // Custom `MobileApplication` node appended to `@graph` with redundant `@context` stripped.
+        let app_node = en_nodes
+            .iter()
+            .find(|n| n["@type"] == "MobileApplication")
+            .expect("MobileApplication node missing from @graph");
+        assert_eq!(app_node["name"], "Syllaboom");
+        assert!(app_node.get("@context").is_none());
+
+        // `seo_json_ld` template variable also appends nodes to `@graph`.
+        let web_app_node = fr_nodes
+            .iter()
+            .find(|n| n["@type"] == "SoftwareApplication")
+            .expect("SoftwareApplication node missing from @graph");
+        assert_eq!(web_app_node["name"], "Syllaboom Web");
     }

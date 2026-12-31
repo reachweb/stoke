@@ -746,7 +746,17 @@ fn fn_seo_head(
     let kw_image: Option<Value> = kwargs.get("image")?;
     let kw_noindex: Option<bool> = kwargs.get("noindex")?;
     let kw_canonical: Option<String> = kwargs.get("canonical")?;
+    let kw_json_ld: Option<Value> = kwargs.get("json_ld")?;
     kwargs.assert_all_used()?;
+
+    let extra_json_ld_source = kw_json_ld
+        .filter(|v| !v.is_undefined() && !v.is_none())
+        .or_else(|| {
+            state
+                .lookup("seo_json_ld")
+                .filter(|v| !v.is_undefined() && !v.is_none())
+        });
+    let extra_json_ld_nodes = parse_extra_json_ld_nodes(extra_json_ld_source.as_ref())?;
 
     let ctx = SeoContext::from_state(state);
     let local_path = ctx.local_path();
@@ -1078,6 +1088,7 @@ fn fn_seo_head(
             breadcrumbs: &breadcrumbs,
             author: author.as_ref(),
             article_schema_type,
+            extra_nodes: &extra_json_ld_nodes,
         });
 
         if let Ok(safe_json) = serialize_json_ld_safe(&json_ld) {
@@ -1304,6 +1315,49 @@ fn resolve_author_string(
         name: trimmed.to_owned(),
         url: None,
     })
+}
+
+fn parse_extra_json_ld_nodes(
+    val: Option<&Value>,
+) -> Result<Vec<serde_json::Value>, Error> {
+    let Some(v) = val else {
+        return Ok(Vec::new());
+    };
+    if v.is_undefined() || v.is_none() {
+        return Ok(Vec::new());
+    }
+    let json = serde_json::to_value(v).map_err(|err| {
+        Error::new(
+            minijinja::ErrorKind::InvalidOperation,
+            format!("seo_head() 'json_ld' could not be serialized to JSON: {err}"),
+        )
+    })?;
+    let strip_context = |mut obj: serde_json::Map<String, serde_json::Value>| -> serde_json::Value {
+        obj.remove("@context");
+        serde_json::Value::Object(obj)
+    };
+    match json {
+        serde_json::Value::Object(map) => Ok(vec![strip_context(map)]),
+        serde_json::Value::Array(items) => {
+            let mut nodes = Vec::with_capacity(items.len());
+            for item in items {
+                match item {
+                    serde_json::Value::Object(map) => nodes.push(strip_context(map)),
+                    _ => {
+                        return Err(Error::new(
+                            minijinja::ErrorKind::InvalidOperation,
+                            "every element in seo_head() 'json_ld' list must be a JSON-LD object/map",
+                        ));
+                    }
+                }
+            }
+            Ok(nodes)
+        }
+        _ => Err(Error::new(
+            minijinja::ErrorKind::InvalidOperation,
+            "seo_head() 'json_ld' must be a JSON-LD object/map or list of objects",
+        )),
+    }
 }
 
 fn resolve_article_schema_type(ctx: &SeoContext<'_>) -> &'static str {
