@@ -547,6 +547,16 @@ async fn cloned_starter_without_vite_manifest_shows_local_diagnostic_and_generic
     assert!(readme.contains("npm install"));
     assert!(readme.contains("npm run build"));
 
+    // Starter package.json declares the required Node.js engine range for Vite+.
+    let pkg: serde_json::Value = serde_json::from_str(
+        &fs::read_to_string(workspace.path().join("package.json")).expect("read package.json"),
+    )
+    .expect("valid starter package.json");
+    assert_eq!(
+        pkg["engines"]["node"],
+        "^22.18.0 || ^24.11.0 || >=26.0.0"
+    );
+
     // Simulate a fresh `git clone` where gitignored `public/build/` is absent.
     fs::remove_dir_all(workspace.path().join("public/build")).expect("remove public/build");
 

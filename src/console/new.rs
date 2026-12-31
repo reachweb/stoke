@@ -464,6 +464,10 @@ async fn create_project(console: &mut Console, plan: &NewProjectPlan) -> laravel
         ));
     }
 
+    if plan.frontend == ScaffoldFrontend::Vite {
+        crate::console::init::warn_if_unsupported_node_for_vite(console);
+    }
+
     let next_steps = format_next_steps(&plan.raw_dir, plan.frontend, created_admin.is_some());
     console.note("Next steps", next_steps);
 

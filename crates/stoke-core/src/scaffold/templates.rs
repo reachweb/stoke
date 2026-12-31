@@ -1120,6 +1120,9 @@ const STARTER_FAVICON_SVG: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" vi
 const STARTER_PACKAGE_JSON: &str = r#"{
   "private": true,
   "type": "module",
+  "engines": {
+    "node": "^22.18.0 || ^24.11.0 || >=26.0.0"
+  },
   "scripts": {
     "dev": "vp dev",
     "build": "vp build",

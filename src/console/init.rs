@@ -102,6 +102,7 @@ impl InitCommand {
             console.info(
                 "Frontend kickstart ready: run `stoke serve` immediately with the prebuilt starter bundle, or `npm install && stoke dev` for live Vite+ + Tailwind CSS v4 HMR.",
             );
+            warn_if_unsupported_node_for_vite(console);
         }
 
         // Automatically run `stoke validate` at the end of `stoke init` (`T3.7`).
@@ -125,5 +126,61 @@ impl InitCommand {
             }
             Ok(1)
         }
+    }
+}
+
+/// Checks whether a parsed Node.js version string (such as `"v22.18.0"`) satisfies the Vite+
+/// starter toolchain requirement (`^22.18.0 || ^24.11.0 || >=26.0.0`).
+pub(crate) fn check_node_version_for_vite(raw_version: &str) -> Result<semver::Version, String> {
+    let trimmed = raw_version.trim().trim_start_matches(['v', 'V']);
+    let version = semver::Version::parse(trimmed)
+        .map_err(|_| format!("could not parse Node.js version '{raw_version}'"))?;
+    let supported = (version.major == 22 && version.minor >= 18)
+        || (version.major == 24 && version.minor >= 11)
+        || version.major >= 26;
+    if supported {
+        Ok(version)
+    } else {
+        Err(format!(
+            "Detected Node.js v{version}, but the Vite+ frontend starter requires Node.js ^22.18.0 || ^24.11.0 || >=26.0.0. Upgrade Node.js before running `npm install`, or re-run with `--frontend none` for static CSS."
+        ))
+    }
+}
+
+/// Emits a non-fatal warning when the local `node` binary is missing or older than the Vite+
+/// starter requirement (`^22.18.0 || ^24.11.0 || >=26.0.0`).
+pub(crate) fn warn_if_unsupported_node_for_vite(console: &mut Console) {
+    match std::process::Command::new("node").arg("--version").output() {
+        Ok(out) if out.status.success() => {
+            let raw = String::from_utf8_lossy(&out.stdout);
+            if let Err(warning) = check_node_version_for_vite(&raw) {
+                console.warn(warning);
+            }
+        }
+        _ => {
+            console.warn(
+                "Node.js was not found on PATH. The prebuilt starter bundle works immediately with `stoke serve`, but running `npm install` / `stoke dev` requires Node.js ^22.18.0 || ^24.11.0 || >=26.0.0.",
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn node_version_check_accepts_supported_vite_plus_releases_and_warns_on_older_ones() {
+        assert!(check_node_version_for_vite("v22.18.0\n").is_ok());
+        assert!(check_node_version_for_vite("v22.21.3").is_ok());
+        assert!(check_node_version_for_vite("v24.11.0").is_ok());
+        assert!(check_node_version_for_vite("v26.0.0").is_ok());
+
+        let warn_22_14 = check_node_version_for_vite("v22.14.0\n").unwrap_err();
+        assert!(warn_22_14.contains("v22.14.0"));
+        assert!(warn_22_14.contains("^22.18.0"));
+        assert!(check_node_version_for_vite("v20.19.0").is_err());
+        assert!(check_node_version_for_vite("v23.7.0").is_err());
+        assert!(check_node_version_for_vite("v24.10.0").is_err());
     }
 }
