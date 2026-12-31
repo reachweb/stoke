@@ -35,8 +35,8 @@ Criterion timings show bootstrapped 95% confidence intervals (`[low, median, hig
 
 | Subsystem & Benchmark | Target Budget | Criterion Median (95% CI) | Empirical `p50` | Empirical `p95` | Empirical `p99` | Throughput | Status |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| **Cold Boot** — `ContentGraph::build` (2,050 entries) | Fast cold boot | **646.9 ms** `[641.3, 652.1]` | 632.8 ms | 892.2 ms | 892.2 ms | 3,169 entries/s | **PASS** |
-| **Cold Boot** — `ContentStore::open` (2,050 entries) | Fast cold boot | **634.5 ms** `[630.4, 638.2]` | — | — | — | 3,231 entries/s | **PASS** |
+| **Cold Boot** — `ContentGraph::build` (2,050 entries) † | Fast cold boot | **77.4 ms** `[72.4, 86.2]` | 62.3 ms | — | — | 26,493 entries/s | **PASS** |
+| **Cold Boot** — `ContentStore::open` (2,050 entries) † | Fast cold boot | **66.7 ms** `[66.4, 67.2]` | — | — | — | 30,724 entries/s | **PASS** |
 | **Uncached SSR** — Rich Article Show (`author` + `related` + `tags` + `<picture>` + Replicator + `seo_head()` + BLAKE3 ETag) | **p99 < 2.0 ms** | **778.6 µs** `[776.5, 780.8]` | 0.758 ms | 0.865 ms | **0.923 ms** | 1,284 pages/s (1 core) | **PASS** |
 | **Uncached SSR** — Nested Structured Page (ancestor cascade + 3 Replicator blocks + Markdown) | **p99 < 2.0 ms** | **324.5 µs** `[323.3, 325.7]` | 0.318 ms | 0.329 ms | **0.350 ms** | 3,082 pages/s (1 core) | **PASS** |
 | **Uncached SSR** — Articles Archive Index (`collection('articles', sort='published_at:desc', limit=20)` over 1,200 articles) | **p99 < 2.0 ms** | **246.6 µs** `[245.9, 247.3]` | 0.245 ms | 0.258 ms | **0.320 ms** | 4,056 pages/s (1 core) | **PASS** |
@@ -50,6 +50,9 @@ Criterion timings show bootstrapped 95% confidence intervals (`[low, median, hig
 | **Media Transform** — `ImageTransformer::transform_preset("card")` Warm BLAKE3 Disk Cache HIT | Sub-millisecond | **231.3 µs** `[226.7, 235.6]` | — | — | — | 4,324 hits/s | **PASS** |
 
 ### Notes
+
+- **† Cold boot:** Re-measured on 2026-12-30 on `laravel-rust v0.7.0`, after collection loading and entry validation moved to several threads and repeated path lookups were removed. The same machine and day gave 432.6 ms for the previous code. The corpus shares one hero image and one avatar between all entries, so a site where every entry has its own image gains less.
+- **Cold boot over HTTP:** Time from launching the release binary with `stoke serve` to the last byte of the first page, median of 15 runs: 22 ms for the `editorial` starter, 96 ms with 2,050 short articles, and 303 ms when each of those articles has its own image and sidecar. `v0.4.2` took 21 ms, 230 ms and 563 ms.
 
 - **Uncached SSR:** `ArcSwap<ContentGraph>` snapshots with `DataCascade::assemble_lazy_base_with_options` and `LazyEntry` hydrate author and related-article relations, taxonomy terms, `<picture>` sidecars, Replicator blocks, Markdown, `seo_head()` JSON-LD, and BLAKE3 ETags in 0.78 ms median / 0.92 ms p99 on one core (more than 2× under the 2.0 ms target).
 - **Static HTML cache:** Lookup plus `If-None-Match` checks take ~165 ns (more than 1,800× under the 0.3 ms target); reverse-tag invalidation evicts affected routes in ~783 ns.

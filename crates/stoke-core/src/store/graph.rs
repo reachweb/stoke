@@ -8,7 +8,7 @@ pub use taxonomy_refs::{GlobalTermRef, TaxonomyDeleteBlockers, TaxonomyFieldRef,
 use std::collections::{HashMap, HashSet};
 use std::io::ErrorKind;
 use std::path::{Component, Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use indexmap::IndexMap;
 use serde_json::Value;
@@ -20,6 +20,7 @@ use crate::models::{
     CollectionConfig, CollectionTree, Entry, FormConfig, GlobalSet, MAX_FORMS, ModelError, NavTree,
     TaxonomyConfig, Term, TreeNodeMeta, model_yaml_options,
 };
+use crate::parallel::map_in_parallel;
 use crate::schema::{
     AesopNode, Blueprint, BlueprintError, BlueprintFieldEntry, BlueprintRegistry, CoercionError,
     CoercionOptions, ConditionContext, FieldCoercionSpec, FieldDefinition, FieldType, FieldValue,
@@ -1556,35 +1557,21 @@ impl ContentGraph {
     }
 
     fn run_full_validation(&self, issues: &mut Vec<ValidationDiagnostic>) {
+        let lookup = CachedAssetLookup::new(self);
+
         // 1. Validate all entries (lineage + blueprint rules).
         let mut entry_ids: Vec<&String> = self.entries_by_id.keys().collect();
         entry_ids.sort();
 
-        for id in entry_ids {
-            let entry = &self.entries_by_id[id];
-            let lineage_has_errors = self.validate_entry_lineage(entry, issues);
-
-            if let Some(bp) = self.blueprint_for_entry(entry) {
-                let file = posix_path(&entry.source_path);
-                let ctx = ValidationContext::new(&self.fieldsets, &self.blocks)
-                    .with_file(file)
-                    .with_site(&entry.site)
-                    .with_collection(&entry.collection)
-                    .with_entry_id(&entry.id)
-                    .with_referential(self);
-
-                if entry.origin_id.is_some() && !lineage_has_errors {
-                    let effective = self.build_effective_data_for_validation(entry, bp);
-                    issues.extend(self.validate_entry_data_against_blueprint(bp, &effective, &ctx));
-                } else {
-                    issues.extend(self.validate_entry_data_against_blueprint(
-                        bp,
-                        &entry.data,
-                        &ctx,
-                    ));
-                }
-            }
-        }
+        issues.extend(
+            map_in_parallel(&entry_ids, |id| {
+                let mut found = Vec::new();
+                self.validate_entry_with_lookup(&self.entries_by_id[*id], &lookup, &mut found);
+                found
+            })
+            .into_iter()
+            .flatten(),
+        );
 
         // 2. Validate all terms that have a matching blueprint.
         let mut term_ids: Vec<&String> = self.terms_by_id.keys().collect();
@@ -1596,7 +1583,7 @@ impl ContentGraph {
                 let ctx = ValidationContext::new(&self.fieldsets, &self.blocks)
                     .with_file(file)
                     .with_site(&term.site)
-                    .with_referential(self);
+                    .with_referential(&lookup);
                 issues.extend(self.validate_data_for_blueprint(bp, &term.data, &ctx));
             }
         }
@@ -1611,7 +1598,7 @@ impl ContentGraph {
                 let ctx = ValidationContext::new(&self.fieldsets, &self.blocks)
                     .with_file(file)
                     .with_site(&global.site)
-                    .with_referential(self);
+                    .with_referential(&lookup);
                 issues.extend(self.validate_data_for_blueprint(bp, &global.data, &ctx));
             }
         }
@@ -1676,6 +1663,36 @@ impl ContentGraph {
                         }
                     }
                 },
+            }
+        }
+    }
+
+    fn validate_entry_with_lookup(
+        &self,
+        entry: &Entry,
+        lookup: &CachedAssetLookup<'_>,
+        issues: &mut Vec<ValidationDiagnostic>,
+    ) {
+        let lineage_has_errors = self.validate_entry_lineage(entry, issues);
+
+        if let Some(bp) = self.blueprint_for_entry(entry) {
+            let file = posix_path(&entry.source_path);
+            let ctx = ValidationContext::new(&self.fieldsets, &self.blocks)
+                .with_file(file)
+                .with_site(&entry.site)
+                .with_collection(&entry.collection)
+                .with_entry_id(&entry.id)
+                .with_referential(lookup);
+
+            if entry.origin_id.is_some() && !lineage_has_errors {
+                let effective = self.build_effective_data_for_validation(entry, bp);
+                issues.extend(self.validate_entry_data_against_blueprint(bp, &effective, &ctx));
+            } else {
+                issues.extend(self.validate_entry_data_against_blueprint(
+                    bp,
+                    &entry.data,
+                    &ctx,
+                ));
             }
         }
     }
@@ -1918,6 +1935,66 @@ impl ContentGraph {
             current = parent.as_ref();
         }
         None
+    }
+}
+
+/// Asset lookups, hits and misses alike, keyed by `(disk, path)`.
+type AssetCache = HashMap<(String, String), Option<AssetInfo>>;
+
+/// [`ReferentialLookup`] for one full validation pass.
+///
+/// Everything but assets is answered from the graph's own in-memory indexes. Assets live on disk,
+/// so an image shared by many entries is not read again for each of them. The cache must not outlive
+/// the pass: files can change between two of them.
+struct CachedAssetLookup<'a> {
+    graph: &'a ContentGraph,
+    assets: Mutex<AssetCache>,
+}
+
+impl<'a> CachedAssetLookup<'a> {
+    fn new(graph: &'a ContentGraph) -> Self {
+        Self {
+            graph,
+            assets: Mutex::new(HashMap::new()),
+        }
+    }
+
+    fn lock_assets(&self) -> MutexGuard<'_, AssetCache> {
+        self.assets.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+impl ReferentialLookup for CachedAssetLookup<'_> {
+    fn entry_exists(&self, id_or_slug: &str, allowed_collections: &[String], site: &str) -> bool {
+        self.graph
+            .entry_exists(id_or_slug, allowed_collections, site)
+    }
+
+    fn term_exists(&self, slug_or_id: &str, allowed_taxonomies: &[String], site: &str) -> bool {
+        self.graph.term_exists(slug_or_id, allowed_taxonomies, site)
+    }
+
+    fn asset_info(&self, disk: &str, path: &str) -> Option<AssetInfo> {
+        let key = (disk.to_owned(), path.to_owned());
+        if let Some(known) = self.lock_assets().get(&key) {
+            return known.clone();
+        }
+        // Read the disk without holding the lock, so threads only wait for each other's inserts.
+        let info = self.graph.asset_info(disk, path);
+        self.lock_assets().insert(key, info.clone());
+        info
+    }
+
+    fn find_unique_conflict(
+        &self,
+        collection: &str,
+        site: &str,
+        field_handle: &str,
+        value: &FieldValue,
+        exclude_entry_id: Option<&str>,
+    ) -> Option<String> {
+        self.graph
+            .find_unique_conflict(collection, site, field_handle, value, exclude_entry_id)
     }
 }
 
@@ -3111,6 +3188,39 @@ Hello body!
     }
 
     #[tokio::test]
+    async fn validation_issues_of_a_large_collection_come_out_in_entry_order() {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path();
+        write(
+            root,
+            "blueprints/collections/notes/note.yaml",
+            "handle: note\ntitle: Note\nsections:\n  main:\n    display: Main\n    fields:\n      - handle: title\n        display: Title\n        type: text\n        required: true\n      - handle: cover\n        display: Cover\n        type: asset\n",
+        );
+        write(
+            root,
+            "content/collections/notes/collection.yaml",
+            "handle: notes\ntitle: Notes\ndefault_blueprint: note\nroute: /notes/{slug}\n",
+        );
+        write(root, "storage/app/public/assets/here.svg", "<svg/>");
+        for i in 0..600 {
+            let cover = if i % 3 == 0 { "missing.svg" } else { "here.svg" };
+            write(
+                root,
+                &format!("content/collections/notes/n{i:04}.md"),
+                &format!("---\nid: note_{i:04}\ntitle: Note {i}\ncover: {cover}\n---\n"),
+            );
+        }
+
+        let graph = ContentGraph::build(root, StokeConfig::default()).await.unwrap();
+        let files: Vec<&str> = graph.validation_issues.iter().map(|d| d.file.as_str()).collect();
+        let expected: Vec<String> = (0..600)
+            .step_by(3)
+            .map(|i| format!("content/collections/notes/n{i:04}.md"))
+            .collect();
+        assert_eq!(files, expected);
+    }
+
+    #[tokio::test]
     async fn builds_full_graph_with_uris_coercion_indexes_backlinks_and_zero_errors() {
         let dir = TempDir::new().unwrap();
         seed_full_workspace(dir.path());
@@ -3205,6 +3315,14 @@ Hello body!
         assert_eq!(info.mime_type.as_deref(), Some("image/jpeg"));
         assert!(graph.asset_info("public", "../outside.jpg").is_none());
         assert!(graph.asset_info("public", "heroes/missing.jpg").is_none());
+
+        // The per-pass cache answers the same, hit or miss, and holds within one pass only.
+        let lookup = CachedAssetLookup::new(&graph);
+        for _ in 0..2 {
+            assert_eq!(lookup.asset_info("public", "heroes/cover.jpg"), Some(info.clone()));
+            assert!(lookup.asset_info("public", "../outside.jpg").is_none());
+            assert!(lookup.asset_info("public", "heroes/missing.jpg").is_none());
+        }
 
         // Secondary index `entries_by_collection` is deterministically sorted
         assert_eq!(
