@@ -15,6 +15,13 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
   - Collections of 128 or more files are read, parsed and validated on up to 8 threads. Entry order, diagnostic order and the first reported load error are unchanged.
   - An asset referenced by many entries is no longer read again for each of them during a validation pass.
 
+### Fixed
+
+- **Graceful CLI errors and `-v` / `--verbose` diagnostics:** Invalid commands, typos, unknown flags, `-q`/`-v` conflicts, and subcommand `--help` are now validated before loading `.env`, `config/stoke.yaml`, or booting `StokeCoreProvider`, so invocations like `stoke something` outside a site exit with status `2` and clean usage text instead of failing on a missing production `APP_KEY` with a server stack trace.
+  - Close command typos suggest the matching subcommand (for example `stoke serv` → `did you mean \`serve\`?`).
+  - Missing production signing keys (`STOKE_MEDIA_SIGNING_KEY` / `APP_KEY`) print a direct error and site-aware hint without `booting \`app::app::StokeCoreProvider\` failed:` wrapper text.
+  - One-off CLI errors suppress the `Unhandled server error` tracing dump by default (and drop stripped `__mh_execute_header` frames), while `-v` / `--verbose` prints structured error details and `-vv` / `-vvv` adds symbolicated backtraces and debug/trace logs.
+
 ---
 
 ## [0.4.3] — 2026-12-30

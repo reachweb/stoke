@@ -57,12 +57,140 @@ pub use user::UserCreateCommand;
 pub use user_role::UserRoleCommand;
 pub use validate::{ValidateCommand, ValidateCommandReport, run_workspace_validation};
 
-use std::io::IsTerminal as _;
+use std::ffi::OsString;
+use std::io::{IsTerminal as _, Write as _};
+use std::process::ExitCode;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
-use laravel::console::{Console, clap};
+use laravel::console::{Console, Verbosity, clap};
 
 /// Canonical CLI version banner displayed by `stoke --version`, `stoke -V`, `stoke help`, and `stoke list`.
 pub const STOKE_VERSION_BANNER: &str = concat!("Stoke ", env!("CARGO_PKG_VERSION"));
+
+static CLI_PROCESS_ACTIVE: AtomicBool = AtomicBool::new(false);
+static CLI_PROCESS_VERBOSITY: AtomicU8 = AtomicU8::new(1);
+static CLI_UNHANDLED_ERROR_REPORTED: AtomicBool = AtomicBool::new(false);
+static CLI_ERROR_DETAILS: Mutex<Option<String>> = Mutex::new(None);
+
+fn encode_verbosity(verbosity: Verbosity) -> u8 {
+    match verbosity {
+        Verbosity::Quiet => 0,
+        Verbosity::Normal => 1,
+        Verbosity::Verbose => 2,
+        Verbosity::VeryVerbose => 3,
+        Verbosity::Debug => 4,
+    }
+}
+
+fn decode_verbosity(raw: u8) -> Verbosity {
+    match raw {
+        0 => Verbosity::Quiet,
+        1 => Verbosity::Normal,
+        2 => Verbosity::Verbose,
+        3 => Verbosity::VeryVerbose,
+        _ => Verbosity::Debug,
+    }
+}
+
+/// Marks the current process as running via the `stoke` CLI binary and records the parsed global
+/// verbosity level (`-q`, default, `-v`, `-vv`, `-vvv`).
+pub fn set_cli_process_verbosity(verbosity: Verbosity) {
+    CLI_PROCESS_ACTIVE.store(true, Ordering::Release);
+    CLI_PROCESS_VERBOSITY.store(encode_verbosity(verbosity), Ordering::Release);
+}
+
+/// Returns `true` when running inside the compiled `stoke` CLI binary (as opposed to library
+/// callers or integration tests that instantiate `Application` directly).
+#[must_use]
+pub fn is_cli_process() -> bool {
+    CLI_PROCESS_ACTIVE.load(Ordering::Acquire)
+}
+
+/// Returns the parsed CLI verbosity level for the current process (`Verbosity::Normal` by default).
+#[must_use]
+pub fn cli_process_verbosity() -> Verbosity {
+    decode_verbosity(CLI_PROCESS_VERBOSITY.load(Ordering::Acquire))
+}
+
+/// Records that an unhandled CLI error occurred during the current invocation (so `src/main.rs`
+/// can print a concise `-v` hint after the error line without polluting commands that exit
+/// cleanly on their own).
+pub fn mark_cli_unhandled_error_reported() {
+    CLI_UNHANDLED_ERROR_REPORTED.store(true, Ordering::Release);
+}
+
+/// Consumes and returns whether an unhandled CLI error was reported during this invocation.
+#[must_use]
+pub fn take_cli_unhandled_error_reported() -> bool {
+    CLI_UNHANDLED_ERROR_REPORTED.swap(false, Ordering::AcqRel)
+}
+
+/// Stores formatted verbose CLI error diagnostics to be printed cleanly *after* the primary
+/// command error headline when `Application::run()` returns a non-zero exit code.
+pub fn record_cli_error_details(details: String) {
+    if let Ok(mut guard) = CLI_ERROR_DETAILS.lock() {
+        *guard = Some(details);
+    }
+}
+
+/// Consumes any deferred verbose CLI error details recorded during `Application::run()`.
+#[must_use]
+pub fn take_cli_error_details() -> Option<String> {
+    CLI_ERROR_DETAILS
+        .lock()
+        .ok()
+        .and_then(|mut guard| guard.take())
+}
+
+fn stderr_supports_color() -> bool {
+    if std::env::var_os("NO_COLOR").is_some_and(|v| !v.is_empty()) {
+        return false;
+    }
+    std::env::var_os("FORCE_COLOR")
+        .map_or_else(|| std::io::stderr().is_terminal(), |v| v != "0")
+}
+
+/// Prints a formatted CLI error block to `stderr`, styling the `error:` / `hint:` / `details:`
+/// labels only on interactive terminals without `NO_COLOR`.
+pub fn print_cli_error_block(message: &str, hint: Option<&str>, details: Option<&str>) {
+    let color = stderr_supports_color();
+    let mut stderr = std::io::stderr().lock();
+    if color {
+        let _ = writeln!(stderr, "\x1b[1;31merror:\x1b[0m {message}");
+    } else {
+        let _ = writeln!(stderr, "error: {message}");
+    }
+    if let Some(hint) = hint
+        && !hint.trim().is_empty()
+    {
+        if color {
+            let _ = writeln!(stderr, "\x1b[1;36mhint:\x1b[0m {hint}");
+        } else {
+            let _ = writeln!(stderr, "hint: {hint}");
+        }
+    }
+    if let Some(details) = details
+        && !details.trim().is_empty()
+    {
+        if color {
+            let _ = writeln!(stderr, "\x1b[2m{details}\x1b[0m");
+        } else {
+            let _ = writeln!(stderr, "{details}");
+        }
+    }
+}
+
+/// Prints a single muted hint line to `stderr` (for example, pointing to `-v` after an unhandled
+/// CLI error).
+pub fn print_cli_muted_hint(message: &str) {
+    let mut stderr = std::io::stderr().lock();
+    if stderr_supports_color() {
+        let _ = writeln!(stderr, "\x1b[2m{message}\x1b[0m");
+    } else {
+        let _ = writeln!(stderr, "{message}");
+    }
+}
 
 /// Renders a clap `StyledStr` preserving ANSI color only on interactive TTYs without `NO_COLOR`.
 fn format_help_text(help: &clap::builder::StyledStr) -> String {
@@ -115,8 +243,621 @@ impl HelpCommand {
             console.line(format_help_text(&command.render_long_help()));
             Ok(0)
         } else {
-            console.error(format!("unknown command `{name}`"));
+            if let Some(suggestion) = suggest_similar_command(&definition, &name) {
+                console.error(format!(
+                    "unknown command `{name}` (did you mean `{suggestion}`?)"
+                ));
+            } else {
+                console.error(format!("unknown command `{name}`"));
+            }
             Ok(2)
+        }
+    }
+}
+
+/// Outcome of pre-boot CLI argument validation performed before loading `.env`, `config/stoke.yaml`,
+/// or `StokeCoreProvider`.
+#[derive(Debug, Clone, Copy)]
+pub enum CliPreflightOutcome {
+    /// Arguments parsed cleanly; proceed with application startup and execution.
+    Continue { verbosity: Verbosity },
+    /// Preflight already printed help, version, or a clean usage error; exit with `code`.
+    Exit {
+        code: ExitCode,
+        check_for_updates: bool,
+    },
+}
+
+/// Returns `true` when leading global flags before any subcommand or `--` combine both `-q`/`--quiet`
+/// and `-v`/`--verbose`.
+#[must_use]
+pub fn has_leading_quiet_verbose_conflict<I, T>(args: I) -> bool
+where
+    I: IntoIterator<Item = T>,
+    T: AsRef<std::ffi::OsStr>,
+{
+    let mut quiet = false;
+    let mut verbose = false;
+    for raw in args.into_iter().skip(1) {
+        let Some(arg) = raw.as_ref().to_str() else {
+            break;
+        };
+        if arg == "--" || !arg.starts_with('-') {
+            break;
+        }
+        if matches!(arg, "-q" | "--quiet") {
+            quiet = true;
+        } else if arg == "--verbose" {
+            verbose = true;
+        } else if let Some(flags) = arg.strip_prefix('-')
+            && !flags.starts_with('-')
+            && !flags.is_empty()
+            && flags.chars().all(|c| matches!(c, 'v' | 'q' | 'n'))
+        {
+            if flags.contains('q') {
+                quiet = true;
+            }
+            if flags.contains('v') {
+                verbose = true;
+            }
+        } else {
+            break;
+        }
+    }
+    quiet && verbose
+}
+
+/// Computes the Levenshtein edit distance between two ASCII/UTF-8 strings.
+fn levenshtein_distance(a: &str, b: &str) -> usize {
+    let a_chars: Vec<char> = a.chars().collect();
+    let b_chars: Vec<char> = b.chars().collect();
+    if a_chars.is_empty() {
+        return b_chars.len();
+    }
+    if b_chars.is_empty() {
+        return a_chars.len();
+    }
+
+    let mut prev: Vec<usize> = (0..=b_chars.len()).collect();
+    let mut curr = vec![0usize; b_chars.len() + 1];
+
+    for (i, &ca) in a_chars.iter().enumerate() {
+        curr[0] = i + 1;
+        for (j, &cb) in b_chars.iter().enumerate() {
+            let cost = usize::from(ca != cb);
+            curr[j + 1] = (prev[j + 1] + 1)
+                .min(curr[j] + 1)
+                .min(prev[j] + cost);
+        }
+        std::mem::swap(&mut prev, &mut curr);
+    }
+
+    prev[b_chars.len()]
+}
+
+/// Returns the closest visible command name (or visible alias) to `input` if within a conservative
+/// edit-distance threshold so typos like `serv` or `valdiate` get helpful suggestions without
+/// suggesting unrelated commands for arbitrary words like `something`.
+pub(crate) fn suggest_similar_command(
+    definition: &clap::Command,
+    input: &str,
+) -> Option<String> {
+    let query = input.trim().to_ascii_lowercase();
+    if query.is_empty() {
+        return None;
+    }
+
+    let max_dist = match query.chars().count() {
+        0..=3 => 1,
+        4..=6 => 2,
+        _ => 3,
+    };
+
+    let mut best: Option<(usize, String)> = None;
+    for sub in definition.get_subcommands() {
+        if sub.is_hide_set() {
+            continue;
+        }
+        let candidates = std::iter::once(sub.get_name()).chain(sub.get_visible_aliases());
+        for candidate in candidates {
+            let lower = candidate.to_ascii_lowercase();
+            let dist = levenshtein_distance(&query, &lower);
+            let longer = query.chars().count().max(lower.chars().count());
+            if dist == 0 || dist > max_dist || dist * 2 > longer {
+                continue;
+            }
+            let replace = match &best {
+                None => true,
+                Some((best_dist, best_name)) => {
+                    dist < *best_dist || (dist == *best_dist && candidate < best_name.as_str())
+                }
+            };
+            if replace {
+                best = Some((dist, candidate.to_owned()));
+            }
+        }
+    }
+
+    best.map(|(_, name)| name)
+}
+
+/// Counts total `-v` / `--verbose` occurrences and detects `-q` / `--quiet` across the validated
+/// CLI invocation (stopping at `--` and ignoring option values by inspecting only standalone flags
+/// and short flag clusters composed of `v`/`q`/`n`), mirroring `laravel-rust-console`'s additive
+/// verbosity across root + subcommand without mutating clap's already-built argument table.
+fn count_cli_verbosity_flags(args: &[OsString]) -> (bool, u8) {
+    let mut quiet = false;
+    let mut verbose = 0u8;
+    for raw in args.iter().skip(1) {
+        let Some(arg) = raw.to_str() else {
+            continue;
+        };
+        if arg == "--" {
+            break;
+        }
+        if matches!(arg, "-q" | "--quiet") {
+            quiet = true;
+        } else if arg == "--verbose" {
+            verbose = verbose.saturating_add(1);
+        } else if let Some(flags) = arg.strip_prefix('-')
+            && !flags.starts_with('-')
+            && !flags.is_empty()
+            && flags.chars().all(|c| matches!(c, 'v' | 'q' | 'n'))
+        {
+            for ch in flags.chars() {
+                if ch == 'q' {
+                    quiet = true;
+                } else if ch == 'v' {
+                    verbose = verbose.saturating_add(1);
+                }
+            }
+        }
+    }
+    (quiet, verbose)
+}
+
+fn verbosity_from_validated_args(matches: &clap::ArgMatches, args: &[OsString]) -> Verbosity {
+    let (arg_quiet, arg_verbose) = count_cli_verbosity_flags(args);
+    let quiet = matches.get_flag("quiet") || arg_quiet;
+    if quiet {
+        Verbosity::Quiet
+    } else {
+        let clap_verbose = matches
+            .get_count("verbose")
+            .max(matches.subcommand().map_or(0, |(_, sub)| sub.get_count("verbose")));
+        match arg_verbose.max(clap_verbose) {
+            0 => Verbosity::Normal,
+            1 => Verbosity::Verbose,
+            2 => Verbosity::VeryVerbose,
+            _ => Verbosity::Debug,
+        }
+    }
+}
+
+/// Rewrites clap's pre-built `"app <subcommand>"` usage prefix (baked when
+/// `laravel::console::commands()` calls `definition.build()`) to `"{bin_name} <subcommand>"` on
+/// `Usage:` lines while preserving ANSI styling.
+fn rebrand_subcommand_usage(text: String, bin_name: &str, subcommand_name: &str) -> String {
+    if bin_name == "app" {
+        return text;
+    }
+    let needle = format!("app {subcommand_name}");
+    let replacement = format!("{bin_name} {subcommand_name}");
+    text.lines()
+        .map(|line| {
+            if line.contains("Usage:") && line.contains(&needle) {
+                line.replacen(&needle, &replacement, 1)
+            } else {
+                line.to_owned()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Returns the deepest valid subcommand named by `arguments` (stopping at `--` or any unknown
+/// leading flag before the first subcommand so `stoke --unknown serve` keeps root usage).
+fn invoked_subcommand<'a>(
+    mut command: &'a mut clap::Command,
+    arguments: &[OsString],
+) -> (&'a mut clap::Command, bool) {
+    let mut descended = false;
+    for raw in arguments.iter().skip(1) {
+        let Some(arg) = raw.to_str() else {
+            break;
+        };
+        if arg == "--" {
+            break;
+        }
+        if !descended && arg.starts_with('-') {
+            if is_safe_no_value_global_flag(arg) {
+                continue;
+            }
+            break;
+        }
+        if command.find_subcommand(arg).is_some() {
+            command = command
+                .find_subcommand_mut(arg)
+                .expect("the subcommand was just found");
+            descended = true;
+        }
+    }
+    (command, descended)
+}
+
+fn strip_arg_placeholder(argument: &str) -> String {
+    match argument.strip_prefix('-') {
+        Some(_) => argument
+            .split([' ', '='])
+            .next()
+            .unwrap_or(argument)
+            .trim_end_matches("...")
+            .to_owned(),
+        None => format!("<{}>", argument.trim_matches(['[', ']', '<', '>', '.'])),
+    }
+}
+
+fn format_clap_parse_error(
+    error: &clap::Error,
+    definition: &mut clap::Command,
+    arguments: &[OsString],
+) -> String {
+    use clap::error::{ContextKind as Ctx, ContextValue as Val, ErrorKind as Kind};
+
+    let str_ctx = |kind| match error.get(kind) {
+        Some(Val::String(value)) => Some(value.as_str()),
+        _ => None,
+    };
+    let arg_ctx = |kind| str_ctx(kind).map(strip_arg_placeholder);
+    let num_ctx = |kind| match error.get(kind) {
+        Some(Val::Number(value)) => Some(*value),
+        _ => None,
+    };
+    let choices_ctx = |kind, label: &str| match error.get(kind) {
+        Some(Val::Strings(values)) if !values.is_empty() => {
+            format!("\n{label}: {}", values.join(", "))
+        }
+        _ => String::new(),
+    };
+
+    let headline = match error.kind() {
+        Kind::InvalidSubcommand => {
+            let invalid = str_ctx(Ctx::InvalidSubcommand).unwrap_or("unknown");
+            let suggestion = str_ctx(Ctx::SuggestedSubcommand)
+                .map(ToOwned::to_owned)
+                .or_else(|| suggest_similar_command(definition, invalid));
+            match suggestion {
+                Some(did_you_mean) => {
+                    format!("unknown command `{invalid}` (did you mean `{did_you_mean}`?)")
+                }
+                None => format!("unknown command `{invalid}`"),
+            }
+        }
+        Kind::UnknownArgument => {
+            let arg = str_ctx(Ctx::InvalidArg).unwrap_or("unknown");
+            format!("unexpected argument `{arg}`")
+        }
+        Kind::MissingRequiredArgument => match error.get(Ctx::InvalidArg) {
+            Some(Val::Strings(args)) if args.len() == 1 => {
+                format!(
+                    "missing required argument `{}`",
+                    strip_arg_placeholder(&args[0])
+                )
+            }
+            Some(Val::Strings(args)) if !args.is_empty() => format!(
+                "missing required arguments:\n  {}",
+                args.iter()
+                    .map(|a| strip_arg_placeholder(a))
+                    .collect::<Vec<_>>()
+                    .join("\n  ")
+            ),
+            _ => "missing required argument".to_owned(),
+        },
+        Kind::MissingSubcommand | Kind::DisplayHelpOnMissingArgumentOrSubcommand => {
+            let bin_name = definition.get_bin_name().unwrap_or("stoke");
+            if let Some(cmd) = str_ctx(Ctx::InvalidSubcommand)
+                && cmd != bin_name
+                && cmd != definition.get_name()
+            {
+                format!(
+                    "command `{cmd}` requires a subcommand{}",
+                    choices_ctx(Ctx::ValidSubcommand, "Available commands")
+                )
+            } else {
+                "a command is required".to_owned()
+            }
+        }
+        Kind::NoEquals => {
+            let arg = arg_ctx(Ctx::InvalidArg).unwrap_or_else(|| "argument".to_owned());
+            format!("argument `{arg}` requires a value using `=`")
+        }
+        Kind::InvalidValue | Kind::ValueValidation => {
+            let arg = arg_ctx(Ctx::InvalidArg).unwrap_or_else(|| "argument".to_owned());
+            let val = str_ctx(Ctx::InvalidValue).unwrap_or("");
+            let mut msg = if val.is_empty() && error.kind() == Kind::InvalidValue {
+                format!("argument `{arg}` requires a value")
+            } else {
+                format!("invalid value `{val}` for `{arg}`")
+            };
+            msg.push_str(&choices_ctx(Ctx::ValidValue, "Valid values"));
+            if error.kind() == Kind::ValueValidation
+                && let Some(source) = std::error::Error::source(error)
+            {
+                msg.push('\n');
+                msg.push_str(&source.to_string());
+            }
+            msg
+        }
+        Kind::TooManyValues => {
+            let val = str_ctx(Ctx::InvalidValue).unwrap_or("");
+            let arg = arg_ctx(Ctx::InvalidArg).unwrap_or_else(|| "argument".to_owned());
+            format!("unexpected value `{val}` for `{arg}`; no more values were expected")
+        }
+        Kind::TooFewValues | Kind::WrongNumberOfValues => {
+            let arg = arg_ctx(Ctx::InvalidArg).unwrap_or_else(|| "argument".to_owned());
+            let (expected, prefix) = if error.kind() == Kind::TooFewValues {
+                (num_ctx(Ctx::MinValues).unwrap_or(1), "at least ")
+            } else {
+                (num_ctx(Ctx::ExpectedNumValues).unwrap_or(1), "")
+            };
+            let actual = num_ctx(Ctx::ActualNumValues).unwrap_or(0);
+            let unit = if expected == 1 { "value" } else { "values" };
+            format!("argument `{arg}` requires {prefix}{expected} {unit}; received {actual}")
+        }
+        Kind::ArgumentConflict => {
+            let subject = if let Some(arg) = arg_ctx(Ctx::InvalidArg) {
+                format!("argument `{arg}`")
+            } else if let Some(cmd) = str_ctx(Ctx::InvalidSubcommand) {
+                format!("command `{cmd}`")
+            } else {
+                "conflicting arguments".to_owned()
+            };
+            match error.get(Ctx::PriorArg) {
+                Some(Val::String(prior)) if Some(prior.as_str()) == str_ctx(Ctx::InvalidArg) => {
+                    format!("{subject} can't be used multiple times")
+                }
+                Some(Val::String(prior)) => {
+                    format!("{subject} can't be used with `{}`", strip_arg_placeholder(prior))
+                }
+                Some(Val::Strings(prior)) => {
+                    format!("{subject} can't be used with:\n  {}", prior.join("\n  "))
+                }
+                _ => format!("{subject} can't be used with the other specified arguments"),
+            }
+        }
+        Kind::InvalidUtf8 => "an argument contains invalid UTF-8".to_owned(),
+        _ => {
+            let raw = error.to_string();
+            raw.strip_prefix("error: ")
+                .unwrap_or(&raw)
+                .split("\n\n")
+                .next()
+                .unwrap_or("invalid command arguments")
+                .to_owned()
+        }
+    };
+
+    definition.build();
+    let bin_name = definition.get_bin_name().unwrap_or("stoke").to_owned();
+    let (target, descended) = invoked_subcommand(definition, arguments);
+    let sub_name = target.get_name().to_owned();
+    let mut usage = target.render_usage().to_string();
+    if descended {
+        usage = rebrand_subcommand_usage(usage, &bin_name, &sub_name);
+    }
+    let usage = usage.trim();
+
+    if usage.is_empty() {
+        format!("{headline}\n\nFor more information, try `--help`.")
+    } else {
+        format!("{headline}\n\n{usage}\n\nFor more information, try `--help`.")
+    }
+}
+
+fn write_stdout_line(text: &str) -> ExitCode {
+    let mut stdout = std::io::stdout().lock();
+    match writeln!(stdout, "{text}") {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(err) if err.kind() == std::io::ErrorKind::BrokenPipe => ExitCode::from(141),
+        Err(err) => {
+            print_cli_error_block(&err.to_string(), None, None);
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn with_lightweight_commands_definition<R>(
+    program: Option<&std::ffi::OsStr>,
+    f: impl FnOnce(clap::Command) -> R,
+) -> Result<R, String> {
+    let bin_name = program
+        .and_then(|p| std::path::Path::new(p).file_name())
+        .and_then(|name| name.to_str())
+        .filter(|name| !name.is_empty())
+        .unwrap_or("stoke")
+        .to_owned();
+
+    let app = laravel::Application::configure()
+        .replace_env(laravel::config::Env::from_iter([("APP_ENV", "local")]))
+        .with_commands(|commands, _| {
+            crate::routes::console::register(commands);
+        })
+        .try_create()
+        .map_err(|err| err.to_string())?;
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|err| format!("failed to start CLI parser runtime: {err}"))?;
+
+    Ok(rt.block_on(app.scope(async || {
+        let definition = branded_commands_definition().bin_name(bin_name);
+        f(definition)
+    })))
+}
+
+/// Pre-validates CLI subcommands, flags, and help/list requests against Stoke's full command
+/// registry **before** loading `.env`, `config/stoke.yaml`, or booting `StokeCoreProvider`.
+///
+/// Guarantees that unknown commands (e.g. `stoke something`), typos (`stoke serv`), unknown
+/// top-level or subcommand flags, conflicting `-q`/`-v` options, and `--help` always produce a
+/// crisp CLI response in any directory instead of failing inside framework provider boot.
+pub fn preflight_cli_invocation(args: Vec<OsString>) -> CliPreflightOutcome {
+    let program = args.first().cloned();
+    let is_bare_or_top_help = is_top_level_help_or_bare_invocation(&args);
+    let has_conflict = has_leading_quiet_verbose_conflict(&args);
+
+    match with_lightweight_commands_definition(program.as_deref(), |mut definition| {
+        if has_conflict {
+            definition.build();
+            let usage = definition.render_usage().to_string();
+            let msg = format!(
+                "argument `--quiet` can't be used with `--verbose`\n\n{}\n\nFor more information, try `--help`.",
+                usage.trim()
+            );
+            print_cli_error_block(&msg, None, None);
+            return CliPreflightOutcome::Exit {
+                code: ExitCode::from(2),
+                check_for_updates: false,
+            };
+        }
+
+        if is_bare_or_top_help {
+            let help = format_help_text(&definition.render_help());
+            let code = write_stdout_line(&help);
+            return CliPreflightOutcome::Exit {
+                code,
+                check_for_updates: true,
+            };
+        }
+
+        let mut parser = definition.clone();
+        match parser.try_get_matches_from_mut(&args) {
+            Ok(matches) => {
+                let (arg_quiet, arg_verbose) = count_cli_verbosity_flags(&args);
+                let has_any_quiet = matches.get_flag("quiet") || arg_quiet;
+                let has_any_verbose = arg_verbose > 0
+                    || matches.get_count("verbose") > 0
+                    || matches
+                        .subcommand()
+                        .is_some_and(|(_, sub)| sub.get_count("verbose") > 0);
+                if has_any_quiet && has_any_verbose {
+                    definition.build();
+                    let bin_name = definition.get_bin_name().unwrap_or("stoke").to_owned();
+                    let (target, descended) = invoked_subcommand(&mut definition, &args);
+                    let sub_name = target.get_name().to_owned();
+                    let mut usage = target.render_usage().to_string();
+                    if descended {
+                        usage = rebrand_subcommand_usage(usage, &bin_name, &sub_name);
+                    }
+                    let msg = format!(
+                        "argument `--quiet` can't be used with `--verbose`\n\n{}\n\nFor more information, try `--help`.",
+                        usage.trim()
+                    );
+                    print_cli_error_block(&msg, None, None);
+                    return CliPreflightOutcome::Exit {
+                        code: ExitCode::from(2),
+                        check_for_updates: false,
+                    };
+                }
+
+                match matches.subcommand() {
+                    Some(("list", _)) => {
+                        let help = format_help_text(&definition.render_help());
+                        let code = write_stdout_line(&help);
+                        CliPreflightOutcome::Exit {
+                            code,
+                            check_for_updates: true,
+                        }
+                    }
+                    Some(("help", sub_matches)) => {
+                        let Some(name) = sub_matches.get_one::<String>("command") else {
+                            let help = format_help_text(&definition.render_help());
+                            let code = write_stdout_line(&help);
+                            return CliPreflightOutcome::Exit {
+                                code,
+                                check_for_updates: true,
+                            };
+                        };
+                        definition.build();
+                        let bin_name = definition.get_bin_name().unwrap_or("stoke").to_owned();
+                        if let Some(sub) = definition.find_subcommand_mut(name) {
+                            let sub_name = sub.get_name().to_owned();
+                            let help = rebrand_subcommand_usage(
+                                format_help_text(&sub.render_long_help()),
+                                &bin_name,
+                                &sub_name,
+                            );
+                            let code = write_stdout_line(&help);
+                            CliPreflightOutcome::Exit {
+                                code,
+                                check_for_updates: false,
+                            }
+                        } else {
+                            let msg = match suggest_similar_command(&definition, name) {
+                                Some(suggestion) => format!(
+                                    "unknown command `{name}` (did you mean `{suggestion}`?)"
+                                ),
+                                None => format!("unknown command `{name}`"),
+                            };
+                            print_cli_error_block(&msg, None, None);
+                            CliPreflightOutcome::Exit {
+                                code: ExitCode::from(2),
+                                check_for_updates: false,
+                            }
+                        }
+                    }
+                    _ => CliPreflightOutcome::Continue {
+                        verbosity: verbosity_from_validated_args(&matches, &args),
+                    },
+                }
+            }
+            Err(err) => match err.kind() {
+                clap::error::ErrorKind::DisplayHelp => {
+                    definition.build();
+                    let bin_name = definition.get_bin_name().unwrap_or("stoke").to_owned();
+                    let (target, descended) = invoked_subcommand(&mut definition, &args);
+                    let sub_name = target.get_name().to_owned();
+                    let help = if descended {
+                        rebrand_subcommand_usage(
+                            format_help_text(&target.render_long_help()),
+                            &bin_name,
+                            &sub_name,
+                        )
+                    } else {
+                        format_help_text(&target.render_help())
+                    };
+                    let code = write_stdout_line(&help);
+                    CliPreflightOutcome::Exit {
+                        code,
+                        check_for_updates: !descended,
+                    }
+                }
+                clap::error::ErrorKind::DisplayVersion => {
+                    let code = write_stdout_line(STOKE_VERSION_BANNER);
+                    CliPreflightOutcome::Exit {
+                        code,
+                        check_for_updates: false,
+                    }
+                }
+                _ => {
+                    let msg = format_clap_parse_error(&err, &mut definition, &args);
+                    print_cli_error_block(&msg, None, None);
+                    CliPreflightOutcome::Exit {
+                        code: ExitCode::from(2),
+                        check_for_updates: false,
+                    }
+                }
+            },
+        }
+    }) {
+        Ok(outcome) => outcome,
+        Err(err) => {
+            print_cli_error_block(&err, None, None);
+            CliPreflightOutcome::Exit {
+                code: ExitCode::FAILURE,
+                check_for_updates: false,
+            }
         }
     }
 }
@@ -196,30 +937,9 @@ where
 ///
 /// Returns an error if the lightweight Tokio runtime or command registry cannot be initialized.
 pub fn render_top_level_help(program: Option<&std::ffi::OsStr>) -> Result<String, String> {
-    let bin_name = program
-        .and_then(|p| std::path::Path::new(p).file_name())
-        .and_then(|name| name.to_str())
-        .filter(|name| !name.is_empty())
-        .unwrap_or("stoke")
-        .to_owned();
-
-    let app = laravel::Application::configure()
-        .replace_env(laravel::config::Env::from_iter([("APP_ENV", "local")]))
-        .with_commands(|commands, _| {
-            crate::routes::console::register(commands);
-        })
-        .try_create()
-        .map_err(|err| err.to_string())?;
-
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .map_err(|err| format!("failed to start help runtime: {err}"))?;
-
-    Ok(rt.block_on(app.scope(async || {
-        let mut definition = branded_commands_definition().bin_name(bin_name);
+    with_lightweight_commands_definition(program, |mut definition| {
         format_help_text(&definition.render_help())
-    })))
+    })
 }
 
 /// Computes a deterministic 16-hex-character isolation lock identifier for a filesystem target
@@ -1039,6 +1759,63 @@ mod tests {
         assert_eq!(
             super::normalized_lock_id(&rel_bare),
             super::normalized_lock_id(&abs_cwd)
+        );
+    }
+
+    #[test]
+    fn cli_typo_suggestions_and_verbosity_helpers_handle_common_cases() {
+        use std::ffi::OsString;
+
+        let cmd = laravel::console::clap::Command::new("stoke")
+            .subcommand(laravel::console::clap::Command::new("serve"))
+            .subcommand(laravel::console::clap::Command::new("validate"))
+            .subcommand(laravel::console::clap::Command::new("migrate"))
+            .subcommand(laravel::console::clap::Command::new("ai:status"))
+            .subcommand(laravel::console::clap::Command::new("hidden-internal").hide(true));
+
+        assert_eq!(
+            super::suggest_similar_command(&cmd, "serv").as_deref(),
+            Some("serve")
+        );
+        assert_eq!(
+            super::suggest_similar_command(&cmd, "valdiate").as_deref(),
+            Some("validate")
+        );
+        assert_eq!(
+            super::suggest_similar_command(&cmd, "ai:stauts").as_deref(),
+            Some("ai:status")
+        );
+        // Unrelated words and hidden commands must not be suggested.
+        assert_eq!(super::suggest_similar_command(&cmd, "something"), None);
+        assert_eq!(super::suggest_similar_command(&cmd, "hidden-interna"), None);
+
+        assert!(super::has_leading_quiet_verbose_conflict([
+            "stoke", "-q", "-v", "serve"
+        ]));
+        assert!(super::has_leading_quiet_verbose_conflict([
+            "stoke", "-qv", "--version"
+        ]));
+        assert!(!super::has_leading_quiet_verbose_conflict([
+            "stoke", "-q", "serve"
+        ]));
+        assert!(!super::has_leading_quiet_verbose_conflict([
+            "stoke", "-vv", "serve"
+        ]));
+
+        let to_os = |items: &[&str]| items.iter().map(OsString::from).collect::<Vec<_>>();
+        assert_eq!(super::count_cli_verbosity_flags(&to_os(&["stoke", "serve"])), (false, 0));
+        assert_eq!(super::count_cli_verbosity_flags(&to_os(&["stoke", "-v", "serve", "-v"])), (false, 2));
+        assert_eq!(super::count_cli_verbosity_flags(&to_os(&["stoke", "serve", "--verbose"])), (false, 1));
+        assert_eq!(super::count_cli_verbosity_flags(&to_os(&["stoke", "-q", "serve", "--", "-v"])), (true, 0));
+        assert_eq!(super::count_cli_verbosity_flags(&to_os(&["stoke", "-q", "serve", "-v"])), (true, 1));
+
+        assert_eq!(
+            super::rebrand_subcommand_usage(
+                "Serve the application\n\nUsage: app serve [OPTIONS]\n".to_owned(),
+                "stoke",
+                "serve"
+            ),
+            "Serve the application\n\nUsage: stoke serve [OPTIONS]"
         );
     }
 }

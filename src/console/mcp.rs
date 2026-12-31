@@ -60,13 +60,21 @@ where
 /// Initializes a process-global `tracing_subscriber` writing strictly to `std::io::stderr`
 /// with ANSI escape codes disabled.
 ///
-/// Respects `RUST_LOG`, falling back to `LOG_LEVEL`, then `"warn"`.
+/// Respects `RUST_LOG`, falling back to `LOG_LEVEL`, then a level derived from the CLI
+/// `-v`/`-vv`/`-vvv` verbosity (`warn` by default, `info` for `-v`, `debug` for `-vv`, `trace`
+/// for `-vvv`).
 /// Idempotent via `try_init()` so repeated calls (from `main.rs`, `McpCommand`, or tests)
 /// never panic if a subscriber is already installed.
 pub fn init_stderr_tracing() {
+    let default_level = match crate::console::cli_process_verbosity() {
+        laravel::console::Verbosity::Quiet | laravel::console::Verbosity::Normal => "warn",
+        laravel::console::Verbosity::Verbose => "info",
+        laravel::console::Verbosity::VeryVerbose => "debug",
+        laravel::console::Verbosity::Debug => "trace",
+    };
     let filter = EnvFilter::try_from_default_env()
         .or_else(|_| EnvFilter::try_from_env("LOG_LEVEL"))
-        .unwrap_or_else(|_| EnvFilter::new("warn"));
+        .unwrap_or_else(|_| EnvFilter::new(default_level));
     let _ = tracing_subscriber::fmt()
         .with_env_filter(filter)
         .with_writer(std::io::stderr)
