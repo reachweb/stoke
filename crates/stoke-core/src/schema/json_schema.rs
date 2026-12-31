@@ -2514,7 +2514,7 @@ sections:
 handle: article
 namespace: collections/articles
 title: Article
-description: Long-form technical article covering all 18 Stoke fieldtypes.
+description: Long-form technical article covering all 20 Stoke fieldtypes.
 icon: file-text
 color: "#4F46E5"
 sections:
@@ -2684,7 +2684,7 @@ sections:
         assert_eq!(schema["title"], "Article");
         assert_eq!(
             schema["description"],
-            "Long-form technical article covering all 18 Stoke fieldtypes."
+            "Long-form technical article covering all 20 Stoke fieldtypes."
         );
         assert_eq!(schema["type"], "object");
         assert_eq!(schema["additionalProperties"], false);
@@ -2780,7 +2780,7 @@ sections:
         });
         assert!(validator.validate(&minimal).is_ok());
 
-        // Full valid payload exercising all 18 fieldtypes.
+        // Full valid payload exercising all 20 fieldtypes.
         let full_valid = json!({
             "title": "Hello Stoke",
             "slug": "hello-stoke",

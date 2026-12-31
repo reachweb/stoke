@@ -458,7 +458,7 @@ pub struct FieldDefinition {
     pub handle: String,
     /// Human-readable label shown in the Control Panel and JSON Schema `"title"`.
     pub display: String,
-    /// One of Stoke's 18 native field types (serialized as `"type"`).
+    /// One of Stoke's 20 native field types (serialized as `"type"`).
     #[serde(rename = "type")]
     pub field_type: FieldType,
     /// Optional helper instructions for editors and AI agents.
@@ -2885,7 +2885,7 @@ sections:
 "#,
         );
 
-        // Article blueprint with all 18 FieldTypes and all 13 ValidationRules.
+        // Article blueprint with all 20 FieldTypes and all ValidationRules.
         write_file(
             root,
             "blueprints/collections/articles/article.yaml",
@@ -2893,7 +2893,7 @@ sections:
 handle: article
 namespace: collections/articles
 title: Article
-description: Long-form technical article covering all 18 Stoke fieldtypes.
+description: Long-form technical article covering all 20 Stoke fieldtypes.
 icon: file-text
 color: "#4F46E5"
 sections:
@@ -3082,7 +3082,7 @@ sections:
             .resolve_fields(&registry.fieldsets, &registry.blocks)
             .unwrap();
 
-        // Confirm every one of the 18 FieldType variants appears in resolved fields.
+        // Confirm every one of the 20 FieldType variants appears in resolved fields.
         let seen_types: HashSet<FieldType> = resolved.iter().map(|rf| rf.field.field_type).collect();
         for expected_ty in FieldType::ALL {
             assert!(

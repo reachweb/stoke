@@ -93,7 +93,7 @@ pub struct BlueprintNamespaceOptionDto {
     pub category: String,
 }
 
-/// Catalog metadata for each of Stoke's 18 native field types.
+/// Catalog metadata for each of Stoke's 20 native field types.
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct FieldTypeCatalogItemDto {

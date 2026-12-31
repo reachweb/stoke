@@ -570,6 +570,16 @@ async fn cloned_starter_without_vite_manifest_shows_local_diagnostic_and_generic
         fs::read_to_string(workspace.path().join(".gitignore")).expect("read .gitignore");
     assert!(gitignore.contains(".claude/settings.local.json"));
 
+    // Starter AGENTS.md fieldtype count stays in sync with `FieldType::ALL.len()` (20).
+    let agents_md =
+        fs::read_to_string(workspace.path().join("AGENTS.md")).expect("read AGENTS.md");
+    let expected_ft_count = format!("{} fieldtypes", stoke_core::schema::FieldType::ALL.len());
+    assert!(
+        agents_md.contains(&expected_ft_count),
+        "starter AGENTS.md must mention '{expected_ft_count}', got:\n{agents_md}"
+    );
+    assert!(!agents_md.contains("18 fieldtypes"));
+
     // Simulate a fresh `git clone` where gitignored `public/build/` is absent.
     fs::remove_dir_all(workspace.path().join("public/build")).expect("remove public/build");
 

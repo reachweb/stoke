@@ -259,7 +259,7 @@ pub fn validate_data(
 /// Validates a single field value against `field` in the given `cond_ctx`, `field_path`, and `ctx`.
 ///
 /// Handles visibility (`show_when`/`hide_when`) bypass, requiredness, type compatibility for all
-/// 18 `FieldType`s, all 13 `ValidationRule`s, nested `Group`/`Replicator`/`Aesop`/`Link` structures,
+/// 20 `FieldType`s, all `ValidationRule`s, nested `Group`/`Replicator`/`Aesop`/`Link` structures,
 /// and `ReferentialLookup` checks.
 #[must_use]
 pub fn validate_value(

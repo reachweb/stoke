@@ -1787,7 +1787,7 @@ Read only the skill matching your current task before making edits:
 | Task Scope | Skill File |
 | :--- | :--- |
 | Workspace layout, `config/stoke.yaml`, routing, CLI, MCP transports | `.agents/skills/stoke-architecture/SKILL.md` |
-| Blueprints, fieldsets, global blocks, 18 fieldtypes, `show_when`, validation | `.agents/skills/stoke-blueprints/SKILL.md` |
+| Blueprints, fieldsets, global blocks, 20 fieldtypes, `show_when`, validation | `.agents/skills/stoke-blueprints/SKILL.md` |
 | MiniJinja templates, Data Cascade, filters, global functions, `vite()`/`asset()`, `stoke_field()`/`stoke_block()` | `.agents/skills/stoke-templating/SKILL.md` |
 | Collections, taxonomies, globals, navs, structured trees, multi-site entries | `.agents/skills/stoke-content-modeling/SKILL.md` |
 | Media assets, `.meta/*.yaml`, focal points, `/img/*`, `seo_head()`, sitemaps | `.agents/skills/stoke-media-seo/SKILL.md` |

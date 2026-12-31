@@ -90,7 +90,7 @@ export interface FieldWrapperProps {
 }
 
 /**
- * Canonical Stoke field chrome shared across all 18 fieldtypes (`T4.6`, `T4.7`, `T5.8`):
+ * Canonical Stoke field chrome shared across all 20 fieldtypes (`T4.6`, `T4.7`, `T5.8`):
  * - 13px medium label + subtle Accent required marker + right-aligned counter/hint
  * - Multi-site localization badges (`Synced from <ORIGIN> origin`, `Localizable`, `Outdated`)
  * - Inline danger error with `AlertCircle` icon (never color alone, Paraframe `frame:dgj56fw6qs`)
