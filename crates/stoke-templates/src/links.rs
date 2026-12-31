@@ -519,6 +519,14 @@ impl LinkChecker {
                         resolved_asset,
                         reason,
                     });
+                } else if let Some(avif_diag) = check_avif_transform_url_limit(
+                    &local_src,
+                    &graph,
+                    &source_file,
+                    &route.uri,
+                    "img",
+                ) {
+                    diagnostics.push(avif_diag);
                 }
             }
             }
@@ -597,6 +605,14 @@ impl LinkChecker {
                         resolved_uri,
                         reason,
                     });
+                } else if let Some(avif_diag) = check_avif_transform_url_limit(
+                    &asset_ref.url,
+                    &graph,
+                    &source_file,
+                    &route.uri,
+                    asset_ref.tag,
+                ) {
+                    diagnostics.push(avif_diag);
                 }
             }
         }
@@ -1107,6 +1123,117 @@ impl TokenSink for HtmlLinkSink {
         }
         TokenSinkResult::Continue
     }
+}
+
+fn check_avif_transform_url_limit(
+    raw_url: &str,
+    graph: &ContentGraph,
+    source_file: &str,
+    route_uri: &str,
+    tag: &str,
+) -> Option<ValidationDiagnostic> {
+    let media = &graph.config.media;
+    let trimmed = raw_url.trim();
+    let path_and_query = if let Some(idx) = trimmed.find("/img/") {
+        &trimmed[idx..]
+    } else {
+        return None;
+    };
+    let (raw_path, raw_query) = match path_and_query.split_once('?') {
+        Some((p, q)) => (p, Some(q.split_once('#').map_or(q, |(before, _)| before))),
+        None => (
+            path_and_query
+                .split_once('#')
+                .map_or(path_and_query, |(p, _)| p),
+            None,
+        ),
+    };
+    let rest = raw_path.strip_prefix("/img/")?;
+    let (preset_or_custom, asset_rel) = rest.split_once('/')?;
+    let max_pixels = media.max_avif_pixels.max(1);
+
+    let (w_opt, h_opt) = if preset_or_custom == "custom" {
+        let query = raw_query?;
+        let mut fm: Option<&str> = None;
+        let mut w: Option<u32> = None;
+        let mut h: Option<u32> = None;
+        for pair in query.split('&') {
+            if let Some((k, v)) = pair.split_once('=') {
+                match k {
+                    "fm" => fm = Some(v),
+                    "w" => w = v.parse::<u32>().ok(),
+                    "h" => h = v.parse::<u32>().ok(),
+                    _ => {}
+                }
+            }
+        }
+        if !fm.is_some_and(|f| f.eq_ignore_ascii_case("avif")) {
+            return None;
+        }
+        (w, h)
+    } else {
+        let preset = media.presets.get(preset_or_custom)?;
+        if !preset
+            .format
+            .as_deref()
+            .is_some_and(|f| f.eq_ignore_ascii_case("avif"))
+        {
+            return None;
+        }
+        (preset.width, preset.height)
+    };
+
+    let sidecar_dims = || -> Option<(u32, u32)> {
+        let asset_ref = Augmenter::new(graph)
+            .resolve_asset(&graph.config.storage.default_disk, asset_rel);
+        match (asset_ref.width, asset_ref.height) {
+            (Some(sw), Some(sh)) if sw > 0 && sh > 0 => Some((sw, sh)),
+            _ => None,
+        }
+    };
+
+    let (w, h) = match (w_opt, h_opt) {
+        (Some(w), Some(h)) => (w, h),
+        (Some(w), None) => {
+            let (sw, sh) = sidecar_dims()?;
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            let est_h = ((f64::from(w) * f64::from(sh)) / f64::from(sw))
+                .round()
+                .clamp(1.0, f64::from(u32::MAX)) as u32;
+            (w, est_h)
+        }
+        (None, Some(h)) => {
+            let (sw, sh) = sidecar_dims()?;
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            let est_w = ((f64::from(h) * f64::from(sw)) / f64::from(sh))
+                .round()
+                .clamp(1.0, f64::from(u32::MAX)) as u32;
+            (est_w, h)
+        }
+        (None, None) => sidecar_dims()?,
+    };
+
+    let area = u64::from(w).saturating_mul(u64::from(h));
+    if area <= max_pixels {
+        return None;
+    }
+
+    Some(ValidationDiagnostic {
+        severity: DiagnosticSeverity::Error,
+        category: DiagnosticCategory::Link,
+        file: source_file.to_owned(),
+        field_path: Some(format!("html.{tag}[{}]", truncate_actual(raw_url))),
+        rule: "avif_dimensions_exceeded".to_owned(),
+        expected: format!("AVIF output area <= {max_pixels} pixels (media.max_avif_pixels)"),
+        actual: format!("{w}x{h} ({area} pixels)"),
+        message: format!(
+            "AVIF image transform '{}' on route '{route_uri}' requests {w}x{h} ({area} pixels), exceeding media.max_avif_pixels ({max_pixels}).",
+            truncate_actual(raw_url),
+        ),
+        fix_hint: format!(
+            "Use WebP for dimensions above {max_pixels} pixels, omit oversized widths from AVIF, or raise `media.max_avif_pixels` in config/stoke.yaml."
+        ),
+    })
 }
 
 fn extract_html_links_and_images(html: &str) -> ExtractedHtml {

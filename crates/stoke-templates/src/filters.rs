@@ -100,6 +100,12 @@ pub trait MediaUrlResolver: Send + Sync {
     fn preset_dimensions(&self, _preset: &str) -> Option<(Option<u32>, Option<u32>)> {
         None
     }
+
+    /// Maximum output pixel area (`width * height`) allowed for AVIF transforms
+    /// (defaults to `stoke_core::config::DEFAULT_MAX_AVIF_PIXELS` = 2,073,600).
+    fn max_avif_pixels(&self) -> u64 {
+        stoke_core::config::DEFAULT_MAX_AVIF_PIXELS
+    }
 }
 
 /// Resolves a raw public asset URL under `url_prefix` (default `"/assets"`), stripping any

@@ -891,12 +891,17 @@ fn fn_picture(
         return Ok(Value::from_safe_string(String::new()));
     }
 
+    let src_dims = match (src_w, src_h) {
+        (Some(sw), Some(sh)) => Some((sw, sh)),
+        _ => None,
+    };
     let avif_srcset = build_srcset(
         &asset_path,
         &base_request,
         "avif",
         &widths,
         target_aspect,
+        src_dims,
         media_resolver,
     );
     let webp_srcset = build_srcset(
@@ -905,6 +910,7 @@ fn fn_picture(
         "webp",
         &widths,
         target_aspect,
+        src_dims,
         media_resolver,
     );
     let fallback_srcset = if widths.is_empty() {
@@ -1093,17 +1099,69 @@ fn build_srcset_request(
     req
 }
 
+fn avif_request_within_pixel_limit(
+    req: &ImageTransformRequest,
+    target_aspect: Option<(u32, u32)>,
+    src_dims: Option<(u32, u32)>,
+    resolver: &dyn MediaUrlResolver,
+) -> bool {
+    let max_pixels = resolver.max_avif_pixels().max(1);
+    let preset_dims = req
+        .preset
+        .as_deref()
+        .and_then(|name| resolver.preset_dimensions(name).or_else(|| lookup_preset_dimensions(name)));
+    let eff_w = req.width.or_else(|| preset_dims.and_then(|(pw, _)| pw));
+    let eff_h = req.height.or_else(|| preset_dims.and_then(|(_, ph)| ph));
+
+    let (est_w, est_h) = match (eff_w, eff_h) {
+        (Some(w), Some(h)) => (w, h),
+        (Some(w), None) => {
+            if let Some((tw, th)) = target_aspect.or(src_dims)
+                && tw > 0
+                && th > 0
+            {
+                (w, scale_proportional_dim(w, th, tw))
+            } else {
+                // Unknown source aspect ratio: conservatively estimate square area so
+                // widths > sqrt(max_avif_pixels) don't fail export at runtime.
+                (w, w)
+            }
+        }
+        (None, Some(h)) => {
+            if let Some((tw, th)) = target_aspect.or(src_dims)
+                && tw > 0
+                && th > 0
+            {
+                (scale_proportional_dim(h, tw, th), h)
+            } else {
+                (h, h)
+            }
+        }
+        (None, None) => match src_dims {
+            Some((sw, sh)) => (sw, sh),
+            None => return true,
+        },
+    };
+
+    u64::from(est_w).saturating_mul(u64::from(est_h)) <= max_pixels
+}
+
 fn build_srcset(
     asset_path: &str,
     base: &ImageTransformRequest,
     format: &str,
     widths: &[u32],
     target_aspect: Option<(u32, u32)>,
+    src_dims: Option<(u32, u32)>,
     resolver: &dyn MediaUrlResolver,
 ) -> String {
+    let check_avif = format.eq_ignore_ascii_case("avif");
     if widths.is_empty() {
         let mut req = base.clone();
         req.format = Some(format.to_owned());
+        if check_avif && !avif_request_within_pixel_limit(&req, target_aspect, src_dims, resolver) {
+            return String::new();
+        }
         return resolver.resolve_url(asset_path, &req);
     }
 
@@ -1111,6 +1169,11 @@ fn build_srcset(
         .iter()
         .filter_map(|&w| {
             let req = build_srcset_request(base, w, Some(format), target_aspect);
+            if check_avif
+                && !avif_request_within_pixel_limit(&req, target_aspect, src_dims, resolver)
+            {
+                return None;
+            }
             let url = resolver.resolve_url(asset_path, &req);
             (!url.is_empty()).then(|| format!("{url} {w}w"))
         })
@@ -3555,5 +3618,87 @@ sections:
         assert!(!out.contains("<picture>"));
         assert!(!out.contains("image/avif"));
         assert!(!out.contains("image/webp"));
+    }
+
+    #[test]
+    fn picture_skips_avif_widths_exceeding_max_avif_pixels() {
+        struct WideHeroResolver {
+            max_avif: u64,
+        }
+        impl MediaUrlResolver for WideHeroResolver {
+            fn resolve_url(&self, asset_path: &str, request: &ImageTransformRequest) -> String {
+                crate::filters::DefaultMediaUrlResolver.resolve_url(asset_path, request)
+            }
+            fn resolve_metadata(&self, _asset_path: &str) -> Option<ResolvedImageMeta> {
+                // Exact Syllaboom dimensions: 2640x1088 = 2,872,320 px (> 2,073,600 default cap).
+                Some(ResolvedImageMeta {
+                    width: Some(2640),
+                    height: Some(1088),
+                    alt: Some("Wide banner".to_owned()),
+                    focal_point: None,
+                    mime_type: Some("image/png".to_owned()),
+                })
+            }
+            fn max_avif_pixels(&self) -> u64 {
+                self.max_avif
+            }
+        }
+
+        let dir = TempDir::new().unwrap();
+        let tpl_dir = dir.path().join("templates");
+        fs::create_dir_all(&tpl_dir).unwrap();
+        fs::write(
+            tpl_dir.join("wide.html"),
+            "{{ picture('hero.png', widths=[800, 1600, 2640]) }}",
+        )
+        .unwrap();
+        fs::write(
+            tpl_dir.join("too_wide_all.html"),
+            "{{ picture('hero.png', widths=[2640]) }}",
+        )
+        .unwrap();
+
+        let engine_default = TemplateEngine::with_config(
+            &tpl_dir,
+            crate::TemplateEngineConfig::default().with_media_resolver(Arc::new(WideHeroResolver {
+                max_avif: stoke_core::config::DEFAULT_MAX_AVIF_PIXELS,
+            })),
+        )
+        .unwrap();
+        let html = engine_default.render_template("wide.html", context! {}).unwrap();
+        // AVIF keeps 800w and 1600w (1600*659 = 1,054,400 <= 2,073,600), skips 2640w (2,872,320 > 2,073,600).
+        let avif_end = html.find("<source type=\"image/webp\"").expect("webp source");
+        let avif_section = &html[..avif_end];
+        assert!(avif_section.contains("800w"), "got: {avif_section}");
+        assert!(avif_section.contains("1600w"), "got: {avif_section}");
+        assert!(
+            !avif_section.contains("2640w"),
+            "2640w must be skipped for AVIF: {avif_section}"
+        );
+        // WebP still includes all widths including 2640w.
+        let webp_section = &html[avif_end..];
+        assert!(webp_section.contains("2640w"), "got: {webp_section}");
+
+        // When every width exceeds the AVIF cap, omit <source type="image/avif"> cleanly.
+        let html_no_avif = engine_default
+            .render_template("too_wide_all.html", context! {})
+            .unwrap();
+        assert!(
+            !html_no_avif.contains("image/avif"),
+            "expected no AVIF source: {html_no_avif}"
+        );
+        assert!(html_no_avif.contains("image/webp"));
+
+        // Raising `media.max_avif_pixels` allows 2640w AVIF.
+        let engine_high = TemplateEngine::with_config(
+            &tpl_dir,
+            crate::TemplateEngineConfig::default().with_media_resolver(Arc::new(WideHeroResolver {
+                max_avif: 4_000_000,
+            })),
+        )
+        .unwrap();
+        let html_high = engine_high.render_template("wide.html", context! {}).unwrap();
+        let avif_end_high = html_high.find("<source type=\"image/webp\"").unwrap();
+        assert!(html_high[..avif_end_high].contains("2640w"));
     }
 }

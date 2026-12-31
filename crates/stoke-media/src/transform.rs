@@ -52,7 +52,7 @@ pub const HARD_MAX_DECODE_PIXELS: u64 = 25_000_000;
 pub const MAX_DECODER_ALLOC_BYTES: u64 = 128 * 1024 * 1024;
 
 /// Maximum permitted output pixel area for on-the-fly AVIF encodes (`1920 × 1080`).
-pub const MAX_AVIF_PIXELS: u64 = 2_073_600;
+pub const MAX_AVIF_PIXELS: u64 = stoke_core::config::DEFAULT_MAX_AVIF_PIXELS;
 
 /// Maximum JPEG byte target (`580 KiB`) for `og` social preview images (WhatsApp 600 KB cap).
 pub const OG_MAX_BYTES: usize = 580 * 1024;
@@ -709,9 +709,20 @@ pub fn encode_pixels(
     quality: u8,
     max_output_bytes: Option<usize>,
 ) -> Result<Vec<u8>, TransformError> {
+    encode_pixels_with_limits(pixels, format, quality, max_output_bytes, MAX_AVIF_PIXELS)
+}
+
+/// Encodes resized pixels into `format` using an explicit AVIF pixel area limit.
+pub fn encode_pixels_with_limits(
+    pixels: &ResizedPixels,
+    format: OutputFormat,
+    quality: u8,
+    max_output_bytes: Option<usize>,
+    max_avif_pixels: u64,
+) -> Result<Vec<u8>, TransformError> {
     match format {
         OutputFormat::Webp => encode_webp(pixels, quality),
-        OutputFormat::Avif => encode_avif(pixels, quality),
+        OutputFormat::Avif => encode_avif(pixels, quality, max_avif_pixels),
         OutputFormat::Jpeg => encode_jpeg(pixels, quality, max_output_bytes),
         OutputFormat::Png => encode_png(pixels),
     }
@@ -753,14 +764,18 @@ fn encode_webp(pixels: &ResizedPixels, quality: u8) -> Result<Vec<u8>, Transform
     Ok(out)
 }
 
-fn encode_avif(pixels: &ResizedPixels, quality: u8) -> Result<Vec<u8>, TransformError> {
+fn encode_avif(
+    pixels: &ResizedPixels,
+    quality: u8,
+    max_avif_pixels: u64,
+) -> Result<Vec<u8>, TransformError> {
     let (width, height) = pixels.dimensions();
     let area = u64::from(width).saturating_mul(u64::from(height));
-    if area > MAX_AVIF_PIXELS {
+    if area > max_avif_pixels {
         return Err(TransformError::AvifDimensionsExceeded {
             width,
             height,
-            max_pixels: MAX_AVIF_PIXELS,
+            max_pixels: max_avif_pixels,
         });
     }
 
@@ -1335,16 +1350,17 @@ impl ImageTransformer {
         let normalized_path = normalize_asset_rel_path(asset_path)?;
         params.validate(self.config.max_width, self.config.max_height)?;
 
+        let max_avif_pixels = self.config.max_avif_pixels.max(1);
         // Fail fast on obvious AVIF dimension overflows when Cover specifies exact width & height.
         if params.fm == OutputFormat::Avif
             && matches!(params.fit, MediaFit::Cover)
             && let (Some(w), Some(h)) = (params.w, params.h)
-            && u64::from(w).saturating_mul(u64::from(h)) > MAX_AVIF_PIXELS
+            && u64::from(w).saturating_mul(u64::from(h)) > max_avif_pixels
         {
             return Err(TransformError::AvifDimensionsExceeded {
                 width: w,
                 height: h,
-                max_pixels: MAX_AVIF_PIXELS,
+                max_pixels: max_avif_pixels,
             });
         }
 
@@ -1643,18 +1659,25 @@ impl ImageTransformer {
                 )));
             }
 
-            // Reject AVIF requests exceeding 1920x1080 BEFORE allocating resize/encode buffers.
-            if params_owned.fm == OutputFormat::Avif && out_area > MAX_AVIF_PIXELS {
+            // Reject AVIF requests exceeding configured `media.max_avif_pixels` BEFORE allocating resize/encode buffers.
+            let max_avif_pixels = config.max_avif_pixels.max(1);
+            if params_owned.fm == OutputFormat::Avif && out_area > max_avif_pixels {
                 return Err(TransformError::AvifDimensionsExceeded {
                     width: geom.dst_width,
                     height: geom.dst_height,
-                    max_pixels: MAX_AVIF_PIXELS,
+                    max_pixels: max_avif_pixels,
                 });
             }
 
             let resized = resize_color_correct(img, geom)?;
             let (out_w, out_h) = resized.dimensions();
-            let encoded = encode_pixels(&resized, params_owned.fm, params_owned.q, max_output_bytes)?;
+            let encoded = encode_pixels_with_limits(
+                &resized,
+                params_owned.fm,
+                params_owned.q,
+                max_output_bytes,
+                max_avif_pixels,
+            )?;
 
             // Persist atomically to `{cache_dir}/{hash[0..2]}/{hash}.{ext}` via SafePath.
             fs::create_dir_all(&cache_dir)?;

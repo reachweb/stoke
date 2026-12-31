@@ -697,6 +697,10 @@ impl MediaUrlResolver for SignedMediaUrlResolver {
             .get(preset)
             .map(|p| (p.width, p.height))
     }
+
+    fn max_avif_pixels(&self) -> u64 {
+        self.media_config.max_avif_pixels
+    }
 }
 
 fn parse_resolved_sidecar(buf: &[u8]) -> Option<ResolvedImageMeta> {

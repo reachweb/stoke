@@ -560,6 +560,16 @@ impl Default for MediaPreset {
     }
 }
 
+/// Default maximum AVIF output pixel area (`1920 * 1080 = 2,073,600` pixels).
+pub const DEFAULT_MAX_AVIF_PIXELS: u64 = 2_073_600;
+
+/// Hard upper bound on configurable `media.max_avif_pixels` (16 MP) to guard memory/CPU budgets.
+pub const HARD_MAX_AVIF_PIXELS: u64 = 16_777_216;
+
+const fn default_max_avif_pixels() -> u64 {
+    DEFAULT_MAX_AVIF_PIXELS
+}
+
 /// Media upload limits, MIME allowlist, and image presets.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -571,6 +581,9 @@ pub struct MediaConfig {
     pub max_width: u32,
     /// Maximum allowed image height in pixels.
     pub max_height: u32,
+    /// Maximum allowed AVIF output pixel area (`width * height`, default `2_073_600` / 1920×1080).
+    #[serde(default = "default_max_avif_pixels")]
+    pub max_avif_pixels: u64,
     /// Maximum allowed upload payload size in bytes.
     pub max_upload_bytes: u64,
     /// Allowed MIME types for asset uploads.
@@ -584,6 +597,7 @@ impl Default for MediaConfig {
             presets: default_media_presets(),
             max_width: 4096,
             max_height: 4096,
+            max_avif_pixels: DEFAULT_MAX_AVIF_PIXELS,
             max_upload_bytes: DEFAULT_MAX_UPLOAD_BYTES,
             allowed_mime_types: default_allowed_mime_types(),
         }
@@ -1717,6 +1731,15 @@ impl StokeConfig {
             });
         }
 
+        if self.media.max_avif_pixels == 0 || self.media.max_avif_pixels > HARD_MAX_AVIF_PIXELS {
+            errors.push(ConfigError::InvalidField {
+                field: "media.max_avif_pixels",
+                message: format!(
+                    "must be between 1 and {HARD_MAX_AVIF_PIXELS} pixels (default {DEFAULT_MAX_AVIF_PIXELS})"
+                ),
+            });
+        }
+
         for mime in &self.media.allowed_mime_types {
             if !is_valid_mime_type(mime) {
                 errors.push(ConfigError::InvalidField {
@@ -1778,6 +1801,19 @@ impl StokeConfig {
                     field: "media.presets[].format",
                     message: format!(
                         "preset '{name}' has unsupported format '{format}' (expected webp, avif, jpeg, jpg, or png)"
+                    ),
+                });
+            }
+            if preset.format.as_deref() == Some("avif")
+                && let (Some(w), Some(h)) = (preset.width, preset.height)
+                && u64::from(w).saturating_mul(u64::from(h)) > self.media.max_avif_pixels
+            {
+                errors.push(ConfigError::InvalidField {
+                    field: "media.presets[]",
+                    message: format!(
+                        "AVIF preset '{name}' dimensions {w}x{h} ({} pixels) exceed media.max_avif_pixels ({})",
+                        u64::from(w).saturating_mul(u64::from(h)),
+                        self.media.max_avif_pixels
                     ),
                 });
             }
@@ -2276,6 +2312,7 @@ fn find_unknown_config_key(
         "presets",
         "max_width",
         "max_height",
+        "max_avif_pixels",
         "max_upload_bytes",
         "allowed_mime_types",
     ];

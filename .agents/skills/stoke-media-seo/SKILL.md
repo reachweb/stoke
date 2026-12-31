@@ -60,6 +60,8 @@ Stoke serves two transform routes backed by content-addressed BLAKE3 caching (`s
 
 Never hand-construct `/img/custom/...` URLs without the `| image(...)` filter or `picture()` function — unsigned custom transforms always return `403 Forbidden`.
 
+- **AVIF pixel-area limit (`media.max_avif_pixels`):** AVIF encoding caps output pixel area (`width * height`) at `2,073,600` pixels (`1920x1080`) by default to keep encoding fast and memory-bounded (configurable up to `16,777,216` via `media.max_avif_pixels` in `config/stoke.yaml`). `picture()` automatically omits AVIF `<source>` widths that exceed `media.max_avif_pixels` while preserving WebP/fallback widths; `stoke validate` flags explicit AVIF presets or `| image(..., fm='avif')` URLs that exceed the limit.
+
 ## Zero-Plugin SEO Engine (`seo_head()`)
 
 Place `{{ seo_head() }}` inside `<head>` in `templates/layouts/base.html` (see `.agents/skills/stoke-templating/SKILL.md`). It automatically emits:
