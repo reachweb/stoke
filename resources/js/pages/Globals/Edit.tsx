@@ -413,7 +413,7 @@ function GlobalsEditContent() {
                         { preserveScroll: true, preserveState: false },
                     );
                 }}
-                customTopBar={({ userMenu }) => (
+                customTopBar={({ userMenu, viewSiteLink }) => (
                     <div className="flex h-[52px] w-full flex-1 items-center justify-between gap-3">
                         <div className="flex min-w-0 items-center gap-2 text-[13px]">
                             <span className="text-ink-muted">Globals</span>
@@ -469,6 +469,7 @@ function GlobalsEditContent() {
                                 </Button>
                             )}
 
+                            {viewSiteLink}
                             {userMenu}
                         </div>
                     </div>

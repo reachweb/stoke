@@ -94,6 +94,7 @@ async fn unauthenticated_cp_redirects_to_login_and_empty_db_routes_to_first_run_
         .has("nav.globals")
         .has("sites")
         .has("activeSite")
+        .equals("activeSite.homeUrl", "/")
         .has("flash")
         .has("aiPendingCount")
         .missing("auth.user.password")

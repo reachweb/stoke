@@ -19,10 +19,12 @@ use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use stoke_core::config::SiteConfig;
+use stoke_core::config::{SiteConfig, StokeConfig};
 use stoke_core::models::{CollectionConfig, Entry, TaxonomyConfig, Term};
 use stoke_core::schema::{EntryStatus, FieldValue};
 use stoke_core::store::{ContentGraph, normalize_uri};
+
+use crate::seo::join_site_page_url;
 
 /// Maximum length accepted for a relative template path.
 const MAX_TEMPLATE_PATH_LEN: usize = 256;
@@ -286,7 +288,28 @@ impl SiteRouter {
     #[must_use]
     pub fn resolve_site(graph: &ContentGraph, host: &str, path: &str) -> (SiteConfig, String) {
         let normalized_path = normalize_request_path(path);
-        resolve_site_and_local_path(graph, host, &normalized_path)
+        resolve_site_and_local_path(&graph.config, host, &normalized_path)
+    }
+
+    /// Returns the link to `site`'s public homepage for a visitor currently on `host`.
+    ///
+    /// Yields the root-relative `url_prefix` when `host` itself serves the site there, so local
+    /// and staging hosts link to themselves instead of the configured production URL. Otherwise
+    /// (e.g. a site on its own domain) yields the absolute URL built from `site.url`.
+    #[must_use]
+    pub fn home_url(config: &StokeConfig, host: &str, site: &SiteConfig) -> String {
+        let path = normalize_uri(&site.url_prefix);
+        let (served, local_path) = resolve_site_and_local_path(config, host, &path);
+        if served.handle == site.handle && local_path == "/" {
+            return path;
+        }
+
+        let absolute = join_site_page_url(site, "/");
+        if absolute.starts_with("https://") || absolute.starts_with("http://") {
+            absolute
+        } else {
+            path
+        }
     }
 
     /// Resolves `(host, path)` against `graph` using `Utc::now()` for publication visibility.
@@ -406,7 +429,7 @@ impl SiteRouter {
         template_exists: Option<&dyn Fn(&str) -> bool>,
     ) -> RouteMatch {
         let normalized_path = normalize_request_path(path);
-        let (site, local_path) = resolve_site_and_local_path(graph, host, &normalized_path);
+        let (site, local_path) = resolve_site_and_local_path(&graph.config, host, &normalized_path);
         let site_chain = graph.resolve_site_fallback_chain(&site.handle);
 
         // 1. Exact `entries_by_uri` match (primary site -> fallback_site chain).
@@ -721,11 +744,11 @@ fn taxonomy_allows_site(tax: &TaxonomyConfig, site_handle: &str) -> bool {
 }
 
 fn resolve_site_and_local_path(
-    graph: &ContentGraph,
+    config: &StokeConfig,
     host: &str,
     normalized_path: &str,
 ) -> (SiteConfig, String) {
-    let sites = &graph.config.sites;
+    let sites = &config.sites;
     if sites.is_empty() {
         return (SiteConfig::default(), normalized_path.to_owned());
     }
@@ -778,7 +801,7 @@ fn resolve_site_and_local_path(
         .iter()
         .find(|(_, s)| s.default)
         .map(|(_, s)| *s)
-        .or_else(|| graph.config.default_site())
+        .or_else(|| config.default_site())
         .or_else(|| sites.first())
         .cloned()
         .unwrap_or_default();
@@ -1141,7 +1164,6 @@ mod tests {
     use tempfile::TempDir;
 
     use super::*;
-    use stoke_core::config::StokeConfig;
 
     fn write_file(root: &Path, rel: &str, content: &str) {
         let full = root.join(rel);
@@ -2014,5 +2036,48 @@ sections:
             fell_through,
             RouteMatch::Custom { ref route, .. } if route.template == "custom/articles.html"
         ));
+    }
+
+    #[tokio::test]
+    async fn home_url_stays_on_the_serving_host_and_uses_other_domains_when_needed() {
+        let dir = TempDir::new().unwrap();
+        let graph = build_multi_site_graph(&dir).await;
+        let home = |host: &str, handle: &str| {
+            let site = graph
+                .config
+                .sites
+                .iter()
+                .find(|s| s.handle == handle)
+                .unwrap();
+            SiteRouter::home_url(&graph.config, host, site)
+        };
+
+        // The configured host serves its own sites, with or without a port.
+        assert_eq!(home("example.com", "en"), "/");
+        assert_eq!(home("example.com:443", "fr"), "/fr");
+        assert_eq!(home("de.example.com", "de"), "/");
+
+        // Sites on another domain need an absolute URL, in both directions.
+        assert_eq!(home("example.com", "de"), "https://de.example.com/");
+        assert_eq!(home("de.example.com", "en"), "https://example.com/");
+        assert_eq!(home("de.example.com", "fr"), "https://example.com/fr");
+
+        // An unconfigured (local) host serves the default site and prefixed sites itself, but
+        // cannot tell apart a second site mounted at `/`.
+        assert_eq!(home("127.0.0.1:8000", "en"), "/");
+        assert_eq!(home("127.0.0.1:8000", "fr"), "/fr");
+        assert_eq!(home("127.0.0.1:8000", "de"), "https://de.example.com/");
+    }
+
+    #[tokio::test]
+    async fn home_url_never_returns_a_non_http_scheme() {
+        let dir = TempDir::new().unwrap();
+        let graph = build_multi_site_graph(&dir).await;
+        let site = SiteConfig {
+            handle: "other".to_owned(),
+            url: "javascript:alert(1)".to_owned(),
+            ..SiteConfig::default()
+        };
+        assert_eq!(SiteRouter::home_url(&graph.config, "example.com", &site), "/");
     }
 }

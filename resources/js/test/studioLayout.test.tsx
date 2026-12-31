@@ -257,6 +257,66 @@ describe('T4.2 StudioLayout, Dashboard & StudioPortalContext', () => {
         expect(screen.getByText('Dark studio content')).toBeInTheDocument();
     });
 
+    it('links to the active site homepage in a new tab, honouring an overridden site', () => {
+        const { rerender } = render(
+            <TooltipProvider>
+                <StudioLayout>content</StudioLayout>
+            </TooltipProvider>,
+        );
+
+        const link = screen.getByRole('link', {
+            name: `View site, ${window.location.host} (opens in a new tab)`,
+        });
+        expect(link).toHaveAttribute('href', '/');
+        expect(link).toHaveAttribute('target', '_blank');
+        expect(link).toHaveAttribute('rel', 'noopener noreferrer');
+        expect(link).toHaveTextContent('View site');
+
+        rerender(
+            <TooltipProvider>
+                <StudioLayout
+                    activeSiteOverride={{
+                        handle: 'de',
+                        name: 'Fieldnotes DE',
+                        locale: 'de',
+                        urlPrefix: '/',
+                        domain: 'de.fieldnotes.dev',
+                        homeUrl: 'https://de.fieldnotes.dev/',
+                        monogram: 'FD',
+                        isDefault: false,
+                    }}
+                >
+                    content
+                </StudioLayout>
+            </TooltipProvider>,
+        );
+        expect(
+            screen.getByRole('link', {
+                name: 'View site, de.fieldnotes.dev (opens in a new tab)',
+            }),
+        ).toHaveAttribute('href', 'https://de.fieldnotes.dev/');
+    });
+
+    it('hands the homepage link to custom top bars instead of adding it to them', () => {
+        const { rerender } = render(
+            <TooltipProvider>
+                <StudioLayout customTopBar={({ viewSiteLink }) => <div>{viewSiteLink}</div>}>
+                    content
+                </StudioLayout>
+            </TooltipProvider>,
+        );
+        expect(screen.getByRole('link', { name: /^View site/ })).toBeInTheDocument();
+
+        rerender(
+            <TooltipProvider>
+                <StudioLayout customTopBar={({ userMenu }) => <div>{userMenu}</div>}>
+                    content
+                </StudioLayout>
+            </TooltipProvider>,
+        );
+        expect(screen.queryByRole('link', { name: /^View site/ })).not.toBeInTheDocument();
+    });
+
     it('opens the mobile slide-in navigation drawer with user info and theme switcher', () => {
         render(
             <TooltipProvider>

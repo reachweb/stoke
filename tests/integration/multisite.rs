@@ -211,6 +211,7 @@ async fn multisite_localize_lineage_sync_outdated_acknowledge_and_hreflang() -> 
             .await;
         switch_ok.assert_ok();
         assert_eq!(switch_ok.json()["activeSite"]["handle"], "fr");
+        assert_eq!(switch_ok.json()["activeSite"]["homeUrl"], "/fr");
 
         let switch_bad = app
             .post("/cp/sites/switch")

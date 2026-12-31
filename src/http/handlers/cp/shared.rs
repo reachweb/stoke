@@ -21,6 +21,7 @@ use laravel::inertia::{Props, props};
 use serde::Serialize;
 use serde_json::Value;
 use stoke_core::config::{BrandConfig, MediaFit, SiteConfig, StokeConfig};
+use stoke_templates::SiteRouter;
 use url::Url;
 
 use crate::compat::ai::{
@@ -247,6 +248,8 @@ pub struct SharedSite {
     pub locale: String,
     pub url_prefix: String,
     pub domain: String,
+    /// Public homepage: a path on the current host, or an absolute URL when another host serves it.
+    pub home_url: String,
     pub monogram: String,
     pub is_default: bool,
 }
@@ -620,14 +623,17 @@ pub fn extract_site_domain(site: &SiteConfig) -> String {
     }
 }
 
-impl From<&SiteConfig> for SharedSite {
-    fn from(site: &SiteConfig) -> Self {
+impl SharedSite {
+    /// Projects `site` for a Control Panel visitor on `host`.
+    #[must_use]
+    pub fn for_host(config: &StokeConfig, host: &str, site: &SiteConfig) -> Self {
         Self {
             handle: site.handle.clone(),
             name: site.name.clone(),
             locale: site.locale.clone(),
             url_prefix: site.url_prefix.clone(),
             domain: extract_site_domain(site),
+            home_url: SiteRouter::home_url(config, host, site),
             monogram: initials_for_name(&site.name),
             is_default: site.default,
         }
@@ -705,7 +711,12 @@ pub async fn build_shared_props(request: &Request) -> laravel::Result<Props> {
     let auth = SharedAuth { user: shared_user };
 
     // Resolve sites + active site from session (validated strictly against configured sites).
-    let sites: Vec<SharedSite> = config.sites.iter().map(SharedSite::from).collect();
+    let host = request.host();
+    let sites: Vec<SharedSite> = config
+        .sites
+        .iter()
+        .map(|site| SharedSite::for_host(&config, &host, site))
+        .collect();
     let session_site: Option<String> = request
         .session()
         .ok()
@@ -722,6 +733,7 @@ pub async fn build_shared_props(request: &Request) -> laravel::Result<Props> {
             locale: "en".to_owned(),
             url_prefix: "/".to_owned(),
             domain: "localhost".to_owned(),
+            home_url: "/".to_owned(),
             monogram: initials_for_name(&brand.name),
             is_default: true,
         });

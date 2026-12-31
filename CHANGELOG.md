@@ -8,6 +8,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Added
+
+- **View site link in the Control Panel:** The top bar now links to the active site's public homepage, in a new tab, next to the account menu (icon only on small screens). It appears on every screen except the entry editor (and is hidden where the Blueprint builder and form workspace bars have no room for it), and follows the site switcher on multi-site installs. A site served by the current host is linked there, so local and staging panels never send you to production; a site on its own domain opens at its configured `url`.
+
 ### Changed
 
 - **Faster startup on large sites:** Loading the 2,050-entry benchmark corpus drops from 433 ms to 77 ms on an Apple M4 Pro. Starting `stoke serve` on 2,050 articles and serving the first page drops from 230 ms to 96 ms, or from 563 ms to 303 ms when every article has its own image.
