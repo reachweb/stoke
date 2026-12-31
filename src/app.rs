@@ -928,6 +928,11 @@ pub fn configure_with_root(root_dir: impl Into<PathBuf>) -> ApplicationBuilder {
                     )
                     .with_storage_config(&active_stoke.storage),
                 )
+                .prepend(
+                    crate::http::middleware::response_optimization::ResponseOptimizationMiddleware::new(
+                        cp_prefix,
+                    ),
+                )
                 .api(|api| {
                     api.prepend(JsonErrorEnvelope::api());
                 });

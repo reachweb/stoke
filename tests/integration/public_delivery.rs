@@ -2400,3 +2400,127 @@ cache:
         .unwrap();
     assert_eq!(ok_with_slash.status(), 200);
 }
+
+#[tokio::test]
+async fn public_responses_gzip_compress_and_public_files_emit_cache_control() {
+    use flate2::read::GzDecoder;
+    use std::io::Read as _;
+
+    let dir = TempDir::new().expect("temp dir");
+    let root = dir.path();
+
+    write_fixture(
+        root,
+        "config/stoke.yaml",
+        r#"
+sites:
+  - handle: default
+    name: Perf Site
+    locale: en
+    url_prefix: /
+    url: https://perf.example.com
+    default: true
+"#,
+    );
+    write_fixture(
+        root,
+        "content/collections/pages/collection.yaml",
+        "title: Pages\nroute: /{slug}\ntemplate: page.html\n",
+    );
+    let long_body = "Stoke CMS pure Rust performance paragraph. ".repeat(30);
+    write_fixture(
+        root,
+        "content/collections/pages/about.md",
+        &format!("---\nid: p1\nslug: about\nstatus: published\ntitle: About Perf\n---\n{long_body}\n"),
+    );
+    write_fixture(
+        root,
+        "templates/page.html",
+        "<!doctype html><html><body><h1>{{ entry.title }}</h1><main>{{ entry.body_html | safe }}</main></body></html>",
+    );
+    let long_css = "body { font-family: sans-serif; color: #111; margin: 0; padding: 0; }\n".repeat(25);
+    write_fixture(root, "public/build/assets/app-deadbeef.css", &long_css);
+    write_fixture(root, "public/styles.css", &long_css);
+    write_binary_fixture(root, "public/fonts/inter.woff2", &vec![b'w'; 1024]);
+
+    let app = app::app::configure_with_root(root)
+        .for_testing(root)
+        .with_envs([
+            ("APP_ENV", "testing"),
+            ("APP_KEY", "base64:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="),
+            ("DB_CONNECTION", "sqlite"),
+            ("DATABASE_URL", "sqlite::memory:"),
+            ("SESSION_DRIVER", "cookie"),
+            ("CACHE_STORE", "memory"),
+            ("BROADCAST_CONNECTION", "discard"),
+        ])
+        .create();
+
+    // 1. HTML without Accept-Encoding: gzip -> uncompressed, carries Vary: Accept-Encoding.
+    let plain_html = app.get("/about").await;
+    plain_html.assert_ok();
+    assert!(plain_html.header("content-encoding").is_none());
+    assert!(
+        plain_html
+            .header("vary")
+            .unwrap_or_default()
+            .to_ascii_lowercase()
+            .contains("accept-encoding")
+    );
+    assert!(plain_html.text().contains("About Perf"));
+
+    // 2. HTML with Accept-Encoding: gzip, br -> gzip-compressed & decodes back identically.
+    let gz_html = app
+        .get("/about")
+        .header("accept-encoding", "gzip, br")
+        .await;
+    gz_html.assert_ok();
+    assert_eq!(gz_html.header("content-encoding"), Some("gzip"));
+    let gz_bytes = gz_html.bytes();
+    assert!(
+        gz_bytes.len() < plain_html.bytes().len(),
+        "expected compressed HTML ({}) to be smaller than uncompressed ({})",
+        gz_bytes.len(),
+        plain_html.bytes().len()
+    );
+    let mut decoded = String::new();
+    GzDecoder::new(gz_bytes.as_ref())
+        .read_to_string(&mut decoded)
+        .expect("valid gzip HTML");
+    assert_eq!(decoded, plain_html.text());
+
+    // 3. Vite build asset under `public/build/assets/*` -> immutable Cache-Control + gzip.
+    let build_css = app
+        .get("/build/assets/app-deadbeef.css")
+        .header("accept-encoding", "gzip, br")
+        .await;
+    build_css.assert_ok();
+    assert_eq!(
+        build_css.header("cache-control"),
+        Some("public, max-age=31536000, immutable")
+    );
+    assert_eq!(build_css.header("content-encoding"), Some("gzip"));
+    let mut decoded_css = String::new();
+    GzDecoder::new(build_css.bytes().as_ref())
+        .read_to_string(&mut decoded_css)
+        .expect("valid gzip CSS");
+    assert_eq!(decoded_css, long_css);
+
+    // 4. Static CSS directly under `public/` -> 1h Cache-Control + gzip.
+    let static_css = app
+        .get("/styles.css")
+        .header("accept-encoding", "gzip")
+        .await;
+    static_css.assert_ok();
+    assert_eq!(static_css.header("cache-control"), Some("public, max-age=3600"));
+    assert_eq!(static_css.header("content-encoding"), Some("gzip"));
+
+    // 5. Self-hosted font under `public/fonts/*` -> 7d Cache-Control, NOT gzipped (woff2).
+    let font = app
+        .get("/fonts/inter.woff2")
+        .header("accept-encoding", "gzip, br")
+        .await;
+    font.assert_ok();
+    assert_eq!(font.header("cache-control"), Some("public, max-age=604800"));
+    assert!(font.header("content-encoding").is_none());
+}
