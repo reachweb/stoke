@@ -850,7 +850,11 @@ fn build_environment(templates_root: &Path, config: &TemplateEngineConfig) -> En
         Arc::clone(&config.media_resolver),
         Arc::clone(&config.translator),
     );
-    register_seo_function(&mut env, Arc::clone(&config.media_resolver));
+    register_seo_function(
+        &mut env,
+        Arc::clone(&config.media_resolver),
+        Arc::clone(&config.translator),
+    );
     register_form_functions(&mut env, Arc::clone(&config.form_signer));
 
     let public_dir = config.public_dir.clone().unwrap_or_else(|| {

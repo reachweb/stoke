@@ -13,6 +13,7 @@ use stoke_core::schema::{EntryStatus, FieldValue};
 use stoke_core::store::{ContentGraph, normalize_uri};
 
 use crate::engine::{RenderScope, with_optional_render_scope};
+use crate::functions::TemplateTranslator;
 use crate::filters::{ImageTransformRequest, MediaUrlResolver, extract_asset_input};
 use crate::router::normalize_request_path;
 
@@ -35,9 +36,10 @@ use super::{
 pub(crate) fn register_seo_function(
     env: &mut Environment<'static>,
     media_resolver: Arc<dyn MediaUrlResolver>,
+    translator: Arc<dyn TemplateTranslator>,
 ) {
     env.add_function("seo_head", move |state: &State<'_, '_>, kwargs: Kwargs| {
-        fn_seo_head(state, kwargs, media_resolver.as_ref())
+        fn_seo_head(state, kwargs, media_resolver.as_ref(), translator.as_ref())
     });
 }
 
@@ -536,14 +538,28 @@ impl<'a> SeoContext<'a> {
             })
     }
 
-    fn build_breadcrumbs(&self, page_kind: PageKind, current_label: &str) -> Vec<BreadcrumbItem> {
+    fn build_breadcrumbs(
+        &self,
+        page_kind: PageKind,
+        current_label: &str,
+        translator: &dyn TemplateTranslator,
+    ) -> Vec<BreadcrumbItem> {
         if matches!(page_kind, PageKind::Homepage | PageKind::Error) {
             return Vec::new();
         }
         let ts = self.trailing_slash();
 
+        let home_label = {
+            let t = translator.translate(Some(&self.site.locale), "Home", &[]);
+            if t.trim().is_empty() {
+                "Home".to_owned()
+            } else {
+                t
+            }
+        };
+
         let mut crumbs = vec![BreadcrumbItem {
-            name: "Home".to_owned(),
+            name: home_label,
             url: Some(join_site_page_url_with_mode(&self.site, "/", ts)),
         }];
 
@@ -748,6 +764,7 @@ fn fn_seo_head(
     state: &State<'_, '_>,
     kwargs: Kwargs,
     media_resolver: &dyn MediaUrlResolver,
+    translator: &dyn TemplateTranslator,
 ) -> Result<Value, Error> {
     let kw_title: Option<String> = kwargs.get("title")?;
     let kw_description: Option<String> = kwargs.get("description")?;
@@ -774,9 +791,13 @@ fn fn_seo_head(
     // Title resolution
     // -------------------------------------------------------------------------
     let entry_raw_title = ctx.resolve_entry_title();
+    let state_seo_title = lookup_defined(state, "seo_title")
+        .and_then(|v| v.as_str().map(str::to_owned))
+        .and_then(|s| non_empty_trimmed(Some(&s)).map(str::to_owned));
     let explicit_title = non_empty_trimmed(kw_title.as_deref())
         .map(str::to_owned)
-        .or_else(|| ctx.resolve_entry_seo_string("seo_title"));
+        .or_else(|| ctx.resolve_entry_seo_string("seo_title"))
+        .or(state_seo_title);
 
     let resolved_title = if let Some(override_title) = explicit_title {
         override_title
@@ -810,13 +831,7 @@ fn fn_seo_head(
                 Some(t) if !t.is_empty() => format!("{t} — {}", ctx.site.name),
                 _ => ctx.site.name.clone(),
             },
-            PageKind::Error => {
-                if let Some(code) = ctx.http_status {
-                    format!("{code} — {}", ctx.site.name)
-                } else {
-                    ctx.site.name.clone()
-                }
-            }
+            PageKind::Error => resolve_error_page_title(&ctx, translator),
         }
     };
 
@@ -1075,8 +1090,11 @@ fn fn_seo_head(
 
     // 2026-Compliant JSON-LD `@graph` (omitted on 404/500 error pages)
     if page_kind != PageKind::Error {
-        let breadcrumbs =
-            ctx.build_breadcrumbs(page_kind, entry_raw_title.as_deref().unwrap_or(&resolved_title));
+        let breadcrumbs = ctx.build_breadcrumbs(
+            page_kind,
+            entry_raw_title.as_deref().unwrap_or(&resolved_title),
+            translator,
+        );
         let author = if page_kind == PageKind::DatedEntry {
             ctx.resolve_author()
         } else {
@@ -1370,6 +1388,59 @@ fn parse_extra_json_ld_nodes(
             minijinja::ErrorKind::InvalidOperation,
             "seo_head() 'json_ld' must be a JSON-LD object/map or list of objects",
         )),
+    }
+}
+
+fn resolve_error_page_title(ctx: &SeoContext<'_>, translator: &dyn TemplateTranslator) -> String {
+    let site_name = ctx.site.name.trim();
+    let format_with_site = |label: &str| -> String {
+        if site_name.is_empty() || label.contains(site_name) {
+            label.to_owned()
+        } else {
+            format!("{label} — {site_name}")
+        }
+    };
+
+    let Some(code) = ctx.http_status else {
+        return ctx.site.name.clone();
+    };
+
+    // 1. Optional localized `globals.seo` key (e.g. `not_found_title` / `error_404_title`).
+    let global_keys: &[&str] = match code {
+        404 => &["not_found_title", "error_404_title"],
+        500 => &["error_500_title"],
+        _ => &[],
+    };
+    for key in global_keys {
+        if let Some(val) = lookup_seo_global_str(
+            ctx.graph(),
+            &ctx.site.handle,
+            ctx.state_globals.as_ref(),
+            key,
+        ) {
+            return format_with_site(&val);
+        }
+    }
+
+    // 2. Active site locale translation (`lang/<locale>.json` / `lang/<locale>/errors.json`):
+    //    try `errors.{code}.title` first, then `"Page not found"` for 404.
+    let err_key = format!("errors.{code}.title");
+    let translated_key = translator.translate(Some(&ctx.site.locale), &err_key, &[]);
+    if !translated_key.trim().is_empty() && translated_key.trim() != err_key {
+        return format_with_site(translated_key.trim());
+    }
+    if code == 404 {
+        let translated_phrase =
+            translator.translate(Some(&ctx.site.locale), "Page not found", &[]);
+        if !translated_phrase.trim().is_empty() && translated_phrase.trim() != "Page not found" {
+            return format_with_site(translated_phrase.trim());
+        }
+    }
+
+    if site_name.is_empty() {
+        code.to_string()
+    } else {
+        format!("{code} — {site_name}")
     }
 }
 

@@ -67,7 +67,7 @@ Never hand-construct `/img/custom/...` URLs without the `| image(...)` filter or
 
 Place `{{ seo_head() }}` inside `<head>` in `templates/layouts/base.html` (see `.agents/skills/stoke-templating/SKILL.md`). It automatically emits:
 
-- `<title>` (entry title + site suffix; omits duplicate suffix on homepage `/`)
+- `<title>` (entry title + site suffix; omits duplicate suffix on homepage `/`; supports `{% set seo_title = ... %}` in child templates; error pages like `404` automatically check `globals.seo.not_found_title` / `error_404_title` and locale translations `errors.404.title` or `"Page not found"` before falling back to `404 — Site name`)
 - `<meta name="description">` (precedence: kwarg -> `seo_description` -> `excerpt` -> truncated Markdown body -> `globals.seo` default, capped at 160 chars)
 - `<link rel="canonical">` (validates safe `http(s)://` or site-relative URL; rejects `javascript:`/`data:`)
 - `<meta name="robots" content="noindex, nofollow">` automatically on drafts, preview sessions, 4xx/5xx error pages, and entries with `seo_noindex: true`

@@ -1700,3 +1700,89 @@ sites:
         assert!(en_html.contains("<meta name=\"twitter:image:alt\" content=\"Hero image in English\">"));
         assert!(en_html.contains("alt=\"Hero image in English\""));
     }
+
+    #[tokio::test]
+    async fn error_404_title_supports_locale_translations_globals_and_seo_title_var() {
+        struct BilingualTranslator;
+        impl crate::TemplateTranslator for BilingualTranslator {
+            fn translate(&self, locale: Option<&str>, key: &str, _args: &[(&str, String)]) -> String {
+                match (locale, key) {
+                    (Some("el"), "errors.404.title") => "Η σελίδα δεν βρέθηκε".to_owned(),
+                    (Some("en"), "errors.404.title") => "Page Not Found".to_owned(),
+                    _ => key.to_owned(),
+                }
+            }
+            fn choice(
+                &self,
+                _locale: Option<&str>,
+                _count: &str,
+                singular: &str,
+                _plural: &str,
+                _args: &[(&str, String)],
+            ) -> String {
+                singular.to_owned()
+            }
+        }
+
+        let dir = TempDir::new().unwrap();
+        write_file(dir.path(), "templates/404.html", "{{ seo_head() }}");
+        write_file(
+            dir.path(),
+            "templates/404_override.html",
+            "{% set seo_title = 'Custom Missing — Syllaboom' %}{{ seo_head() }}",
+        );
+
+        let engine = TemplateEngine::with_config(
+            dir.path().join("templates"),
+            TemplateEngineConfig::default().with_translator(Arc::new(BilingualTranslator)),
+        )
+        .unwrap();
+
+        // 1. Locale translator resolves localized 404 titles automatically.
+        let el_html = engine
+            .render_template(
+                "404.html",
+                minijinja::context! {
+                    site => minijinja::context! { handle => "el", name => "Syllaboom", locale => "el", url => "https://syllaboom.example", url_prefix => "/" },
+                    http_status => 404,
+                },
+            )
+            .unwrap();
+        assert!(el_html.contains("<title>Η σελίδα δεν βρέθηκε — Syllaboom</title>"));
+
+        let en_html = engine
+            .render_template(
+                "404.html",
+                minijinja::context! {
+                    site => minijinja::context! { handle => "en", name => "Syllaboom", locale => "en", url => "https://syllaboom.example", url_prefix => "/en" },
+                    http_status => 404,
+                },
+            )
+            .unwrap();
+        assert!(en_html.contains("<title>Page Not Found — Syllaboom</title>"));
+
+        // 2. `globals.seo.not_found_title` takes precedence over translator fallback.
+        let global_html = engine
+            .render_template(
+                "404.html",
+                minijinja::context! {
+                    site => minijinja::context! { handle => "el", name => "Syllaboom", locale => "el", url => "https://syllaboom.example", url_prefix => "/" },
+                    globals => minijinja::context! { seo => minijinja::context! { not_found_title => "Δεν υπάρχει αυτή η σελίδα" } },
+                    http_status => 404,
+                },
+            )
+            .unwrap();
+        assert!(global_html.contains("<title>Δεν υπάρχει αυτή η σελίδα — Syllaboom</title>"));
+
+        // 3. `{% set seo_title = ... %}` overrides `<title>` directly from a child template.
+        let var_html = engine
+            .render_template(
+                "404_override.html",
+                minijinja::context! {
+                    site => minijinja::context! { handle => "en", name => "Syllaboom", locale => "en", url => "https://syllaboom.example", url_prefix => "/en" },
+                    http_status => 404,
+                },
+            )
+            .unwrap();
+        assert!(var_html.contains("<title>Custom Missing — Syllaboom</title>"));
+    }
