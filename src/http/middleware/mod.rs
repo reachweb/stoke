@@ -6,3 +6,4 @@ pub mod mcp_auth;
 pub mod require_permission;
 pub mod reverb_hardening;
 pub mod security_headers;
+pub mod trailing_slash;

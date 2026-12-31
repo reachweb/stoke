@@ -14,6 +14,7 @@ pub mod mcp;
 pub mod new;
 pub mod prune;
 pub mod reindex;
+pub mod serve;
 pub mod skills;
 pub mod token;
 pub mod token_revoke;
@@ -46,6 +47,7 @@ pub use prune::{
     MaintenancePruneCommand, MaintenancePruneReport, PruneRetentionConfig, PruneTableSummary,
 };
 pub use reindex::{SearchReindexCommand, SearchReindexReport, SemanticReindexSummary};
+pub use serve::ServeCommand;
 pub use skills::SkillsSyncCommand;
 pub use token::TokenCreateCommand;
 pub use token_revoke::TokenRevokeCommand;

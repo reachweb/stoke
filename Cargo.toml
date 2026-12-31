@@ -296,3 +296,4 @@ libc = "0.2"
 criterion = { version = "0.8", features = ["async_tokio", "html_reports"] }
 image.workspace = true
 regex.workspace = true
+tower = { version = "0.5", features = ["util"] }

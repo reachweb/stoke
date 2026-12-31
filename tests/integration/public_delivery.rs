@@ -2186,3 +2186,217 @@ sites:
     missing_entry_tpl.assert_status(500);
     assert!(missing_entry_tpl.text().contains("Site Custom 500"));
 }
+
+#[tokio::test]
+async fn trailing_slash_redirects_enforce_canonical_urls_in_never_and_always_modes() {
+    use app::http::middleware::trailing_slash::wrap_public_router;
+    use app::state::AppState;
+    use laravel::axum::body::Body;
+    use laravel::axum::http::Request as AxumRequest;
+    use tower::ServiceExt as _;
+
+    let dir = TempDir::new().expect("temp dir");
+    let root = dir.path();
+
+    let setup_site = |trailing_slash_line: &str| {
+        write_fixture(
+            root,
+            "config/stoke.yaml",
+            &format!(
+                r#"
+{trailing_slash_line}
+sites:
+  - handle: el
+    name: Greek
+    locale: el
+    url_prefix: /
+    url: https://example.com
+    default: true
+  - handle: en
+    name: English
+    locale: en
+    url_prefix: /en
+    url: https://example.com
+    fallback_site: el
+cache:
+  enabled: true
+  ttl_seconds: 300
+"#
+            ),
+        );
+        write_fixture(
+            root,
+            "content/collections/home/collection.yaml",
+            "title: Home\nroute: /\ntemplate: page.html\n",
+        );
+        write_fixture(
+            root,
+            "content/collections/pages/collection.yaml",
+            "title: Pages\nroute: /{slug}\ntemplate: page.html\n",
+        );
+        write_fixture(
+            root,
+            "content/collections/home/el/home.md",
+            "---\nid: h_el\nslug: home\nstatus: published\ntitle: Home EL\n---\n",
+        );
+        write_fixture(
+            root,
+            "content/collections/home/en/home.md",
+            "---\nid: h_en\norigin_id: h_el\nslug: home\nstatus: published\ntitle: Home EN\n---\n",
+        );
+        write_fixture(
+            root,
+            "content/collections/pages/el/support.md",
+            "---\nid: s_el\nslug: support\nstatus: published\ntitle: Support EL\n---\n",
+        );
+        write_fixture(
+            root,
+            "content/collections/pages/en/support.md",
+            "---\nid: s_en\norigin_id: s_el\nslug: support\nstatus: published\ntitle: Support EN\n---\n",
+        );
+        write_fixture(
+            root,
+            "templates/page.html",
+            "<!doctype html><html><body><h1>{{ entry.title }}</h1></body></html>",
+        );
+    };
+
+    // 1. Default `trailing_slash: never` -> `/en/` 301-> `/en`, `/support/?q=1` 301-> `/support?q=1`.
+    setup_site("trailing_slash: never");
+    let app_never = app::app::configure_with_root(root)
+        .for_testing(root)
+        .with_envs([
+            ("APP_ENV", "testing"),
+            ("APP_KEY", "base64:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="),
+            ("DB_CONNECTION", "sqlite"),
+            ("DATABASE_URL", "sqlite::memory:"),
+            ("SESSION_DRIVER", "cookie"),
+            ("CACHE_STORE", "memory"),
+            ("BROADCAST_CONNECTION", "discard"),
+        ])
+        .create();
+    app_never.boot().await.expect("boot app");
+    let state_never = Arc::new((*app_never.resolve::<AppState>().await).clone());
+    let router_never = wrap_public_router(app_never.clone().into_router(), state_never);
+
+    // Warm static HTML cache on `/en` and `/support`.
+    let ok_en = router_never
+        .clone()
+        .oneshot(
+            AxumRequest::builder()
+                .uri("/en")
+                .header("host", "example.com")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ok_en.status(), 200);
+
+    // Trailing-slash duplicates return 301 even after cache is warm.
+    let redir_en = router_never
+        .clone()
+        .oneshot(
+            AxumRequest::builder()
+                .uri("/en/")
+                .header("host", "example.com")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(redir_en.status(), 301);
+    assert_eq!(redir_en.headers().get("location").unwrap(), "/en");
+
+    let redir_sup_q = router_never
+        .clone()
+        .oneshot(
+            AxumRequest::builder()
+                .uri("/support/?tab=faq")
+                .header("host", "example.com")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(redir_sup_q.status(), 301);
+    assert_eq!(
+        redir_sup_q.headers().get("location").unwrap(),
+        "/support?tab=faq"
+    );
+
+    // Root `/` stays 200; 404 `/en/nope/` returns 404 directly (no 301 -> 404).
+    let root_resp = router_never
+        .clone()
+        .oneshot(
+            AxumRequest::builder()
+                .uri("/")
+                .header("host", "example.com")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(root_resp.status(), 200);
+
+    let nf_resp = router_never
+        .clone()
+        .oneshot(
+            AxumRequest::builder()
+                .uri("/en/nope/")
+                .header("host", "example.com")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(nf_resp.status(), 404);
+
+    // 2. `trailing_slash: always` -> `/en` 301-> `/en/`, and `/en/` serves 200 with zero loop.
+    setup_site("trailing_slash: always");
+    let app_always = app::app::configure_with_root(root)
+        .for_testing(root)
+        .with_envs([
+            ("APP_ENV", "testing"),
+            ("APP_KEY", "base64:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="),
+            ("DB_CONNECTION", "sqlite"),
+            ("DATABASE_URL", "sqlite::memory:"),
+            ("SESSION_DRIVER", "cookie"),
+            ("CACHE_STORE", "memory"),
+            ("BROADCAST_CONNECTION", "discard"),
+        ])
+        .create();
+    app_always.boot().await.expect("boot app");
+    let state_always = Arc::new((*app_always.resolve::<AppState>().await).clone());
+    let router_always = wrap_public_router(app_always.clone().into_router(), state_always);
+
+    let redir_to_slash = router_always
+        .clone()
+        .oneshot(
+            AxumRequest::builder()
+                .uri("/en?ref=1")
+                .header("host", "example.com")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(redir_to_slash.status(), 301);
+    assert_eq!(
+        redir_to_slash.headers().get("location").unwrap(),
+        "/en/?ref=1"
+    );
+
+    let ok_with_slash = router_always
+        .clone()
+        .oneshot(
+            AxumRequest::builder()
+                .uri("/en/")
+                .header("host", "example.com")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ok_with_slash.status(), 200);
+}
