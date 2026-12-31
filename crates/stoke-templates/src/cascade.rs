@@ -342,9 +342,9 @@ impl DataCascade {
                 {
                     variables.insert("layout".to_owned(), Value::String(layout));
                 }
-                let term_val = build_term_value(term);
+                let term_val = build_term_value(Some(graph), term);
                 variables.insert("term".to_owned(), term_val);
-                promote_term_fields(&mut variables, term);
+                promote_term_fields(&mut variables, graph, term);
             }
             RouteMatch::Custom { route, params, .. } => {
                 promote_json_map(&mut variables, &route.data.iter().map(|(k, v)| (k.clone(), v.clone())).collect());
@@ -379,6 +379,7 @@ impl DataCascade {
                 let ancestor_aug = ancestor_augmenter.augment(ancestor);
                 let ancestor_summary = ancestor_augmenter.entry_summary(ancestor, false);
                 ancestor_values.push(build_ancestor_value(
+                    ancestor,
                     &ancestor_summary,
                     &ancestor_aug,
                     Some(&visibility),
@@ -406,8 +407,12 @@ impl DataCascade {
             if include_entry_layer {
                 let augmented = augmenter.augment(entry);
                 let raw_map = build_resolved_raw_entry_map(graph, entry, &augmented);
-                let entry_val =
-                    build_augmented_entry_value(&augmented, Some(raw_map), Some(&visibility));
+                let entry_val = build_augmented_entry_value(
+                    entry.uri.as_deref(),
+                    &augmented,
+                    Some(raw_map),
+                    Some(&visibility),
+                );
                 variables.insert("entry".to_owned(), entry_val);
 
                 // Promote augmented entry fields to top-level (overriding globals, collection
@@ -429,7 +434,7 @@ impl DataCascade {
                 }
 
                 // Promote core entry metadata to top-level.
-                promote_core_entry_metadata(&mut variables, &augmented);
+                promote_core_entry_metadata(&mut variables, entry, &augmented);
             }
         }
 
@@ -854,11 +859,15 @@ fn build_taxonomy_value(tax: &TaxonomyConfig) -> Value {
     Value::Object(obj)
 }
 
-fn build_term_value(term: &Term) -> Value {
+fn build_term_value(graph: Option<&ContentGraph>, term: &Term) -> Value {
     let mut obj = Map::new();
     for (k, fv) in &term.data {
         obj.insert(k.clone(), field_value_to_json(fv));
     }
+    let public_uri = term.uri.as_deref().map(|u| match graph {
+        Some(g) => g.public_uri_for_site(&term.site, u),
+        None => u.to_owned(),
+    });
     obj.insert("id".to_owned(), Value::String(term.id.clone()));
     obj.insert("taxonomy".to_owned(), Value::String(term.taxonomy.clone()));
     obj.insert("site".to_owned(), Value::String(term.site.clone()));
@@ -870,6 +879,10 @@ fn build_term_value(term: &Term) -> Value {
     );
     obj.insert(
         "uri".to_owned(),
+        public_uri.map_or(Value::Null, Value::String),
+    );
+    obj.insert(
+        "local_uri".to_owned(),
         term.uri
             .as_ref()
             .map_or(Value::Null, |s| Value::String(s.clone())),
@@ -881,17 +894,25 @@ fn build_term_value(term: &Term) -> Value {
     Value::Object(obj)
 }
 
-fn promote_term_fields(variables: &mut IndexMap<String, Value>, term: &Term) {
+fn promote_term_fields(variables: &mut IndexMap<String, Value>, graph: &ContentGraph, term: &Term) {
     for (k, fv) in &term.data {
         if !is_protected_namespace_key(k) {
             promote_safe_field(variables, k, field_value_to_json(fv));
         }
     }
+    let public_uri = term
+        .uri
+        .as_deref()
+        .map(|u| graph.public_uri_for_site(&term.site, u));
     variables.insert("id".to_owned(), Value::String(term.id.clone()));
     variables.insert("slug".to_owned(), Value::String(term.slug.clone()));
     variables.insert("title".to_owned(), Value::String(term.title.clone()));
     variables.insert(
         "uri".to_owned(),
+        public_uri.map_or(Value::Null, Value::String),
+    );
+    variables.insert(
+        "local_uri".to_owned(),
         term.uri
             .as_ref()
             .map_or(Value::Null, |s| Value::String(s.clone())),
@@ -934,6 +955,7 @@ fn collect_ancestor_entries<'a>(
 }
 
 fn build_ancestor_value(
+    entry: &Entry,
     summary: &stoke_core::augment::AugmentedEntrySummary,
     augmented: &AugmentedEntry,
     visibility: Option<&CascadeVisibility<'_>>,
@@ -956,6 +978,13 @@ fn build_ancestor_value(
     obj.insert(
         "uri".to_owned(),
         summary
+            .uri
+            .as_ref()
+            .map_or(Value::Null, |s| Value::String(s.clone())),
+    );
+    obj.insert(
+        "local_uri".to_owned(),
+        entry
             .uri
             .as_ref()
             .map_or(Value::Null, |s| Value::String(s.clone())),
@@ -1002,6 +1031,7 @@ fn build_resolved_raw_entry_map(
 }
 
 fn build_augmented_entry_value(
+    local_uri: Option<&str>,
     aug: &AugmentedEntry,
     raw_map: Option<Map<String, Value>>,
     visibility: Option<&CascadeVisibility<'_>>,
@@ -1034,6 +1064,10 @@ fn build_augmented_entry_value(
         aug.uri
             .as_ref()
             .map_or(Value::Null, |s| Value::String(s.clone())),
+    );
+    obj.insert(
+        "local_uri".to_owned(),
+        local_uri.map_or(Value::Null, |s| Value::String(s.to_owned())),
     );
     obj.insert(
         "title".to_owned(),
@@ -1089,12 +1123,23 @@ fn build_augmented_entry_value(
     Value::Object(obj)
 }
 
-fn promote_core_entry_metadata(variables: &mut IndexMap<String, Value>, aug: &AugmentedEntry) {
+fn promote_core_entry_metadata(
+    variables: &mut IndexMap<String, Value>,
+    entry: &Entry,
+    aug: &AugmentedEntry,
+) {
     variables.insert("id".to_owned(), Value::String(aug.id.clone()));
     variables.insert("slug".to_owned(), Value::String(aug.slug.clone()));
     variables.insert(
         "uri".to_owned(),
         aug.uri
+            .as_ref()
+            .map_or(Value::Null, |s| Value::String(s.clone())),
+    );
+    variables.insert(
+        "local_uri".to_owned(),
+        entry
+            .uri
             .as_ref()
             .map_or(Value::Null, |s| Value::String(s.clone())),
     );
@@ -1216,7 +1261,10 @@ fn augmented_value_to_json_filtered(
             if visibility.is_some_and(|vis| !vis.is_entry_id_visible(&entry.id)) {
                 Value::Null
             } else {
-                build_augmented_entry_value(entry, None, visibility)
+                let local_uri = visibility
+                    .and_then(|vis| vis.graph.entry(&entry.id))
+                    .and_then(|e| e.uri.as_deref());
+                build_augmented_entry_value(local_uri, entry, None, visibility)
             }
         }
         AugmentedValue::EntrySummary(summary) => {
@@ -1226,7 +1274,7 @@ fn augmented_value_to_json_filtered(
                 serde_json::to_value(summary).unwrap_or(Value::Null)
             }
         }
-        AugmentedValue::Term(term) => build_term_value(term),
+        AugmentedValue::Term(term) => build_term_value(visibility.map(|v| v.graph), term),
         AugmentedValue::Asset(asset) => serde_json::to_value(asset).unwrap_or(Value::Null),
         AugmentedValue::Link(link) => {
             if link.kind == "entry"

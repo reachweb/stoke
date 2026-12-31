@@ -56,6 +56,7 @@ const SYSTEM_KEYS: &[&str] = &[
     "origin_id",
     "slug",
     "uri",
+    "local_uri",
     "title",
     "status",
     "published_at",
@@ -91,6 +92,7 @@ const SUMMARY_KEYS: &[&str] = &[
     "site",
     "slug",
     "uri",
+    "local_uri",
     "title",
     "status",
     "published_at",
@@ -817,7 +819,7 @@ impl LazyEntry {
         allowed_taxonomies: &[String],
     ) -> Value {
         if let Some(term) = self.resolve_related_term(slug_or_id, allowed_taxonomies) {
-            term_to_value(&term)
+            term_to_value(&self.graph, &term)
         } else {
             Value::from(slug_or_id)
         }
@@ -905,7 +907,7 @@ impl LazyEntry {
                     if hidden {
                         return None;
                     }
-                    target.uri.clone().or(explicit_url)
+                    self.graph.public_entry_uri(&target).or(explicit_url)
                 } else {
                     explicit_url
                 }
@@ -962,7 +964,10 @@ impl Object for LazyEntry {
             "site" => Some(Value::from(self.entry.site.as_str())),
             "origin_id" => Some(opt_str(self.entry.origin_id.as_deref())),
             "slug" => Some(Value::from(self.entry.slug.as_str())),
-            "uri" => Some(opt_str(self.entry.uri.as_deref())),
+            "uri" => Some(opt_str(
+                self.graph.public_entry_uri(&self.entry).as_deref(),
+            )),
+            "local_uri" => Some(opt_str(self.entry.uri.as_deref())),
             "status" => Some(Value::from_serialize(self.entry.status)),
             "published_at" => Some(
                 self.entry
@@ -1123,7 +1128,10 @@ impl Object for LazyRawEntry {
             "site" => Some(Value::from(self.entry.site.as_str())),
             "origin_id" => Some(opt_str(self.entry.origin_id.as_deref())),
             "slug" => Some(Value::from(self.entry.slug.as_str())),
-            "uri" => Some(opt_str(self.entry.uri.as_deref())),
+            "uri" => Some(opt_str(
+                self.graph.public_entry_uri(&self.entry).as_deref(),
+            )),
+            "local_uri" => Some(opt_str(self.entry.uri.as_deref())),
             "status" => Some(Value::from_serialize(self.entry.status)),
             "published_at" => Some(
                 self.entry
@@ -1201,8 +1209,10 @@ pub struct LazyEntrySummary {
     pub site: String,
     /// URL slug.
     pub slug: String,
-    /// Computed entry URI, if routed.
+    /// Computed public entry URI (including site `url_prefix`), if routed.
     pub uri: Option<String>,
+    /// Site-local entry URI (without `url_prefix`), if routed.
+    pub local_uri: Option<String>,
     /// Resolved entry title (honoring multi-site inheritance).
     pub title: Option<String>,
     /// Entry lifecycle status.
@@ -1230,7 +1240,8 @@ impl LazyEntrySummary {
             collection: entry.collection.clone(),
             site: entry.site.clone(),
             slug: entry.slug.clone(),
-            uri: entry.uri.clone(),
+            uri: graph.public_entry_uri(entry),
+            local_uri: entry.uri.clone(),
             title,
             status: entry.status,
             published_at,
@@ -1259,6 +1270,7 @@ impl Object for LazyEntrySummary {
             "site" => Some(Value::from(self.site.as_str())),
             "slug" => Some(Value::from(self.slug.as_str())),
             "uri" => Some(opt_str(self.uri.as_deref())),
+            "local_uri" => Some(opt_str(self.local_uri.as_deref())),
             "title" => Some(opt_str(self.title.as_deref())),
             "status" => Some(Value::from_serialize(self.status)),
             "published_at" => Some(opt_str(self.published_at.as_deref())),
@@ -1565,18 +1577,23 @@ fn rendered_markdown_to_value(md: &RenderedMarkdown) -> Value {
     ])
 }
 
-pub(crate) fn term_to_value(term: &Term) -> Value {
-    let mut pairs: Vec<(String, Value)> = Vec::with_capacity(term.data.len() + 8);
+pub(crate) fn term_to_value(graph: &ContentGraph, term: &Term) -> Value {
+    let mut pairs: Vec<(String, Value)> = Vec::with_capacity(term.data.len() + 9);
     for (k, fv) in &term.data {
         pairs.push((k.clone(), raw_field_value_to_minijinja(fv)));
     }
+    let public_uri = term
+        .uri
+        .as_deref()
+        .map(|u| graph.public_uri_for_site(&term.site, u));
     pairs.push(("id".to_owned(), Value::from(term.id.as_str())));
     pairs.push(("taxonomy".to_owned(), Value::from(term.taxonomy.as_str())));
     pairs.push(("site".to_owned(), Value::from(term.site.as_str())));
     pairs.push(("slug".to_owned(), Value::from(term.slug.as_str())));
     pairs.push(("title".to_owned(), Value::from(term.title.as_str())));
     pairs.push(("blueprint".to_owned(), Value::from(term.blueprint.as_str())));
-    pairs.push(("uri".to_owned(), opt_str(term.uri.as_deref())));
+    pairs.push(("uri".to_owned(), opt_str(public_uri.as_deref())));
+    pairs.push(("local_uri".to_owned(), opt_str(term.uri.as_deref())));
     pairs.push((
         "updated_at".to_owned(),
         Value::from(term.updated_at.to_rfc3339_opts(SecondsFormat::AutoSi, true)),

@@ -486,7 +486,7 @@ fn fn_taxonomy(_state: &State<'_, '_>, handle: &str) -> Result<Value, Error> {
         for term in terms_by_slug.values() {
             let entry_count = counts_by_slug.get(&term.slug).copied().unwrap_or(0);
 
-            let base_term = term_to_value(term);
+            let base_term = term_to_value(&scope.graph, term);
             let mut pairs: Vec<(String, Value)> = Vec::new();
             if let Ok(keys) = base_term.try_iter() {
                 for k in keys {
@@ -3026,5 +3026,156 @@ GLOB:{{ g.tagline }}/{{ g.copyright }}
             .render_template("none_placeholder.html", context! {})
             .unwrap();
         assert_eq!(none_out, "Hello !|By .");
+    }
+
+    #[tokio::test]
+    async fn multisite_entry_uri_includes_site_prefix_across_templates_and_helpers() {
+        let dir = TempDir::new().unwrap();
+        let write = |rel: &str, body: &str| {
+            let p = dir.path().join(rel);
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            fs::write(p, body).unwrap();
+        };
+
+        write(
+            "blueprints/collections/home/home.yaml",
+            r#"
+handle: home
+namespace: collections/home
+title: Home
+sections:
+  main:
+    display: Main
+    fields:
+      - handle: title
+        display: Title
+        type: text
+        required: true
+        localizable: true
+"#,
+        );
+        write(
+            "blueprints/collections/pages/page.yaml",
+            r#"
+handle: page
+namespace: collections/pages
+title: Page
+sections:
+  main:
+    display: Main
+    fields:
+      - handle: title
+        display: Title
+        type: text
+        required: true
+        localizable: true
+      - handle: cta
+        display: CTA
+        type: link
+        localizable: true
+"#,
+        );
+        write(
+            "content/collections/home/collection.yaml",
+            "title: Home\nroute: /\ntemplate: page.html\ndefault_blueprint: collections/home/home\n",
+        );
+        write(
+            "content/collections/pages/collection.yaml",
+            "title: Pages\nroute: /{slug}\ntemplate: page.html\ndefault_blueprint: collections/pages/page\n",
+        );
+        write(
+            "content/collections/home/el/home.md",
+            "---\nid: home_el\nblueprint: collections/home/home\ntitle: Αρχική\nslug: home\nstatus: published\n---\n",
+        );
+        write(
+            "content/collections/home/en/home.md",
+            "---\nid: home_en\norigin_id: home_el\nblueprint: collections/home/home\ntitle: Home\nslug: home\nstatus: published\n---\n",
+        );
+        write(
+            "content/collections/pages/el/support.md",
+            "---\nid: sup_el\nblueprint: collections/pages/page\ntitle: Υποστήριξη\nslug: support\nstatus: published\n---\n",
+        );
+        write(
+            "content/collections/pages/en/support.md",
+            "---\nid: sup_en\norigin_id: sup_el\nblueprint: collections/pages/page\ntitle: Support\nslug: support\nstatus: published\ncta:\n  kind: entry\n  entry_id: home_en\n  label: Back\n---\n",
+        );
+        write(
+            "templates/page.html",
+            "URI={{ entry.uri }}|LOCAL={{ entry.local_uri }}|BYID={{ entry_by_id('home_en').uri }}|SUP={{ collection('pages')[0].uri }}|ABS={{ entry.uri | absolute_url }}|CTA={{ entry.cta.url }}|SEO={{ seo_head() }}",
+        );
+
+        let mut cfg = StokeConfig::default();
+        cfg.sites = vec![
+            SiteConfig {
+                handle: "el".to_owned(),
+                name: "Ελληνικά".to_owned(),
+                locale: "el".to_owned(),
+                url_prefix: "/".to_owned(),
+                url: "https://syllaboom.example".to_owned(),
+                default: true,
+                fallback_site: None,
+            },
+            SiteConfig {
+                handle: "en".to_owned(),
+                name: "English".to_owned(),
+                locale: "en".to_owned(),
+                url_prefix: "/en".to_owned(),
+                url: "https://syllaboom.example".to_owned(),
+                default: false,
+                fallback_site: Some("el".to_owned()),
+            },
+        ];
+
+        let graph = Arc::new(ContentGraph::build(dir.path(), cfg).await.unwrap());
+        let engine = TemplateEngine::new(dir.path().join("templates")).unwrap();
+        let router = crate::SiteRouter::new();
+
+        let render_page = |path: &str, local_path: &str| -> String {
+            let resolved = router.resolve_request(&graph, "syllaboom.example", path, false);
+            let req = crate::CascadeRequest::from_uri("syllaboom.example", path);
+            let cascade = crate::DataCascade::assemble(&graph, &resolved, &req);
+            let mut base = IndexMap::new();
+            for (k, v) in cascade.variables() {
+                base.insert(k.clone(), Value::from_serialize(v));
+            }
+            let lazy_entry = match &resolved {
+                crate::RouteMatch::Entry { entry, .. } => Some(Arc::new(
+                    crate::lazy_entry::LazyEntry::new(Arc::clone(&graph), Arc::clone(entry)),
+                )),
+                _ => None,
+            };
+            let ctx = Value::from_object(crate::LazyCascadeContext::new(base, lazy_entry));
+            engine
+                .render_with_graph(
+                    "page.html",
+                    ctx,
+                    RenderScope::new(Arc::clone(&graph), "en", local_path),
+                )
+                .unwrap()
+        };
+
+        let en_home_html = render_page("/en", "/");
+        assert!(en_home_html.contains("URI=/en|"), "got: {en_home_html}");
+        assert!(en_home_html.contains("LOCAL=/|"), "got: {en_home_html}");
+        assert!(en_home_html.contains("BYID=/en|"), "got: {en_home_html}");
+        assert!(en_home_html.contains("SUP=/en/support|"), "got: {en_home_html}");
+        assert!(
+            en_home_html.contains("ABS=https://syllaboom.example/en|"),
+            "got: {en_home_html}"
+        );
+        assert!(
+            en_home_html.contains(r#"<link rel="canonical" href="https://syllaboom.example/en">"#),
+            "canonical must not double-prefix: {en_home_html}"
+        );
+
+        let en_sup_html = render_page("/en/support", "/support");
+        assert!(en_sup_html.contains("URI=/en/support|"), "got: {en_sup_html}");
+        assert!(en_sup_html.contains("LOCAL=/support|"), "got: {en_sup_html}");
+        assert!(en_sup_html.contains("CTA=/en|"), "got: {en_sup_html}");
+        assert!(
+            en_sup_html
+                .contains(r#"<link rel="canonical" href="https://syllaboom.example/en/support">"#),
+            "got: {en_sup_html}"
+        );
     }
 }

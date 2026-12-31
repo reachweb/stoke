@@ -332,7 +332,7 @@ impl<'a> Augmenter<'a> {
             site: entry.site.clone(),
             origin_id: entry.origin_id.clone(),
             slug: entry.slug.clone(),
-            uri: entry.uri.clone(),
+            uri: self.graph.public_entry_uri(entry),
             title,
             status: entry.status,
             published_at: entry.published_at,
@@ -360,7 +360,7 @@ impl<'a> Augmenter<'a> {
             collection: entry.collection.clone(),
             site: entry.site.clone(),
             slug: entry.slug.clone(),
-            uri: entry.uri.clone(),
+            uri: self.graph.public_entry_uri(entry),
             title,
             status: entry.status,
             published_at: entry.published_at,
@@ -881,7 +881,7 @@ impl<'a> Augmenter<'a> {
             "entry" => entry_id
                 .as_deref()
                 .and_then(|ref_id| self.resolve_related_entry(ref_id, allowed_collections, site))
-                .and_then(|target| target.uri.clone())
+                .and_then(|target| self.graph.public_entry_uri(&target))
                 .or(explicit_url),
             "email" => email
                 .as_deref()

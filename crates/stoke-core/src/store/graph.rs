@@ -700,6 +700,28 @@ impl ContentGraph {
         None
     }
 
+    /// Returns the public site-prefixed URI for a site-local path (e.g. `("/en", "/")` -> `"/en"`,
+    /// `("/en", "/support")` -> `"/en/support"`).
+    ///
+    /// Idempotent when `local_uri` already carries the site's `url_prefix`.
+    #[must_use]
+    pub fn public_uri_for_site(&self, site_handle: &str, local_uri: &str) -> String {
+        let prefix = self
+            .config
+            .site(site_handle)
+            .map_or("/", |s| s.url_prefix.as_str());
+        prefix_site_url_path(prefix, local_uri)
+    }
+
+    /// Returns the public site-prefixed URI for `entry`, if routed.
+    #[must_use]
+    pub fn public_entry_uri(&self, entry: &Entry) -> Option<String> {
+        entry
+            .uri
+            .as_deref()
+            .map(|uri| self.public_uri_for_site(&entry.site, uri))
+    }
+
     /// Walks `SiteConfig.fallback_site` starting at `site` with cycle protection.
     ///
     /// Always returns at least `[site.to_owned()]`.
@@ -2490,6 +2512,59 @@ fn read_sorted_dir_names(dir: &Path) -> Result<Option<Vec<String>>, StoreError> 
 // =============================================================================
 // Route Normalization, Asset Sidecar, & Field Extraction Helpers
 // =============================================================================
+
+/// Prepends a site's `url_prefix` (e.g. `"/en"`) to a site-local URI (e.g. `"/"` or `"/support"`).
+///
+/// Idempotent: if `local_uri` already starts with the normalized `url_prefix` segment boundary,
+/// returns the normalized path without double-prefixing.
+#[must_use]
+pub fn prefix_site_url_path(url_prefix: &str, local_uri: &str) -> String {
+    let normalized = normalize_uri(local_uri);
+    let prefix = url_prefix.trim().trim_end_matches('/');
+    if prefix.is_empty() || prefix == "/" {
+        return normalized;
+    }
+    let prefix_with_slash = if prefix.starts_with('/') {
+        prefix.to_owned()
+    } else {
+        format!("/{prefix}")
+    };
+    if normalized == "/" {
+        prefix_with_slash
+    } else if normalized == prefix_with_slash
+        || normalized
+            .strip_prefix(prefix_with_slash.as_str())
+            .is_some_and(|rest| rest.starts_with('/'))
+    {
+        normalized
+    } else {
+        format!("{prefix_with_slash}{normalized}")
+    }
+}
+
+/// Strips a site's `url_prefix` from a public URI path, returning the normalized site-local URI.
+#[must_use]
+pub fn strip_site_url_prefix(url_prefix: &str, path: &str) -> String {
+    let normalized = normalize_uri(path);
+    let prefix = url_prefix.trim().trim_end_matches('/');
+    if prefix.is_empty() || prefix == "/" {
+        return normalized;
+    }
+    let prefix_with_slash = if prefix.starts_with('/') {
+        prefix.to_owned()
+    } else {
+        format!("/{prefix}")
+    };
+    if normalized == prefix_with_slash {
+        "/".to_owned()
+    } else if let Some(rest) = normalized.strip_prefix(prefix_with_slash.as_str())
+        && rest.starts_with('/')
+    {
+        rest.to_owned()
+    } else {
+        normalized
+    }
+}
 
 /// Normalizes a URI path: ensures leading `/`, collapses repeated `//`, strips trailing `/`
 /// except for `"/"`.

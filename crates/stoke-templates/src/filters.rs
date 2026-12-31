@@ -23,7 +23,7 @@ use minijinja::{Environment, Error, ErrorKind, State, Value};
 use serde::{Deserialize, Serialize};
 use stoke_core::augment::{render_markdown, sanitize_html};
 
-use crate::engine::current_render_scope_site_url;
+use crate::engine::{current_render_scope_site_prefix, current_render_scope_site_url};
 
 /// Default reading speed in words per minute used by the `reading_time` filter.
 const DEFAULT_READING_WPM: usize = 200;
@@ -490,7 +490,27 @@ fn filter_absolute_url(
         return Ok(trimmed.to_owned());
     };
 
-    let base_clean = base.trim_end_matches('/');
+    let mut base_clean = base.trim_end_matches('/');
+    if base_url.is_none() && trimmed.starts_with('/') {
+        let site_prefix = state
+            .lookup("site")
+            .and_then(|site| site.get_attr("url_prefix").ok())
+            .and_then(|p| p.as_str().map(str::trim).map(str::to_owned))
+            .or_else(current_render_scope_site_prefix);
+        if let Some(prefix) = site_prefix {
+            let clean_prefix = prefix.trim().trim_end_matches('/');
+            if !clean_prefix.is_empty()
+                && clean_prefix != "/"
+                && (trimmed == clean_prefix
+                    || trimmed
+                        .strip_prefix(clean_prefix)
+                        .is_some_and(|rest| rest.starts_with('/')))
+                && let Some(origin) = base_clean.strip_suffix(clean_prefix)
+            {
+                base_clean = origin.trim_end_matches('/');
+            }
+        }
+    }
     if trimmed.is_empty() {
         return Ok(base_clean.to_owned());
     }

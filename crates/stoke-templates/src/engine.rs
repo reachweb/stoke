@@ -238,6 +238,20 @@ pub(crate) fn current_render_scope_site_url() -> Option<String> {
     .flatten()
 }
 
+/// Returns the active [`RenderScope`] site's configured `url_prefix` (e.g. `"/"`, `"/en"`), if available.
+pub(crate) fn current_render_scope_site_prefix() -> Option<String> {
+    with_optional_render_scope(|scope| {
+        scope
+            .graph
+            .config
+            .site(&scope.site)
+            .or_else(|| scope.graph.config.default_site())
+            .map(|s| s.url_prefix.trim().to_owned())
+            .filter(|s| !s.is_empty())
+    })
+    .flatten()
+}
+
 /// Returns the active [`RenderScope`] site's configured locale (e.g. `"en"`, `"fr"`), if available.
 pub(crate) fn current_render_scope_site_locale() -> Option<String> {
     with_optional_render_scope(|scope| {

@@ -233,7 +233,21 @@ impl<'a> SeoContext<'a> {
         if let Some(uri) = self
             .state_entry
             .as_ref()
+            .and_then(|ev| get_string_attr(ev, "local_uri"))
+        {
+            return normalize_request_path(&uri);
+        }
+        if let Some(uri) = self
+            .state_entry
+            .as_ref()
             .and_then(|ev| get_string_attr(ev, "uri"))
+        {
+            return stoke_core::store::graph::strip_site_url_prefix(&self.site.url_prefix, &uri);
+        }
+        if let Some(uri) = self
+            .state_term
+            .as_ref()
+            .and_then(|tv| get_string_attr(tv, "local_uri"))
         {
             return normalize_request_path(&uri);
         }
@@ -242,7 +256,7 @@ impl<'a> SeoContext<'a> {
             .as_ref()
             .and_then(|tv| get_string_attr(tv, "uri"))
         {
-            return normalize_request_path(&uri);
+            return stoke_core::store::graph::strip_site_url_prefix(&self.site.url_prefix, &uri);
         }
         if let Some(mp) = self
             .state_request
@@ -261,7 +275,7 @@ impl<'a> SeoContext<'a> {
             .as_ref()
             .and_then(|rv| get_string_attr(rv, "path"))
         {
-            return normalize_request_path(&p);
+            return stoke_core::store::graph::strip_site_url_prefix(&self.site.url_prefix, &p);
         }
         "/".to_owned()
     }
@@ -536,7 +550,14 @@ impl<'a> SeoContext<'a> {
                         }
                         let anc_title =
                             get_string_attr(&anc, "title").or_else(|| get_string_attr(&anc, "slug"));
-                        let anc_uri = get_string_attr(&anc, "uri");
+                        let anc_uri = get_string_attr(&anc, "local_uri").or_else(|| {
+                            get_string_attr(&anc, "uri").map(|u| {
+                                stoke_core::store::graph::strip_site_url_prefix(
+                                    &self.site.url_prefix,
+                                    &u,
+                                )
+                            })
+                        });
                         if let Some(name) = anc_title {
                             if anc_uri.as_deref().map(normalize_uri).as_deref() == Some("/") {
                                 continue;

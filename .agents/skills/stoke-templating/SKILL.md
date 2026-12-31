@@ -22,7 +22,7 @@ Variables merge from lowest to highest precedence. Later layers override earlier
 3. **`nav` / `navs`:** Resolved navigation trees (`nav.<handle>`) with `title`, `url`, `target`, `is_current`, `is_parent`, and `children`.
 4. **`collection` / `taxonomy` / `term`:** Route context metadata (`collection.handle`, `collection.title`, `collection.route`).
 5. **`ancestors`:** Ordered root-to-parent entries for structured collections (`ancestors` list).
-6. **`entry`:** Augmented current entry (`entry.id`, `entry.slug`, `entry.uri`, `entry.title`, `entry.published_at`, `entry.body_html`, `entry.<field>`, `entry.raw.<field>`). Entry fields are also promoted to top-level variables for concise access.
+6. **`entry`:** Augmented current entry (`entry.id`, `entry.slug`, `entry.uri` — includes the site `url_prefix`, e.g. `/en/support`, `entry.local_uri` — site-local path without prefix, `entry.title`, `entry.published_at`, `entry.body_html`, `entry.<field>`, `entry.raw.<field>`). Entry fields are also promoted to top-level variables for concise access.
 7. **`request`:** `{ host, path, matched_path, query }` — sanitized query params live exclusively under `request.query.<key>`.
 
 ## Template Resolution Fallback Order

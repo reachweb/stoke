@@ -1096,7 +1096,7 @@ fn filter_nav_nodes(
             if !is_entry_publicly_visible(entry, now) {
                 continue;
             }
-            node.url.clone().or_else(|| entry.uri.clone())
+            node.url.clone().or_else(|| graph.public_entry_uri(entry))
         } else {
             node.url.clone()
         };

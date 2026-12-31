@@ -78,18 +78,20 @@ impl TaxonomyDeleteBlockers {
 }
 
 impl ContentGraph {
-    /// Returns the URI a term is served at, including the `/{taxonomy}/{slug}` default the router
-    /// applies to taxonomies without an explicit `route` (where [`Term::uri`] is `None`).
+    /// Returns the public URI a term is served at, including the site `url_prefix` and the
+    /// `/{taxonomy}/{slug}` default the router applies to taxonomies without an explicit `route`
+    /// (where [`Term::uri`] is `None`).
     #[must_use]
     pub fn public_term_uri(&self, term: &Term) -> String {
-        match term.uri.as_deref() {
+        let local = match term.uri.as_deref() {
             Some(uri) => normalize_uri(uri),
             None => normalize_uri(&format!(
                 "/{}/{}",
                 term.taxonomy,
                 term.slug.trim_matches('/')
             )),
-        }
+        };
+        self.public_uri_for_site(&term.site, &local)
     }
 
     /// Maps every used term ID in `taxonomy` to the IDs of the entries that use it.
