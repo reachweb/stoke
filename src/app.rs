@@ -306,6 +306,24 @@ pub(crate) fn sync_stoke_disks_to_laravel_filesystems(
 
 impl ServiceProvider for StokeCoreProvider {
     fn config(&self, config: &mut Config, env: &Env) {
+        if crate::console::is_cli_process()
+            && env.get::<String>("RUST_LOG").is_none()
+            && env.get::<String>("LOG_LEVEL").is_none()
+        {
+            match crate::console::cli_process_verbosity() {
+                laravel::console::Verbosity::VeryVerbose => {
+                    if let Ok(level) = "debug".parse() {
+                        config.logging.level = level;
+                    }
+                }
+                laravel::console::Verbosity::Debug => {
+                    if let Ok(level) = "trace".parse() {
+                        config.logging.level = level;
+                    }
+                }
+                _ => {}
+            }
+        }
         configure_stoke_mail(config, env);
         if let Some(parent_dir) =
             ensure_sqlite_connection_from_db_database(config, env, &self.root_dir)
@@ -576,7 +594,7 @@ impl ServiceProvider for StokeCoreProvider {
             && !explicit_workspace_path_cli
             && let Some(Err(msg)) = self.resolved_key.get()
         {
-            return Err(std::io::Error::other(msg.clone()).into());
+            return Err(StartupConfigError(msg.clone()).into());
         }
         if !config_tolerant_cli
             && !explicit_workspace_path_cli
@@ -589,15 +607,16 @@ impl ServiceProvider for StokeCoreProvider {
             && !explicit_workspace_path_cli
             && let Some(msg) = self.ai_init_error.get()
         {
-            return Err(std::io::Error::other(msg.clone()).into());
+            return Err(StartupConfigError(msg.clone()).into());
         }
         if keyless_cli || readonly_diag_cli || explicit_workspace_path_cli {
+            crate::console::mark_cli_daemon_booted();
             return Ok(());
         }
         if let Some(parent_dir) = self.sqlite_parent_dir.get()
             && let Err(err) = std::fs::create_dir_all(parent_dir)
         {
-            return Err(std::io::Error::other(format!(
+            return Err(StartupConfigError(format!(
                 "failed to create SQLite database directory {}: {err}",
                 parent_dir.display()
             ))
@@ -677,11 +696,22 @@ impl ServiceProvider for StokeCoreProvider {
                     spawn_in_process_git_worker((*state).clone(), (*git_automation).clone(), rx);
             }
         }
+        crate::console::mark_cli_daemon_booted();
         Ok(())
     }
 }
 
 laravel::db::migrations!(fn migrations = "database/migrations");
+
+/// Clean startup preflight error returned before `Application::run()` boots so CLI users get a
+/// concise, actionable error message (plus optional `-v` diagnostic context) instead of framework
+/// provider-boot wrapper text.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StartupPreflightError {
+    pub message: String,
+    pub hint: Option<String>,
+    pub details: String,
+}
 
 /// Pre-checks `./config/stoke.yaml` before `Application::run()` boots so structural errors
 /// (such as unknown keys written by a newer Stoke version or YAML syntax errors) exit cleanly
@@ -708,6 +738,64 @@ pub fn preflight_cwd_config_error() -> Option<String> {
         ) => Some(err.to_string()),
         Err(_) => None,
     }
+}
+
+/// Pre-checks production media signing key configuration (`STOKE_MEDIA_SIGNING_KEY` or `APP_KEY`)
+/// against process environment + `./.env` before `Application::run()` boots so commands invoked
+/// outside a Stoke site (or in production without keys) fail cleanly with an actionable hint
+/// instead of a raw `booting \`app::app::StokeCoreProvider\` failed:` provider error.
+///
+/// Defers to `Application::run()` when `.env` itself has syntax/validation errors so those
+/// surface directly.
+#[must_use]
+pub fn preflight_cwd_signing_key_error() -> Option<StartupPreflightError> {
+    let env = Env::from_process();
+    if env.validate().is_err() {
+        return None;
+    }
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    preflight_signing_key_error_for_dir(&cwd, &env)
+}
+
+pub(crate) fn preflight_signing_key_error_for_dir(
+    root_dir: &Path,
+    env: &Env,
+) -> Option<StartupPreflightError> {
+    let mut cfg = Config::default();
+    cfg.app = laravel::config::app::App::from_env(env);
+    let Err(message) = resolve_media_signing_key_from_config(&cfg, env) else {
+        return None;
+    };
+
+    let has_config = root_dir.join("config/stoke.yaml").is_file();
+    let has_dotenv = root_dir.join(".env").is_file();
+    let app_env_explicit = env
+        .get::<String>("APP_ENV")
+        .is_some_and(|v| !v.trim().is_empty());
+    let app_env_label = if app_env_explicit {
+        cfg.app.env.as_str().to_owned()
+    } else {
+        format!("{} (default)", cfg.app.env.as_str())
+    };
+
+    let hint = if !has_config && !has_dotenv {
+        "This directory does not look like a Stoke site (no `config/stoke.yaml` or `.env` found). Run `stoke new <dir>` to create a site, or run this command from a Stoke site directory.".to_owned()
+    } else {
+        "Run `stoke key:generate` or set `APP_KEY` / `STOKE_MEDIA_SIGNING_KEY` in `.env` (or set `APP_ENV=local` for local development).".to_owned()
+    };
+
+    let details = format!(
+        "Details:\n  cwd: {}\n  APP_ENV: {app_env_label}\n  .env: {}\n  config/stoke.yaml: {}\n  APP_KEY: unset\n  STOKE_MEDIA_SIGNING_KEY: unset",
+        root_dir.display(),
+        if has_dotenv { "present" } else { "not found" },
+        if has_config { "present" } else { "not found" },
+    );
+
+    Some(StartupPreflightError {
+        message,
+        hint: Some(hint),
+        details,
+    })
 }
 
 /// Configure the Stoke Laravel Rust application anchored to the current working directory.
@@ -1864,5 +1952,57 @@ mod tests {
                 "expected shared-cache SQLite '{shared_url}' to preserve max_connections"
             );
         }
+    }
+
+    #[test]
+    fn preflight_signing_key_error_distinguishes_outside_site_vs_in_site_and_never_leaks_keys() {
+        let outside = tempfile::TempDir::new().expect("outside dir");
+        let empty_env = Env::default();
+        let outside_err = preflight_signing_key_error_for_dir(outside.path(), &empty_env)
+            .expect("missing key in production must fail preflight");
+        assert!(
+            outside_err
+                .message
+                .contains("STOKE_MEDIA_SIGNING_KEY or APP_KEY must be configured")
+        );
+        assert!(
+            outside_err
+                .hint
+                .as_deref()
+                .unwrap_or("")
+                .contains("does not look like a Stoke site")
+        );
+        assert!(outside_err.details.contains("APP_ENV: production (default)"));
+        assert!(outside_err.details.contains("APP_KEY: unset"));
+
+        let site = tempfile::TempDir::new().expect("site dir");
+        std::fs::create_dir_all(site.path().join("config")).unwrap();
+        std::fs::write(site.path().join("config/stoke.yaml"), "brand:\n  name: Test\n").unwrap();
+        let site_err = preflight_signing_key_error_for_dir(site.path(), &empty_env)
+            .expect("missing key in site dir must fail preflight");
+        assert!(
+            site_err
+                .hint
+                .as_deref()
+                .unwrap_or("")
+                .contains("stoke key:generate")
+        );
+        assert!(site_err.details.contains("config/stoke.yaml: present"));
+
+        // Local env or configured key passes preflight cleanly.
+        assert!(
+            preflight_signing_key_error_for_dir(
+                outside.path(),
+                &Env::from_iter([("APP_ENV", "local")])
+            )
+            .is_none()
+        );
+        assert!(
+            preflight_signing_key_error_for_dir(
+                site.path(),
+                &Env::from_iter([("APP_KEY", "base64:super-secret-test-key")])
+            )
+            .is_none()
+        );
     }
 }

@@ -759,6 +759,290 @@ async fn cli_version_and_help_report_stoke_brand_and_version() {
     assert!(sub_help.output().contains("Serve the application"));
 }
 
+#[tokio::test]
+async fn cli_fails_gracefully_on_unknown_commands_bad_flags_and_supports_verbose_errors() {
+    let bin = env!("CARGO_BIN_EXE_stoke");
+    let scratch = TempDir::new().expect("scratch dir");
+
+    // 1. Unknown command outside a configured site (no `.env`, production default, no `APP_KEY`)
+    //    must immediately report `unknown command` with exit code 2 — never booting
+    //    `StokeCoreProvider` or dumping `Unhandled server error` / `frames=`.
+    let unknown = std::process::Command::new(bin)
+        .arg("something")
+        .env_remove("APP_ENV")
+        .env_remove("APP_KEY")
+        .env_remove("STOKE_MEDIA_SIGNING_KEY")
+        .env("NO_COLOR", "1")
+        .current_dir(scratch.path())
+        .output()
+        .expect("run stoke something");
+    assert_eq!(unknown.status.code(), Some(2));
+    assert!(unknown.stdout.is_empty(), "unknown command must not write stdout");
+    let unknown_stderr = String::from_utf8_lossy(&unknown.stderr);
+    assert!(
+        unknown_stderr.contains("unknown command `something`"),
+        "got: {unknown_stderr}"
+    );
+    assert!(
+        unknown_stderr.contains("Usage: stoke [OPTIONS] <COMMAND>"),
+        "got: {unknown_stderr}"
+    );
+    assert!(!unknown_stderr.contains("StokeCoreProvider"));
+    assert!(!unknown_stderr.contains("Unhandled server error"));
+    assert!(!unknown_stderr.contains("frames="));
+    assert!(!unknown_stderr.contains("did you mean"));
+
+    // 2. Close typos suggest the matching command without booting providers.
+    for (typo, expected) in [
+        ("serv", "serve"),
+        ("valdiate", "validate"),
+        ("ai:stauts", "ai:status"),
+    ] {
+        let out = std::process::Command::new(bin)
+            .arg(typo)
+            .env_remove("APP_ENV")
+            .env_remove("APP_KEY")
+            .env_remove("STOKE_MEDIA_SIGNING_KEY")
+            .env("NO_COLOR", "1")
+            .current_dir(scratch.path())
+            .output()
+            .expect("run stoke typo");
+        assert_eq!(out.status.code(), Some(2));
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains(&format!("unknown command `{typo}` (did you mean `{expected}`?)")),
+            "typo {typo} expected suggestion {expected}, got: {stderr}"
+        );
+    }
+
+    // 3. Unknown top-level flags, subcommand flags, `--`, and `-q`/`-v` conflicts fail cleanly
+    //    with exit code 2 and branded `Usage: stoke ...` (never `Usage: app ...`).
+    for (args, expected_err, expected_usage) in [
+        (
+            &["--unknown-flag"][..],
+            "unexpected argument `--unknown-flag`",
+            "Usage: stoke [OPTIONS] <COMMAND>",
+        ),
+        (
+            &["--unknown", "serve"][..],
+            "unexpected argument `--unknown`",
+            "Usage: stoke [OPTIONS] <COMMAND>",
+        ),
+        (
+            &["bogus", "serve"][..],
+            "unknown command `bogus`",
+            "Usage: stoke [OPTIONS] <COMMAND>",
+        ),
+        (
+            &["bogus", "serve", "--help"][..],
+            "unknown command `bogus`",
+            "Usage: stoke [OPTIONS] <COMMAND>",
+        ),
+        (
+            &["serve", "--bogus"][..],
+            "unexpected argument `--bogus`",
+            "Usage: stoke serve [OPTIONS]",
+        ),
+        (
+            &["-q", "-v", "serve"][..],
+            "argument `--quiet` can't be used with `--verbose`",
+            "Usage: stoke [OPTIONS] <COMMAND>",
+        ),
+        (
+            &["-q", "serve", "-v"][..],
+            "argument `--quiet` can't be used with `--verbose`",
+            "Usage: stoke serve [OPTIONS]",
+        ),
+        (
+            &["--"][..],
+            "a command is required",
+            "Usage: stoke [OPTIONS] <COMMAND>",
+        ),
+    ] {
+        let out = std::process::Command::new(bin)
+            .args(args)
+            .env_remove("APP_ENV")
+            .env_remove("APP_KEY")
+            .env_remove("STOKE_MEDIA_SIGNING_KEY")
+            .env("NO_COLOR", "1")
+            .current_dir(scratch.path())
+            .output()
+            .expect("run invalid cli invocation");
+        assert_eq!(
+            out.status.code(),
+            Some(2),
+            "args {args:?} stderr={}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains(expected_err),
+            "args {args:?} expected {expected_err:?}, got: {stderr}"
+        );
+        assert!(
+            stderr.contains(expected_usage),
+            "args {args:?} expected {expected_usage:?}, got: {stderr}"
+        );
+        assert!(
+            !stderr.contains("Usage: app ") && !stderr.contains("StokeCoreProvider"),
+            "args {args:?} leaked internal text: {stderr}"
+        );
+    }
+
+    // 4. Subcommand `--help`, `help <cmd>`, and `help <typo>` work cleanly outside a site
+    //    (even when `config/stoke.yaml` is broken!).
+    let broken_dir = TempDir::new().expect("broken dir");
+    fs::create_dir_all(broken_dir.path().join("config")).unwrap();
+    fs::write(
+        broken_dir.path().join("config/stoke.yaml"),
+        "not: [valid: yaml",
+    )
+    .unwrap();
+    for args in [&["serve", "--help"][..], &["help", "serve"][..]] {
+        let out = std::process::Command::new(bin)
+            .args(args)
+            .env_remove("APP_ENV")
+            .env_remove("APP_KEY")
+            .env_remove("STOKE_MEDIA_SIGNING_KEY")
+            .current_dir(broken_dir.path())
+            .output()
+            .expect("run subcommand help");
+        assert!(out.status.success(), "args {args:?} failed");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(stdout.contains("Usage: stoke serve [OPTIONS]"), "got: {stdout}");
+    }
+    let help_typo = std::process::Command::new(bin)
+        .args(["help", "serv"])
+        .env("NO_COLOR", "1")
+        .current_dir(broken_dir.path())
+        .output()
+        .expect("run stoke help serv");
+    assert_eq!(help_typo.status.code(), Some(2));
+    assert!(
+        String::from_utf8_lossy(&help_typo.stderr)
+            .contains("unknown command `serv` (did you mean `serve`?)")
+    );
+
+    // 5. Fail-closed `stoke serve` outside a site reports a clean error + hint (no stack trace
+    //    or provider wrapper), and `-v` / `--verbose` reveals diagnostic `Details:`.
+    let serve_default = std::process::Command::new(bin)
+        .arg("serve")
+        .env_remove("APP_ENV")
+        .env_remove("APP_KEY")
+        .env_remove("STOKE_MEDIA_SIGNING_KEY")
+        .env("NO_COLOR", "1")
+        .current_dir(scratch.path())
+        .output()
+        .expect("run stoke serve default");
+    assert_eq!(serve_default.status.code(), Some(1));
+    let serve_default_stderr = String::from_utf8_lossy(&serve_default.stderr);
+    assert!(serve_default_stderr.contains("STOKE_MEDIA_SIGNING_KEY or APP_KEY must be configured"));
+    assert!(serve_default_stderr.contains("does not look like a Stoke site"));
+    assert!(!serve_default_stderr.contains("StokeCoreProvider"));
+    assert!(!serve_default_stderr.contains("Unhandled server error"));
+    assert!(!serve_default_stderr.contains("Details:"));
+
+    let serve_verbose = std::process::Command::new(bin)
+        .args(["-v", "serve"])
+        .env_remove("APP_ENV")
+        .env_remove("APP_KEY")
+        .env_remove("STOKE_MEDIA_SIGNING_KEY")
+        .env("NO_COLOR", "1")
+        .current_dir(scratch.path())
+        .output()
+        .expect("run stoke -v serve");
+    assert_eq!(serve_verbose.status.code(), Some(1));
+    let serve_verbose_stderr = String::from_utf8_lossy(&serve_verbose.stderr);
+    assert!(serve_verbose_stderr.contains("Details:"));
+    assert!(serve_verbose_stderr.contains("APP_ENV: production (default)"));
+    assert!(serve_verbose_stderr.contains("APP_KEY: unset"));
+
+    // `reverb:start --path /ws` passes a URL prefix (not a workspace directory override) and must
+    // still fail closed in production when APP_KEY / STOKE_MEDIA_SIGNING_KEY are unset.
+    let reverb_out = std::process::Command::new(bin)
+        .args(["reverb:start", "--path", "/ws"])
+        .env_remove("APP_ENV")
+        .env_remove("APP_KEY")
+        .env_remove("STOKE_MEDIA_SIGNING_KEY")
+        .env("NO_COLOR", "1")
+        .current_dir(scratch.path())
+        .output()
+        .expect("run stoke reverb:start --path /ws");
+    assert_eq!(reverb_out.status.code(), Some(1));
+    let reverb_stderr = String::from_utf8_lossy(&reverb_out.stderr);
+    assert!(
+        reverb_stderr.contains("STOKE_MEDIA_SIGNING_KEY or APP_KEY must be configured"),
+        "reverb:start --path must remain fail-closed without APP_KEY, got: {reverb_stderr}"
+    );
+
+    // 6. Runtime CLI failures (`migrate:status` with unconfigured DB) stay concise by default,
+    //    suppress the hint under `-q`, print `Details:` under `-v`, and include `backtrace:` under `-vv`.
+    let rt_default = std::process::Command::new(bin)
+        .arg("migrate:status")
+        .env("APP_ENV", "local")
+        .env_remove("DATABASE_URL")
+        .env_remove("DB_CONNECTION")
+        .env_remove("DB_DATABASE")
+        .env("NO_COLOR", "1")
+        .current_dir(scratch.path())
+        .output()
+        .expect("run stoke migrate:status default");
+    assert_eq!(rt_default.status.code(), Some(1));
+    let rt_default_stderr = String::from_utf8_lossy(&rt_default.stderr);
+    assert!(!rt_default_stderr.contains("Unhandled server error"));
+    assert!(!rt_default_stderr.contains("frames="));
+    assert!(
+        rt_default_stderr.contains("Run with -v for full error details"),
+        "expected -v hint, got: {rt_default_stderr}"
+    );
+
+    let rt_quiet = std::process::Command::new(bin)
+        .args(["-q", "migrate:status"])
+        .env("APP_ENV", "local")
+        .env_remove("DATABASE_URL")
+        .env_remove("DB_CONNECTION")
+        .env_remove("DB_DATABASE")
+        .env("NO_COLOR", "1")
+        .current_dir(scratch.path())
+        .output()
+        .expect("run stoke -q migrate:status");
+    assert_eq!(rt_quiet.status.code(), Some(1));
+    let rt_quiet_stderr = String::from_utf8_lossy(&rt_quiet.stderr);
+    assert!(!rt_quiet_stderr.contains("Run with -v"));
+    assert!(!rt_quiet_stderr.contains("Unhandled server error"));
+
+    let rt_verbose = std::process::Command::new(bin)
+        .args(["-v", "migrate:status"])
+        .env("APP_ENV", "local")
+        .env_remove("DATABASE_URL")
+        .env_remove("DB_CONNECTION")
+        .env_remove("DB_DATABASE")
+        .env("NO_COLOR", "1")
+        .current_dir(scratch.path())
+        .output()
+        .expect("run stoke -v migrate:status");
+    assert_eq!(rt_verbose.status.code(), Some(1));
+    let rt_verbose_stderr = String::from_utf8_lossy(&rt_verbose.stderr);
+    assert!(rt_verbose_stderr.contains("Details:"), "got: {rt_verbose_stderr}");
+    assert!(rt_verbose_stderr.contains("type:"), "got: {rt_verbose_stderr}");
+    assert!(!rt_verbose_stderr.contains("backtrace:"));
+
+    let rt_very_verbose = std::process::Command::new(bin)
+        .args(["-vv", "migrate:status"])
+        .env("APP_ENV", "local")
+        .env_remove("DATABASE_URL")
+        .env_remove("DB_CONNECTION")
+        .env_remove("DB_DATABASE")
+        .env("NO_COLOR", "1")
+        .current_dir(scratch.path())
+        .output()
+        .expect("run stoke -vv migrate:status");
+    assert_eq!(rt_very_verbose.status.code(), Some(1));
+    let rt_vv_stderr = String::from_utf8_lossy(&rt_very_verbose.stderr);
+    assert!(rt_vv_stderr.contains("Details:"), "got: {rt_vv_stderr}");
+    assert!(rt_vv_stderr.contains("backtrace:"), "got: {rt_vv_stderr}");
+}
+
 fn parse_scaffolded_env_pairs(workspace: &Path) -> Vec<(String, String)> {
     let env_raw = fs::read_to_string(workspace.join(".env")).expect("read scaffolded .env");
     let mut pairs = Vec::new();
