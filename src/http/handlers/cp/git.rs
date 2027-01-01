@@ -17,7 +17,7 @@
 //! - `POST /cp/git/sync/{run_id}/retry` — Re-dispatch a failed or conflicted sync run
 //! - `POST /cp/git/test-connection` — Secret-free remote reachability & GitHub push check
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
 use chrono::Utc;
@@ -32,10 +32,11 @@ use laravel::time::ToSpan;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use stoke_core::config::{GitAuthMethod, GitConfig};
+use stoke_core::config::{GitAuthMethod, GitConfig, GitPushMode};
 use stoke_git::{
-    ChangedFile, CommitRecord, DEFAULT_LOG_LIMIT, FileDiff, GitAuthor, GitError, GitRemoteError,
-    GitRemoteInfo, GitSecretPresence, GitSummary, sanitize_git_error_message,
+    ChangedFile, CommitRecord, DEFAULT_LOG_LIMIT, EffectiveGitTransport, FileDiff, GitAuthor,
+    GitError, GitRemoteError, GitRemoteInfo, GitSecretPresence, GitSummary,
+    resolve_effective_transport, sanitize_git_error_message,
 };
 
 use crate::compat::inertia::{FieldError, live_on_private, render_cp, to_invalid_input};
@@ -47,10 +48,10 @@ use crate::http::handlers::cp::entries::{
     parse_query_map, read_json_payload, record_cp_audit, roles_allow_any, wants_json_api,
 };
 use crate::http::handlers::cp::shared::initials_for_name;
-use crate::models::{AuditLog, GitSyncRun, McpToken, User};
+use crate::models::{AuditLog, GitPendingMutation, GitSyncRun, McpToken, User};
 use crate::services::git_automation::{
     GitAutomationService, GitSyncMode, GitWorkerHealth, check_git_worker_health,
-    count_pending_mutations,
+    count_pending_mutations, list_pending_mutations,
 };
 use crate::state::AppState;
 
@@ -97,6 +98,9 @@ pub struct GitSummaryDto {
     pub is_repo: bool,
     pub enabled: bool,
     pub auto_commit: bool,
+    pub transport: String,
+    pub resolved_transport: String,
+    pub repository: Option<String>,
     pub branch: String,
     pub detached: bool,
     pub unborn: bool,
@@ -117,6 +121,9 @@ pub struct GitSummaryDto {
 #[serde(rename_all = "camelCase")]
 pub struct GitPushConfigDto {
     pub enabled: bool,
+    pub transport: String,
+    pub resolved_transport: String,
+    pub repository: Option<String>,
     pub branch: String,
     pub remote: String,
     pub auto_commit: bool,
@@ -292,14 +299,19 @@ fn split_dir_and_filename(path: &str) -> (String, String) {
 
 pub(crate) fn project_summary(
     summary: &GitSummary,
-    enabled: bool,
-    auto_commit: bool,
+    git_cfg: &GitConfig,
+    resolved_transport: EffectiveGitTransport,
 ) -> GitSummaryDto {
     let now = Utc::now();
     GitSummaryDto {
         is_repo: summary.is_repo,
-        enabled: enabled || summary.is_repo,
-        auto_commit,
+        enabled: git_cfg.enabled
+            || summary.is_repo
+            || resolved_transport == EffectiveGitTransport::GithubApi,
+        auto_commit: git_cfg.auto_commit,
+        transport: git_cfg.transport.as_str().to_owned(),
+        resolved_transport: resolved_transport.as_str().to_owned(),
+        repository: git_cfg.repository.clone(),
         branch: summary.branch.clone(),
         detached: summary.detached,
         unborn: summary.unborn,
@@ -318,6 +330,7 @@ pub(crate) fn project_summary(
 
 pub(crate) fn project_push_config(
     git_cfg: &GitConfig,
+    resolved_transport: EffectiveGitTransport,
     secrets: GitSecretPresence,
 ) -> GitPushConfigDto {
     let auth_ready = match git_cfg.auth.method {
@@ -336,11 +349,21 @@ pub(crate) fn project_push_config(
                     .is_some_and(|s| !s.trim().is_empty())
         }
         GitAuthMethod::Pat => secrets.token_configured,
-        GitAuthMethod::SshDeployKey => secrets.ssh_private_key_configured,
-    };
+        GitAuthMethod::SshDeployKey => {
+            resolved_transport != EffectiveGitTransport::GithubApi
+                && secrets.ssh_private_key_configured
+        }
+    } && (resolved_transport != EffectiveGitTransport::GithubApi
+        || git_cfg
+            .repository
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty()));
 
     GitPushConfigDto {
         enabled: git_cfg.enabled,
+        transport: git_cfg.transport.as_str().to_owned(),
+        resolved_transport: resolved_transport.as_str().to_owned(),
+        repository: git_cfg.repository.clone(),
         branch: git_cfg.branch.clone(),
         remote: git_cfg.remote.clone(),
         auto_commit: git_cfg.auto_commit,
@@ -498,7 +521,8 @@ async fn load_active_conflict(
         }
     });
 
-    let can_open_pr = remote.is_some_and(|r| r.github_repo.is_some())
+    let can_open_pr = (remote.is_some_and(|r| r.github_repo.is_some())
+        || git_cfg.repository.is_some())
         && matches!(
             git_cfg.auth.method,
             GitAuthMethod::GithubApp | GitAuthMethod::Pat
@@ -626,6 +650,66 @@ async fn load_recent_mcp_file_actors() -> HashMap<String, String> {
     latest_by_path
         .into_iter()
         .map(|(path, (_, actor))| (path, actor))
+        .collect()
+}
+
+fn infer_category_for_path(path: &str) -> &'static str {
+    if path.starts_with("content/") {
+        "content"
+    } else if path.starts_with("blueprints/") {
+        "blueprints"
+    } else if path.starts_with("fieldsets/") {
+        "fieldsets"
+    } else if path.starts_with("blocks/") {
+        "blocks"
+    } else if path.starts_with("templates/") {
+        "templates"
+    } else if path.starts_with("config/") {
+        "config"
+    } else {
+        "media"
+    }
+}
+
+fn project_pending_mutations_as_changes(rows: Vec<GitPendingMutation>) -> Vec<GitChangedFileDto> {
+    let mut latest_by_path: BTreeMap<String, GitPendingMutation> = BTreeMap::new();
+    for row in rows {
+        let norm = row.path.trim().trim_start_matches('/').to_owned();
+        if !norm.is_empty() {
+            latest_by_path.insert(norm, row);
+        }
+    }
+
+    latest_by_path
+        .into_iter()
+        .map(|(path, row)| {
+            let (dir_path, file_name) = split_dir_and_filename(&path);
+            let category = infer_category_for_path(&path);
+            let (status, status_code) = match row.operation.as_deref() {
+                Some("delete") => ("deleted", "D"),
+                _ if row.action.eq_ignore_ascii_case("delete") => ("deleted", "D"),
+                _ if row.action.eq_ignore_ascii_case("create") => ("added", "A"),
+                _ => ("modified", "M"),
+            };
+            let by_mcp = row.actor_type == "mcp_agent";
+            let mcp_actor = by_mcp.then_some(row.author_name);
+            GitChangedFileDto {
+                path,
+                dir_path,
+                file_name,
+                status: status.to_owned(),
+                status_code: status_code.to_owned(),
+                category: category.to_owned(),
+                category_label: category_label(category).to_owned(),
+                staged: false,
+                unstaged: true,
+                additions: 0,
+                deletions: 0,
+                is_binary: false,
+                by_mcp,
+                mcp_actor,
+            }
+        })
         .collect()
 }
 
@@ -896,10 +980,17 @@ pub async fn index(
     let can_push = roles_allow_any(&user, &roles, GIT_PUSH_PERMISSIONS, None);
     let can_manage_git = roles_allow_any(&user, &roles, GIT_MANAGE_PERMISSIONS, None);
 
-    let raw_summary = state.git_service.summary(&git_cfg.branch).await;
-    let summary = project_summary(&raw_summary, git_cfg.enabled, git_cfg.auto_commit);
+    let resolved_transport = resolve_effective_transport(state.root(), &git_cfg);
+    let is_github_api = resolved_transport == EffectiveGitTransport::GithubApi;
 
-    let remote: Option<GitRemoteInfo> = if raw_summary.is_repo {
+    let raw_summary = if is_github_api {
+        automation.summary_for_transport(&state).await
+    } else {
+        state.git_service.summary(&git_cfg.branch).await
+    };
+    let summary = project_summary(&raw_summary, &git_cfg, resolved_transport);
+
+    let remote: Option<GitRemoteInfo> = if raw_summary.is_repo && !is_github_api {
         state
             .git_service
             .inspect_remote(&git_cfg.remote)
@@ -909,16 +1000,20 @@ pub async fn index(
     } else {
         None
     };
-    let remotes: Vec<GitRemoteInfo> = if raw_summary.is_repo {
+    let remotes: Vec<GitRemoteInfo> = if raw_summary.is_repo && !is_github_api {
         state.git_service.list_remotes().await.unwrap_or_default()
     } else {
         Vec::new()
     };
 
     let secret_presence = automation.resolve_secrets(&state.root_dir).presence();
-    let push_config = project_push_config(&git_cfg, secret_presence);
+    let push_config = project_push_config(&git_cfg, resolved_transport, secret_presence);
 
-    let (changes, first_path) = if raw_summary.is_repo {
+    let (changes, first_path) = if is_github_api {
+        let pending_rows = list_pending_mutations(500).await;
+        let projected = project_pending_mutations_as_changes(pending_rows);
+        (projected, None)
+    } else if raw_summary.is_repo {
         let raw_files = state.git_service.status().await.unwrap_or_default();
         let mcp_actors = load_recent_mcp_file_actors().await;
         let projected = project_changes(raw_files, &mcp_actors);
@@ -947,10 +1042,9 @@ pub async fn index(
             Some(path) => state.git_service.diff_file(path).await.ok(),
             None => None,
         };
-        let commits = if raw_summary.is_repo {
-            state
-                .git_service
-                .log(DEFAULT_LOG_LIMIT)
+        let commits = if raw_summary.is_repo || is_github_api {
+            automation
+                .list_commits_for_transport(&state, DEFAULT_LOG_LIMIT)
                 .await
                 .map(project_commits)
                 .unwrap_or_default()
@@ -1035,15 +1129,16 @@ pub async fn index(
         git_for_diff.diff_file(&path).await.ok()
     });
 
-    let git_for_log = Arc::clone(&state.git_service);
-    let is_repo = raw_summary.is_repo;
+    let state_for_log = (*state).clone();
+    let automation_for_log = (*automation).clone();
+    let is_repo_or_api = raw_summary.is_repo || is_github_api;
     let commits_prop = live_on_private::<GitSyncUpdated>(
         inertia::defer(async move || -> Vec<GitCommitRowDto> {
-            if !is_repo {
+            if !is_repo_or_api {
                 return Vec::new();
             }
-            git_for_log
-                .log(DEFAULT_LOG_LIMIT)
+            automation_for_log
+                .list_commits_for_transport(&state_for_log, DEFAULT_LOG_LIMIT)
                 .await
                 .map(project_commits)
                 .unwrap_or_default()
@@ -1161,8 +1256,12 @@ pub async fn commit(
 
     let payload: CommitPayload = read_json_payload(&mut request).await?;
 
-    // Fail closed BEFORE staging/committing if caller requested `push: true` without `git.push`.
-    if payload.push {
+    let git_cfg = state.content_store.config().git.clone();
+    let resolved_transport = resolve_effective_transport(state.root(), &git_cfg);
+
+    // Fail closed BEFORE staging/committing if caller requested `push: true` (or is in `github_api`
+    // mode, which pushes directly to GitHub) without `git.push`.
+    if payload.push || resolved_transport == EffectiveGitTransport::GithubApi {
         let roles = load_user_roles(&user).await;
         if !roles_allow_any(&user, &roles, GIT_PUSH_PERMISSIONS, None) {
             return Ok(forbidden_response(
@@ -1189,6 +1288,70 @@ pub async fn commit(
         {
             return Ok(resp);
         }
+    }
+
+    if resolved_transport == EffectiveGitTransport::GithubApi {
+        let sync_mode = if git_cfg.push_mode == GitPushMode::PullRequest {
+            GitSyncMode::PullRequest
+        } else {
+            GitSyncMode::CommitAndPush
+        };
+        return match automation
+            .dispatch_manual_push(&state, sync_mode, Some(user.id))
+            .await
+        {
+            Ok(res) => {
+                record_cp_audit(
+                    &user,
+                    "cp.git.commit",
+                    None,
+                    Some(format!(
+                        "Dispatched GitHub API sync (run_id: {}, status: {})",
+                        res.run_id, res.status
+                    )),
+                    None,
+                    None,
+                )
+                .await;
+                let msg = if res.queued {
+                    "GitHub API sync queued in background worker.".to_owned()
+                } else if res.status == "pr_opened" {
+                    "Synced pending changes via GitHub API and opened Pull Request.".to_owned()
+                } else if res.status == "up_to_date" {
+                    "No pending changes to sync via GitHub API.".to_owned()
+                } else {
+                    "Synced pending changes via GitHub API.".to_owned()
+                };
+                if wants_json_api(&request) {
+                    let status = if res.queued {
+                        StatusCode::ACCEPTED
+                    } else {
+                        StatusCode::OK
+                    };
+                    return Ok(json_no_store(
+                        status,
+                        json!({
+                            "ok": true,
+                            "push": res,
+                            "pushed": !res.queued && res.status != "up_to_date",
+                            "message": msg,
+                        }),
+                    ));
+                }
+                inertia.flash("success", msg);
+                Ok(Redirect::to(format!("{cp_prefix_clean}/git")).into_response())
+            }
+            Err(err) => {
+                let safe_msg = sanitize_remote_error(&automation, &state, &err);
+                Ok(remote_error_response(
+                    &request,
+                    Some(&inertia),
+                    cp_prefix_clean,
+                    &err,
+                    safe_msg,
+                ))
+            }
+        };
     }
 
     let summary_trimmed = payload.message.trim();
@@ -1500,14 +1663,17 @@ pub async fn push(
         }
     };
 
-    let summary = state.git_service.summary(&config.git.branch).await;
-    if !summary.is_repo {
-        return handle_git_error(
-            &request,
-            StatusCode::UNPROCESSABLE_ENTITY,
-            "not_a_repository",
-            vec![FieldError::new("git", "Workspace is not a Git repository.")],
-        );
+    let resolved_transport = resolve_effective_transport(state.root(), &config.git);
+    if resolved_transport == EffectiveGitTransport::LocalCli {
+        let summary = state.git_service.summary(&config.git.branch).await;
+        if !summary.is_repo {
+            return handle_git_error(
+                &request,
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "not_a_repository",
+                vec![FieldError::new("git", "Workspace is not a Git repository.")],
+            );
+        }
     }
 
     match automation
@@ -1614,8 +1780,9 @@ pub async fn fetch(
 
     match automation.fetch_remote(&state).await {
         Ok(fetch_result) => {
+            let resolved_transport = resolve_effective_transport(state.root(), &config.git);
             let raw_summary = state.git_service.summary(&config.git.branch).await;
-            let summary = project_summary(&raw_summary, config.git.enabled, config.git.auto_commit);
+            let summary = project_summary(&raw_summary, &config.git, resolved_transport);
 
             record_cp_audit(
                 &user,

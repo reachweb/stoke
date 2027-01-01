@@ -47,6 +47,8 @@ type SettingsGitPageProps = SharedPageProps & SettingsGitPayload;
 
 interface GitFormState {
     enabled: boolean;
+    transport: string;
+    repository: string;
     remote: string;
     branch: string;
     autoCommit: boolean;
@@ -74,6 +76,8 @@ interface GitFormState {
 function formFromDto(cfg: GitPushConfigDto): GitFormState {
     return {
         enabled: cfg.enabled,
+        transport: cfg.transport || 'auto',
+        repository: cfg.repository ?? '',
         remote: cfg.remote || 'origin',
         branch: cfg.branch || 'main',
         autoCommit: cfg.autoCommit,
@@ -113,6 +117,8 @@ function parseDispatchDelaySeconds(raw: string): number {
 function buildUpdatePayload(form: GitFormState): Record<string, unknown> {
     return {
         enabled: form.enabled,
+        transport: form.transport,
+        repository: form.repository.trim() || null,
         remote: form.remote.trim(),
         branch: form.branch.trim(),
         autoCommit: form.autoCommit,
@@ -156,6 +162,8 @@ function buildDiffUpdatePayload(
 function formsEqual(a: GitFormState, b: GitFormState): boolean {
     return (
         a.enabled === b.enabled &&
+        a.transport === b.transport &&
+        a.repository === b.repository &&
         a.remote === b.remote &&
         a.branch === b.branch &&
         a.autoCommit === b.autoCommit &&
@@ -353,7 +361,12 @@ export default function SettingsGitPage() {
         },
     });
 
-    const canTestConnection = summary.isRepo && !isDirty && !testingConnection;
+    const isGithubApiResolved =
+        summary.resolvedTransport === 'github_api' ||
+        gitSettings.resolvedTransport === 'github_api';
+    const isGithubApiSelected = form.transport === 'github_api';
+    const canTestConnection =
+        (summary.isRepo || isGithubApiResolved) && !isDirty && !testingConnection;
 
     const handleTestConnection = async () => {
         if (!canTestConnection) return;
@@ -423,6 +436,8 @@ export default function SettingsGitPage() {
     ];
 
     const INLINE_ERROR_KEYS = new Set([
+        'transport',
+        'repository',
         'remote',
         'branch',
         'dispatchDelaySeconds',
@@ -712,6 +727,78 @@ export default function SettingsGitPage() {
                                         />
                                     </div>
 
+                                    <div className="grid gap-4 px-5 py-4 sm:grid-cols-2">
+                                        <div>
+                                            <Label
+                                                htmlFor="select-git-transport"
+                                                className="mb-1.5 block text-[12.5px] font-medium text-ink-secondary"
+                                            >
+                                                Transport
+                                            </Label>
+                                            <NativeSelect
+                                                id="select-git-transport"
+                                                data-testid="select-git-transport"
+                                                value={form.transport}
+                                                onChange={(e) => {
+                                                    const nextTransport = e.target.value;
+                                                    updateField('transport', nextTransport);
+                                                    if (
+                                                        nextTransport === 'github_api' &&
+                                                        form.authMethod === 'ssh_deploy_key'
+                                                    ) {
+                                                        updateField('authMethod', 'github_app');
+                                                    }
+                                                }}
+                                                className="w-full cursor-pointer"
+                                            >
+                                                <option value="auto">
+                                                    Auto (local Git or GitHub API)
+                                                </option>
+                                                <option value="local_cli">Local Git CLI</option>
+                                                <option value="github_api">
+                                                    GitHub API (Cloud / Serverless)
+                                                </option>
+                                            </NativeSelect>
+                                            <p className="mt-1.5 text-[11.5px] leading-snug text-ink-muted">
+                                                Use GitHub API on ephemeral platforms like Laravel
+                                                Cloud where no local{' '}
+                                                <code className="font-mono">.git</code> folder
+                                                exists.
+                                            </p>
+                                            {renderFieldError('transport')}
+                                        </div>
+
+                                        {form.transport !== 'local_cli' && (
+                                            <div>
+                                                <Label
+                                                    htmlFor="input-git-repository"
+                                                    className="mb-1.5 block text-[12.5px] font-medium text-ink-secondary"
+                                                >
+                                                    GitHub repository (owner/repo)
+                                                </Label>
+                                                <Input
+                                                    id="input-git-repository"
+                                                    data-testid="input-git-repository"
+                                                    value={form.repository}
+                                                    onChange={(e) =>
+                                                        updateField('repository', e.target.value)
+                                                    }
+                                                    onBlur={() =>
+                                                        void handlePrecogBlur('repository')
+                                                    }
+                                                    aria-invalid={Boolean(fieldErrors.repository)}
+                                                    className="h-9 font-mono text-[13px]"
+                                                    placeholder="owner/repo"
+                                                />
+                                                <p className="mt-1.5 text-[11.5px] leading-snug text-ink-muted">
+                                                    Required for GitHub API commits without a local
+                                                    Git remote.
+                                                </p>
+                                                {renderFieldError('repository')}
+                                            </div>
+                                        )}
+                                    </div>
+
                                     <div className="grid gap-4 px-5 py-4 sm:grid-cols-[1fr_1fr_1.45fr]">
                                         <div>
                                             <Label
@@ -860,13 +947,16 @@ export default function SettingsGitPage() {
                                                             In-process git worker fallback
                                                         </Label>
                                                         <p className="text-[11.5px] text-ink-muted">
-                                                            Runs a dedicated{' '}
-                                                            <code className="font-mono">git</code>{' '}
-                                                            worker inside{' '}
+                                                            Legacy single-process fallback for{' '}
                                                             <code className="font-mono">
-                                                                stoke serve
+                                                                QUEUE_CONNECTION=sync
+                                                            </code>
+                                                            . Prefer{' '}
+                                                            <code className="font-mono">
+                                                                stoke serve --worker
                                                             </code>{' '}
-                                                            for single-instance deployments.
+                                                            for single-container deployments so all
+                                                            queues drain cleanly.
                                                         </p>
                                                     </div>
                                                     <Switch
@@ -1137,11 +1227,23 @@ export default function SettingsGitPage() {
                                                     <option value="pat">
                                                         Personal access token (PAT)
                                                     </option>
-                                                    <option value="ssh_deploy_key">
+                                                    <option
+                                                        value="ssh_deploy_key"
+                                                        disabled={isGithubApiSelected}
+                                                    >
                                                         SSH deploy key
+                                                        {isGithubApiSelected
+                                                            ? ' (Local Git CLI only)'
+                                                            : ''}
                                                     </option>
                                                     <option value="none">None (local only)</option>
                                                 </NativeSelect>
+                                                {isGithubApiSelected && (
+                                                    <p className="mt-1.5 text-[11.5px] text-ink-muted">
+                                                        SSH deploy keys require Local Git CLI; use
+                                                        GitHub App or PAT with GitHub API transport.
+                                                    </p>
+                                                )}
                                                 {renderFieldError('authMethod')}
                                             </div>
 
@@ -1459,6 +1561,24 @@ export default function SettingsGitPage() {
                                                             )}
                                                         >
                                                             {connectionResult.message}
+                                                        </p>
+                                                    </>
+                                                ) : isGithubApiResolved ? (
+                                                    <>
+                                                        <div className="text-ink">
+                                                            GitHub API →{' '}
+                                                            <span className="font-mono text-[12.5px] font-medium">
+                                                                {gitSettings.repository ||
+                                                                    summary.repository ||
+                                                                    'repository not set'}
+                                                            </span>
+                                                        </div>
+                                                        <p className="mt-0.5 text-[12px] text-ink-muted">
+                                                            {isDirty
+                                                                ? 'Save changes before testing the GitHub API connection.'
+                                                                : gitSettings.authReady
+                                                                  ? 'Credentials found in .env — run a test to verify GitHub API push access.'
+                                                                  : 'Set repository and GitHub App or PAT credentials in .env to enable API commits.'}
                                                         </p>
                                                     </>
                                                 ) : !summary.isRepo ? (

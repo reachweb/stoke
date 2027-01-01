@@ -6,6 +6,7 @@
  */
 
 export type GitRemoteProtocol = 'https' | 'ssh' | 'local' | 'unknown' | string;
+export type GitTransport = 'auto' | 'local_cli' | 'github_api' | string;
 export type GitPushMode = 'direct' | 'pull_request' | string;
 export type GitConflictStrategy = 'fail_fast' | 'rebase_or_fail' | 'rebase_then_pr' | string;
 export type GitAuthMethod = 'none' | 'github_app' | 'pat' | 'ssh_deploy_key' | string;
@@ -35,6 +36,9 @@ export interface GitSecretPresence {
 
 export interface GitPushConfigDto {
     enabled: boolean;
+    transport?: GitTransport;
+    resolvedTransport?: 'local_cli' | 'github_api' | string;
+    repository?: string | null;
     branch: string;
     remote: string;
     autoCommit: boolean;
@@ -76,6 +80,9 @@ export interface GitSummaryDto {
     isRepo: boolean;
     enabled: boolean;
     autoCommit: boolean;
+    transport?: GitTransport;
+    resolvedTransport?: 'local_cli' | 'github_api' | string;
+    repository?: string | null;
     branch: string;
     detached: boolean;
     unborn: boolean;

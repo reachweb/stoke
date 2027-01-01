@@ -209,7 +209,7 @@ impl SharedGitSummary {
     }
 
     fn with_sync_snapshot(mut self, snap: LatestGitSyncSnapshot) -> Self {
-        if !self.is_repo {
+        if !self.is_repo && !self.enabled {
             return self;
         }
         self.syncing = snap.syncing;
@@ -1029,13 +1029,37 @@ async fn build_shared_nav(active_site: &str, user: &SharedUser) -> SharedNav {
     );
     let git_fut = async {
         if can_view_git {
-            let live_git = state.git_summary_cached().await;
-            let base_git = SharedGitSummary::from_live_git(Some(&live_git));
-            if base_git.is_repo {
+            let resolved_transport =
+                stoke_git::resolve_effective_transport(state.root(), &graph.config.git);
+            if resolved_transport == stoke_git::EffectiveGitTransport::GithubApi {
+                let pending = crate::services::git_automation::count_pending_mutations().await;
+                let base_git = SharedGitSummary {
+                    enabled: true,
+                    is_repo: false,
+                    branch: graph.config.git.branch.clone(),
+                    ahead: pending,
+                    behind: 0,
+                    syncing: false,
+                    has_conflict: false,
+                    sync_status: None,
+                    pr_url: None,
+                    synced_label: if pending > 0 {
+                        format!("{pending} pending")
+                    } else {
+                        "GitHub API".to_owned()
+                    },
+                };
                 let snap = load_latest_git_sync_snapshot().await;
                 base_git.with_sync_snapshot(snap)
             } else {
-                base_git
+                let live_git = state.git_summary_cached().await;
+                let base_git = SharedGitSummary::from_live_git(Some(&live_git));
+                if base_git.is_repo {
+                    let snap = load_latest_git_sync_snapshot().await;
+                    base_git.with_sync_snapshot(snap)
+                } else {
+                    base_git
+                }
             }
         } else {
             fallback_git

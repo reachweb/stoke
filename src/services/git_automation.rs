@@ -825,20 +825,19 @@ impl GitAutomationService {
 
         let effective_transport = resolve_effective_transport(state.root(), &git_cfg);
         if effective_transport == EffectiveGitTransport::GithubApi {
-            return self
-                .execute_github_api_sync_run(
-                    state,
-                    &git_cfg,
-                    remote_opts,
-                    &active_secrets,
-                    run_id,
-                    trigger,
-                    mode,
-                    attempt_number,
-                    started,
-                    will_retry_in_queue,
-                )
-                .await;
+            return Box::pin(self.execute_github_api_sync_run(
+                state,
+                &git_cfg,
+                remote_opts,
+                &active_secrets,
+                run_id,
+                trigger,
+                mode,
+                attempt_number,
+                started,
+                will_retry_in_queue,
+            ))
+            .await;
         }
 
         let mut committed_hash: Option<String> = None;
@@ -1571,7 +1570,7 @@ impl GitAutomationService {
                 .then_some(GitPushMode::PullRequest),
         };
 
-        match sync_via_github_api(&push_opts, &api_req).await {
+        match Box::pin(sync_via_github_api(&push_opts, &api_req)).await {
             Ok(outcome) => {
                 cleanup_staged_keys_for_rows(state, &valid_claimed).await;
                 let _ = delete_claimed_mutations(&batch_id).await;

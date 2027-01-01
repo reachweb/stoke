@@ -10,7 +10,10 @@
 use std::path::PathBuf;
 
 use laravel::console::{Console, clap};
-use stoke_core::scaffold::{ScaffoldFrontend, ScaffoldOptions, ScaffoldPreset, init_workspace};
+use stoke_core::scaffold::{
+    ScaffoldDeployTarget, ScaffoldFrontend, ScaffoldOptions, ScaffoldPreset,
+    init_workspace_with_deploy,
+};
 
 use crate::console::validate::run_workspace_validation;
 
@@ -33,6 +36,10 @@ pub struct InitCommand {
     /// Public frontend toolchain (vite for Vite+ + Tailwind CSS v4 + vanilla JS, or none for static CSS).
     #[arg(long, default_value = "vite")]
     pub frontend: String,
+
+    /// Optional deployment target scaffolding (e.g. `laravel-cloud`).
+    #[arg(long, value_name = "TARGET")]
+    pub deploy: Option<String>,
 
     /// Overwrite existing files instead of preserving them.
     #[arg(long)]
@@ -62,6 +69,17 @@ impl InitCommand {
             }
         };
 
+        let deploy: ScaffoldDeployTarget = match self.deploy.as_deref() {
+            Some(raw) => match raw.parse() {
+                Ok(target) => target,
+                Err(err) => {
+                    console.error(err);
+                    return Ok(1);
+                }
+            },
+            None => ScaffoldDeployTarget::None,
+        };
+
         let target_root = match self.path {
             Some(dir) => dir,
             None => std::env::current_dir().map_err(|err| {
@@ -76,7 +94,7 @@ impl InitCommand {
             force: self.force,
         };
 
-        let report = match init_workspace(&target_root, &options) {
+        let report = match init_workspace_with_deploy(&target_root, &options, deploy) {
             Ok(r) => r,
             Err(err) => {
                 console.error(format!("stoke init failed: {err}"));
@@ -98,6 +116,11 @@ impl InitCommand {
             report.unchanged.len(),
             report.skipped.len()
         ));
+        if deploy == ScaffoldDeployTarget::LaravelCloud {
+            console.info(
+                "Laravel Cloud scaffolding ready (`scripts/install-stoke.sh`, `build:cloud`, `docs/LARAVEL_CLOUD.md`).",
+            );
+        }
         if options.frontend == ScaffoldFrontend::Vite {
             console.info(
                 "Frontend kickstart ready: run `stoke serve` immediately with the prebuilt starter bundle, or `npm install && stoke dev` for live Vite+ + Tailwind CSS v4 HMR.",

@@ -32,7 +32,7 @@ The web server, template engine, image processor, Control Panel, and MCP server 
 | **Control Panel** | Ships inside the binary at `/cp`. Includes Aesop and Replicator block editing, Split-Screen Live Preview with click-to-edit, focal-point cropping, a Form Builder and live Submissions Inbox, and an optional AI assistant (`Cmd+J`, off by default). Editors can also read Git diffs, commit, push, and open Pull Requests without a terminal. |
 | **Templates & images** | MiniJinja templates render plain HTML with SEO tags, sitemaps, and RSS built in. WebP, AVIF, and JPEG sizes are generated on request and cached. Public pages run with no Control Panel JavaScript and no database queries. |
 | **Speed** | Boots once, loads your site into memory, and reloads when files change. On an Apple M4 Pro (2,050-entry corpus): **22 ms** starter cold start over HTTP (`96 ms` with 2,050 short articles), **0.78 ms** median uncached article render (`0.92 ms` p99, one core, no HTTP), and ~**100 MiB** RSS. See [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md). |
-| **Hosting** | Run one binary next to one folder on a small VPS, deploy multi-arch Docker images (`ghcr.io/reachweb/stoke`), or export plain HTML with `stoke build --static` for Cloudflare Pages, Netlify, or S3 (how [stoke.rs](https://stoke.rs) is built). |
+| **Hosting** | Deploy one-click on **Laravel Cloud** (`stoke new --deploy laravel-cloud` with Serverless Postgres, R2 Object Storage, `stoke serve --worker`, and pure-HTTPS GitHub API sync), run one binary on a VPS, deploy multi-arch Docker images (`ghcr.io/reachweb/stoke`), or export plain HTML with `stoke build --static` for Cloudflare Pages, Netlify, or S3 (how [stoke.rs](https://stoke.rs) is built). |
 
 ## Good to know
 

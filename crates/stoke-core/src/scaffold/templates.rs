@@ -5,7 +5,7 @@
 //! v4 plus progressive vanilla JS, or `none` with standalone static CSS) that pass
 //! `stoke validate --strict` with zero errors and zero warnings out of the box.
 
-use crate::scaffold::{ScaffoldFrontend, ScaffoldPreset};
+use crate::scaffold::{ScaffoldDeployTarget, ScaffoldFrontend, ScaffoldPreset};
 
 /// A single generated file ready to be written into a Stoke workspace.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -38,6 +38,18 @@ pub fn build_starter_files(
     site_name: &str,
     preset: ScaffoldPreset,
     frontend: ScaffoldFrontend,
+) -> Vec<ScaffoldFile> {
+    build_starter_files_with_deploy(site_name, preset, frontend, ScaffoldDeployTarget::None)
+}
+
+/// Builds starter project files with optional platform deployment helpers (e.g.
+/// [`ScaffoldDeployTarget::LaravelCloud`]).
+#[must_use]
+pub fn build_starter_files_with_deploy(
+    site_name: &str,
+    preset: ScaffoldPreset,
+    frontend: ScaffoldFrontend,
+    deploy: ScaffoldDeployTarget,
 ) -> Vec<ScaffoldFile> {
     let clean_name = sanitize_display_name(site_name);
     let quoted_name = yaml_quote(&clean_name);
@@ -165,12 +177,27 @@ pub fn build_starter_files(
     ));
 
     // 5. Public MiniJinja Templates & Frontend Kickstart Assets
-    files.push(ScaffoldFile::new(".gitignore", STARTER_GITIGNORE));
+    let is_laravel_cloud = deploy == ScaffoldDeployTarget::LaravelCloud;
+    files.push(ScaffoldFile::new(
+        ".gitignore",
+        if is_laravel_cloud {
+            STARTER_GITIGNORE_LARAVEL_CLOUD
+        } else {
+            STARTER_GITIGNORE
+        },
+    ));
     files.push(ScaffoldFile::new("public/favicon.svg", STARTER_FAVICON_SVG));
 
     match frontend {
         ScaffoldFrontend::Vite => {
-            files.push(ScaffoldFile::new("package.json", STARTER_PACKAGE_JSON));
+            files.push(ScaffoldFile::new(
+                "package.json",
+                if is_laravel_cloud {
+                    STARTER_PACKAGE_JSON_CLOUD_VITE
+                } else {
+                    STARTER_PACKAGE_JSON
+                },
+            ));
             files.push(ScaffoldFile::new("vite.config.js", STARTER_VITE_CONFIG_JS));
             files.push(ScaffoldFile::new("resources/css/site.css", STARTER_SITE_CSS));
             files.push(ScaffoldFile::new("resources/js/site.js", STARTER_SITE_JS));
@@ -192,12 +219,29 @@ pub fn build_starter_files(
             ));
         }
         ScaffoldFrontend::None => {
+            if is_laravel_cloud {
+                files.push(ScaffoldFile::new(
+                    "package.json",
+                    STARTER_PACKAGE_JSON_CLOUD_NONE,
+                ));
+            }
             files.push(ScaffoldFile::new("public/css/site.css", STARTER_PREBUILT_CSS));
             files.push(ScaffoldFile::new(
                 "templates/layouts/base.html",
                 BASE_LAYOUT_STATIC_HTML,
             ));
         }
+    }
+
+    if is_laravel_cloud {
+        files.push(ScaffoldFile::new(
+            "scripts/install-stoke.sh",
+            INSTALL_STOKE_SH,
+        ));
+        files.push(ScaffoldFile::new(
+            "docs/LARAVEL_CLOUD.md",
+            render_laravel_cloud_guide(&clean_name, frontend),
+        ));
     }
 
     files.push(ScaffoldFile::new(
@@ -1117,6 +1161,282 @@ const STARTER_FAVICON_SVG: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" vi
   <circle cx="16" cy="18.5" r="2.5" fill="#FF5A4D"/>
 </svg>
 "##;
+
+const STARTER_GITIGNORE_LARAVEL_CLOUD: &str = r#"# Environment & Local Secrets
+.env
+.env.local
+.env.*.local
+
+# Prebuilt Stoke Binary (installed during cloud build via scripts/install-stoke.sh)
+/bin/stoke
+
+# Node / Vite+ / Frontend Build Output
+/node_modules/
+/public/build/
+/public/hot
+/dist/
+
+# Operational Runtime State
+/storage/stoke.sqlite
+/storage/stoke.sqlite-shm
+/storage/stoke.sqlite-wal
+/storage/backups/
+/storage/cache/
+/storage/logs/*
+!/storage/logs/.gitkeep
+/storage/app/private/*
+!/storage/app/private/.gitkeep
+
+# OS & Editors
+.DS_Store
+Thumbs.db
+.claude/settings.local.json
+"#;
+
+const STARTER_PACKAGE_JSON_CLOUD_VITE: &str = r#"{
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": "^22.18.0 || ^24.11.0 || >=26.0.0"
+  },
+  "scripts": {
+    "dev": "vp dev",
+    "build": "vp build",
+    "build:cloud": "sh scripts/install-stoke.sh && npm run build",
+    "check": "vp check",
+    "check:fix": "vp check --fix"
+  },
+  "devDependencies": {
+    "@tailwindcss/typography": "^0.5.19",
+    "@tailwindcss/vite": "^4.3.5",
+    "laravel-vite-plugin": "^3.2.1",
+    "tailwindcss": "^4.3.5",
+    "vite": "npm:@voidzero-dev/vite-plus-core@^8.4.4001",
+    "vite-plus": "^1.11.1"
+  },
+  "overrides": {
+    "vite": "npm:@voidzero-dev/vite-plus-core@^8.4.4001"
+  }
+}
+"#;
+
+const STARTER_PACKAGE_JSON_CLOUD_NONE: &str = r#"{
+  "private": true,
+  "scripts": {
+    "build:cloud": "sh scripts/install-stoke.sh"
+  }
+}
+"#;
+
+/// Canonical POSIX shell installer that fetches and SHA-256-verifies the pinned prebuilt
+/// `stoke` binary matching `stoke.lock` into `./bin/stoke` for fast Laravel Cloud deploys (`T12.11`).
+pub const INSTALL_STOKE_SH: &str = r#"#!/bin/sh
+# Installs the pinned Stoke CMS binary matching `stoke.lock` into `./bin/stoke`
+# with mandatory SHA-256 checksum verification (`SHA256SUMS.txt`).
+#
+# Environment overrides:
+#   STOKE_LOCK_FILE         Path to stoke.lock (default: ./stoke.lock)
+#   STOKE_BIN_DIR           Destination directory for `stoke` (default: ./bin)
+#   STOKE_RELEASE_BASE_URL  Base URL hosting tarball + SHA256SUMS.txt
+#                           (default: https://github.com/reachweb/stoke/releases/download/v<VERSION>)
+#   STOKE_TARGET            Target triple override (auto-detected from uname)
+
+set -eu
+
+LOCK_FILE="${STOKE_LOCK_FILE:-./stoke.lock}"
+BIN_DIR="${STOKE_BIN_DIR:-./bin}"
+BIN_PATH="${BIN_DIR}/stoke"
+
+fail() {
+  printf 'install-stoke: error: %s\n' "$1" >&2
+  exit 1
+}
+
+[ -f "$LOCK_FILE" ] || fail "missing lockfile at '$LOCK_FILE'"
+
+VERSION="$(
+  awk '
+    /^[A-Za-z0-9_-]+:/ {
+      in_stoke = ($0 ~ /^stoke:[[:space:]]*$/)
+      next
+    }
+    in_stoke && /^[[:space:]]+version:[[:space:]]*/ {
+      line = $0
+      sub(/^[[:space:]]+version:[[:space:]]*/, "", line)
+      sub(/[[:space:]]+#.*$/, "", line)
+      gsub(/["'\'']/, "", line)
+      gsub(/^[[:space:]]+|[[:space:]]+$/, "", line)
+      print line
+      exit
+    }
+  ' "$LOCK_FILE"
+)"
+
+[ -n "$VERSION" ] || fail "could not find 'stoke.version' in '$LOCK_FILE'"
+
+case "$VERSION" in
+  *[!0-9A-Za-z.-]*) fail "invalid semver '$VERSION' in '$LOCK_FILE'" ;;
+esac
+printf '%s\n' "$VERSION" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$' \
+  || fail "invalid semver '$VERSION' in '$LOCK_FILE'"
+
+ESCAPED_VERSION="$(printf '%s' "$VERSION" | sed 's/\./\\./g')"
+
+if [ -n "${STOKE_TARGET:-}" ]; then
+  TARGET="$STOKE_TARGET"
+else
+  OS="$(uname -s)"
+  ARCH="$(uname -m)"
+  case "${OS}:${ARCH}" in
+    Linux:aarch64|Linux:arm64) TARGET="aarch64-unknown-linux-gnu" ;;
+    Linux:x86_64|Linux:amd64) TARGET="x86_64-unknown-linux-gnu" ;;
+    Darwin:arm64|Darwin:aarch64) TARGET="aarch64-apple-darwin" ;;
+    *) fail "unsupported platform '${OS}/${ARCH}'; set STOKE_TARGET explicitly or build from source" ;;
+  esac
+fi
+
+if [ -x "$BIN_PATH" ]; then
+  INSTALLED_VER="$("$BIN_PATH" --version 2>/dev/null || true)"
+  if printf '%s\n' "$INSTALLED_VER" | grep -Eq "(^|[[:space:]])[Ss]toke[[:space:]]+${ESCAPED_VERSION}($|[[:space:]])"; then
+    printf 'install-stoke: cache hit — %s already matches v%s\n' "$BIN_PATH" "$VERSION"
+    exit 0
+  fi
+fi
+
+command -v curl >/dev/null 2>&1 || fail "'curl' is required to download Stoke releases"
+command -v tar >/dev/null 2>&1 || fail "'tar' is required to extract Stoke releases"
+
+PKG_NAME="stoke-v${VERSION}-${TARGET}"
+TARBALL="${PKG_NAME}.tar.gz"
+BASE_URL="${STOKE_RELEASE_BASE_URL:-https://github.com/reachweb/stoke/releases/download/v${VERSION}}"
+BASE_URL="${BASE_URL%/}"
+
+TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/stoke-install.XXXXXX")"
+cleanup() {
+  rm -rf "$TMP_DIR"
+}
+trap cleanup EXIT INT TERM
+
+printf 'install-stoke: downloading %s...\n' "$TARBALL"
+curl -fsSL "${BASE_URL}/${TARBALL}" -o "${TMP_DIR}/${TARBALL}" \
+  || fail "failed to download ${BASE_URL}/${TARBALL}"
+curl -fsSL "${BASE_URL}/SHA256SUMS.txt" -o "${TMP_DIR}/SHA256SUMS.txt" \
+  || fail "failed to download ${BASE_URL}/SHA256SUMS.txt"
+
+EXPECTED_SHA="$(
+  awk -v file="$TARBALL" '
+    {
+      name = $2
+      sub(/^\*/, "", name)
+      sub(/^\.\//, "", name)
+      if (name == file) {
+        print tolower($1)
+        exit
+      }
+    }
+  ' "${TMP_DIR}/SHA256SUMS.txt"
+)"
+
+[ -n "$EXPECTED_SHA" ] || fail "missing checksum entry for '${TARBALL}' in SHA256SUMS.txt"
+printf '%s\n' "$EXPECTED_SHA" | grep -Eq '^[0-9a-f]{64}$' \
+  || fail "malformed SHA-256 checksum for '${TARBALL}' in SHA256SUMS.txt"
+
+if command -v sha256sum >/dev/null 2>&1; then
+  ACTUAL_SHA="$(sha256sum "${TMP_DIR}/${TARBALL}" | awk '{print tolower($1)}')"
+elif command -v shasum >/dev/null 2>&1; then
+  ACTUAL_SHA="$(shasum -a 256 "${TMP_DIR}/${TARBALL}" | awk '{print tolower($1)}')"
+else
+  fail "neither 'sha256sum' nor 'shasum' is available to verify tarball integrity"
+fi
+
+[ "$ACTUAL_SHA" = "$EXPECTED_SHA" ] \
+  || fail "SHA-256 mismatch for ${TARBALL} (expected ${EXPECTED_SHA}, got ${ACTUAL_SHA})"
+
+tar -xzf "${TMP_DIR}/${TARBALL}" -C "$TMP_DIR" "${PKG_NAME}/stoke" \
+  || fail "archive '${TARBALL}' missing expected member '${PKG_NAME}/stoke'"
+
+[ ! -L "${TMP_DIR}/${PKG_NAME}/stoke" ] && [ -f "${TMP_DIR}/${PKG_NAME}/stoke" ] \
+  || fail "extracted '${PKG_NAME}/stoke' is not a regular file"
+
+mkdir -p "$BIN_DIR"
+STAGE_BIN="${BIN_DIR}/.stoke.tmp.$$"
+cp "${TMP_DIR}/${PKG_NAME}/stoke" "$STAGE_BIN"
+chmod 755 "$STAGE_BIN"
+mv -f "$STAGE_BIN" "$BIN_PATH"
+
+SMOKE_OUT="$("$BIN_PATH" --version 2>&1)" || fail "'${BIN_PATH} --version' smoke check failed"
+printf '%s\n' "$SMOKE_OUT" | grep -Eq "(^|[[:space:]])[Ss]toke[[:space:]]+${ESCAPED_VERSION}($|[[:space:]])" \
+  || fail "installed binary version '${SMOKE_OUT}' does not match pinned v${VERSION}"
+
+printf 'install-stoke: installed %s (%s)\n' "$BIN_PATH" "$SMOKE_OUT"
+"#;
+
+fn render_laravel_cloud_guide(clean_name: &str, frontend: ScaffoldFrontend) -> String {
+    let build_cmd = match frontend {
+        ScaffoldFrontend::Vite => "npm ci && npm run build:cloud",
+        ScaffoldFrontend::None => "npm run build:cloud",
+    };
+    format!(
+        r#"# Deploying {clean_name} on Laravel Cloud
+
+This project is pre-configured for **One-Click Deployment on Laravel Cloud** using the pinned prebuilt `stoke` binary (`scripts/install-stoke.sh`), **Laravel Serverless Postgres**, **Laravel Cloud Object Storage**, and pure-HTTPS **GitHub API** content sync.
+
+## 1. Laravel Cloud Application Commands
+
+| Setting | Value |
+| :--- | :--- |
+| **Build Command** | `{build_cmd}` |
+| **Deploy Command** | `./bin/stoke migrate --force` |
+| **Start Command** | `./bin/stoke serve --worker` |
+| **Health Check Path** | `/up` |
+
+> **Important (IPv6-only pods):** Do **not** pass `--host 0.0.0.0` on Laravel Cloud. When `LARAVEL_CLOUD=1` is injected by the platform, Stoke automatically binds IPv6 `::` on `$PORT`, trusts Laravel Cloud proxy headers, and skips unneeded worker RAM overhead.
+
+## 2. Resources on the Laravel Cloud Canvas
+
+1. **Laravel Serverless Postgres** *(Required)* — Automatically scales compute to `$0` when idle. Laravel Cloud injects database credentials (`DATABASE_URL` or `DB_HOST`/`DB_PORT`/`DB_DATABASE`/`DB_USERNAME`/`DB_PASSWORD`) and Stoke auto-wires TLS (`sslmode=require`).
+2. **Laravel Cloud Object Storage** *(Recommended)*:
+   - Attach a **Public bucket** for CMS media assets (auto-detected via `LARAVEL_CLOUD_DISK_CONFIG`, automatically added to Control Panel CSP `img-src`/`media-src`).
+   - If you collect private visitor form file uploads (`storage_mode: private`), attach a separate **Private bucket** and set `STOKE_FORMS_UPLOAD_DISK=<private-disk-name>`. Stoke refuses to write private visitor uploads to a public bucket.
+3. **Optional Scale-Out Resources**:
+   - **Laravel Cloud Managed Reverb** — Enables live preview & co-editor presence (`BROADCAST_CONNECTION=reverb`).
+   - **Laravel Cloud Managed Queues** — Set `QUEUE_CONNECTION=cloud` (or keep `QUEUE_CONNECTION=database` on a single Starter container with `./bin/stoke serve --worker`).
+   - **Valkey / Redis** — Set `CACHE_STORE=redis` when running `>= 2` web replicas for shared Live Preview snapshots and distributed static HTML cache invalidation.
+
+## 3. Environment Variables
+
+```env
+APP_ENV=production
+APP_DEBUG=false
+APP_KEY=base64:...            # generate locally with `stoke key:generate --show`
+APP_URL=https://your-domain.example
+
+# Operational drivers (Serverless Postgres)
+SESSION_DRIVER=database
+CACHE_STORE=database
+QUEUE_CONNECTION=database
+
+# Pure-HTTPS GitHub API Content Sync (no local .git or SSH binary required)
+STOKE_GIT_ENABLED=true
+STOKE_GIT_TRANSPORT=github_api
+STOKE_GIT_REPOSITORY=owner/repo
+STOKE_GIT_BRANCH=main
+STOKE_GIT_AUTO_COMMIT=true
+STOKE_GIT_AUTO_PUSH=true
+STOKE_GIT_PUSH_MODE=direct    # or `pull_request` (recommended if `main` requires signed commits)
+STOKE_GIT_AUTH_METHOD=github_app
+STOKE_GIT_GITHUB_APP_ID=...
+STOKE_GIT_GITHUB_INSTALLATION_ID=...
+STOKE_GIT_GITHUB_APP_PRIVATE_KEY="-----BEGIN RSA PRIVATE KEY-----\n...\n-----END RSA PRIVATE KEY-----"
+# Or use a fine-grained PAT (`Contents: Read and write` + `Pull requests: Read and write`):
+# STOKE_GIT_AUTH_METHOD=pat
+# STOKE_GIT_TOKEN=github_pat_...
+```
+
+> **Signed commits note:** GitHub's Git Data REST API creates unsigned commits when custom author metadata is supplied. If your repository enforces *"Require signed commits"* on `main`, set `STOKE_GIT_PUSH_MODE=pull_request` and squash-merge from GitHub.
+"#
+    )
+}
 
 const STARTER_PACKAGE_JSON: &str = r#"{
   "private": true,

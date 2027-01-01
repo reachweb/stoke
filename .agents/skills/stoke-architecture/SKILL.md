@@ -82,7 +82,9 @@ storage:
   asset_root: storage/app/public/assets
   image_cache_dir: storage/cache/images
   html_cache_dir: storage/cache/html
-  # Optional S3/R2/MinIO disks (set `default_disk: s3` to activate LaravelStorageDisk):
+  # Optional private object-storage disk for visitor form uploads (fail-closed on public buckets):
+  # private_uploads_disk: private_cloud
+  # Optional S3/R2/MinIO disks (or auto-wired via LARAVEL_CLOUD_DISK_CONFIG on Laravel Cloud):
   # disks:
   #   s3:
   #     driver: s3
@@ -109,6 +111,8 @@ media:
       format: webp
 git:
   enabled: false
+  transport: auto              # auto | local_cli | github_api
+  # repository: owner/repo     # required when transport is github_api (no local .git needed)
   branch: main
   remote: origin
   auto_commit: false
@@ -166,8 +170,9 @@ ai:
 
 | Command | Purpose |
 | :--- | :--- |
-| `stoke new [name] [--site-name "..."] [--preset minimal\|editorial\|agency] [--frontend vite\|none] [--no-admin] [--admin-name "..."] [--admin-email "..."] [--admin-password "..."]` | Interactively create a new Stoke project in `[name]` (creating it if missing, using it if empty, aborting if non-empty): prompts for website name, explains and selects a preset, optionally creates an initial super-admin account, writes `.env`, runs SQLite migrations, and validates the site. |
-| `stoke init [--name "..."] [--preset minimal\|editorial\|agency] [--frontend vite\|none] [--force] [--path <dir>]` | Scaffold starter config, blueprints, content, templates, Vite+ + Tailwind v4 (or static CSS) frontend, `.mcp.json`, `AGENTS.md`, `CLAUDE.md`, and skills in place, then auto-run `stoke validate`. |
+| `stoke new [name] [--site-name "..."] [--preset minimal\|editorial\|agency] [--frontend vite\|none] [--deploy laravel-cloud] [--no-admin] [--admin-name "..."] [--admin-email "..."] [--admin-password "..."]` | Interactively create a new Stoke project in `[name]` (creating it if missing, using it if empty, aborting if non-empty): prompts for website name, explains and selects a preset, optionally creates an initial super-admin account, writes `.env`, runs SQLite migrations, and validates the site (`--deploy laravel-cloud` adds `scripts/install-stoke.sh` and `docs/LARAVEL_CLOUD.md`). |
+| `stoke init [--name "..."] [--preset minimal\|editorial\|agency] [--frontend vite\|none] [--deploy laravel-cloud] [--force] [--path <dir>]` | Scaffold starter config, blueprints, content, templates, Vite+ + Tailwind v4 (or static CSS) frontend, `.mcp.json`, `AGENTS.md`, `CLAUDE.md`, and skills in place, then auto-run `stoke validate`. |
+| `stoke serve [--host <addr>] [--port <port>] [--worker] [--worker-queues <csv>] [--scheduler \| --no-scheduler]` | Start the HTTP server (automatically binds IPv6 `::` + `$PORT` under `LARAVEL_CLOUD=1`; `--worker` supervises `queue:work` + `schedule:work` inside one container with coordinated `SIGTERM` shutdown). |
 | `stoke dev [--host 127.0.0.1] [--port 8000] [--reverb] [--worker] [--no-frontend]` | Run `stoke serve`, the site frontend dev server (`vp dev` / `npm run dev`), and optionally local Reverb (`--reverb`) and a queue worker (`--worker`: `--queue=default,workflows,webhooks,mail,ai,git`) concurrently with prefixed logs and clean Ctrl-C shutdown. |
 | `stoke validate [--strict] [--json] [--skip-links] [--path <dir>]` | Validate YAML syntax, `stoke.lock`, Blueprints, content, templates, partials, relations, assets, static `public/` assets, and rendered links/alt text. Exits `0` on pass, `1` on failure. |
 | `stoke version [--check] [--json] [--path <dir>]` | Show the installed `stoke` binary version alongside the site's `stoke.lock` version, optional `stoke.constraint`, and locked addons (`--check` exits `1` on mismatch, missing/invalid lockfile, or incompatible addons). |

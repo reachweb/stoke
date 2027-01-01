@@ -29,11 +29,12 @@ use laravel::time::ToSpan;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Value, json};
 use stoke_core::config::{
-    AiModelTier, ConfigError, GitAuthMethod, GitConflictStrategy, GitPushMode, SiteConfig,
-    StokeConfig,
+    AiModelTier, ConfigError, GitAuthMethod, GitConflictStrategy, GitPushMode, GitTransport,
+    SiteConfig, StokeConfig,
 };
 use stoke_core::search::{SearchError, SearchIndex, SemanticSearchIndex};
 use stoke_core::store::StoreError;
+use stoke_git::{EffectiveGitTransport, GitSummary, resolve_effective_transport};
 use stoke_templates::{FilesystemAssetChecker, ProjectValidator};
 
 use crate::ai::ensure_daily_budget_available;
@@ -501,8 +502,11 @@ fn map_config_error(err: &ConfigError) -> FieldError {
             let key = match *field {
                 "brand.name" => "brandName",
                 "brand.accent_hex" => "accentHex",
+                "git.transport" => "transport",
+                "git.repository" => "repository",
                 "git.branch" => "branch",
                 "git.remote" => "remote",
+                "git.auth.method" => "authMethod",
                 "git.commit_template" => "commitTemplate",
                 "git.batch_commit_template" => "batchCommitTemplate",
                 "git.queue.dispatch_delay_seconds" => "dispatchDelaySeconds",
@@ -597,7 +601,8 @@ pub async fn index(
     });
 
     let secret_presence = automation.resolve_secrets(&state.root_dir).presence();
-    let git = project_push_config(&config.git, secret_presence);
+    let resolved_transport = resolve_effective_transport(state.root(), &config.git);
+    let git = project_push_config(&config.git, resolved_transport, secret_presence);
     let git_settings_url = format!("{cp_prefix}/settings/git");
 
     let now_ts = laravel::now().timestamp();
@@ -1424,6 +1429,10 @@ struct UpdateGitSettingsPayload {
     #[serde(default)]
     enabled: Option<bool>,
     #[serde(default)]
+    transport: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_nullable_string")]
+    repository: Option<Option<String>>,
+    #[serde(default)]
     branch: Option<String>,
     #[serde(default)]
     remote: Option<String>,
@@ -1488,6 +1497,8 @@ struct UpdateGitSettingsPayload {
 /// Normalized, validated non-secret Git settings patch for `PUT /cp/settings/git`.
 struct GitSettingsPatch {
     enabled: Option<bool>,
+    transport: Option<GitTransport>,
+    repository: Option<Option<String>>,
     branch: Option<String>,
     remote: Option<String>,
     auto_commit: Option<bool>,
@@ -1516,6 +1527,12 @@ impl GitSettingsPatch {
     fn apply(&self, git: &mut stoke_core::config::GitConfig) {
         if let Some(v) = self.enabled {
             git.enabled = v;
+        }
+        if let Some(v) = self.transport {
+            git.transport = v;
+        }
+        if let Some(ref v) = self.repository {
+            git.repository = v.clone();
         }
         if let Some(ref v) = self.branch {
             git.branch = v.clone();
@@ -1624,6 +1641,24 @@ impl<S: Send + Sync> FromRequest<S> for ValidatedGitSettingsUpdate {
         let original_cp_prefix = updated.brand.cp_prefix.clone();
         let mut errors = Vec::new();
 
+        let transport = match payload.transport.as_deref() {
+            None => None,
+            Some(raw) => match raw.trim().to_ascii_lowercase().as_str() {
+                "auto" => Some(GitTransport::Auto),
+                "local_cli" => Some(GitTransport::LocalCli),
+                "github_api" => Some(GitTransport::GithubApi),
+                other => {
+                    errors.push(FieldError::new(
+                        "transport",
+                        format!(
+                            "Invalid Git transport '{other}'. Expected 'auto', 'local_cli', or 'github_api'."
+                        ),
+                    ));
+                    None
+                }
+            },
+        };
+
         let dispatch_delay_seconds = match payload.dispatch_delay_seconds {
             None => None,
             Some(raw) => match u64::try_from(raw) {
@@ -1701,6 +1736,7 @@ impl<S: Send + Sync> FromRequest<S> for ValidatedGitSettingsUpdate {
         // fields are never written over `${...}` placeholders or active `STOKE_GIT_*` overrides
         // in `config/stoke.yaml` (matching `ValidatedSettingsUpdate` & `ValidatedAiSettingsUpdate`).
         let base = &effective.git;
+        let norm_repository = normalize_nullable_string(payload.repository);
         let norm_branch = payload.branch.map(|s| s.trim().to_owned());
         let norm_remote = payload.remote.map(|s| s.trim().to_owned());
         let norm_commit_tpl = payload.commit_template.map(|s| s.trim().to_owned());
@@ -1715,6 +1751,8 @@ impl<S: Send + Sync> FromRequest<S> for ValidatedGitSettingsUpdate {
 
         let patch = GitSettingsPatch {
             enabled: payload.enabled.filter(|&v| v != base.enabled),
+            transport: transport.filter(|&v| v != base.transport),
+            repository: norm_repository.filter(|v| v != &base.repository),
             branch: norm_branch.filter(|v| v != &base.branch),
             remote: norm_remote.filter(|v| v != &base.remote),
             auto_commit: payload.auto_commit.filter(|&v| v != base.auto_commit),
@@ -1790,11 +1828,28 @@ pub async fn git_index(
     let cp_prefix = config.brand.cp_prefix.trim_end_matches('/');
 
     let secret_presence = automation.resolve_secrets(&state.root_dir).presence();
-    let git_settings = project_push_config(&config.git, secret_presence);
-    let raw_summary = state.git_service.summary(&config.git.branch).await;
-    let summary = project_summary(&raw_summary, config.git.enabled, config.git.auto_commit);
+    let resolved_transport = resolve_effective_transport(state.root(), &config.git);
+    let git_settings = project_push_config(&config.git, resolved_transport, secret_presence);
+    let raw_summary = if resolved_transport == EffectiveGitTransport::GithubApi {
+        GitSummary {
+            is_repo: false,
+            branch: config.git.branch.clone(),
+            detached: false,
+            unborn: false,
+            ahead: 0,
+            behind: 0,
+            has_upstream: true,
+            changed_count: 0,
+            last_commit_at: None,
+            last_commit_author: None,
+            synced_label: "GitHub API".to_owned(),
+        }
+    } else {
+        state.git_service.summary(&config.git.branch).await
+    };
+    let summary = project_summary(&raw_summary, &config.git, resolved_transport);
 
-    let remote = if raw_summary.is_repo {
+    let remote = if raw_summary.is_repo && resolved_transport != EffectiveGitTransport::GithubApi {
         state
             .git_service
             .inspect_remote(&config.git.remote)
@@ -1804,7 +1859,7 @@ pub async fn git_index(
     } else {
         None
     };
-    let remotes = if raw_summary.is_repo {
+    let remotes = if raw_summary.is_repo && resolved_transport != EffectiveGitTransport::GithubApi {
         state.git_service.list_remotes().await.unwrap_or_default()
     } else {
         Vec::new()
@@ -1953,6 +2008,16 @@ pub async fn git_update(
     {
         env_overrides.push("STOKE_GIT_ENABLED");
     }
+    if let Some(req_val) = patch.transport
+        && effective.git.transport != req_val
+    {
+        env_overrides.push("STOKE_GIT_TRANSPORT");
+    }
+    if let Some(ref req_val) = patch.repository
+        && &effective.git.repository != req_val
+    {
+        env_overrides.push("STOKE_GIT_REPOSITORY");
+    }
     if let Some(ref req_val) = patch.branch
         && &effective.git.branch != req_val
     {
@@ -2084,7 +2149,8 @@ pub async fn git_update(
         .await;
 
     let secret_presence = automation.resolve_secrets(&state.root_dir).presence();
-    let git_settings = project_push_config(&effective.git, secret_presence);
+    let resolved_transport = resolve_effective_transport(state.root(), &effective.git);
+    let git_settings = project_push_config(&effective.git, resolved_transport, secret_presence);
 
     let cp_prefix = original_cp_prefix.trim_end_matches('/');
     let message = if env_overrides.is_empty() {

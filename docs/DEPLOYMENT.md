@@ -407,13 +407,44 @@ BROADCAST_CONNECTION=reverb \
 
 ## 4. Laravel Cloud & managed PaaS
 
-Stoke uses the standard `laravel-rust` crate layout (`Cargo.toml`, `src/main.rs`, `src/app.rs`, `database/migrations/`, `public/vendor/stoke-cp/` for the CP, `public/build/` for your site frontend, and `/up` for health checks). For Laravel Cloud, Fly.io, Railway, or Render:
+### One-Click Deployment on Laravel Cloud
 
-- **Build command:** `npm ci && npm run build && cargo build --release --locked --bin stoke` (or build from `Dockerfile`).
-- **Pre-deploy command:** `stoke migrate --force`.
-- **Start command:** `stoke serve --host 0.0.0.0 --port ${PORT:-8000}`.
-- **Health check:** `GET /up` (`200 OK`, no session or DB overhead).
-- **Multi-replica / ephemeral disks:** Keep flat-file content in Git, use PostgreSQL (`DB_CONNECTION=pgsql`) for operational tables, and configure an S3-compatible disk (`storage.disks.*.driver: s3`) for uploads.
+Stoke integrates natively with `laravel-rust v0.7.0`'s Laravel Cloud runtime detection (`LARAVEL_CLOUD=1`) so you can deploy a Stoke site repo directly onto a single **Starter container** with **Laravel Serverless Postgres** (scales compute to `$0` when idle) and **Laravel Cloud Object Storage** (Cloudflare R2) — without installing Rust in your build container, without local `.git` / `openssh-client` binaries, and without hand-editing `config/stoke.yaml`.
+
+Scaffold a Laravel Cloud-ready workspace locally with:
+
+```bash
+stoke new my-site --deploy laravel-cloud
+# Or add Laravel Cloud helpers to an existing workspace:
+stoke init --deploy laravel-cloud
+```
+
+This adds `scripts/install-stoke.sh` (which downloads and SHA-256-verifies the prebuilt `aarch64-unknown-linux-gnu` / `x86_64-unknown-linux-gnu` `stoke` binary matching `stoke.lock` into `./bin/stoke`), `"build:cloud"` in `package.json`, and `docs/LARAVEL_CLOUD.md`.
+
+**Laravel Cloud Application Commands:**
+
+- **Build command:** `npm ci && npm run build:cloud` *(fetches + verifies `./bin/stoke` in seconds and compiles Vite/Tailwind site assets without Rust/`nasm`/`cmake`)*
+- **Deploy command:** `./bin/stoke migrate --force`
+- **Start command:** `./bin/stoke serve --worker` *(supervises HTTP + `queue:work` + `schedule:work` inside one container with coordinated `SIGTERM` draining)*
+- **Health check path:** `/up` (`200 OK`, zero session or DB overhead)
+
+> **CRITICAL — Do NOT pass `--host 0.0.0.0` on Laravel Cloud:** Laravel Cloud pods are **IPv6-only**, and platform health probes connect over IPv6. When `LARAVEL_CLOUD=1` is set, `laravel-rust` automatically binds `::` on `$PORT`, trusts Laravel Cloud proxy headers (`X-Forwarded-Proto` / `X-Forwarded-For`), and allows Cloud-routed hosts without needing `STOKE_TRUSTED_PROXIES`.
+
+**Recommended Laravel Cloud Canvas Resources:**
+
+1. **Laravel Serverless Postgres** — Operational tables (`users`, `sessions`, `jobs`, `revisions`, `git_pending_mutations`, `git_sync_runs`, `form_submissions`). Stoke bridges both `DATABASE_URL` and split `DB_HOST`/`DB_PORT`/`DB_DATABASE`/`DB_USERNAME`/`DB_PASSWORD` variables with `sslmode=require` (set `STOKE_DB_STATEMENT_CACHE_CAPACITY=0` if using a PgBouncer transaction pooler without prepared-statement support). SQLite is not supported on ephemeral Cloud disks.
+2. **Laravel Cloud Object Storage (`LaravelCloudDisk`)** — Attach a **Public bucket** for CMS media assets; Stoke auto-detects `LARAVEL_CLOUD_DISK_CONFIG`, switches media storage to `LaravelStorageDisk` automatically, and appends the bucket's public origin to Control Panel CSP `img-src` / `media-src`. If your site accepts private visitor form uploads (`storage_mode: private`), attach a separate **Private bucket** and set `STOKE_FORMS_UPLOAD_DISK=<private-disk-name>` — Stoke fails closed (`503`) rather than storing private PII uploads on a public bucket or ephemeral local disk.
+3. **Pure-HTTPS GitHub API Content Sync (`git.transport: github_api`)** — Set `STOKE_GIT_ENABLED=true`, `STOKE_GIT_TRANSPORT=github_api`, `STOKE_GIT_REPOSITORY=owner/repo`, `STOKE_GIT_AUTO_COMMIT=true`, `STOKE_GIT_AUTO_PUSH=true`, and GitHub App or fine-grained PAT credentials (`STOKE_GIT_AUTH_METHOD=github_app` or `pat`). Edits snapshot allowlisted files durably into Postgres (`git_pending_mutations`) and commit atomically via GitHub's Git Data REST API with `"force": false`, `Co-authored-by:` trailers, and zero `.git` directory or shared volume needed between web and worker pods. *(If your repo enforces "Require signed commits" on `main`, set `STOKE_GIT_PUSH_MODE=pull_request` and squash-merge from GitHub.)*
+4. **Optional Managed Add-ons** — Attach **Managed Reverb** (`BROADCAST_CONNECTION=reverb`), **Managed Queues** (`QUEUE_CONNECTION=cloud`), or **Valkey / Redis** (`CACHE_STORE=redis`) when scaling out to `>= 2` web replicas.
+
+### Other managed PaaS (Fly.io, Railway, Render)
+
+For container-based PaaS providers using [`Dockerfile`](../Dockerfile) or `ghcr.io/reachweb/stoke`:
+
+- **Pre-deploy command:** `stoke migrate --force`
+- **Start command:** `stoke serve --worker --host 0.0.0.0 --port ${PORT:-8000}`
+- **Health check:** `GET /up`
+- **Multi-replica / ephemeral disks:** Use PostgreSQL (`DB_CONNECTION=pgsql`), an S3/R2 disk (`storage.disks.*.driver: s3`), and `STOKE_GIT_TRANSPORT=github_api`.
 
 ## 5. Static export (`stoke build --static`) + private Control Panel
 

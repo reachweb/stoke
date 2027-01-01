@@ -2329,18 +2329,17 @@ impl AppState {
                 laravel::resolve::<crate::services::git_automation::GitAutomationService>().await
         {
             let actor_type = crate::services::git_automation::infer_actor_type(author);
-            match automation
-                .enqueue_auto_mutation(
-                    self,
-                    &git_cfg,
-                    paths,
-                    collection,
-                    action,
-                    slug,
-                    author,
-                    actor_type,
-                )
-                .await
+            match Box::pin(automation.enqueue_auto_mutation(
+                self,
+                &git_cfg,
+                paths,
+                collection,
+                action,
+                slug,
+                author,
+                actor_type,
+            ))
+            .await
             {
                 Ok(_) => {
                     self.invalidate_git_summary_cache();

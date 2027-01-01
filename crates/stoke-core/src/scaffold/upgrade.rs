@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::config::StokeConfig;
 use crate::fs::atomic_write_string;
-use crate::scaffold::templates::build_editable_scaffold_files;
+use crate::scaffold::templates::{INSTALL_STOKE_SH, build_editable_scaffold_files};
 use crate::scaffold::{
     ScaffoldError, ScaffoldFrontend, ScaffoldPreset, resolve_non_symlink_scaffold_path,
 };
@@ -140,8 +140,14 @@ pub fn inspect_or_sync_editable_scaffold(
     dry_run: bool,
 ) -> Result<EditableScaffoldReport, ScaffoldError> {
     let (site_name, detected_preset, detected_frontend) = detect_workspace_profile(root, config);
-    let expected_files =
+    let mut expected_files =
         build_editable_scaffold_files(&site_name, detected_preset, detected_frontend);
+    if root.join("scripts/install-stoke.sh").is_file() {
+        expected_files.push(crate::scaffold::templates::ScaffoldFile {
+            rel_path: "scripts/install-stoke.sh".to_owned(),
+            content: INSTALL_STOKE_SH.to_owned(),
+        });
+    }
 
     let mut report = EditableScaffoldReport {
         site_name,
@@ -203,6 +209,14 @@ pub fn inspect_or_sync_editable_scaffold(
         let action = if sync_scaffold {
             if !dry_run {
                 atomic_write_string(path, &file.content)?;
+                #[cfg(unix)]
+                if file.rel_path.ends_with(".sh") {
+                    use std::os::unix::fs::PermissionsExt as _;
+                    let _ = std::fs::set_permissions(
+                        path,
+                        std::fs::Permissions::from_mode(0o755),
+                    );
+                }
             }
             report.updated.push(file.rel_path.clone());
             EditableFileAction::Updated
