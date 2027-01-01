@@ -2318,7 +2318,10 @@ impl AppState {
             return;
         }
 
-        let use_automation = git_cfg.queue.enabled || git_cfg.auto_push;
+        let resolved_transport = stoke_git::resolve_effective_transport(self.root(), &git_cfg);
+        let use_automation = git_cfg.queue.enabled
+            || git_cfg.auto_push
+            || resolved_transport == stoke_git::EffectiveGitTransport::GithubApi;
 
         if use_automation
             && laravel::context::Context::current().is_some()
@@ -2351,6 +2354,10 @@ impl AppState {
                     );
                 }
             }
+        }
+
+        if resolved_transport == stoke_git::EffectiveGitTransport::GithubApi {
+            return;
         }
 
         if self

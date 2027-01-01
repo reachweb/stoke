@@ -233,7 +233,7 @@ impl GitRemoteOptions {
         }
     }
 
-    fn github_client(&self) -> Result<GitHubClient, GitRemoteError> {
+    pub(crate) fn github_client(&self) -> Result<GitHubClient, GitRemoteError> {
         if let Some(ref client) = self.github_client_override {
             return Ok(client.clone());
         }
@@ -1710,7 +1710,9 @@ async fn prepare_remote_auth(
     }
 }
 
-async fn resolve_https_api_token(opts: &GitRemoteOptions) -> Result<(String, bool), GitRemoteError> {
+pub(crate) async fn resolve_https_api_token(
+    opts: &GitRemoteOptions,
+) -> Result<(String, bool), GitRemoteError> {
     let auth = &opts.git_config.auth;
     match auth.method {
         GitAuthMethod::Pat => {
@@ -1767,7 +1769,7 @@ async fn resolve_https_api_token(opts: &GitRemoteOptions) -> Result<(String, boo
     }
 }
 
-async fn invalidate_cached_iat(opts: &GitRemoteOptions) {
+pub(crate) async fn invalidate_cached_iat(opts: &GitRemoteOptions) {
     let auth = &opts.git_config.auth;
     if let (Some(app_id), Some(inst_id)) = (
         auth.github_app_id.as_deref(),
@@ -1818,7 +1820,9 @@ fn extract_https_host_with_port(sanitized_url: &str) -> Option<String> {
     Some(normalize_git_http_host(&host_port, true))
 }
 
-async fn resolve_github_app_pem_async(secrets: &GitAuthSecrets) -> Result<String, GitAuthError> {
+pub(crate) async fn resolve_github_app_pem_async(
+    secrets: &GitAuthSecrets,
+) -> Result<String, GitAuthError> {
     let cloned = secrets.clone();
     tokio::task::spawn_blocking(move || cloned.resolve_github_app_pem())
         .await

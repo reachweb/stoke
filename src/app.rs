@@ -543,6 +543,8 @@ impl ServiceProvider for StokeCoreProvider {
             attach_auto_index_store_hook(&state.content_store, out_of_context_tx);
 
             if is_serve
+                && laravel::config().queue.default == "sync"
+                && state.content_store.config().git.queue.in_process_fallback
                 && let Ok(git_automation) = app.resolve::<GitAutomationService>().await
             {
                 let (tx, rx) = tokio::sync::mpsc::channel(64);

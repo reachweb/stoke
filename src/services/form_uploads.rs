@@ -692,6 +692,16 @@ impl FormUploadService {
         matches!(self.backend, FormUploadBackend::UnconfiguredPrivateCloud)
     }
 
+    /// Returns the underlying private [`StokeDisk`] handle (if configured) for staging large
+    /// ephemeral operational blobs (such as >512 KiB stateless Git API mutation payloads).
+    #[must_use]
+    pub fn raw_disk(&self) -> Option<Arc<dyn StokeDisk>> {
+        match &self.backend {
+            FormUploadBackend::Disk { disk, .. } => Some(Arc::clone(disk)),
+            FormUploadBackend::UnconfiguredPrivateCloud => None,
+        }
+    }
+
     fn resolve_disk_and_key(
         &self,
         rel_inside_uploads: &str,

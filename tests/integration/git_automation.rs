@@ -650,3 +650,698 @@ async fn queue_disabled_commits_sync_drops_poison_paths_and_worker_health_respec
 
     Ok(())
 }
+
+// =============================================================================
+// Wave 3 (T12.7) — Stateless GitHub Data API Transport & Cross-Pod Mutations
+// =============================================================================
+
+#[derive(Debug, Clone)]
+struct RecordedGitHubReq {
+    method: String,
+    path: String,
+    body: String,
+}
+
+type GitHubMockHandler = std::sync::Arc<
+    dyn Fn(&RecordedGitHubReq) -> (&'static str, String) + Send + Sync + 'static,
+>;
+
+async fn spawn_mock_github_api_server(
+    handler: GitHubMockHandler,
+) -> (
+    String,
+    std::sync::Arc<std::sync::Mutex<Vec<RecordedGitHubReq>>>,
+    tokio::task::JoinHandle<()>,
+) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let recorded = std::sync::Arc::new(std::sync::Mutex::new(Vec::<RecordedGitHubReq>::new()));
+    let recorded_clone = std::sync::Arc::clone(&recorded);
+
+    let handle = tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                break;
+            };
+            let handler = std::sync::Arc::clone(&handler);
+            let recorded = std::sync::Arc::clone(&recorded_clone);
+            tokio::spawn(async move {
+                let mut raw = Vec::new();
+                let mut chunk = [0u8; 8192];
+                let header_end;
+                loop {
+                    let n = sock.read(&mut chunk).await.unwrap_or(0);
+                    if n == 0 {
+                        return;
+                    }
+                    raw.extend_from_slice(&chunk[..n]);
+                    if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                        header_end = pos + 4;
+                        break;
+                    }
+                }
+                let head_str = String::from_utf8_lossy(&raw[..header_end]).into_owned();
+                let mut content_length = 0usize;
+                for line in head_str.lines() {
+                    if let Some((k, v)) = line.split_once(':')
+                        && k.trim().eq_ignore_ascii_case("content-length")
+                    {
+                        content_length = v.trim().parse().unwrap_or(0);
+                    }
+                }
+                while raw.len() < header_end + content_length {
+                    let n = sock.read(&mut chunk).await.unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    raw.extend_from_slice(&chunk[..n]);
+                }
+                let first_line = head_str.lines().next().unwrap_or("");
+                let mut parts = first_line.split_whitespace();
+                let method = parts.next().unwrap_or("").to_owned();
+                let path = parts.next().unwrap_or("").to_owned();
+                let body = String::from_utf8_lossy(&raw[header_end..]).into_owned();
+                let req = RecordedGitHubReq { method, path, body };
+                recorded.lock().unwrap().push(req.clone());
+
+                let (status, resp_body) = handler(&req);
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                    resp_body.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    (format!("http://127.0.0.1:{}", addr.port()), recorded, handle)
+}
+
+fn build_gitless_api_workspace(push_mode: &str, conflict_strategy: &str) -> TempDir {
+    let dir = TempDir::new().expect("gitless workspace");
+    let root = dir.path();
+    assert!(!root.join(".git").exists(), "workspace must have NO .git directory");
+
+    write_file(
+        root,
+        "config/stoke.yaml",
+        &format!(
+            r#"
+brand:
+  name: Fieldnotes Cloud
+sites:
+  - handle: default
+    name: Fieldnotes Cloud
+    locale: en
+    url_prefix: /
+    url: https://fieldnotes.dev
+    default: true
+git:
+  enabled: true
+  transport: github_api
+  repository: acme/fieldnotes
+  branch: main
+  pr_branch: stoke/content
+  push_mode: {push_mode}
+  conflict_strategy: {conflict_strategy}
+  auto_commit: true
+  auto_push: true
+  queue:
+    enabled: true
+    dispatch_delay_seconds: 0
+  auth:
+    method: pat
+"#
+        ),
+    );
+    write_file(
+        root,
+        "blueprints/collections/articles/article.yaml",
+        "handle: article\nnamespace: collections/articles\ntitle: Article\nsections:\n  main:\n    display: Content\n    placement: main\n    fields:\n      - handle: title\n        display: Title\n        type: text\n        required: true\n",
+    );
+    dir
+}
+
+fn git_api_app(
+    root: &Path,
+    db_url: &str,
+    mock_base_url: &str,
+    secrets_token: &str,
+    queue_connection: &str,
+) -> Application {
+    let automation = GitAutomationService::new();
+    let secrets = GitAuthSecrets::default().with_token(secrets_token);
+    automation.set_overrides(GitAutomationOverrides {
+        allow_local_remotes_for_tests: false,
+        github_client_override: Some(
+            stoke_git::GitHubClient::for_loopback_test(mock_base_url).expect("loopback client"),
+        ),
+        secrets_override: Some(secrets),
+    });
+
+    app::app::configure_with_root(root)
+        .for_testing(root)
+        .with_envs([
+            ("APP_ENV", "testing"),
+            (
+                "APP_KEY",
+                "base64:dGVzdC1zdG9rZS1naXQtYXBpLXRyYW5zcG9ydC1rZXk=",
+            ),
+            ("DB_CONNECTION", "sqlite"),
+            ("DATABASE_URL", db_url),
+            ("QUEUE_CONNECTION", queue_connection),
+            ("CACHE_STORE", "database"),
+        ])
+        .with_services(move |services| {
+            services.instance(automation);
+        })
+        .create()
+}
+
+#[laravel::test]
+async fn github_api_transport_syncs_across_isolated_pods_without_dot_git_and_stages_large_blobs()
+-> laravel::Result<()> {
+    use base64::Engine as _;
+    use base64::engine::general_purpose::STANDARD as BASE64_STD;
+
+    // Two completely separate ephemeral workspaces (Web Pod A vs Worker Pod B) — NEITHER has `.git`.
+    let web_pod = build_gitless_api_workspace("direct", "rebase_or_fail");
+    let worker_pod = build_gitless_api_workspace("direct", "rebase_or_fail");
+    assert!(!web_pod.path().join(".git").exists());
+    assert!(!worker_pod.path().join(".git").exists());
+
+    // Shared SQLite DB file bridging Web Pod A and Worker Pod B (just like Serverless Postgres).
+    let shared_db_dir = TempDir::new().expect("shared db dir");
+    let shared_db_path = shared_db_dir.path().join("shared.sqlite");
+    fs::write(&shared_db_path, []).unwrap();
+    let db_url = format!("sqlite://{}", shared_db_path.display());
+
+    let blob_counter = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let blob_counter_srv = std::sync::Arc::clone(&blob_counter);
+    let (mock_url, recorded, server) = spawn_mock_github_api_server(std::sync::Arc::new(
+        move |req| match (req.method.as_str(), req.path.as_str()) {
+            ("GET", "/repos/acme/fieldnotes") => (
+                "200 OK",
+                r#"{"full_name":"acme/fieldnotes","html_url":"https://github.com/acme/fieldnotes","default_branch":"main","private":true,"permissions":{"push":true,"pull":true,"admin":false}}"#
+                    .to_owned(),
+            ),
+            ("GET", "/repos/acme/fieldnotes/git/ref/heads/main") => (
+                "200 OK",
+                r#"{"ref":"refs/heads/main","object":{"sha":"remote_tip_1"}}"#.to_owned(),
+            ),
+            ("GET", "/repos/acme/fieldnotes/commits?sha=main&per_page=1") => (
+                "200 OK",
+                r#"[{"sha":"remote_tip_1","commit":{"message":"init","author":{"name":"Init","email":"init@fieldnotes.dev","date":"2026-01-01T00:00:00Z"}}}]"#
+                    .to_owned(),
+            ),
+            ("GET", "/repos/acme/fieldnotes/git/commits/remote_tip_1") => (
+                "200 OK",
+                r#"{"sha":"remote_tip_1","tree":{"sha":"remote_tree_1"},"parents":[],"message":"init"}"#
+                    .to_owned(),
+            ),
+            ("GET", "/repos/acme/fieldnotes/git/trees/remote_tree_1?recursive=1") => (
+                "200 OK",
+                r#"{"sha":"remote_tree_1","truncated":false,"tree":[{"path":"content/collections/articles/preexisting.md","mode":"100644","type":"blob","sha":"old_sha_1"}]}"#
+                    .to_owned(),
+            ),
+            ("POST", "/repos/acme/fieldnotes/git/blobs") => {
+                let n = blob_counter_srv.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+                ("201 Created", format!(r#"{{"sha":"uploaded_blob_sha_{n}"}}"#))
+            }
+            ("POST", "/repos/acme/fieldnotes/git/trees") => {
+                ("201 Created", r#"{"sha":"new_tree_sha_2"}"#.to_owned())
+            }
+            ("POST", "/repos/acme/fieldnotes/git/commits") => {
+                ("201 Created", r#"{"sha":"new_commit_sha_2"}"#.to_owned())
+            }
+            ("PATCH", "/repos/acme/fieldnotes/git/refs/heads/main") => (
+                "200 OK",
+                r#"{"ref":"refs/heads/main","object":{"sha":"new_commit_sha_2"}}"#.to_owned(),
+            ),
+            other => ("404 Not Found", format!(r#"{{"message":"unexpected {other:?}"}}"#)),
+        },
+    ))
+    .await;
+
+    let secret_token = "github_pat_statelessCloudSecret_9999999999";
+    let web_app = git_api_app(web_pod.path(), &db_url, &mock_url, secret_token, "database");
+    web_app.command("migrate --force").await.assert_successful();
+
+    let final_first_body = "---\nid: 01JART000000000000000101\nblueprint: article\ntitle: First Revised\nslug: first\nstatus: published\n---\nRevised final body.\n";
+
+    // Pod A performs create -> edit -> delete burst and tests remote connection + CLI status.
+    web_app
+        .scope(async || {
+            let state = laravel::resolve::<AppState>().await?;
+            let automation = laravel::resolve::<GitAutomationService>().await?;
+
+            // `test_remote_connection` succeeds via GitHub API with zero `.git` directory.
+            let conn_test = automation
+                .test_remote_connection(&state)
+                .await
+                .expect("test_remote_connection via GitHub API");
+            assert!(conn_test.ok);
+            assert!(conn_test.branch_exists_on_remote);
+            assert_eq!(conn_test.remote, "acme/fieldnotes");
+            assert!(conn_test.github.as_ref().is_some_and(|g| g.can_push));
+
+            // 1) Create `first.md` on Web Pod A.
+            write_file(
+                web_pod.path(),
+                "content/collections/articles/first.md",
+                "---\nid: 01JART000000000000000101\nblueprint: article\ntitle: First Draft\nslug: first\nstatus: draft\n---\nInitial draft.\n",
+            );
+            state
+                .auto_commit_if_enabled(
+                    &["content/collections/articles/first.md".to_owned()],
+                    "articles",
+                    "create",
+                    "first",
+                    &GitAuthor::new("Elena Vance", "elena@fieldnotes.dev"),
+                )
+                .await;
+
+            // 2) Edit `first.md` on Web Pod A.
+            write_file(
+                web_pod.path(),
+                "content/collections/articles/first.md",
+                final_first_body,
+            );
+            state
+                .auto_commit_if_enabled(
+                    &["content/collections/articles/first.md".to_owned()],
+                    "articles",
+                    "update",
+                    "first",
+                    &GitAuthor::new("Theo Brennan", "theo@fieldnotes.dev"),
+                )
+                .await;
+
+            // 3) Create and delete `ephemeral.md` (never existed remotely) + delete `preexisting.md`.
+            write_file(
+                web_pod.path(),
+                "content/collections/articles/ephemeral.md",
+                "---\ntitle: Ephemeral\n---\nTemp.\n",
+            );
+            state
+                .auto_commit_if_enabled(
+                    &["content/collections/articles/ephemeral.md".to_owned()],
+                    "articles",
+                    "create",
+                    "ephemeral",
+                    &GitAuthor::new("Theo Brennan", "theo@fieldnotes.dev"),
+                )
+                .await;
+            fs::remove_file(web_pod.path().join("content/collections/articles/ephemeral.md"))
+                .unwrap();
+            state
+                .auto_commit_if_enabled(
+                    &[
+                        "content/collections/articles/ephemeral.md".to_owned(),
+                        "content/collections/articles/preexisting.md".to_owned(),
+                    ],
+                    "articles",
+                    "delete",
+                    "cleanup",
+                    &GitAuthor::new("Theo Brennan", "theo@fieldnotes.dev"),
+                )
+                .await;
+
+            // Verify snapshots were persisted inline in SQL (<= 512 KiB).
+            let rows = GitPendingMutation::query()
+                .order_by(GitPendingMutation::id.asc())
+                .get()
+                .await?;
+            assert_eq!(rows.len(), 5);
+            assert_eq!(rows[0].operation.as_deref(), Some("upsert"));
+            assert!(rows[0].content_base64.is_some());
+            assert!(rows[0].content_sha256.is_some());
+            assert_eq!(rows[4].operation.as_deref(), Some("delete"));
+
+            Ok::<_, laravel::Error>(())
+        })
+        .await?;
+
+    // Check `stoke git:status --json` reports `github_api` transport with zero secret leakage.
+    let status_out = web_app.command("git:status --json").await;
+    status_out.assert_successful();
+    assert!(!status_out.output().contains(secret_token));
+    let status_report: GitStatusCliReport =
+        serde_json::from_str(status_out.output()).expect("parse git:status JSON");
+    assert_eq!(status_report.transport, "github_api");
+    assert_eq!(status_report.resolved_transport, "github_api");
+    assert_eq!(status_report.repository.as_deref(), Some("acme/fieldnotes"));
+    assert_eq!(status_report.pending_mutations, 5);
+
+    // Worker Pod B has NONE of Pod A's files on its local filesystem!
+    assert!(!worker_pod.path().join("content/collections/articles/first.md").exists());
+    let worker_app = git_api_app(worker_pod.path(), &db_url, &mock_url, secret_token, "database");
+    worker_app
+        .command("queue:work --queue=git --max-jobs=1 --stop-when-empty")
+        .await
+        .assert_successful();
+
+    // Verify the exact bytes committed via GitHub API came from SQL snapshots, with Co-authored-by and force:false.
+    let reqs = recorded.lock().unwrap().clone();
+    let blob_posts: Vec<_> = reqs
+        .iter()
+        .filter(|r| r.method == "POST" && r.path == "/repos/acme/fieldnotes/git/blobs")
+        .collect();
+    assert_eq!(blob_posts.len(), 1, "only final first.md should be uploaded");
+    let blob_json: serde_json::Value = serde_json::from_str(&blob_posts[0].body).unwrap();
+    let decoded = BASE64_STD
+        .decode(blob_json["content"].as_str().unwrap())
+        .unwrap();
+    assert_eq!(String::from_utf8(decoded).unwrap(), final_first_body);
+
+    let tree_post = reqs
+        .iter()
+        .find(|r| r.method == "POST" && r.path == "/repos/acme/fieldnotes/git/trees")
+        .expect("POST /git/trees");
+    let tree_json: serde_json::Value = serde_json::from_str(&tree_post.body).unwrap();
+    let tree_entries = tree_json["tree"].as_array().unwrap();
+    assert_eq!(tree_entries.len(), 2, "expected first.md upsert + preexisting.md delete");
+    assert!(
+        tree_entries
+            .iter()
+            .any(|e| e["path"] == "content/collections/articles/first.md" && e["sha"].is_string())
+    );
+    assert!(
+        tree_entries
+            .iter()
+            .any(|e| e["path"] == "content/collections/articles/preexisting.md" && e["sha"].is_null())
+    );
+
+    let commit_post = reqs
+        .iter()
+        .find(|r| r.method == "POST" && r.path == "/repos/acme/fieldnotes/git/commits")
+        .expect("POST /git/commits");
+    let commit_json: serde_json::Value = serde_json::from_str(&commit_post.body).unwrap();
+    assert_eq!(commit_json["author"]["name"], "Theo Brennan");
+    assert!(
+        commit_json["message"]
+            .as_str()
+            .unwrap()
+            .contains("Co-authored-by: Elena Vance <elena@fieldnotes.dev>")
+    );
+
+    let patch_ref = reqs
+        .iter()
+        .find(|r| r.method == "PATCH" && r.path == "/repos/acme/fieldnotes/git/refs/heads/main")
+        .expect("PATCH /git/refs/heads/main");
+    let patch_json: serde_json::Value = serde_json::from_str(&patch_ref.body).unwrap();
+    assert_eq!(patch_json["force"], serde_json::json!(false));
+
+    // Verify SQL state on worker_app: pending mutations cleared and run recorded as pushed.
+    worker_app
+        .scope(async || {
+            assert_eq!(GitPendingMutation::query().count().await?, 0);
+            let runs = GitSyncRun::query().order_by(GitSyncRun::id.desc()).get().await?;
+            assert_eq!(runs.len(), 1);
+            assert_eq!(runs[0].status, "pushed");
+            assert_eq!(runs[0].commit_hash.as_deref(), Some("new_commit_sha_2"));
+            Ok::<_, laravel::Error>(())
+        })
+        .await?;
+
+    // Part 2: Large (>512 KiB) file stages onto private StokeDisk and is cleaned up after sync!
+    let large_body = format!(
+        "---\nid: 01JART000000000000000202\nblueprint: article\ntitle: Large\nslug: large\nstatus: published\n---\n{}\n",
+        "A".repeat(600 * 1024)
+    );
+    let large_len = large_body.len();
+    assert!(large_len > 512 * 1024);
+
+    let staged_key = web_app
+        .scope(async || {
+            let state = laravel::resolve::<AppState>().await?;
+            write_file(
+                web_pod.path(),
+                "content/collections/articles/large.md",
+                &large_body,
+            );
+            state
+                .auto_commit_if_enabled(
+                    &["content/collections/articles/large.md".to_owned()],
+                    "articles",
+                    "create",
+                    "large",
+                    &GitAuthor::new("Elena Vance", "elena@fieldnotes.dev"),
+                )
+                .await;
+
+            let rows = GitPendingMutation::query().get().await?;
+            assert_eq!(rows.len(), 1);
+            assert!(
+                rows[0].content_base64.is_none(),
+                ">512 KiB payload must stage onto private disk, not inline SQL"
+            );
+            let key = rows[0]
+                .content_storage_key
+                .clone()
+                .expect("staged content_storage_key");
+            assert!(key.starts_with("_private/git-staging/"));
+            assert!(rows[0].content_sha256.is_some());
+            assert!(
+                state
+                    .form_uploads
+                    .raw_disk()
+                    .expect("private disk")
+                    .exists(&key)
+                    .await?
+            );
+            Ok::<_, laravel::Error>(key)
+        })
+        .await?;
+
+    // Run worker on web_app (which shares the local private disk in this single-host test).
+    web_app
+        .command("queue:work --queue=git --max-jobs=1 --stop-when-empty")
+        .await
+        .assert_successful();
+
+    web_app
+        .scope(async || {
+            let state = laravel::resolve::<AppState>().await?;
+            assert_eq!(GitPendingMutation::query().count().await?, 0);
+            assert!(
+                !state
+                    .form_uploads
+                    .raw_disk()
+                    .expect("private disk")
+                    .exists(&staged_key)
+                    .await?,
+                "staged >512 KiB payload must be deleted after successful GitHub API commit"
+            );
+            Ok::<_, laravel::Error>(())
+        })
+        .await?;
+
+    let reqs_after = recorded.lock().unwrap().clone();
+    let large_blob_post = reqs_after
+        .iter()
+        .rfind(|r| r.method == "POST" && r.path == "/repos/acme/fieldnotes/git/blobs")
+        .expect("large blob upload");
+    let large_blob_json: serde_json::Value = serde_json::from_str(&large_blob_post.body).unwrap();
+    let decoded_large = BASE64_STD
+        .decode(large_blob_json["content"].as_str().unwrap())
+        .unwrap();
+    assert_eq!(decoded_large.len(), large_len);
+
+    server.abort();
+    Ok(())
+}
+
+#[laravel::test]
+async fn github_api_transport_pull_request_mode_and_rebase_then_pr_conflict_recovery()
+-> laravel::Result<()> {
+    // 1. `push_mode: pull_request` with zero `.git` dir opens a PR via GitHub API.
+    let pr_ws = build_gitless_api_workspace("pull_request", "rebase_then_pr");
+    let (pr_url, _recorded, pr_server) = spawn_mock_github_api_server(std::sync::Arc::new(
+        move |req| match (req.method.as_str(), req.path.as_str()) {
+            ("GET", "/repos/acme/fieldnotes/git/ref/heads/stoke/content") => {
+                ("404 Not Found", r#"{"message":"Not Found"}"#.to_owned())
+            }
+            ("GET", "/repos/acme/fieldnotes/git/ref/heads/main") => (
+                "200 OK",
+                r#"{"ref":"refs/heads/main","object":{"sha":"main_tip_1"}}"#.to_owned(),
+            ),
+            ("GET", "/repos/acme/fieldnotes/git/commits/main_tip_1") => (
+                "200 OK",
+                r#"{"sha":"main_tip_1","tree":{"sha":"main_tree_1"},"parents":[],"message":"init"}"#
+                    .to_owned(),
+            ),
+            ("GET", "/repos/acme/fieldnotes/git/trees/main_tree_1?recursive=1") => (
+                "200 OK",
+                r#"{"sha":"main_tree_1","truncated":false,"tree":[]}"#.to_owned(),
+            ),
+            ("POST", "/repos/acme/fieldnotes/git/blobs") => {
+                ("201 Created", r#"{"sha":"pr_blob_1"}"#.to_owned())
+            }
+            ("POST", "/repos/acme/fieldnotes/git/trees") => {
+                ("201 Created", r#"{"sha":"pr_tree_1"}"#.to_owned())
+            }
+            ("POST", "/repos/acme/fieldnotes/git/commits") => {
+                ("201 Created", r#"{"sha":"pr_commit_1"}"#.to_owned())
+            }
+            ("POST", "/repos/acme/fieldnotes/git/refs") => (
+                "201 Created",
+                r#"{"ref":"refs/heads/stoke/content","object":{"sha":"pr_commit_1"}}"#.to_owned(),
+            ),
+            ("GET", p) if p.starts_with("/repos/acme/fieldnotes/pulls?") => {
+                ("200 OK", "[]".to_owned())
+            }
+            ("POST", "/repos/acme/fieldnotes/pulls") => (
+                "201 Created",
+                r#"{"number":77,"html_url":"https://github.com/acme/fieldnotes/pull/77"}"#.to_owned(),
+            ),
+            other => ("404 Not Found", format!(r#"{{"message":"unexpected {other:?}"}}"#)),
+        },
+    ))
+    .await;
+
+    let pr_app = git_api_app(
+        pr_ws.path(),
+        "sqlite::memory:",
+        &pr_url,
+        "github_pat_pr_secret_123456",
+        "sync",
+    );
+    pr_app.command("migrate --force").await.assert_successful();
+
+    pr_app
+        .scope(async || {
+            let state = laravel::resolve::<AppState>().await?;
+            write_file(
+                pr_ws.path(),
+                "content/collections/articles/pr-post.md",
+                "---\nid: 01JART000000000000000303\nblueprint: article\ntitle: PR Post\nslug: pr-post\nstatus: published\n---\nPR body.\n",
+            );
+            state
+                .auto_commit_if_enabled(
+                    &["content/collections/articles/pr-post.md".to_owned()],
+                    "articles",
+                    "create",
+                    "pr-post",
+                    &GitAuthor::new("Elena Vance", "elena@fieldnotes.dev"),
+                )
+                .await;
+
+            let runs = GitSyncRun::query().get().await?;
+            assert_eq!(runs.len(), 1);
+            assert_eq!(runs[0].status, "pr_opened");
+            assert_eq!(runs[0].pr_number, Some(77));
+            assert_eq!(
+                runs[0].pr_url.as_deref(),
+                Some("https://github.com/acme/fieldnotes/pull/77")
+            );
+            assert_eq!(GitPendingMutation::query().count().await?, 0);
+            Ok::<_, laravel::Error>(())
+        })
+        .await?;
+    pr_server.abort();
+
+    // 2. `direct` + `rebase_then_pr` conflict fallback when `main` advances on the SAME file.
+    let conflict_ws = build_gitless_api_workspace("direct", "rebase_then_pr");
+    let ref_calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let ref_calls_srv = std::sync::Arc::clone(&ref_calls);
+    let (conflict_url, _crec, conflict_server) = spawn_mock_github_api_server(std::sync::Arc::new(
+        move |req| match (req.method.as_str(), req.path.as_str()) {
+            ("GET", "/repos/acme/fieldnotes/git/ref/heads/main") => {
+                let n = ref_calls_srv.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let sha = if n == 0 { "tip_old" } else { "tip_new" };
+                ("200 OK", format!(r#"{{"ref":"refs/heads/main","object":{{"sha":"{sha}"}}}}"#))
+            }
+            ("GET", "/repos/acme/fieldnotes/git/commits/tip_old") => (
+                "200 OK",
+                r#"{"sha":"tip_old","tree":{"sha":"tree_old"},"parents":[],"message":"init"}"#
+                    .to_owned(),
+            ),
+            ("GET", "/repos/acme/fieldnotes/git/trees/tree_old?recursive=1") => (
+                "200 OK",
+                r#"{"sha":"tree_old","truncated":false,"tree":[]}"#.to_owned(),
+            ),
+            ("POST", "/repos/acme/fieldnotes/git/blobs") => {
+                ("201 Created", r#"{"sha":"blob_conflict_1"}"#.to_owned())
+            }
+            ("POST", "/repos/acme/fieldnotes/git/trees") => {
+                ("201 Created", r#"{"sha":"tree_conflict_1"}"#.to_owned())
+            }
+            ("POST", "/repos/acme/fieldnotes/git/commits") => {
+                ("201 Created", r#"{"sha":"commit_conflict_1"}"#.to_owned())
+            }
+            ("PATCH", "/repos/acme/fieldnotes/git/refs/heads/main") => (
+                "422 Unprocessable Entity",
+                r#"{"message":"Update is not a fast forward"}"#.to_owned(),
+            ),
+            ("GET", "/repos/acme/fieldnotes/compare/tip_old...tip_new") => (
+                "200 OK",
+                r#"{"files":[{"filename":"content/collections/articles/collide.md"}]}"#.to_owned(),
+            ),
+            ("POST", "/repos/acme/fieldnotes/git/refs") => (
+                "201 Created",
+                r#"{"ref":"refs/heads/stoke/content-conflict-test","object":{"sha":"commit_conflict_1"}}"#
+                    .to_owned(),
+            ),
+            ("GET", p) if p.starts_with("/repos/acme/fieldnotes/pulls?") => {
+                ("200 OK", "[]".to_owned())
+            }
+            ("POST", "/repos/acme/fieldnotes/pulls") => (
+                "201 Created",
+                r#"{"number":88,"html_url":"https://github.com/acme/fieldnotes/pull/88"}"#.to_owned(),
+            ),
+            other => ("404 Not Found", format!(r#"{{"message":"unexpected {other:?}"}}"#)),
+        },
+    ))
+    .await;
+
+    let conflict_app = git_api_app(
+        conflict_ws.path(),
+        "sqlite::memory:",
+        &conflict_url,
+        "github_pat_conflict_secret_123456",
+        "sync",
+    );
+    conflict_app
+        .command("migrate --force")
+        .await
+        .assert_successful();
+
+    conflict_app
+        .scope(async || {
+            let state = laravel::resolve::<AppState>().await?;
+            write_file(
+                conflict_ws.path(),
+                "content/collections/articles/collide.md",
+                "---\nid: 01JART000000000000000404\nblueprint: article\ntitle: Collide\nslug: collide\nstatus: published\n---\nCMS edit.\n",
+            );
+            state
+                .auto_commit_if_enabled(
+                    &["content/collections/articles/collide.md".to_owned()],
+                    "articles",
+                    "update",
+                    "collide",
+                    &GitAuthor::new("Elena Vance", "elena@fieldnotes.dev"),
+                )
+                .await;
+
+            let runs = GitSyncRun::query().get().await?;
+            assert_eq!(runs.len(), 1);
+            assert_eq!(runs[0].status, "pr_opened");
+            assert_eq!(runs[0].pr_number, Some(88));
+            let conflicted: Vec<String> = serde_json::from_str(
+                runs[0].conflicted_files.as_deref().expect("conflicted_files"),
+            )
+            .unwrap();
+            assert_eq!(conflicted, vec!["content/collections/articles/collide.md"]);
+            assert_eq!(GitPendingMutation::query().count().await?, 0);
+            Ok::<_, laravel::Error>(())
+        })
+        .await?;
+    conflict_server.abort();
+
+    Ok(())
+}

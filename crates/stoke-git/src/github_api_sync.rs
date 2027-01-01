@@ -1,0 +1,1329 @@
+//! Pure-HTTPS GitHub Git Data REST API sync backend (`T12.6`).
+//!
+//! Enables atomic multi-file commits, pull requests, and conflict recovery on ephemeral
+//! serverless containers (e.g. Laravel Cloud) with **zero `.git` directory, zero `git` binary,
+//! and zero shared disk** between web and worker pods.
+//!
+//! ## Security & Correctness Invariants
+//! - Every path is re-validated against [`validate_allowlisted_path_with_media`] BEFORE any HTTP
+//!   request is sent (never trusting SQL rows or callers blindly).
+//! - Ref updates always call [`GitHubClient::update_ref_fast_forward`] (`"force": false` hardcoded).
+//! - Unchanged blobs are skipped by comparing standard Git blob SHA-1 OIDs (`gix::objs::compute_hash`)
+//!   against the remote tree; empty/no-op commits return [`PushOutcome::UpToDate`].
+//! - Delete entries (`sha: null`) are emitted ONLY for paths verified present in `base_tree`
+//!   (avoiding GitHub HTTP 422 on non-existent deletions).
+//! - Non-fast-forward `422` conflicts honor `git.conflict_strategy` (`fail_fast`, `rebase_or_fail`,
+//!   `rebase_then_pr`) using `GET /compare/{prev}...{new}` to guarantee disjoint-path replays and
+//!   never silently overwrite concurrent remote edits.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::path::Path;
+
+use chrono::Utc;
+use serde::{Deserialize, Serialize};
+use stoke_core::config::{
+    GitAuthMethod, GitConfig, GitConflictStrategy, GitPushMode, GitTransport,
+    is_valid_git_branch_name, is_valid_git_branch_prefix, is_valid_github_repository_slug,
+};
+use ulid::Ulid;
+
+use crate::auth::sign_github_app_jwt;
+use crate::github::{GitHubTreeEntryInput, PullRequestRequest};
+use crate::remote::{
+    GitRemoteError, GitRemoteOptions, PushOutcome, RemoteConnectionTestResult,
+    invalidate_cached_iat, resolve_github_app_pem_async, resolve_https_api_token,
+};
+use crate::repo::{
+    CommitRecord, GitAuthor, GitError, GitHubRepoSlug, GitRemoteProtocol, GitSummary,
+    open_repo_exact, sanitize_commit_message, validate_allowlisted_path_lexical_with_media,
+};
+
+/// Maximum disjoint-path replay retries on concurrent non-fast-forward ref updates.
+const MAX_API_CONFLICT_RETRIES: usize = 2;
+
+/// Resolved runtime Git transport selected for a workspace.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EffectiveGitTransport {
+    /// Local `.git` working tree (`gix` reads + hardened `git` CLI writes).
+    LocalCli,
+    /// Stateless HTTPS GitHub Git Data REST API (zero `.git` / `git` CLI).
+    GithubApi,
+}
+
+impl EffectiveGitTransport {
+    /// Canonical lowercase string identifier (`"local_cli"` or `"github_api"`).
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::LocalCli => "local_cli",
+            Self::GithubApi => "github_api",
+        }
+    }
+}
+
+/// Resolves the active runtime Git transport from workspace `.git` presence and [`GitConfig`].
+#[must_use]
+pub fn resolve_effective_transport(root: &Path, git_cfg: &GitConfig) -> EffectiveGitTransport {
+    match git_cfg.transport {
+        GitTransport::LocalCli => EffectiveGitTransport::LocalCli,
+        GitTransport::GithubApi => EffectiveGitTransport::GithubApi,
+        GitTransport::Auto => {
+            if open_repo_exact(root).is_ok() {
+                EffectiveGitTransport::LocalCli
+            } else if git_cfg
+                .repository
+                .as_deref()
+                .is_some_and(|r| !r.trim().is_empty())
+            {
+                EffectiveGitTransport::GithubApi
+            } else {
+                EffectiveGitTransport::LocalCli
+            }
+        }
+    }
+}
+
+/// Parses and validates a `git.repository` `"owner/repo"` slug into [`GitHubRepoSlug`].
+pub fn parse_github_repo_slug(raw: &str) -> Result<GitHubRepoSlug, GitRemoteError> {
+    let trimmed = raw.trim();
+    if !is_valid_github_repository_slug(trimmed) {
+        return Err(GitRemoteError::AuthNotConfigured {
+            method: "github_api".to_owned(),
+            reason: format!(
+                "invalid git.repository '{trimmed}' (expected 'owner/repo')"
+            ),
+        });
+    }
+    let (owner, repo) = trimmed
+        .split_once('/')
+        .expect("validated slug contains exactly one '/'");
+    Ok(GitHubRepoSlug {
+        owner: owner.to_owned(),
+        repo: repo.to_owned(),
+    })
+}
+
+/// File-level operation applied inside an atomic GitHub Git Data API commit.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ApiFileChange {
+    /// Create or update the file with exact raw bytes.
+    Upsert { bytes: Vec<u8> },
+    /// Remove the file from the repository tree (skipped cleanly if already absent on remote).
+    Delete,
+}
+
+/// Single allowlisted file mutation passed to [`sync_via_github_api`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ApiFileMutation {
+    pub path: String,
+    pub change: ApiFileChange,
+}
+
+/// Inputs for an atomic multi-file GitHub Git Data API commit/push/PR operation.
+#[derive(Debug, Clone)]
+pub struct ApiSyncRequest {
+    pub mutations: Vec<ApiFileMutation>,
+    pub message: String,
+    pub author: GitAuthor,
+    pub committer: Option<GitAuthor>,
+    pub allowed_media_prefix: Option<String>,
+    pub push_mode_override: Option<GitPushMode>,
+}
+
+/// Computes the standard Git blob SHA-1 OID hex string (`sha1("blob <len>\0<bytes>")`) using
+/// `gix` so unchanged files skip redundant GitHub blob uploads cleanly.
+#[must_use]
+pub fn compute_git_blob_sha1_hex(bytes: &[u8]) -> String {
+    gix::objs::compute_hash(gix::hash::Kind::Sha1, gix::objs::Kind::Blob, bytes)
+        .expect("in-memory sha1 blob hashing cannot fail")
+        .to_hex()
+        .to_string()
+}
+
+fn require_api_repo_and_auth(opts: &GitRemoteOptions) -> Result<GitHubRepoSlug, GitRemoteError> {
+    if opts.git_config.auth.method == GitAuthMethod::SshDeployKey {
+        return Err(GitRemoteError::AuthNotConfigured {
+            method: "ssh_deploy_key".to_owned(),
+            reason: "SSH deploy keys cannot be used with `git.transport: github_api`; use `github_app` or `pat`"
+                .to_owned(),
+        });
+    }
+    if opts.git_config.auth.method == GitAuthMethod::None {
+        return Err(GitRemoteError::AuthNotConfigured {
+            method: "none".to_owned(),
+            reason: "git.transport 'github_api' requires github_app or pat authentication"
+                .to_owned(),
+        });
+    }
+    let raw_repo = opts
+        .git_config
+        .repository
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| GitRemoteError::AuthNotConfigured {
+            method: "github_api".to_owned(),
+            reason: "git.repository ('owner/repo') must be configured for github_api transport"
+                .to_owned(),
+        })?;
+    parse_github_repo_slug(raw_repo)
+}
+
+/// Resolves the committer identity for API mode (`bot_name`/`bot_email` -> GitHub App `/app` bot
+/// identity -> fallback `None` so GitHub uses the commit author/token identity).
+pub async fn resolve_committer_identity_api(opts: &GitRemoteOptions) -> Option<GitAuthor> {
+    let auth = &opts.git_config.auth;
+    if let (Some(name), Some(email)) = (auth.bot_name.as_deref(), auth.bot_email.as_deref()) {
+        return Some(GitAuthor::new(name, email).sanitized());
+    }
+    if auth.method == GitAuthMethod::GithubApp
+        && let (Some(app_id), Some(inst_id)) = (
+            auth.github_app_id.as_deref(),
+            auth.github_installation_id.as_deref(),
+        )
+        && let Ok(client) = opts.github_client()
+        && let Ok(pem) = resolve_github_app_pem_async(&opts.secrets).await
+        && let Ok(jwt) = sign_github_app_jwt(app_id, &pem, Utc::now().timestamp())
+    {
+        let iat = client
+            .mint_installation_token(&jwt, inst_id)
+            .await
+            .ok()
+            .map(|t| t.token);
+        if let Ok(bot) = client.resolve_app_bot_identity(&jwt, iat.as_deref()).await {
+            return Some(bot.sanitized());
+        }
+    }
+    None
+}
+
+/// Executes an atomic multi-file commit and fast-forward ref update (or Pull Request) purely over
+/// GitHub's Git Data REST API.
+pub async fn sync_via_github_api(
+    opts: &GitRemoteOptions,
+    req: &ApiSyncRequest,
+) -> Result<PushOutcome, GitRemoteError> {
+    let repo = require_api_repo_and_auth(opts)?;
+
+    // Validate branch names & prefix before touching network.
+    let base_branch = opts.git_config.branch.trim();
+    if !is_valid_git_branch_name(base_branch) {
+        return Err(GitRemoteError::InvalidBranch {
+            branch: base_branch.to_owned(),
+            reason: "invalid base branch name".to_owned(),
+        });
+    }
+    let effective_push_mode = req.push_mode_override.unwrap_or(opts.git_config.push_mode);
+    let target_branch = if effective_push_mode == GitPushMode::PullRequest {
+        let pr_branch = opts.git_config.pr_branch.trim();
+        if !is_valid_git_branch_name(pr_branch) || pr_branch == base_branch {
+            return Err(GitRemoteError::InvalidBranch {
+                branch: pr_branch.to_owned(),
+                reason: "pull_request mode requires a valid git.pr_branch distinct from git.branch"
+                    .to_owned(),
+            });
+        }
+        pr_branch
+    } else {
+        base_branch
+    };
+    if !is_valid_git_branch_prefix(&opts.git_config.pr_branch_prefix) {
+        return Err(GitRemoteError::InvalidBranch {
+            branch: opts.git_config.pr_branch_prefix.clone(),
+            reason: "invalid git.pr_branch_prefix".to_owned(),
+        });
+    }
+
+    // Re-validate EVERY path fail-closed before any HTTP call and coalesce duplicates (last wins).
+    let mut coalesced: BTreeMap<String, ApiFileChange> = BTreeMap::new();
+    for mutation in &req.mutations {
+        let normalized = validate_allowlisted_path_lexical_with_media(
+            &mutation.path,
+            req.allowed_media_prefix.as_deref(),
+        )
+        .map_err(GitRemoteError::Local)?;
+        coalesced.insert(normalized, mutation.change.clone());
+    }
+
+    let clean_message = sanitize_commit_message(&req.message).map_err(GitRemoteError::Local)?;
+    let clean_author = req.author.sanitized();
+    let clean_committer = req.committer.as_ref().map(GitAuthor::sanitized);
+
+    // Execute with one transparent cached-IAT retry if GitHub returns 401 on a revoked token.
+    let (token, was_cached) = resolve_https_api_token(opts).await?;
+    match sync_via_github_api_with_token(
+        opts,
+        &repo,
+        &token,
+        base_branch,
+        target_branch,
+        effective_push_mode,
+        &coalesced,
+        &clean_message,
+        &clean_author,
+        clean_committer.as_ref(),
+    )
+    .await
+    {
+        Err(GitRemoteError::AuthFailed { .. }) if was_cached => {
+            invalidate_cached_iat(opts).await;
+            let (fresh_token, _) = resolve_https_api_token(opts).await?;
+            sync_via_github_api_with_token(
+                opts,
+                &repo,
+                &fresh_token,
+                base_branch,
+                target_branch,
+                effective_push_mode,
+                &coalesced,
+                &clean_message,
+                &clean_author,
+                clean_committer.as_ref(),
+            )
+            .await
+        }
+        other => other,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn sync_via_github_api_with_token(
+    opts: &GitRemoteOptions,
+    repo: &GitHubRepoSlug,
+    token: &str,
+    base_branch: &str,
+    target_branch: &str,
+    push_mode: GitPushMode,
+    coalesced: &BTreeMap<String, ApiFileChange>,
+    message: &str,
+    author: &GitAuthor,
+    committer: Option<&GitAuthor>,
+) -> Result<PushOutcome, GitRemoteError> {
+    let client = opts.github_client()?;
+    let remote_label = repo.full_name();
+
+    if coalesced.is_empty() {
+        let head_hash = client
+            .get_ref(token, repo, target_branch)
+            .await?
+            .unwrap_or_default();
+        return Ok(PushOutcome::UpToDate {
+            remote: remote_label,
+            branch: target_branch.to_owned(),
+            head_hash,
+        });
+    }
+
+    // Cache uploaded blob SHAs keyed by local Git blob SHA-1 OID so conflict retries never re-upload.
+    let mut uploaded_blobs: HashMap<String, String> = HashMap::new();
+    let mutated_paths: BTreeSet<String> = coalesced.keys().cloned().collect();
+
+    let mut attempt = 0usize;
+    loop {
+        let (tip_sha, branch_is_new) = match client.get_ref(token, repo, target_branch).await? {
+            Some(sha) => (sha, false),
+            None if push_mode == GitPushMode::PullRequest => {
+                let base_tip = client
+                    .get_ref(token, repo, base_branch)
+                    .await?
+                    .ok_or_else(|| GitRemoteError::GitHubApi {
+                        status: Some(404),
+                        message: format!(
+                            "base branch '{base_branch}' was not found on repository '{remote_label}'"
+                        ),
+                    })?;
+                (base_tip, true)
+            }
+            None => {
+                return Err(GitRemoteError::GitHubApi {
+                    status: Some(404),
+                    message: format!(
+                        "target branch '{target_branch}' was not found on repository '{remote_label}'"
+                    ),
+                });
+            }
+        };
+
+        let tip_commit = client.get_commit(token, repo, &tip_sha).await?;
+        let base_tree_sha = tip_commit.tree_sha;
+        let remote_tree = client
+            .get_tree_recursive(token, repo, &base_tree_sha)
+            .await?;
+
+        let mut remote_blobs: HashMap<String, String> =
+            HashMap::with_capacity(remote_tree.tree.len());
+        for entry in &remote_tree.tree {
+            if entry.entry_type == "blob" {
+                remote_blobs.insert(entry.path.clone(), entry.sha.clone());
+            }
+        }
+
+        let mut tree_entries: Vec<GitHubTreeEntryInput> = Vec::new();
+        for (path, change) in coalesced {
+            match change {
+                ApiFileChange::Upsert { bytes } => {
+                    let local_oid = compute_git_blob_sha1_hex(bytes);
+                    if remote_blobs.get(path).map(String::as_str) == Some(local_oid.as_str()) {
+                        // Content already identical on remote; skip blob upload & tree entry.
+                        continue;
+                    }
+                    let blob_sha = if let Some(cached_sha) = uploaded_blobs.get(&local_oid) {
+                        cached_sha.clone()
+                    } else {
+                        let created = client.create_blob_base64(token, repo, bytes).await?;
+                        uploaded_blobs.insert(local_oid, created.clone());
+                        created
+                    };
+                    tree_entries.push(GitHubTreeEntryInput {
+                        path: path.clone(),
+                        sha: Some(blob_sha),
+                    });
+                }
+                ApiFileChange::Delete => {
+                    // GitHub returns 422 if `sha: null` targets a path absent from `base_tree`.
+                    let exists_on_remote = if remote_blobs.contains_key(path) {
+                        true
+                    } else if remote_tree.truncated {
+                        client.path_exists_at_ref(token, repo, path, &tip_sha).await?
+                    } else {
+                        false
+                    };
+                    if exists_on_remote {
+                        tree_entries.push(GitHubTreeEntryInput {
+                            path: path.clone(),
+                            sha: None,
+                        });
+                    }
+                }
+            }
+        }
+
+        if tree_entries.is_empty() {
+            return Ok(PushOutcome::UpToDate {
+                remote: remote_label,
+                branch: target_branch.to_owned(),
+                head_hash: tip_sha,
+            });
+        }
+
+        let new_tree_sha = client
+            .create_tree(token, repo, &base_tree_sha, &tree_entries)
+            .await?;
+        if new_tree_sha == base_tree_sha {
+            return Ok(PushOutcome::UpToDate {
+                remote: remote_label,
+                branch: target_branch.to_owned(),
+                head_hash: tip_sha,
+            });
+        }
+
+        let new_commit_sha = client
+            .create_commit(
+                token,
+                repo,
+                message,
+                &new_tree_sha,
+                std::slice::from_ref(&tip_sha),
+                author,
+                committer,
+                Utc::now(),
+            )
+            .await?;
+
+        let update_res = if branch_is_new {
+            client
+                .create_ref(token, repo, target_branch, &new_commit_sha)
+                .await
+        } else {
+            client
+                .update_ref_fast_forward(token, repo, target_branch, &new_commit_sha)
+                .await
+        };
+
+        match update_res {
+            Ok(()) => {
+                if push_mode == GitPushMode::PullRequest {
+                    let title = opts.pr_title.clone().unwrap_or_else(|| {
+                        message
+                            .lines()
+                            .next()
+                            .unwrap_or("Stoke CMS content update")
+                            .to_owned()
+                    });
+                    let body = opts.pr_body.clone().unwrap_or_else(|| {
+                        format!(
+                            "Automated content sync from Stoke CMS ({} file(s)).\n\n{}",
+                            tree_entries.len(),
+                            message
+                        )
+                    });
+                    let pr = client
+                        .create_or_update_pull_request(
+                            token,
+                            &PullRequestRequest {
+                                repo: repo.clone(),
+                                head_branch: target_branch.to_owned(),
+                                base_branch: base_branch.to_owned(),
+                                title,
+                                body,
+                                draft: opts.git_config.pr_draft,
+                            },
+                        )
+                        .await?;
+                    return Ok(PushOutcome::PullRequestOpened {
+                        remote: remote_label,
+                        branch: target_branch.to_owned(),
+                        target_branch: base_branch.to_owned(),
+                        head_hash: new_commit_sha,
+                        commits_pushed: 1,
+                        pr_url: pr.html_url,
+                        pr_number: pr.number,
+                        created: pr.created,
+                        is_conflict_fallback: false,
+                        conflicted_files: Vec::new(),
+                    });
+                }
+
+                return Ok(PushOutcome::Pushed {
+                    remote: remote_label,
+                    branch: target_branch.to_owned(),
+                    head_hash: new_commit_sha,
+                    commits_pushed: 1,
+                });
+            }
+            Err(GitRemoteError::NonFastForward { message: nff_msg, .. }) => {
+                match opts.git_config.conflict_strategy {
+                    GitConflictStrategy::FailFast => {
+                        return Err(GitRemoteError::NonFastForward {
+                            branch: target_branch.to_owned(),
+                            message: nff_msg,
+                        });
+                    }
+                    GitConflictStrategy::RebaseOrFail | GitConflictStrategy::RebaseThenPr => {
+                        let new_tip = client.get_ref(token, repo, target_branch).await?;
+                        let overlapping = if let Some(ref latest_tip) = new_tip {
+                            let remote_changed = client
+                                .compare_changed_files(token, repo, &tip_sha, latest_tip)
+                                .await?;
+                            remote_changed
+                                .into_iter()
+                                .filter(|p| mutated_paths.contains(p))
+                                .collect::<Vec<_>>()
+                        } else {
+                            Vec::new()
+                        };
+
+                        if !overlapping.is_empty() {
+                            if opts.git_config.conflict_strategy == GitConflictStrategy::RebaseThenPr
+                            {
+                                return open_api_conflict_pr(
+                                    &client,
+                                    opts,
+                                    repo,
+                                    token,
+                                    base_branch,
+                                    &new_commit_sha,
+                                    &overlapping,
+                                    message,
+                                )
+                                .await;
+                            }
+                            return Err(GitRemoteError::RebaseConflict {
+                                branch: target_branch.to_owned(),
+                                conflicted_files: overlapping,
+                                message: "remote branch concurrently modified overlapping content file(s)"
+                                    .to_owned(),
+                            });
+                        }
+
+                        if attempt < MAX_API_CONFLICT_RETRIES {
+                            attempt += 1;
+                            continue;
+                        }
+
+                        if opts.git_config.conflict_strategy == GitConflictStrategy::RebaseThenPr {
+                            return open_api_conflict_pr(
+                                &client,
+                                opts,
+                                repo,
+                                token,
+                                base_branch,
+                                &new_commit_sha,
+                                &[],
+                                message,
+                            )
+                            .await;
+                        }
+
+                        return Err(GitRemoteError::NonFastForward {
+                            branch: target_branch.to_owned(),
+                            message: format!(
+                                "remote branch '{target_branch}' continued advancing after {MAX_API_CONFLICT_RETRIES} retries: {nff_msg}"
+                            ),
+                        });
+                    }
+                }
+            }
+            Err(err) => return Err(err),
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn open_api_conflict_pr(
+    client: &crate::github::GitHubClient,
+    opts: &GitRemoteOptions,
+    repo: &GitHubRepoSlug,
+    token: &str,
+    base_branch: &str,
+    commit_sha: &str,
+    conflicted_files: &[String],
+    commit_message: &str,
+) -> Result<PushOutcome, GitRemoteError> {
+    let prefix = opts.git_config.pr_branch_prefix.trim_end_matches('/');
+    let conflict_branch = if prefix.is_empty() {
+        format!("conflict-{}", Ulid::generate().to_string().to_lowercase())
+    } else {
+        format!(
+            "{prefix}/conflict-{}",
+            Ulid::generate().to_string().to_lowercase()
+        )
+    };
+    client
+        .create_ref(token, repo, &conflict_branch, commit_sha)
+        .await?;
+
+    let mut body = format!(
+        "Stoke CMS opened this conflict-recovery Pull Request because `{base_branch}` advanced concurrently while syncing content.\n\n### Commit\n{commit_message}\n"
+    );
+    if !conflicted_files.is_empty() {
+        body.push_str("\n### Conflicting file(s)\n");
+        for f in conflicted_files {
+            body.push_str(&format!("- `{f}`\n"));
+        }
+    }
+    let title = opts
+        .pr_title
+        .clone()
+        .unwrap_or_else(|| format!("Stoke CMS conflict recovery ({base_branch})"));
+    let pr = client
+        .create_or_update_pull_request(
+            token,
+            &PullRequestRequest {
+                repo: repo.clone(),
+                head_branch: conflict_branch.clone(),
+                base_branch: base_branch.to_owned(),
+                title,
+                body,
+                draft: opts.git_config.pr_draft,
+            },
+        )
+        .await?;
+
+    Ok(PushOutcome::PullRequestOpened {
+        remote: repo.full_name(),
+        branch: conflict_branch,
+        target_branch: base_branch.to_owned(),
+        head_hash: commit_sha.to_owned(),
+        commits_pushed: 1,
+        pr_url: pr.html_url,
+        pr_number: pr.number,
+        created: pr.created,
+        is_conflict_fallback: true,
+        conflicted_files: conflicted_files.to_vec(),
+    })
+}
+
+/// Verifies GitHub API reachability, repository push permissions, and target branch existence
+/// without requiring any local `.git` repository.
+pub async fn test_remote_connection_api(
+    opts: &GitRemoteOptions,
+) -> Result<RemoteConnectionTestResult, GitRemoteError> {
+    let repo = require_api_repo_and_auth(opts)?;
+    let branch = opts.git_config.branch.trim();
+    if !is_valid_git_branch_name(branch) {
+        return Err(GitRemoteError::InvalidBranch {
+            branch: branch.to_owned(),
+            reason: "invalid git.branch name".to_owned(),
+        });
+    }
+
+    let client = opts.github_client()?;
+    let (token, was_cached) = resolve_https_api_token(opts).await?;
+    let info_res = client.test_connection(&token, &repo).await;
+    let (token, info) = match info_res {
+        Ok(info) => (token, info),
+        Err(GitRemoteError::AuthFailed { .. }) if was_cached => {
+            invalidate_cached_iat(opts).await;
+            let (fresh, _) = resolve_https_api_token(opts).await?;
+            let info = client.test_connection(&fresh, &repo).await?;
+            (fresh, info)
+        }
+        Err(err) => return Err(err),
+    };
+
+    if !info.can_push {
+        return Err(GitRemoteError::AuthFailed {
+            message: format!(
+                "authenticated credentials lack push (Contents: Read and write) access to '{}'",
+                info.full_name
+            ),
+        });
+    }
+
+    let branch_exists = client.get_ref(&token, &repo, branch).await?.is_some();
+    let msg = if branch_exists {
+        format!(
+            "Connected to {} via GitHub API (branch '{branch}' ready).",
+            info.full_name
+        )
+    } else {
+        format!(
+            "Connected to {} via GitHub API, but branch '{branch}' does not exist yet.",
+            info.full_name
+        )
+    };
+
+    Ok(RemoteConnectionTestResult {
+        ok: true,
+        remote: info.full_name.clone(),
+        remote_url: info.html_url.clone(),
+        protocol: GitRemoteProtocol::Https,
+        auth_method: opts.git_config.auth.method.as_str().to_owned(),
+        branch_exists_on_remote: branch_exists,
+        github: Some(info),
+        message: msg,
+    })
+}
+
+/// Fetches recent commit history from GitHub REST API for `/cp/git` when `.git` is absent.
+pub async fn list_commits_api(
+    opts: &GitRemoteOptions,
+    limit: usize,
+) -> Result<Vec<CommitRecord>, GitRemoteError> {
+    let repo = require_api_repo_and_auth(opts)?;
+    let branch = opts.git_config.branch.trim();
+    let client = opts.github_client()?;
+    let (token, was_cached) = resolve_https_api_token(opts).await?;
+    match client.list_commits(&token, &repo, branch, limit).await {
+        Err(GitRemoteError::AuthFailed { .. }) if was_cached => {
+            invalidate_cached_iat(opts).await;
+            let (fresh, _) = resolve_https_api_token(opts).await?;
+            client.list_commits(&fresh, &repo, branch, limit).await
+        }
+        other => other,
+    }
+}
+
+/// Builds a [`GitSummary`] for API-only workspaces (`is_repo: false`) without touching `.git`.
+pub async fn summary_api(opts: &GitRemoteOptions, pending_count: usize) -> GitSummary {
+    let branch = if opts.git_config.branch.trim().is_empty() {
+        "main".to_owned()
+    } else {
+        opts.git_config.branch.trim().to_owned()
+    };
+    let latest = list_commits_api(opts, 1)
+        .await
+        .ok()
+        .and_then(|mut list| list.drain(..).next());
+    GitSummary {
+        is_repo: false,
+        branch,
+        detached: false,
+        unborn: false,
+        ahead: pending_count,
+        behind: 0,
+        has_upstream: true,
+        changed_count: pending_count,
+        last_commit_at: latest.as_ref().map(|c| c.committed_at),
+        last_commit_author: latest.map(|c| c.author_name),
+        synced_label: if pending_count > 0 {
+            format!("{pending_count} pending (GitHub API)")
+        } else {
+            "GitHub API".to_owned()
+        },
+    }
+}
+
+/// Maps a local `GitError` check helper for non-allowlisted paths.
+#[allow(dead_code)]
+fn _assert_disallowed_error_variant(err: &GitRemoteError) -> bool {
+    matches!(err, GitRemoteError::Local(GitError::DisallowedPath { .. }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::auth::{GitAuthSecrets, InstallationTokenCache};
+    use crate::github::GitHubClient;
+    use std::sync::{Arc, Mutex};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    #[derive(Debug, Clone)]
+    struct RecordedReq {
+        method: String,
+        path: String,
+        body: String,
+    }
+
+    type MockHandler =
+        Arc<dyn Fn(&RecordedReq) -> (&'static str, String) + Send + Sync + 'static>;
+
+    async fn spawn_mock_github_api(
+        handler: MockHandler,
+    ) -> (String, Arc<Mutex<Vec<RecordedReq>>>, tokio::task::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let recorded = Arc::new(Mutex::new(Vec::<RecordedReq>::new()));
+        let recorded_clone = Arc::clone(&recorded);
+
+        let handle = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let handler = Arc::clone(&handler);
+                let recorded = Arc::clone(&recorded_clone);
+                tokio::spawn(async move {
+                    let mut raw = Vec::new();
+                    let mut chunk = [0u8; 4096];
+                    let header_end;
+                    loop {
+                        let n = sock.read(&mut chunk).await.unwrap_or(0);
+                        if n == 0 {
+                            return;
+                        }
+                        raw.extend_from_slice(&chunk[..n]);
+                        if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                            header_end = pos + 4;
+                            break;
+                        }
+                    }
+                    let head_str = String::from_utf8_lossy(&raw[..header_end]).into_owned();
+                    let mut content_length = 0usize;
+                    for line in head_str.lines() {
+                        if let Some((k, v)) = line.split_once(':')
+                            && k.trim().eq_ignore_ascii_case("content-length")
+                        {
+                            content_length = v.trim().parse().unwrap_or(0);
+                        }
+                    }
+                    while raw.len() < header_end + content_length {
+                        let n = sock.read(&mut chunk).await.unwrap_or(0);
+                        if n == 0 {
+                            break;
+                        }
+                        raw.extend_from_slice(&chunk[..n]);
+                    }
+                    let first_line = head_str.lines().next().unwrap_or("");
+                    let mut parts = first_line.split_whitespace();
+                    let method = parts.next().unwrap_or("").to_owned();
+                    let path = parts.next().unwrap_or("").to_owned();
+                    let body = String::from_utf8_lossy(&raw[header_end..]).into_owned();
+                    let req = RecordedReq { method, path, body };
+                    recorded.lock().unwrap().push(req.clone());
+
+                    let (status, resp_body) = handler(&req);
+                    let resp = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                        resp_body.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+        (format!("http://127.0.0.1:{}", addr.port()), recorded, handle)
+    }
+
+    fn base_api_opts(base_url: &str, token: &str) -> GitRemoteOptions {
+        let mut cfg = GitConfig {
+            enabled: true,
+            transport: GitTransport::GithubApi,
+            repository: Some("acme/fieldnotes".to_owned()),
+            branch: "main".to_owned(),
+            ..GitConfig::default()
+        };
+        cfg.auth.method = GitAuthMethod::Pat;
+        let token_owned = token.to_owned();
+        let secrets = GitAuthSecrets::from_env_lookup(|k| {
+            (k == crate::auth::ENV_GIT_TOKEN).then(|| token_owned.clone())
+        });
+        let mut opts = GitRemoteOptions::new(cfg, secrets, InstallationTokenCache::new());
+        opts.github_client_override = Some(GitHubClient::for_loopback_test(base_url).unwrap());
+        opts
+    }
+
+    #[tokio::test]
+    async fn atomic_upsert_delete_skips_absent_and_unchanged_and_enforces_force_false() {
+        let unchanged_bytes = b"---\ntitle: Unchanged\n---\nSame\n";
+        let unchanged_oid = compute_git_blob_sha1_hex(unchanged_bytes);
+        let unchanged_oid_for_srv = unchanged_oid.clone();
+
+        let (base_url, recorded, server) = spawn_mock_github_api(Arc::new(move |req| {
+            match (req.method.as_str(), req.path.as_str()) {
+                ("GET", "/repos/acme/fieldnotes/git/ref/heads/main") => (
+                    "200 OK",
+                    r#"{"ref":"refs/heads/main","object":{"sha":"tip_sha_1"}}"#.to_owned(),
+                ),
+                ("GET", "/repos/acme/fieldnotes/git/commits/tip_sha_1") => (
+                    "200 OK",
+                    r#"{"sha":"tip_sha_1","tree":{"sha":"tree_sha_1"},"parents":[],"message":"init"}"#
+                        .to_owned(),
+                ),
+                ("GET", "/repos/acme/fieldnotes/git/trees/tree_sha_1?recursive=1") => (
+                    "200 OK",
+                    format!(
+                        r#"{{"sha":"tree_sha_1","truncated":false,"tree":[
+                          {{"path":"content/collections/pages/keep.md","mode":"100644","type":"blob","sha":"{unchanged_oid_for_srv}"}},
+                          {{"path":"content/collections/pages/old.md","mode":"100644","type":"blob","sha":"old_blob_sha"}}
+                        ]}}"#
+                    ),
+                ),
+                ("POST", "/repos/acme/fieldnotes/git/blobs") => {
+                    ("201 Created", r#"{"sha":"new_blob_sha_1"}"#.to_owned())
+                }
+                ("POST", "/repos/acme/fieldnotes/git/trees") => {
+                    ("201 Created", r#"{"sha":"tree_sha_2"}"#.to_owned())
+                }
+                ("POST", "/repos/acme/fieldnotes/git/commits") => {
+                    ("201 Created", r#"{"sha":"commit_sha_2"}"#.to_owned())
+                }
+                ("PATCH", "/repos/acme/fieldnotes/git/refs/heads/main") => {
+                    ("200 OK", r#"{"ref":"refs/heads/main","object":{"sha":"commit_sha_2"}}"#.to_owned())
+                }
+                other => ("404 Not Found", format!(r#"{{"message":"unexpected {other:?}"}}"#)),
+            }
+        }))
+        .await;
+
+        let opts = base_api_opts(&base_url, "ghp_super_secret_token_12345");
+        let req = ApiSyncRequest {
+            mutations: vec![
+                // Unchanged file -> skipped (no blob upload!)
+                ApiFileMutation {
+                    path: "content/collections/pages/keep.md".to_owned(),
+                    change: ApiFileChange::Upsert {
+                        bytes: unchanged_bytes.to_vec(),
+                    },
+                },
+                // New file -> uploaded + added to tree
+                ApiFileMutation {
+                    path: "content/collections/pages/new.md".to_owned(),
+                    change: ApiFileChange::Upsert {
+                        bytes: b"---\ntitle: New\n---\nHello\n".to_vec(),
+                    },
+                },
+                // Existing remote file -> deleted (`sha: null`)
+                ApiFileMutation {
+                    path: "content/collections/pages/old.md".to_owned(),
+                    change: ApiFileChange::Delete,
+                },
+                // Absent remote file -> skipped cleanly (zero 422!)
+                ApiFileMutation {
+                    path: "content/collections/pages/never-existed.md".to_owned(),
+                    change: ApiFileChange::Delete,
+                },
+            ],
+            message: "content(pages): update 2 files\n\nCo-authored-by: Maya Lin <maya@fieldnotes.dev>"
+                .to_owned(),
+            author: GitAuthor::new("Theo Brennan", "theo@fieldnotes.dev"),
+            committer: Some(GitAuthor::new("stoke-cms[bot]", "42+stoke-cms[bot]@users.noreply.github.com")),
+            allowed_media_prefix: None,
+            push_mode_override: None,
+        };
+
+        let outcome = sync_via_github_api(&opts, &req).await.expect("atomic API commit succeeds");
+        assert_eq!(
+            outcome,
+            PushOutcome::Pushed {
+                remote: "acme/fieldnotes".to_owned(),
+                branch: "main".to_owned(),
+                head_hash: "commit_sha_2".to_owned(),
+                commits_pushed: 1,
+            }
+        );
+
+        let reqs = recorded.lock().unwrap().clone();
+        // Exactly ONE blob upload (for new.md; keep.md skipped by OID match).
+        let blob_posts: Vec<_> = reqs
+            .iter()
+            .filter(|r| r.method == "POST" && r.path.ends_with("/git/blobs"))
+            .collect();
+        assert_eq!(blob_posts.len(), 1);
+
+        // Tree payload has new.md (upsert) and old.md (sha: null), NEVER never-existed.md or keep.md.
+        let tree_post = reqs
+            .iter()
+            .find(|r| r.method == "POST" && r.path.ends_with("/git/trees"))
+            .unwrap();
+        let tree_json: serde_json::Value = serde_json::from_str(&tree_post.body).unwrap();
+        let entries = tree_json["tree"].as_array().unwrap();
+        assert_eq!(entries.len(), 2);
+        assert!(entries.iter().any(|e| e["path"] == "content/collections/pages/new.md" && e["sha"] == "new_blob_sha_1"));
+        assert!(entries.iter().any(|e| e["path"] == "content/collections/pages/old.md" && e["sha"].is_null()));
+
+        // Commit preserves author, committer, and Co-authored-by trailer.
+        let commit_post = reqs
+            .iter()
+            .find(|r| r.method == "POST" && r.path.ends_with("/git/commits"))
+            .unwrap();
+        let commit_json: serde_json::Value = serde_json::from_str(&commit_post.body).unwrap();
+        assert_eq!(commit_json["author"]["name"], "Theo Brennan");
+        assert_eq!(commit_json["committer"]["name"], "stoke-cms[bot]");
+        assert!(commit_json["message"].as_str().unwrap().contains("Co-authored-by: Maya Lin"));
+
+        // Ref update MUST hardcode `"force": false`.
+        let patch_ref = reqs
+            .iter()
+            .find(|r| r.method == "PATCH" && r.path.ends_with("/git/refs/heads/main"))
+            .unwrap();
+        let patch_json: serde_json::Value = serde_json::from_str(&patch_ref.body).unwrap();
+        assert_eq!(patch_json["force"], serde_json::json!(false));
+        assert_eq!(patch_json["sha"], "commit_sha_2");
+
+        // All-unchanged request returns UpToDate with ZERO commits created.
+        let noop_req = ApiSyncRequest {
+            mutations: vec![
+                ApiFileMutation {
+                    path: "content/collections/pages/keep.md".to_owned(),
+                    change: ApiFileChange::Upsert {
+                        bytes: unchanged_bytes.to_vec(),
+                    },
+                },
+                ApiFileMutation {
+                    path: "content/collections/pages/never-existed.md".to_owned(),
+                    change: ApiFileChange::Delete,
+                },
+            ],
+            message: "noop".to_owned(),
+            author: GitAuthor::stoke_default(),
+            committer: None,
+            allowed_media_prefix: None,
+            push_mode_override: None,
+        };
+        let noop_outcome = sync_via_github_api(&opts, &noop_req).await.unwrap();
+        assert!(matches!(noop_outcome, PushOutcome::UpToDate { .. }));
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn pull_request_mode_creates_missing_pr_branch_and_opens_pr() {
+        let (base_url, recorded, server) = spawn_mock_github_api(Arc::new(move |req| {
+            match (req.method.as_str(), req.path.as_str()) {
+                ("GET", "/repos/acme/fieldnotes/git/ref/heads/stoke/content") => {
+                    ("404 Not Found", r#"{"message":"Not Found"}"#.to_owned())
+                }
+                ("GET", "/repos/acme/fieldnotes/git/ref/heads/main") => (
+                    "200 OK",
+                    r#"{"ref":"refs/heads/main","object":{"sha":"main_tip"}}"#.to_owned(),
+                ),
+                ("GET", "/repos/acme/fieldnotes/git/commits/main_tip") => (
+                    "200 OK",
+                    r#"{"sha":"main_tip","tree":{"sha":"main_tree"},"parents":[],"message":"init"}"#
+                        .to_owned(),
+                ),
+                ("GET", "/repos/acme/fieldnotes/git/trees/main_tree?recursive=1") => (
+                    "200 OK",
+                    r#"{"sha":"main_tree","truncated":false,"tree":[]}"#.to_owned(),
+                ),
+                ("POST", "/repos/acme/fieldnotes/git/blobs") => {
+                    ("201 Created", r#"{"sha":"pr_blob_1"}"#.to_owned())
+                }
+                ("POST", "/repos/acme/fieldnotes/git/trees") => {
+                    ("201 Created", r#"{"sha":"pr_tree_1"}"#.to_owned())
+                }
+                ("POST", "/repos/acme/fieldnotes/git/commits") => {
+                    ("201 Created", r#"{"sha":"pr_commit_1"}"#.to_owned())
+                }
+                ("POST", "/repos/acme/fieldnotes/git/refs") => {
+                    ("201 Created", r#"{"ref":"refs/heads/stoke/content","object":{"sha":"pr_commit_1"}}"#.to_owned())
+                }
+                ("GET", p) if p.starts_with("/repos/acme/fieldnotes/pulls?") => {
+                    ("200 OK", "[]".to_owned())
+                }
+                ("POST", "/repos/acme/fieldnotes/pulls") => (
+                    "201 Created",
+                    r#"{"number":42,"html_url":"https://github.com/acme/fieldnotes/pull/42"}"#
+                        .to_owned(),
+                ),
+                other => ("404 Not Found", format!(r#"{{"message":"unexpected {other:?}"}}"#)),
+            }
+        }))
+        .await;
+
+        let mut opts = base_api_opts(&base_url, "ghp_secret_pr_token");
+        opts.git_config.push_mode = GitPushMode::PullRequest;
+        opts.git_config.pr_branch = "stoke/content".to_owned();
+
+        let outcome = sync_via_github_api(
+            &opts,
+            &ApiSyncRequest {
+                mutations: vec![ApiFileMutation {
+                    path: "content/collections/pages/hello.md".to_owned(),
+                    change: ApiFileChange::Upsert {
+                        bytes: b"hello".to_vec(),
+                    },
+                }],
+                message: "content(pages): create hello".to_owned(),
+                author: GitAuthor::stoke_default(),
+                committer: None,
+                allowed_media_prefix: None,
+                push_mode_override: None,
+            },
+        )
+        .await
+        .expect("PR branch creation + PR open should succeed");
+
+        match outcome {
+            PushOutcome::PullRequestOpened {
+                branch,
+                target_branch,
+                pr_number,
+                is_conflict_fallback,
+                ..
+            } => {
+                assert_eq!(branch, "stoke/content");
+                assert_eq!(target_branch, "main");
+                assert_eq!(pr_number, 42);
+                assert!(!is_conflict_fallback);
+            }
+            other => panic!("expected PullRequestOpened, got {other:?}"),
+        }
+
+        let reqs = recorded.lock().unwrap();
+        assert!(reqs.iter().any(|r| r.method == "POST" && r.path == "/repos/acme/fieldnotes/git/refs"));
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn concurrent_push_disjoint_replays_cleanly_and_overlapping_triggers_conflict_or_pr() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        // 1. Disjoint concurrent remote edit auto-replays onto tip_2 cleanly.
+        let patch_calls = Arc::new(AtomicUsize::new(0));
+        let patch_calls_srv = Arc::clone(&patch_calls);
+        let (base_url, _, server) = spawn_mock_github_api(Arc::new(move |req| {
+            let calls = patch_calls_srv.load(Ordering::SeqCst);
+            match (req.method.as_str(), req.path.as_str()) {
+                ("GET", "/repos/acme/fieldnotes/git/ref/heads/main") => {
+                    let sha = if calls == 0 { "tip_1" } else { "tip_2" };
+                    ("200 OK", format!(r#"{{"object":{{"sha":"{sha}"}}}}"#))
+                }
+                ("GET", "/repos/acme/fieldnotes/git/commits/tip_1") => (
+                    "200 OK",
+                    r#"{"sha":"tip_1","tree":{"sha":"tree_1"},"parents":[],"message":"t1"}"#.to_owned(),
+                ),
+                ("GET", "/repos/acme/fieldnotes/git/commits/tip_2") => (
+                    "200 OK",
+                    r#"{"sha":"tip_2","tree":{"sha":"tree_2"},"parents":[{"sha":"tip_1"}],"message":"t2"}"#.to_owned(),
+                ),
+                ("GET", "/repos/acme/fieldnotes/git/trees/tree_1?recursive=1")
+                | ("GET", "/repos/acme/fieldnotes/git/trees/tree_2?recursive=1") => (
+                    "200 OK",
+                    r#"{"sha":"tree_1","truncated":false,"tree":[]}"#.to_owned(),
+                ),
+                ("POST", "/repos/acme/fieldnotes/git/blobs") => {
+                    ("201 Created", r#"{"sha":"blob_a"}"#.to_owned())
+                }
+                ("POST", "/repos/acme/fieldnotes/git/trees") => {
+                    ("201 Created", r#"{"sha":"tree_new"}"#.to_owned())
+                }
+                ("POST", "/repos/acme/fieldnotes/git/commits") => {
+                    ("201 Created", r#"{"sha":"commit_replayed"}"#.to_owned())
+                }
+                ("PATCH", "/repos/acme/fieldnotes/git/refs/heads/main") => {
+                    let prev = patch_calls_srv.fetch_add(1, Ordering::SeqCst);
+                    if prev == 0 {
+                        (
+                            "422 Unprocessable Entity",
+                            r#"{"message":"Update is not a fast forward"}"#.to_owned(),
+                        )
+                    } else {
+                        ("200 OK", r#"{"object":{"sha":"commit_replayed"}}"#.to_owned())
+                    }
+                }
+                ("GET", "/repos/acme/fieldnotes/compare/tip_1...tip_2") => (
+                    "200 OK",
+                    r#"{"files":[{"filename":"content/collections/pages/other.md"}]}"#.to_owned(),
+                ),
+                other => ("404 Not Found", format!(r#"{{"message":"unexpected {other:?}"}}"#)),
+            }
+        }))
+        .await;
+
+        let mut opts = base_api_opts(&base_url, "ghp_secret_replay");
+        opts.git_config.conflict_strategy = GitConflictStrategy::RebaseOrFail;
+        let outcome = sync_via_github_api(
+            &opts,
+            &ApiSyncRequest {
+                mutations: vec![ApiFileMutation {
+                    path: "content/collections/pages/mine.md".to_owned(),
+                    change: ApiFileChange::Upsert {
+                        bytes: b"mine".to_vec(),
+                    },
+                }],
+                message: "update mine".to_owned(),
+                author: GitAuthor::stoke_default(),
+                committer: None,
+                allowed_media_prefix: None,
+                push_mode_override: None,
+            },
+        )
+        .await
+        .expect("disjoint concurrent remote edit must auto-replay cleanly");
+        assert!(matches!(outcome, PushOutcome::Pushed { .. }));
+        assert_eq!(patch_calls.load(Ordering::SeqCst), 2);
+        server.abort();
+
+        // 2. Overlapping concurrent edit triggers RebaseConflict (rebase_or_fail) or conflict PR (rebase_then_pr).
+        let (conflict_url, _, conflict_srv) = spawn_mock_github_api(Arc::new(move |req| {
+            match (req.method.as_str(), req.path.as_str()) {
+                ("GET", "/repos/acme/fieldnotes/git/ref/heads/main") => (
+                    "200 OK",
+                    r#"{"object":{"sha":"tip_conflict"}}"#.to_owned(),
+                ),
+                ("GET", "/repos/acme/fieldnotes/git/commits/tip_conflict") => (
+                    "200 OK",
+                    r#"{"sha":"tip_conflict","tree":{"sha":"tree_c"},"parents":[],"message":"c"}"#.to_owned(),
+                ),
+                ("GET", "/repos/acme/fieldnotes/git/trees/tree_c?recursive=1") => (
+                    "200 OK",
+                    r#"{"sha":"tree_c","truncated":false,"tree":[]}"#.to_owned(),
+                ),
+                ("POST", "/repos/acme/fieldnotes/git/blobs") => {
+                    ("201 Created", r#"{"sha":"blob_c"}"#.to_owned())
+                }
+                ("POST", "/repos/acme/fieldnotes/git/trees") => {
+                    ("201 Created", r#"{"sha":"tree_c_new"}"#.to_owned())
+                }
+                ("POST", "/repos/acme/fieldnotes/git/commits") => {
+                    ("201 Created", r#"{"sha":"commit_c_new"}"#.to_owned())
+                }
+                ("PATCH", "/repos/acme/fieldnotes/git/refs/heads/main") => (
+                    "422 Unprocessable Entity",
+                    r#"{"message":"Update is not a fast forward"}"#.to_owned(),
+                ),
+                ("GET", p) if p.starts_with("/repos/acme/fieldnotes/compare/") => (
+                    "200 OK",
+                    r#"{"files":[{"filename":"content/collections/pages/mine.md"}]}"#.to_owned(),
+                ),
+                ("POST", "/repos/acme/fieldnotes/git/refs") => {
+                    ("201 Created", r#"{"object":{"sha":"commit_c_new"}}"#.to_owned())
+                }
+                ("GET", p) if p.starts_with("/repos/acme/fieldnotes/pulls?") => {
+                    ("200 OK", "[]".to_owned())
+                }
+                ("POST", "/repos/acme/fieldnotes/pulls") => (
+                    "201 Created",
+                    r#"{"number":99,"html_url":"https://github.com/acme/fieldnotes/pull/99"}"#
+                        .to_owned(),
+                ),
+                other => ("404 Not Found", format!(r#"{{"message":"unexpected {other:?}"}}"#)),
+            }
+        }))
+        .await;
+
+        let req = ApiSyncRequest {
+            mutations: vec![ApiFileMutation {
+                path: "content/collections/pages/mine.md".to_owned(),
+                change: ApiFileChange::Upsert {
+                    bytes: b"mine".to_vec(),
+                },
+            }],
+            message: "update mine".to_owned(),
+            author: GitAuthor::stoke_default(),
+            committer: None,
+            allowed_media_prefix: None,
+            push_mode_override: None,
+        };
+
+        let mut fail_opts = base_api_opts(&conflict_url, "ghp_secret_conflict");
+        fail_opts.git_config.conflict_strategy = GitConflictStrategy::RebaseOrFail;
+        let err = sync_via_github_api(&fail_opts, &req)
+            .await
+            .expect_err("overlapping concurrent edit must fail under rebase_or_fail");
+        match err {
+            GitRemoteError::RebaseConflict {
+                conflicted_files, ..
+            } => assert_eq!(conflicted_files, vec!["content/collections/pages/mine.md"]),
+            other => panic!("expected RebaseConflict, got {other:?}"),
+        }
+
+        let mut pr_opts = base_api_opts(&conflict_url, "ghp_secret_conflict");
+        pr_opts.git_config.conflict_strategy = GitConflictStrategy::RebaseThenPr;
+        let pr_outcome = sync_via_github_api(&pr_opts, &req)
+            .await
+            .expect("overlapping concurrent edit must open conflict PR under rebase_then_pr");
+        match pr_outcome {
+            PushOutcome::PullRequestOpened {
+                branch,
+                pr_number,
+                is_conflict_fallback,
+                conflicted_files,
+                ..
+            } => {
+                assert!(branch.starts_with("stoke/conflict-"));
+                assert_eq!(pr_number, 99);
+                assert!(is_conflict_fallback);
+                assert_eq!(conflicted_files, vec!["content/collections/pages/mine.md"]);
+            }
+            other => panic!("expected conflict PullRequestOpened, got {other:?}"),
+        }
+        conflict_srv.abort();
+    }
+
+    #[tokio::test]
+    async fn rejects_disallowed_paths_before_http_and_redacts_secrets_from_errors() {
+        let secret = "ghp_NEVER_LEAK_THIS_TOKEN_99999";
+        let (base_url, recorded, server) = spawn_mock_github_api(Arc::new(move |_| {
+            (
+                "401 Unauthorized",
+                format!(r#"{{"message":"Bad credentials for {secret}"}}"#),
+            )
+        }))
+        .await;
+
+        let opts = base_api_opts(&base_url, secret);
+
+        // 1. Disallowed paths (.env, storage/stoke.sqlite, traversal) fail closed BEFORE any HTTP call.
+        for forbidden in [".env", "storage/stoke.sqlite", "../outside.md", "storage/app/private/form-uploads/x.pdf"] {
+            let err = sync_via_github_api(
+                &opts,
+                &ApiSyncRequest {
+                    mutations: vec![ApiFileMutation {
+                        path: forbidden.to_owned(),
+                        change: ApiFileChange::Upsert {
+                            bytes: b"nope".to_vec(),
+                        },
+                    }],
+                    message: "bad".to_owned(),
+                    author: GitAuthor::stoke_default(),
+                    committer: None,
+                    allowed_media_prefix: None,
+                    push_mode_override: None,
+                },
+            )
+            .await
+            .expect_err("forbidden path must be rejected fail-closed");
+            assert!(
+                matches!(err, GitRemoteError::Local(GitError::DisallowedPath { .. })),
+                "expected DisallowedPath for {forbidden}, got {err:?}"
+            );
+        }
+        assert_eq!(
+            recorded.lock().unwrap().len(),
+            0,
+            "zero HTTP requests may be sent when path allowlist fails"
+        );
+
+        // 2. HTTP error paths redact the bearer token completely.
+        let auth_err = test_remote_connection_api(&opts)
+            .await
+            .expect_err("401 must return AuthFailed");
+        assert!(!auth_err.to_string().contains(secret));
+        server.abort();
+    }
+}

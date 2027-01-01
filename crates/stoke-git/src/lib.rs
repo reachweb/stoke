@@ -4,6 +4,7 @@
 
 pub mod auth;
 pub mod github;
+pub mod github_api_sync;
 pub mod remote;
 pub mod repo;
 
@@ -15,8 +16,15 @@ pub use auth::{
     sanitize_git_error_message, sign_github_app_jwt,
 };
 pub use github::{
-    DEFAULT_GITHUB_API_BASE_URL, GitHubClient, GitHubConnectionInfo, InstallationToken,
-    PullRequestRequest, PullRequestResult,
+    DEFAULT_GITHUB_API_BASE_URL, GitHubClient, GitHubCommitObject, GitHubConnectionInfo,
+    GitHubTreeEntry, GitHubTreeEntryInput, GitHubTreeResponse, InstallationToken,
+    MAX_API_BLOB_BYTES, PullRequestRequest, PullRequestResult,
+};
+pub use github_api_sync::{
+    ApiFileChange, ApiFileMutation, ApiSyncRequest, EffectiveGitTransport,
+    compute_git_blob_sha1_hex, list_commits_api, parse_github_repo_slug,
+    resolve_committer_identity_api, resolve_effective_transport, summary_api, sync_via_github_api,
+    test_remote_connection_api,
 };
 pub use remote::{
     FetchResult, GitRemoteError, GitRemoteOptions, PushOutcome, REMOTE_GIT_COMMAND_TIMEOUT,
@@ -29,7 +37,8 @@ pub use repo::{
     MAX_COMMIT_MESSAGE_BYTES, MAX_DIFF_BYTES, MAX_LOG_LIMIT, WorkingTreeStatus, category_for_path,
     category_for_path_with_media, is_allowlisted_display_path,
     is_allowlisted_display_path_with_media, parse_remote_url_info, resolve_allowed_media_prefix,
-    sanitize_commit_message, validate_allowlisted_path, validate_allowlisted_path_with_media,
+    sanitize_commit_message, validate_allowlisted_path,
+    validate_allowlisted_path_lexical_with_media, validate_allowlisted_path_with_media,
 };
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

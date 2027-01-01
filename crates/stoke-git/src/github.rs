@@ -7,7 +7,9 @@
 use std::net::{IpAddr, SocketAddr};
 use std::time::Duration;
 
-use chrono::{DateTime, Utc};
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64_STD;
+use chrono::{DateTime, SecondsFormat, Utc};
 use reqwest::StatusCode;
 use reqwest::header::HeaderMap;
 use reqwest::redirect::Policy;
@@ -17,7 +19,7 @@ use url::{Host, Url};
 
 use crate::auth::sanitize_git_error_message;
 use crate::remote::GitRemoteError;
-use crate::repo::{GitAuthor, GitHubRepoSlug};
+use crate::repo::{CommitRecord, GitAuthor, GitHubRepoSlug};
 
 /// Canonical GitHub.com REST API base URL.
 pub const DEFAULT_GITHUB_API_BASE_URL: &str = "https://api.github.com";
@@ -36,6 +38,51 @@ const MAX_API_ERROR_CHARS: usize = 512;
 
 /// Maximum GitHub REST API response body size read into memory (1 MiB).
 const MAX_GITHUB_API_RESPONSE_BYTES: usize = 1024 * 1024;
+
+/// Maximum response body size read for recursive Git trees & blob reads (8 MiB).
+const MAX_GITHUB_TREE_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
+
+/// Maximum raw file payload size accepted for GitHub Git Data API blob uploads (10 MiB).
+pub const MAX_API_BLOB_BYTES: usize = 10 * 1024 * 1024;
+
+/// GitHub Git Data API commit object returned by `GET /repos/{owner}/{repo}/git/commits/{sha}`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GitHubCommitObject {
+    pub sha: String,
+    pub tree_sha: String,
+    pub parents: Vec<String>,
+    pub message: String,
+    pub author_name: Option<String>,
+    pub author_date: Option<DateTime<Utc>>,
+}
+
+/// Single entry inside a recursive GitHub tree response.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct GitHubTreeEntry {
+    pub path: String,
+    pub mode: String,
+    #[serde(rename = "type")]
+    pub entry_type: String,
+    pub sha: String,
+}
+
+/// Response from `GET /repos/{owner}/{repo}/git/trees/{sha}?recursive=1`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GitHubTreeResponse {
+    pub sha: String,
+    pub tree: Vec<GitHubTreeEntry>,
+    pub truncated: bool,
+}
+
+/// Mutation entry submitted to `POST /repos/{owner}/{repo}/git/trees`.
+///
+/// `sha: Some(blob_sha)` upserts a `100644` blob; `sha: None` serializes `"sha": null` to delete
+/// an existing path from `base_tree`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GitHubTreeEntryInput {
+    pub path: String,
+    pub sha: Option<String>,
+}
 
 /// Short-lived GitHub App Installation Access Token returned by GitHub's REST API.
 #[derive(Clone)]
@@ -491,6 +538,705 @@ impl GitHubClient {
         })
     }
 
+    // =========================================================================
+    // Git Data REST API (Pure-HTTPS Atomic Multi-File Commits, `T12.6`)
+    // =========================================================================
+
+    /// Fetches the current commit SHA of `refs/heads/{branch}`, returning `Ok(None)` if the branch
+    /// does not exist (`404`) or the repository is empty (`409`).
+    pub async fn get_ref(
+        &self,
+        token: &str,
+        repo: &GitHubRepoSlug,
+        branch: &str,
+    ) -> Result<Option<String>, GitRemoteError> {
+        let encoded_branch = percent_encode_path_segments(branch);
+        let url = format!(
+            "{}/repos/{}/{}/git/ref/heads/{encoded_branch}",
+            self.base_url, repo.owner, repo.repo
+        );
+        let client = self.build_pinned_client(&url).await?;
+
+        let response = client
+            .get(&url)
+            .header("Accept", "application/vnd.github+json")
+            .header("X-GitHub-Api-Version", GITHUB_API_VERSION)
+            .header("User-Agent", user_agent())
+            .bearer_auth(token)
+            .send()
+            .await
+            .map_err(|err| map_reqwest_error(err, &[token]))?;
+
+        let status = response.status();
+        let headers = response.headers().clone();
+        let body = read_bounded_text(response, &[token]).await?;
+
+        if status == StatusCode::NOT_FOUND || status == StatusCode::CONFLICT {
+            return Ok(None);
+        }
+        if !status.is_success() {
+            return Err(map_github_http_error(status, &headers, &body, &[token]));
+        }
+
+        #[derive(Deserialize)]
+        struct RefObject {
+            sha: String,
+        }
+        #[derive(Deserialize)]
+        struct RefResponse {
+            object: RefObject,
+        }
+
+        let parsed: RefResponse =
+            serde_json::from_str(&body).map_err(|err| GitRemoteError::GitHubApi {
+                status: Some(status.as_u16()),
+                message: format!("unexpected GitHub git/ref response: {err}"),
+            })?;
+        Ok(Some(parsed.object.sha))
+    }
+
+    /// Creates a new branch ref `refs/heads/{branch}` pointing at `sha`.
+    pub async fn create_ref(
+        &self,
+        token: &str,
+        repo: &GitHubRepoSlug,
+        branch: &str,
+        sha: &str,
+    ) -> Result<(), GitRemoteError> {
+        let url = format!("{}/repos/{}/{}/git/refs", self.base_url, repo.owner, repo.repo);
+        let client = self.build_pinned_client(&url).await?;
+
+        let response = client
+            .post(&url)
+            .header("Accept", "application/vnd.github+json")
+            .header("X-GitHub-Api-Version", GITHUB_API_VERSION)
+            .header("User-Agent", user_agent())
+            .bearer_auth(token)
+            .json(&json!({
+                "ref": format!("refs/heads/{branch}"),
+                "sha": sha,
+            }))
+            .send()
+            .await
+            .map_err(|err| map_reqwest_error(err, &[token]))?;
+
+        let status = response.status();
+        let headers = response.headers().clone();
+        let body = read_bounded_text(response, &[token]).await?;
+
+        if !status.is_success() {
+            return Err(map_ref_update_error(status, &headers, &body, branch, &[token]));
+        }
+        Ok(())
+    }
+
+    /// Fast-forwards `refs/heads/{branch}` to `sha` with **`"force": false` hardcoded**
+    /// (enforcing Stoke's strict no-force-push security invariant).
+    pub async fn update_ref_fast_forward(
+        &self,
+        token: &str,
+        repo: &GitHubRepoSlug,
+        branch: &str,
+        sha: &str,
+    ) -> Result<(), GitRemoteError> {
+        let encoded_branch = percent_encode_path_segments(branch);
+        let url = format!(
+            "{}/repos/{}/{}/git/refs/heads/{encoded_branch}",
+            self.base_url, repo.owner, repo.repo
+        );
+        let client = self.build_pinned_client(&url).await?;
+
+        let response = client
+            .patch(&url)
+            .header("Accept", "application/vnd.github+json")
+            .header("X-GitHub-Api-Version", GITHUB_API_VERSION)
+            .header("User-Agent", user_agent())
+            .bearer_auth(token)
+            .json(&json!({
+                "sha": sha,
+                "force": false,
+            }))
+            .send()
+            .await
+            .map_err(|err| map_reqwest_error(err, &[token]))?;
+
+        let status = response.status();
+        let headers = response.headers().clone();
+        let body = read_bounded_text(response, &[token]).await?;
+
+        if !status.is_success() {
+            return Err(map_ref_update_error(status, &headers, &body, branch, &[token]));
+        }
+        Ok(())
+    }
+
+    /// Fetches a Git commit object (`tree.sha`, `parents`, `message`, `author`).
+    pub async fn get_commit(
+        &self,
+        token: &str,
+        repo: &GitHubRepoSlug,
+        sha: &str,
+    ) -> Result<GitHubCommitObject, GitRemoteError> {
+        let url = format!(
+            "{}/repos/{}/{}/git/commits/{sha}",
+            self.base_url, repo.owner, repo.repo
+        );
+        let client = self.build_pinned_client(&url).await?;
+
+        let response = client
+            .get(&url)
+            .header("Accept", "application/vnd.github+json")
+            .header("X-GitHub-Api-Version", GITHUB_API_VERSION)
+            .header("User-Agent", user_agent())
+            .bearer_auth(token)
+            .send()
+            .await
+            .map_err(|err| map_reqwest_error(err, &[token]))?;
+
+        let status = response.status();
+        let headers = response.headers().clone();
+        let body = read_bounded_text(response, &[token]).await?;
+
+        if !status.is_success() {
+            return Err(map_github_http_error(status, &headers, &body, &[token]));
+        }
+
+        #[derive(Deserialize)]
+        struct ShaObj {
+            sha: String,
+        }
+        #[derive(Deserialize)]
+        struct CommitAuthorObj {
+            name: Option<String>,
+            date: Option<DateTime<Utc>>,
+        }
+        #[derive(Deserialize)]
+        struct CommitResp {
+            sha: String,
+            tree: ShaObj,
+            #[serde(default)]
+            parents: Vec<ShaObj>,
+            #[serde(default)]
+            message: String,
+            author: Option<CommitAuthorObj>,
+        }
+
+        let parsed: CommitResp =
+            serde_json::from_str(&body).map_err(|err| GitRemoteError::GitHubApi {
+                status: Some(status.as_u16()),
+                message: format!("unexpected GitHub git/commits response: {err}"),
+            })?;
+
+        Ok(GitHubCommitObject {
+            sha: parsed.sha,
+            tree_sha: parsed.tree.sha,
+            parents: parsed.parents.into_iter().map(|p| p.sha).collect(),
+            message: parsed.message,
+            author_name: parsed.author.as_ref().and_then(|a| a.name.clone()),
+            author_date: parsed.author.and_then(|a| a.date),
+        })
+    }
+
+    /// Fetches the recursive tree for `tree_sha` (capped safely at 8 MiB).
+    pub async fn get_tree_recursive(
+        &self,
+        token: &str,
+        repo: &GitHubRepoSlug,
+        tree_sha: &str,
+    ) -> Result<GitHubTreeResponse, GitRemoteError> {
+        let base_path = format!(
+            "{}/repos/{}/{}/git/trees/{tree_sha}",
+            self.base_url, repo.owner, repo.repo
+        );
+        let client = self.build_pinned_client(&base_path).await?;
+        let url = format!("{base_path}?recursive=1");
+
+        let response = client
+            .get(&url)
+            .header("Accept", "application/vnd.github+json")
+            .header("X-GitHub-Api-Version", GITHUB_API_VERSION)
+            .header("User-Agent", user_agent())
+            .bearer_auth(token)
+            .send()
+            .await
+            .map_err(|err| map_reqwest_error(err, &[token]))?;
+
+        let status = response.status();
+        let headers = response.headers().clone();
+        let body =
+            read_bounded_text_with_limit(response, &[token], MAX_GITHUB_TREE_RESPONSE_BYTES)
+                .await?;
+
+        if !status.is_success() {
+            return Err(map_github_http_error(status, &headers, &body, &[token]));
+        }
+
+        #[derive(Deserialize)]
+        struct TreeResp {
+            sha: String,
+            #[serde(default)]
+            tree: Vec<GitHubTreeEntry>,
+            #[serde(default)]
+            truncated: bool,
+        }
+
+        let parsed: TreeResp =
+            serde_json::from_str(&body).map_err(|err| GitRemoteError::GitHubApi {
+                status: Some(status.as_u16()),
+                message: format!("unexpected GitHub git/trees response: {err}"),
+            })?;
+
+        Ok(GitHubTreeResponse {
+            sha: parsed.sha,
+            tree: parsed.tree,
+            truncated: parsed.truncated,
+        })
+    }
+
+    /// Checks whether `path` exists at `git_ref` (used as fallback when `get_tree_recursive`
+    /// reports `truncated: true` before submitting `sha: null` delete entries).
+    pub async fn path_exists_at_ref(
+        &self,
+        token: &str,
+        repo: &GitHubRepoSlug,
+        path: &str,
+        git_ref: &str,
+    ) -> Result<bool, GitRemoteError> {
+        let encoded_path = percent_encode_path_segments(path);
+        let base_path = format!(
+            "{}/repos/{}/{}/contents/{encoded_path}",
+            self.base_url, repo.owner, repo.repo
+        );
+        let mut url = Url::parse(&base_path).map_err(|err| GitRemoteError::GitHubApi {
+            status: None,
+            message: format!("invalid GitHub contents URL: {err}"),
+        })?;
+        url.query_pairs_mut().append_pair("ref", git_ref);
+        let client = self.build_pinned_client(&base_path).await?;
+
+        let response = client
+            .get(url)
+            .header("Accept", "application/vnd.github+json")
+            .header("X-GitHub-Api-Version", GITHUB_API_VERSION)
+            .header("User-Agent", user_agent())
+            .bearer_auth(token)
+            .send()
+            .await
+            .map_err(|err| map_reqwest_error(err, &[token]))?;
+
+        let status = response.status();
+        let headers = response.headers().clone();
+        if status == StatusCode::NOT_FOUND {
+            return Ok(false);
+        }
+        let body = read_bounded_text(response, &[token]).await?;
+        if !status.is_success() {
+            return Err(map_github_http_error(status, &headers, &body, &[token]));
+        }
+        Ok(true)
+    }
+
+    /// Fetches raw decoded bytes of a file at `path` and `git_ref` via the Contents API
+    /// (bounded by `max_bytes`, returning `Ok(None)` on `404`).
+    pub async fn get_file_contents_at_ref(
+        &self,
+        token: &str,
+        repo: &GitHubRepoSlug,
+        path: &str,
+        git_ref: &str,
+        max_bytes: usize,
+    ) -> Result<Option<Vec<u8>>, GitRemoteError> {
+        let encoded_path = percent_encode_path_segments(path);
+        let base_path = format!(
+            "{}/repos/{}/{}/contents/{encoded_path}",
+            self.base_url, repo.owner, repo.repo
+        );
+        let mut url = Url::parse(&base_path).map_err(|err| GitRemoteError::GitHubApi {
+            status: None,
+            message: format!("invalid GitHub contents URL: {err}"),
+        })?;
+        url.query_pairs_mut().append_pair("ref", git_ref);
+        let client = self.build_pinned_client(&base_path).await?;
+
+        let response = client
+            .get(url)
+            .header("Accept", "application/vnd.github.raw+json")
+            .header("X-GitHub-Api-Version", GITHUB_API_VERSION)
+            .header("User-Agent", user_agent())
+            .bearer_auth(token)
+            .send()
+            .await
+            .map_err(|err| map_reqwest_error(err, &[token]))?;
+
+        let status = response.status();
+        let headers = response.headers().clone();
+        if status == StatusCode::NOT_FOUND {
+            return Ok(None);
+        }
+        if !status.is_success() {
+            let body = read_bounded_text(response, &[token]).await?;
+            return Err(map_github_http_error(status, &headers, &body, &[token]));
+        }
+        let bytes = read_bounded_bytes(response, &[token], max_bytes).await?;
+        Ok(Some(bytes))
+    }
+
+    /// Uploads a base64-encoded blob to GitHub (`POST /repos/{owner}/{repo}/git/blobs`),
+    /// failing closed if `bytes.len() > MAX_API_BLOB_BYTES`.
+    pub async fn create_blob_base64(
+        &self,
+        token: &str,
+        repo: &GitHubRepoSlug,
+        bytes: &[u8],
+    ) -> Result<String, GitRemoteError> {
+        if bytes.len() > MAX_API_BLOB_BYTES {
+            return Err(GitRemoteError::GitHubApi {
+                status: None,
+                message: format!(
+                    "file size ({} bytes) exceeds GitHub API blob limit of {MAX_API_BLOB_BYTES} bytes",
+                    bytes.len()
+                ),
+            });
+        }
+        let url = format!("{}/repos/{}/{}/git/blobs", self.base_url, repo.owner, repo.repo);
+        let client = self.build_pinned_client(&url).await?;
+        let encoded = BASE64_STD.encode(bytes);
+
+        let response = client
+            .post(&url)
+            .header("Accept", "application/vnd.github+json")
+            .header("X-GitHub-Api-Version", GITHUB_API_VERSION)
+            .header("User-Agent", user_agent())
+            .bearer_auth(token)
+            .json(&json!({
+                "content": encoded,
+                "encoding": "base64",
+            }))
+            .send()
+            .await
+            .map_err(|err| map_reqwest_error(err, &[token]))?;
+
+        let status = response.status();
+        let headers = response.headers().clone();
+        let body = read_bounded_text(response, &[token]).await?;
+
+        if !status.is_success() {
+            return Err(map_github_http_error(status, &headers, &body, &[token]));
+        }
+
+        #[derive(Deserialize)]
+        struct BlobResp {
+            sha: String,
+        }
+        let parsed: BlobResp =
+            serde_json::from_str(&body).map_err(|err| GitRemoteError::GitHubApi {
+                status: Some(status.as_u16()),
+                message: format!("unexpected GitHub git/blobs response: {err}"),
+            })?;
+        Ok(parsed.sha)
+    }
+
+    /// Creates a new Git tree overlaid onto `base_tree_sha` (`POST /repos/{owner}/{repo}/git/trees`).
+    pub async fn create_tree(
+        &self,
+        token: &str,
+        repo: &GitHubRepoSlug,
+        base_tree_sha: &str,
+        entries: &[GitHubTreeEntryInput],
+    ) -> Result<String, GitRemoteError> {
+        let url = format!("{}/repos/{}/{}/git/trees", self.base_url, repo.owner, repo.repo);
+        let client = self.build_pinned_client(&url).await?;
+
+        let tree_items: Vec<serde_json::Value> = entries
+            .iter()
+            .map(|e| {
+                json!({
+                    "path": e.path,
+                    "mode": "100644",
+                    "type": "blob",
+                    "sha": e.sha,
+                })
+            })
+            .collect();
+
+        let response = client
+            .post(&url)
+            .header("Accept", "application/vnd.github+json")
+            .header("X-GitHub-Api-Version", GITHUB_API_VERSION)
+            .header("User-Agent", user_agent())
+            .bearer_auth(token)
+            .json(&json!({
+                "base_tree": base_tree_sha,
+                "tree": tree_items,
+            }))
+            .send()
+            .await
+            .map_err(|err| map_reqwest_error(err, &[token]))?;
+
+        let status = response.status();
+        let headers = response.headers().clone();
+        let body = read_bounded_text(response, &[token]).await?;
+
+        if !status.is_success() {
+            return Err(map_github_http_error(status, &headers, &body, &[token]));
+        }
+
+        #[derive(Deserialize)]
+        struct TreeResp {
+            sha: String,
+        }
+        let parsed: TreeResp =
+            serde_json::from_str(&body).map_err(|err| GitRemoteError::GitHubApi {
+                status: Some(status.as_u16()),
+                message: format!("unexpected GitHub create tree response: {err}"),
+            })?;
+        Ok(parsed.sha)
+    }
+
+    /// Creates a Git commit object (`POST /repos/{owner}/{repo}/git/commits`) preserving explicit
+    /// human `author` identity, optional bot `committer` identity, and `Co-authored-by:` trailers.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn create_commit(
+        &self,
+        token: &str,
+        repo: &GitHubRepoSlug,
+        message: &str,
+        tree_sha: &str,
+        parents: &[String],
+        author: &GitAuthor,
+        committer: Option<&GitAuthor>,
+        timestamp: DateTime<Utc>,
+    ) -> Result<String, GitRemoteError> {
+        let url = format!(
+            "{}/repos/{}/{}/git/commits",
+            self.base_url, repo.owner, repo.repo
+        );
+        let client = self.build_pinned_client(&url).await?;
+        let iso_date = timestamp.to_rfc3339_opts(SecondsFormat::Secs, true);
+        let clean_author = author.sanitized();
+
+        let mut payload = json!({
+            "message": message,
+            "tree": tree_sha,
+            "parents": parents,
+            "author": {
+                "name": clean_author.name,
+                "email": clean_author.email,
+                "date": iso_date,
+            },
+        });
+        if let Some(committer) = committer {
+            let clean_committer = committer.sanitized();
+            payload["committer"] = json!({
+                "name": clean_committer.name,
+                "email": clean_committer.email,
+                "date": iso_date,
+            });
+        }
+
+        let response = client
+            .post(&url)
+            .header("Accept", "application/vnd.github+json")
+            .header("X-GitHub-Api-Version", GITHUB_API_VERSION)
+            .header("User-Agent", user_agent())
+            .bearer_auth(token)
+            .json(&payload)
+            .send()
+            .await
+            .map_err(|err| map_reqwest_error(err, &[token]))?;
+
+        let status = response.status();
+        let headers = response.headers().clone();
+        let body = read_bounded_text(response, &[token]).await?;
+
+        if !status.is_success() {
+            return Err(map_github_http_error(status, &headers, &body, &[token]));
+        }
+
+        #[derive(Deserialize)]
+        struct CommitResp {
+            sha: String,
+        }
+        let parsed: CommitResp =
+            serde_json::from_str(&body).map_err(|err| GitRemoteError::GitHubApi {
+                status: Some(status.as_u16()),
+                message: format!("unexpected GitHub create commit response: {err}"),
+            })?;
+        Ok(parsed.sha)
+    }
+
+    /// Lists file paths modified between `base` and `head` commits
+    /// (`GET /repos/{owner}/{repo}/compare/{base}...{head}`).
+    pub async fn compare_changed_files(
+        &self,
+        token: &str,
+        repo: &GitHubRepoSlug,
+        base: &str,
+        head: &str,
+    ) -> Result<Vec<String>, GitRemoteError> {
+        let url = format!(
+            "{}/repos/{}/{}/compare/{base}...{head}",
+            self.base_url, repo.owner, repo.repo
+        );
+        let client = self.build_pinned_client(&url).await?;
+
+        let response = client
+            .get(&url)
+            .header("Accept", "application/vnd.github+json")
+            .header("X-GitHub-Api-Version", GITHUB_API_VERSION)
+            .header("User-Agent", user_agent())
+            .bearer_auth(token)
+            .send()
+            .await
+            .map_err(|err| map_reqwest_error(err, &[token]))?;
+
+        let status = response.status();
+        let headers = response.headers().clone();
+        let body =
+            read_bounded_text_with_limit(response, &[token], MAX_GITHUB_TREE_RESPONSE_BYTES)
+                .await?;
+
+        if !status.is_success() {
+            return Err(map_github_http_error(status, &headers, &body, &[token]));
+        }
+
+        #[derive(Deserialize)]
+        struct CompareFile {
+            filename: String,
+            previous_filename: Option<String>,
+        }
+        #[derive(Deserialize)]
+        struct CompareResp {
+            #[serde(default)]
+            files: Vec<CompareFile>,
+        }
+
+        let parsed: CompareResp =
+            serde_json::from_str(&body).map_err(|err| GitRemoteError::GitHubApi {
+                status: Some(status.as_u16()),
+                message: format!("unexpected GitHub compare response: {err}"),
+            })?;
+
+        let mut paths = Vec::new();
+        for f in parsed.files {
+            if !paths.contains(&f.filename) {
+                paths.push(f.filename);
+            }
+            if let Some(prev) = f.previous_filename
+                && !paths.contains(&prev)
+            {
+                paths.push(prev);
+            }
+        }
+        Ok(paths)
+    }
+
+    /// Lists recent commits on `branch` (`GET /repos/{owner}/{repo}/commits?sha={branch}&per_page={limit}`),
+    /// powering `/cp/git` commit history when no local `.git` directory exists.
+    pub async fn list_commits(
+        &self,
+        token: &str,
+        repo: &GitHubRepoSlug,
+        branch: &str,
+        limit: usize,
+    ) -> Result<Vec<CommitRecord>, GitRemoteError> {
+        let clamped = limit.clamp(1, 100);
+        let base_path = format!(
+            "{}/repos/{}/{}/commits",
+            self.base_url, repo.owner, repo.repo
+        );
+        let mut url = Url::parse(&base_path).map_err(|err| GitRemoteError::GitHubApi {
+            status: None,
+            message: format!("invalid GitHub commits URL: {err}"),
+        })?;
+        {
+            let mut pairs = url.query_pairs_mut();
+            pairs.append_pair("sha", branch);
+            pairs.append_pair("per_page", &clamped.to_string());
+        }
+        let client = self.build_pinned_client(&base_path).await?;
+
+        let response = client
+            .get(url)
+            .header("Accept", "application/vnd.github+json")
+            .header("X-GitHub-Api-Version", GITHUB_API_VERSION)
+            .header("User-Agent", user_agent())
+            .bearer_auth(token)
+            .send()
+            .await
+            .map_err(|err| map_reqwest_error(err, &[token]))?;
+
+        let status = response.status();
+        let headers = response.headers().clone();
+        if status == StatusCode::CONFLICT || status == StatusCode::NOT_FOUND {
+            return Ok(Vec::new());
+        }
+        let body = read_bounded_text(response, &[token]).await?;
+        if !status.is_success() {
+            return Err(map_github_http_error(status, &headers, &body, &[token]));
+        }
+
+        #[derive(Deserialize)]
+        struct GhAuthorDetail {
+            #[serde(default)]
+            name: String,
+            #[serde(default)]
+            email: String,
+            date: Option<DateTime<Utc>>,
+        }
+        #[derive(Deserialize)]
+        struct GhCommitInner {
+            #[serde(default)]
+            message: String,
+            author: Option<GhAuthorDetail>,
+            committer: Option<GhAuthorDetail>,
+        }
+        #[derive(Deserialize)]
+        struct GhCommitItem {
+            sha: String,
+            commit: GhCommitInner,
+        }
+
+        let items: Vec<GhCommitItem> =
+            serde_json::from_str(&body).map_err(|err| GitRemoteError::GitHubApi {
+                status: Some(status.as_u16()),
+                message: format!("unexpected GitHub commits list response: {err}"),
+            })?;
+
+        let mut records = Vec::with_capacity(items.len());
+        for item in items {
+            let short_hash: String = item.sha.chars().take(7).collect();
+            let mut lines = item.commit.message.lines();
+            let summary = lines.next().unwrap_or("").trim().to_owned();
+            let rest: String = lines.collect::<Vec<_>>().join("\n").trim().to_owned();
+            let body_opt = (!rest.is_empty()).then_some(rest);
+            let author_detail = item.commit.author.as_ref().or(item.commit.committer.as_ref());
+            let author_name = author_detail
+                .map(|a| a.name.clone())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "Unknown".to_owned());
+            let author_email = author_detail
+                .map(|a| a.email.clone())
+                .unwrap_or_default();
+            let committed_at = author_detail
+                .and_then(|a| a.date)
+                .unwrap_or_else(Utc::now);
+
+            records.push(CommitRecord {
+                hash: item.sha,
+                short_hash,
+                summary,
+                body: body_opt,
+                author_name,
+                author_email,
+                committed_at,
+                is_unpushed: false,
+                changed_files: Vec::new(),
+            });
+        }
+        Ok(records)
+    }
+
     async fn build_pinned_client(&self, target_url: &str) -> Result<reqwest::Client, GitRemoteError> {
         let validated =
             validate_api_url_and_resolve(target_url, self.allow_loopback_for_tests).await?;
@@ -683,18 +1429,19 @@ async fn validate_api_url_and_resolve(
 /// multicast, NAT64, SIIT, Teredo, 6to4, or reserved CIDR (shared with `stoke-core` & webhooks).
 pub(crate) use stoke_core::net::is_blocked_ip;
 
-async fn read_bounded_text(
+async fn read_bounded_bytes(
     mut response: reqwest::Response,
     secrets: &[&str],
-) -> Result<String, GitRemoteError> {
+    max_bytes: usize,
+) -> Result<Vec<u8>, GitRemoteError> {
     let status_code = response.status().as_u16();
     if let Some(declared) = response.content_length()
-        && declared > MAX_GITHUB_API_RESPONSE_BYTES as u64
+        && declared > max_bytes as u64
     {
         return Err(GitRemoteError::GitHubApi {
             status: Some(status_code),
             message: format!(
-                "GitHub API response exceeded maximum allowed size of {MAX_GITHUB_API_RESPONSE_BYTES} bytes"
+                "GitHub API response exceeded maximum allowed size of {max_bytes} bytes"
             ),
         });
     }
@@ -705,18 +1452,97 @@ async fn read_bounded_text(
         .await
         .map_err(|err| map_reqwest_error(err, secrets))?
     {
-        if buf.len().saturating_add(chunk.len()) > MAX_GITHUB_API_RESPONSE_BYTES {
+        if buf.len().saturating_add(chunk.len()) > max_bytes {
             return Err(GitRemoteError::GitHubApi {
                 status: Some(status_code),
                 message: format!(
-                    "GitHub API response exceeded maximum allowed size of {MAX_GITHUB_API_RESPONSE_BYTES} bytes"
+                    "GitHub API response exceeded maximum allowed size of {max_bytes} bytes"
                 ),
             });
         }
         buf.extend_from_slice(&chunk);
     }
 
+    Ok(buf)
+}
+
+async fn read_bounded_text_with_limit(
+    response: reqwest::Response,
+    secrets: &[&str],
+    max_bytes: usize,
+) -> Result<String, GitRemoteError> {
+    let buf = read_bounded_bytes(response, secrets, max_bytes).await?;
     Ok(String::from_utf8_lossy(&buf).into_owned())
+}
+
+async fn read_bounded_text(
+    response: reqwest::Response,
+    secrets: &[&str],
+) -> Result<String, GitRemoteError> {
+    read_bounded_text_with_limit(response, secrets, MAX_GITHUB_API_RESPONSE_BYTES).await
+}
+
+fn percent_encode_path_segments(raw: &str) -> String {
+    raw.split('/')
+        .map(|seg| {
+            let mut out = String::with_capacity(seg.len());
+            for b in seg.bytes() {
+                if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+                    out.push(b as char);
+                } else {
+                    use std::fmt::Write as _;
+                    let _ = write!(out, "%{b:02X}");
+                }
+            }
+            out
+        })
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+fn map_ref_update_error(
+    status: StatusCode,
+    headers: &HeaderMap,
+    body: &str,
+    branch: &str,
+    secrets: &[&str],
+) -> GitRemoteError {
+    let base = map_github_http_error(status, headers, body, secrets);
+    let lower = body.to_ascii_lowercase();
+    if status == StatusCode::UNPROCESSABLE_ENTITY
+        && (lower.contains("not a fast forward")
+            || lower.contains("fast-forward")
+            || lower.contains("non-fast-forward"))
+    {
+        return GitRemoteError::NonFastForward {
+            branch: branch.to_owned(),
+            message: sanitize_git_error_message(&base.to_string(), secrets, MAX_API_ERROR_CHARS),
+        };
+    }
+    if matches!(
+        status,
+        StatusCode::UNPROCESSABLE_ENTITY | StatusCode::FORBIDDEN
+    ) && (lower.contains("protected branch")
+        || lower.contains("repository rule")
+        || lower.contains("gh006")
+        || lower.contains("gh013")
+        || lower.contains("required status check")
+        || lower.contains("pull request"))
+    {
+        let rule_code = if lower.contains("gh013") || lower.contains("repository rule") {
+            Some("GH013".to_owned())
+        } else if lower.contains("gh006") || lower.contains("protected branch") {
+            Some("GH006".to_owned())
+        } else {
+            None
+        };
+        return GitRemoteError::ProtectedBranch {
+            branch: branch.to_owned(),
+            rule_code,
+            message: sanitize_git_error_message(&base.to_string(), secrets, MAX_API_ERROR_CHARS),
+        };
+    }
+    base
 }
 
 fn user_agent() -> String {

@@ -8,7 +8,8 @@ use std::path::PathBuf;
 use laravel::console::{Console, clap};
 use serde::{Deserialize, Serialize};
 use stoke_git::{
-    GitRemoteInfo, GitSecretPresence, GitSummary, PushOutcome, sanitize_git_error_message,
+    EffectiveGitTransport, GitRemoteInfo, GitSecretPresence, GitSummary, PushOutcome,
+    resolve_effective_transport, sanitize_git_error_message,
 };
 
 use crate::console::load_cli_workspace_state;
@@ -26,6 +27,9 @@ use crate::state::AppState;
 #[serde(rename_all = "camelCase")]
 pub struct GitStatusCliReport {
     pub ok: bool,
+    pub transport: String,
+    pub resolved_transport: String,
+    pub repository: Option<String>,
     pub summary: GitSummary,
     pub remote: Option<GitRemoteInfo>,
     pub enabled: bool,
@@ -118,13 +122,17 @@ impl GitStatusCommand {
 
         let automation = resolve_git_automation().await;
         let git_cfg = state.content_store.config().git.clone();
-        let summary = state.git_service.summary(&git_cfg.branch).await;
-        let remote = state
-            .git_service
-            .inspect_remote(&git_cfg.remote)
-            .await
-            .ok()
-            .flatten();
+        let resolved_transport = resolve_effective_transport(state.root(), &git_cfg);
+        let summary = automation.summary_for_transport(&state).await;
+        let remote = match resolved_transport {
+            EffectiveGitTransport::LocalCli => state
+                .git_service
+                .inspect_remote(&git_cfg.remote)
+                .await
+                .ok()
+                .flatten(),
+            EffectiveGitTransport::GithubApi => None,
+        };
         let secrets = automation.resolve_secrets(&state.root_dir).presence();
 
         let (pending_mutations, worker_health, recent_runs) = if using_default_workspace {
@@ -156,6 +164,9 @@ impl GitStatusCommand {
 
         let report = GitStatusCliReport {
             ok: true,
+            transport: git_cfg.transport.as_str().to_owned(),
+            resolved_transport: resolved_transport.as_str().to_owned(),
+            repository: git_cfg.repository.clone(),
             summary,
             remote,
             enabled: git_cfg.enabled,
@@ -386,6 +397,13 @@ impl GitPushCommand {
         }
 
         // Isolated push against an external `--path <OTHER_DIR>` workspace.
+        if resolve_effective_transport(state.root(), &git_cfg) == EffectiveGitTransport::GithubApi {
+            return emit_cli_error(
+                console,
+                self.json,
+                "Cannot run `stoke git:push --path <OTHER_DIR>` with `github_api` transport because pending mutations live in that workspace's database; run `stoke git:push` from that workspace directory.",
+            );
+        }
         let mut opts = automation.build_remote_options(&state.root_dir, git_cfg.clone());
         opts.committer = resolve_optional_bot_committer(&state.git_service, &opts).await;
         let secret_vals_owned: Vec<String> = opts
@@ -519,6 +537,13 @@ async fn run_isolated_cli_sync(
     should_push: bool,
 ) -> laravel::Result<u8> {
     let git_cfg = state.content_store.config().git.clone();
+    if resolve_effective_transport(state.root(), &git_cfg) == EffectiveGitTransport::GithubApi {
+        return emit_cli_error(
+            console,
+            as_json,
+            "Cannot run `stoke git:sync --path <OTHER_DIR>` with `github_api` transport because pending mutations live in that workspace's database; run `stoke git:sync` from that workspace directory.",
+        );
+    }
     let mut opts = automation.build_remote_options(&state.root_dir, git_cfg.clone());
     let committer = resolve_optional_bot_committer(&state.git_service, &opts).await;
     opts.committer = committer.clone();
@@ -906,6 +931,13 @@ fn print_sync_report(
 
 fn render_human_status(console: &mut Console, report: &GitStatusCliReport) {
     console.line("Stoke Git Status");
+    console.line(format!(
+        "  Transport:          {} (resolved: {})",
+        report.transport, report.resolved_transport
+    ));
+    if let Some(ref repo) = report.repository {
+        console.line(format!("  Repository:         {repo}"));
+    }
     console.line(format!(
         "  Git repository:     {}",
         if report.summary.is_repo { "yes" } else { "no" }
