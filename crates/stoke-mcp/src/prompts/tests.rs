@@ -315,10 +315,7 @@ Step-by-step onboarding guide for Fieldnotes editors.
     media
         .update_meta(
             "heroes/with-alt.png",
-            stoke_media::AssetMetaUpdate {
-                alt: Some(Some("Already described hero".to_owned())),
-                ..Default::default()
-            },
+            stoke_media::AssetMetaUpdate::new().with_alt(Some("Already described hero")),
         )
         .await
         .expect("set alt");

@@ -449,6 +449,7 @@ sites:
                     handle: "fr".to_owned(),
                     name: "Français".to_owned(),
                     locale: "fr".to_owned(),
+                    og_locale: None,
                     url_prefix: "/fr".to_owned(),
                     url: "https://fieldnotes.dev/fr".to_owned(),
                     default: false,

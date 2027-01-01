@@ -23,7 +23,7 @@ install -m 755 "stoke-${VERSION}-${TARGET}/stoke" /usr/local/bin/stoke
 
 ### Option B: Build from source
 
-Requires Rust `1.99+` (Edition `2024`) and Node.js `22+`.
+Requires Rust `1.99+` (Edition `2024`) and Node.js `22.18+` (or `24.11+` / `26+`).
 
 ```bash
 # From the Stoke repository root

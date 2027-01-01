@@ -205,6 +205,7 @@ export interface SettingsSiteDto {
     handle: string;
     name: string;
     locale: string;
+    ogLocale?: string | null;
     urlPrefix: string;
     url?: string | null;
     domain: string;

@@ -1108,6 +1108,7 @@ const STARTER_GITIGNORE: &str = r#"# Environment & Local Secrets
 # OS & Editors
 .DS_Store
 Thumbs.db
+.claude/settings.local.json
 "#;
 
 const STARTER_FAVICON_SVG: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" fill="none">
@@ -1120,6 +1121,9 @@ const STARTER_FAVICON_SVG: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" vi
 const STARTER_PACKAGE_JSON: &str = r#"{
   "private": true,
   "type": "module",
+  "engines": {
+    "node": "^22.18.0 || ^24.11.0 || >=26.0.0"
+  },
   "scripts": {
     "dev": "vp dev",
     "build": "vp build",
@@ -1162,6 +1166,7 @@ export default defineConfig({
       'config/**',
       'templates/**',
       '.agents/**',
+      '.claude/**',
       'AGENTS.md',
       'CLAUDE.md',
       'herd.yml',
@@ -1171,7 +1176,7 @@ export default defineConfig({
     ],
   },
   lint: {
-    ignorePatterns: ['public/build/**', 'dist/**', 'storage/**'],
+    ignorePatterns: ['.agents/**', '.claude/**', 'public/build/**', 'dist/**', 'storage/**'],
   },
 });
 "#;
@@ -1782,7 +1787,7 @@ Read only the skill matching your current task before making edits:
 | Task Scope | Skill File |
 | :--- | :--- |
 | Workspace layout, `config/stoke.yaml`, routing, CLI, MCP transports | `.agents/skills/stoke-architecture/SKILL.md` |
-| Blueprints, fieldsets, global blocks, 18 fieldtypes, `show_when`, validation | `.agents/skills/stoke-blueprints/SKILL.md` |
+| Blueprints, fieldsets, global blocks, 20 fieldtypes, `show_when`, validation | `.agents/skills/stoke-blueprints/SKILL.md` |
 | MiniJinja templates, Data Cascade, filters, global functions, `vite()`/`asset()`, `stoke_field()`/`stoke_block()` | `.agents/skills/stoke-templating/SKILL.md` |
 | Collections, taxonomies, globals, navs, structured trees, multi-site entries | `.agents/skills/stoke-content-modeling/SKILL.md` |
 | Media assets, `.meta/*.yaml`, focal points, `/img/*`, `seo_head()`, sitemaps | `.agents/skills/stoke-media-seo/SKILL.md` |

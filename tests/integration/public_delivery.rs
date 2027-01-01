@@ -2186,3 +2186,401 @@ sites:
     missing_entry_tpl.assert_status(500);
     assert!(missing_entry_tpl.text().contains("Site Custom 500"));
 }
+
+#[tokio::test]
+async fn trailing_slash_redirects_enforce_canonical_urls_in_never_and_always_modes() {
+    use app::http::middleware::trailing_slash::wrap_public_router;
+    use app::state::AppState;
+    use laravel::axum::body::Body;
+    use laravel::axum::http::Request as AxumRequest;
+    use tower::ServiceExt as _;
+
+    let dir = TempDir::new().expect("temp dir");
+    let root = dir.path();
+
+    let setup_site = |trailing_slash_line: &str| {
+        write_fixture(
+            root,
+            "config/stoke.yaml",
+            &format!(
+                r#"
+{trailing_slash_line}
+sites:
+  - handle: el
+    name: Greek
+    locale: el
+    url_prefix: /
+    url: https://example.com
+    default: true
+  - handle: en
+    name: English
+    locale: en
+    url_prefix: /en
+    url: https://example.com
+    fallback_site: el
+cache:
+  enabled: true
+  ttl_seconds: 300
+"#
+            ),
+        );
+        write_fixture(
+            root,
+            "content/collections/home/collection.yaml",
+            "title: Home\nroute: /\ntemplate: page.html\n",
+        );
+        write_fixture(
+            root,
+            "content/collections/pages/collection.yaml",
+            "title: Pages\nroute: /{slug}\ntemplate: page.html\n",
+        );
+        write_fixture(
+            root,
+            "content/collections/home/el/home.md",
+            "---\nid: h_el\nslug: home\nstatus: published\ntitle: Home EL\n---\n",
+        );
+        write_fixture(
+            root,
+            "content/collections/home/en/home.md",
+            "---\nid: h_en\norigin_id: h_el\nslug: home\nstatus: published\ntitle: Home EN\n---\n",
+        );
+        write_fixture(
+            root,
+            "content/collections/pages/el/support.md",
+            "---\nid: s_el\nslug: support\nstatus: published\ntitle: Support EL\n---\n",
+        );
+        write_fixture(
+            root,
+            "content/collections/pages/en/support.md",
+            "---\nid: s_en\norigin_id: s_el\nslug: support\nstatus: published\ntitle: Support EN\n---\n",
+        );
+        write_fixture(
+            root,
+            "templates/page.html",
+            "<!doctype html><html><body><h1>{{ entry.title }}</h1></body></html>",
+        );
+    };
+
+    // 1. Default `trailing_slash: never` -> `/en/` 301-> `/en`, `/support/?q=1` 301-> `/support?q=1`.
+    setup_site("trailing_slash: never");
+    let app_never = app::app::configure_with_root(root)
+        .for_testing(root)
+        .with_envs([
+            ("APP_ENV", "testing"),
+            ("APP_KEY", "base64:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="),
+            ("DB_CONNECTION", "sqlite"),
+            ("DATABASE_URL", "sqlite::memory:"),
+            ("SESSION_DRIVER", "cookie"),
+            ("CACHE_STORE", "memory"),
+            ("BROADCAST_CONNECTION", "discard"),
+        ])
+        .create();
+    app_never.boot().await.expect("boot app");
+    let state_never = Arc::new((*app_never.resolve::<AppState>().await).clone());
+    let router_never = wrap_public_router(app_never.clone().into_router(), state_never);
+
+    // Warm static HTML cache on `/en` and `/support`.
+    let ok_en = router_never
+        .clone()
+        .oneshot(
+            AxumRequest::builder()
+                .uri("/en")
+                .header("host", "example.com")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ok_en.status(), 200);
+
+    // Trailing-slash duplicates return 301 even after cache is warm.
+    let redir_en = router_never
+        .clone()
+        .oneshot(
+            AxumRequest::builder()
+                .uri("/en/")
+                .header("host", "example.com")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(redir_en.status(), 301);
+    assert_eq!(redir_en.headers().get("location").unwrap(), "/en");
+
+    let redir_sup_q = router_never
+        .clone()
+        .oneshot(
+            AxumRequest::builder()
+                .uri("/support/?tab=faq")
+                .header("host", "example.com")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(redir_sup_q.status(), 301);
+    assert_eq!(
+        redir_sup_q.headers().get("location").unwrap(),
+        "/support?tab=faq"
+    );
+
+    // Root `/` stays 200; 404 `/en/nope/` returns 404 directly (no 301 -> 404).
+    let root_resp = router_never
+        .clone()
+        .oneshot(
+            AxumRequest::builder()
+                .uri("/")
+                .header("host", "example.com")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(root_resp.status(), 200);
+
+    let nf_resp = router_never
+        .clone()
+        .oneshot(
+            AxumRequest::builder()
+                .uri("/en/nope/")
+                .header("host", "example.com")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(nf_resp.status(), 404);
+
+    // 2. `trailing_slash: always` -> `/en` 301-> `/en/`, and `/en/` serves 200 with zero loop.
+    setup_site("trailing_slash: always");
+    let app_always = app::app::configure_with_root(root)
+        .for_testing(root)
+        .with_envs([
+            ("APP_ENV", "testing"),
+            ("APP_KEY", "base64:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="),
+            ("DB_CONNECTION", "sqlite"),
+            ("DATABASE_URL", "sqlite::memory:"),
+            ("SESSION_DRIVER", "cookie"),
+            ("CACHE_STORE", "memory"),
+            ("BROADCAST_CONNECTION", "discard"),
+        ])
+        .create();
+    app_always.boot().await.expect("boot app");
+    let state_always = Arc::new((*app_always.resolve::<AppState>().await).clone());
+    let router_always = wrap_public_router(app_always.clone().into_router(), state_always);
+
+    let redir_to_slash = router_always
+        .clone()
+        .oneshot(
+            AxumRequest::builder()
+                .uri("/en?ref=1")
+                .header("host", "example.com")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(redir_to_slash.status(), 301);
+    assert_eq!(
+        redir_to_slash.headers().get("location").unwrap(),
+        "/en/?ref=1"
+    );
+
+    let ok_with_slash = router_always
+        .clone()
+        .oneshot(
+            AxumRequest::builder()
+                .uri("/en/")
+                .header("host", "example.com")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ok_with_slash.status(), 200);
+}
+
+#[tokio::test]
+async fn public_responses_gzip_compress_and_public_files_emit_cache_control() {
+    use flate2::read::GzDecoder;
+    use std::io::Read as _;
+
+    let dir = TempDir::new().expect("temp dir");
+    let root = dir.path();
+
+    write_fixture(
+        root,
+        "config/stoke.yaml",
+        r#"
+sites:
+  - handle: default
+    name: Perf Site
+    locale: en
+    url_prefix: /
+    url: https://perf.example.com
+    default: true
+"#,
+    );
+    write_fixture(
+        root,
+        "content/collections/pages/collection.yaml",
+        "title: Pages\nroute: /{slug}\ntemplate: page.html\n",
+    );
+    let long_body = "Stoke CMS pure Rust performance paragraph. ".repeat(30);
+    write_fixture(
+        root,
+        "content/collections/pages/about.md",
+        &format!("---\nid: p1\nslug: about\nstatus: published\ntitle: About Perf\n---\n{long_body}\n"),
+    );
+    write_fixture(
+        root,
+        "templates/page.html",
+        "<!doctype html><html><body><h1>{{ entry.title }}</h1><main>{{ entry.body_html | safe }}</main></body></html>",
+    );
+    let long_css = "body { font-family: sans-serif; color: #111; margin: 0; padding: 0; }\n".repeat(25);
+    write_fixture(root, "public/build/assets/app-deadbeef.css", &long_css);
+    write_fixture(root, "public/styles.css", &long_css);
+    write_binary_fixture(root, "public/fonts/inter.woff2", &vec![b'w'; 1024]);
+
+    let app = app::app::configure_with_root(root)
+        .for_testing(root)
+        .with_envs([
+            ("APP_ENV", "testing"),
+            ("APP_KEY", "base64:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="),
+            ("DB_CONNECTION", "sqlite"),
+            ("DATABASE_URL", "sqlite::memory:"),
+            ("SESSION_DRIVER", "cookie"),
+            ("CACHE_STORE", "memory"),
+            ("BROADCAST_CONNECTION", "discard"),
+        ])
+        .create();
+
+    // 1. HTML without Accept-Encoding: gzip -> uncompressed, carries Vary: Accept-Encoding.
+    let plain_html = app.get("/about").await;
+    plain_html.assert_ok();
+    assert!(plain_html.header("content-encoding").is_none());
+    assert!(
+        plain_html
+            .header("vary")
+            .unwrap_or_default()
+            .to_ascii_lowercase()
+            .contains("accept-encoding")
+    );
+    assert!(plain_html.text().contains("About Perf"));
+
+    // 2. HTML with Accept-Encoding: gzip, br -> gzip-compressed & decodes back identically.
+    let gz_html = app
+        .get("/about")
+        .header("accept-encoding", "gzip, br")
+        .await;
+    gz_html.assert_ok();
+    assert_eq!(gz_html.header("content-encoding"), Some("gzip"));
+    let gz_bytes = gz_html.bytes();
+    assert!(
+        gz_bytes.len() < plain_html.bytes().len(),
+        "expected compressed HTML ({}) to be smaller than uncompressed ({})",
+        gz_bytes.len(),
+        plain_html.bytes().len()
+    );
+    let mut decoded = String::new();
+    GzDecoder::new(gz_bytes.as_ref())
+        .read_to_string(&mut decoded)
+        .expect("valid gzip HTML");
+    assert_eq!(decoded, plain_html.text());
+
+    // 3. Vite build asset under `public/build/assets/*` -> immutable Cache-Control + gzip.
+    let build_css = app
+        .get("/build/assets/app-deadbeef.css")
+        .header("accept-encoding", "gzip, br")
+        .await;
+    build_css.assert_ok();
+    assert_eq!(
+        build_css.header("cache-control"),
+        Some("public, max-age=31536000, immutable")
+    );
+    assert_eq!(build_css.header("content-encoding"), Some("gzip"));
+    let mut decoded_css = String::new();
+    GzDecoder::new(build_css.bytes().as_ref())
+        .read_to_string(&mut decoded_css)
+        .expect("valid gzip CSS");
+    assert_eq!(decoded_css, long_css);
+
+    // 4. Static CSS directly under `public/` -> 1h Cache-Control + gzip.
+    let static_css = app
+        .get("/styles.css")
+        .header("accept-encoding", "gzip")
+        .await;
+    static_css.assert_ok();
+    assert_eq!(static_css.header("cache-control"), Some("public, max-age=3600"));
+    assert_eq!(static_css.header("content-encoding"), Some("gzip"));
+
+    // 5. Self-hosted font under `public/fonts/*` -> 7d Cache-Control, NOT gzipped (woff2).
+    let font = app
+        .get("/fonts/inter.woff2")
+        .header("accept-encoding", "gzip, br")
+        .await;
+    font.assert_ok();
+    assert_eq!(font.header("cache-control"), Some("public, max-age=604800"));
+    assert!(font.header("content-encoding").is_none());
+}
+
+#[tokio::test]
+async fn content_api_blocks_secondary_site_global_inheriting_private_flag() {
+    let dir = TempDir::new().expect("temp dir");
+    let root = dir.path();
+
+    write_fixture(
+        root,
+        "config/stoke.yaml",
+        r#"
+sites:
+  - handle: el
+    name: Greek
+    locale: el
+    url_prefix: /
+    url: https://example.com
+    default: true
+  - handle: en
+    name: English
+    locale: en
+    url_prefix: /en
+    url: https://example.com
+    fallback_site: el
+"#,
+    );
+    write_fixture(
+        root,
+        "content/globals/el/integrations.yaml",
+        "title: Integrations\nprivate: true\napi_secret: super-secret-key\nlabel: Ενσωματώσεις\n",
+    );
+    write_fixture(
+        root,
+        "content/globals/en/integrations.yaml",
+        "title: Integrations\nlabel: Integrations\n",
+    );
+
+    let app = app::app::configure_with_root(root)
+        .for_testing(root)
+        .with_envs([
+            ("APP_ENV", "testing"),
+            ("APP_KEY", "base64:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="),
+            ("DB_CONNECTION", "sqlite"),
+            ("DATABASE_URL", "sqlite::memory:"),
+            ("SESSION_DRIVER", "cookie"),
+            ("CACHE_STORE", "memory"),
+            ("BROADCAST_CONNECTION", "discard"),
+        ])
+        .create();
+
+    let el_resp = app.get("/api/v1/content/globals/integrations?site=el").await;
+    el_resp.assert_not_found();
+
+    let en_resp = app.get("/api/v1/content/globals/integrations?site=en").await;
+    en_resp.assert_not_found();
+    assert!(
+        !en_resp.text().contains("super-secret-key"),
+        "secondary-site global must not leak secrets from private fallback global: {}",
+        en_resp.text()
+    );
+}

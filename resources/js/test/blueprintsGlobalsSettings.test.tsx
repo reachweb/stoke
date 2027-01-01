@@ -190,7 +190,7 @@ describe('Blueprints Index & Visual Builder (T4.11)', () => {
         expect(screen.queryByText('Article')).not.toBeInTheDocument();
     });
 
-    it('adds a field from the 18-fieldtype library, imports a fieldset, previews YAML & JSON Schema, and saves', async () => {
+    it('adds a field from the 20-fieldtype library, imports a fieldset, previews YAML & JSON Schema, and saves', async () => {
         const editPayload: BlueprintEditPayload = {
             schema: {
                 kind: 'blueprint',

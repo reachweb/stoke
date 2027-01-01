@@ -78,18 +78,27 @@ impl TaxonomyDeleteBlockers {
 }
 
 impl ContentGraph {
-    /// Returns the URI a term is served at, including the `/{taxonomy}/{slug}` default the router
-    /// applies to taxonomies without an explicit `route` (where [`Term::uri`] is `None`).
+    /// Returns the public URI a term is served at, including the term's site `url_prefix` and the
+    /// `/{taxonomy}/{slug}` default the router applies to taxonomies without an explicit `route`
+    /// (where [`Term::uri`] is `None`).
     #[must_use]
     pub fn public_term_uri(&self, term: &Term) -> String {
-        match term.uri.as_deref() {
+        self.public_term_uri_for_site(&term.site, term)
+    }
+
+    /// Returns the public URI for `term` rendered under `site_handle` (used when a secondary site
+    /// serves a fallback-site term under its own `url_prefix`).
+    #[must_use]
+    pub fn public_term_uri_for_site(&self, site_handle: &str, term: &Term) -> String {
+        let local = match term.uri.as_deref() {
             Some(uri) => normalize_uri(uri),
             None => normalize_uri(&format!(
                 "/{}/{}",
                 term.taxonomy,
                 term.slug.trim_matches('/')
             )),
-        }
+        };
+        self.public_uri_for_site(site_handle, &local)
     }
 
     /// Maps every used term ID in `taxonomy` to the IDs of the entries that use it.
@@ -153,7 +162,28 @@ impl ContentGraph {
             .blueprint_for_entry(entry)
             .and_then(|bp| self.resolved_fields_for_blueprint(bp));
         for field in resolved.iter().flat_map(|fields| fields.iter()).map(|rf| &rf.field) {
-            if let Some((source, value)) =
+            if !field.localizable
+                && entry.origin_id.is_some()
+                && self.field_has_nested_localizable(field)
+            {
+                let chain = self.collect_lineage_chain(entry);
+                if let Some((&root, local_chain)) = chain.split_last() {
+                    let root_val = root.data.get(&field.handle);
+                    let local_vals: Vec<(&Entry, Option<&FieldValue>)> = local_chain
+                        .iter()
+                        .map(|e| (*e, e.data.get(&field.handle)))
+                        .collect();
+                    self.visit_partially_localizable_field_terms(
+                        field,
+                        root,
+                        root_val,
+                        &local_vals,
+                        &entry.site,
+                        0,
+                        visit,
+                    );
+                }
+            } else if let Some((source, value)) =
                 self.stored_value(entry, &field.handle, field.localizable)
             {
                 self.visit_field_terms(field, value, &entry.site, 0, &mut |id| visit(id, source));
@@ -167,6 +197,195 @@ impl ContentGraph {
                     visit(id, source);
                 });
             }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn visit_partially_localizable_field_terms<'a>(
+        &'a self,
+        field: &FieldDefinition,
+        root_entry: &'a Entry,
+        root_val: Option<&'a FieldValue>,
+        local_vals: &[(&'a Entry, Option<&'a FieldValue>)],
+        site: &str,
+        depth: usize,
+        visit: &mut dyn FnMut(&str, &'a Entry),
+    ) {
+        if depth > MAX_NESTING_DEPTH {
+            return;
+        }
+        if field.localizable {
+            if let Some((source, val)) = local_vals
+                .iter()
+                .find_map(|(e, opt)| opt.map(|v| (*e, v)))
+            {
+                self.visit_field_terms(field, val, site, depth, &mut |id| visit(id, source));
+            } else if let Some(val) = root_val {
+                self.visit_field_terms(field, val, site, depth, &mut |id| visit(id, root_entry));
+            }
+            return;
+        }
+        if !self.field_has_nested_localizable(field) {
+            if let Some(val) = root_val {
+                self.visit_field_terms(field, val, site, depth, &mut |id| visit(id, root_entry));
+            }
+            return;
+        }
+
+        match field.field_type {
+            FieldType::Group => {
+                let root_map = match root_val {
+                    Some(FieldValue::Map(m)) => Some(m),
+                    _ => None,
+                };
+                let local_maps: Vec<(&'a Entry, Option<&'a IndexMap<String, FieldValue>>)> =
+                    local_vals
+                        .iter()
+                        .map(|(e, opt)| {
+                            let m = match opt {
+                                Some(FieldValue::Map(m)) => Some(m),
+                                _ => None,
+                            };
+                            (*e, m)
+                        })
+                        .collect();
+                for child in field.resolve_group_children(&self.fieldsets, &self.blocks) {
+                    let child_root = root_map.and_then(|m| m.get(&child.handle));
+                    let child_locals: Vec<(&'a Entry, Option<&'a FieldValue>)> = local_maps
+                        .iter()
+                        .map(|(e, m)| (*e, m.and_then(|map| map.get(&child.handle))))
+                        .collect();
+                    self.visit_partially_localizable_field_terms(
+                        &child,
+                        root_entry,
+                        child_root,
+                        &child_locals,
+                        site,
+                        depth + 1,
+                        visit,
+                    );
+                }
+            }
+            FieldType::Replicator => {
+                let Some(FieldValue::Replicator(root_blocks)) = root_val else {
+                    return;
+                };
+                for rb in root_blocks {
+                    let matching: Vec<(&'a Entry, Option<&'a IndexMap<String, FieldValue>>)> =
+                        local_vals
+                            .iter()
+                            .map(|(e, opt)| {
+                                let found = match opt {
+                                    Some(FieldValue::Replicator(blocks)) => blocks
+                                        .iter()
+                                        .find(|b| b.id == rb.id && b.block_type == rb.block_type)
+                                        .map(|b| &b.values),
+                                    _ => None,
+                                };
+                                (*e, found)
+                            })
+                            .collect();
+                    self.visit_partially_localizable_block_terms(
+                        &rb.block_type,
+                        root_entry,
+                        &rb.values,
+                        &matching,
+                        site,
+                        depth + 1,
+                        visit,
+                    );
+                }
+            }
+            FieldType::Aesop => {
+                let Some(FieldValue::Aesop(root_nodes)) = root_val else {
+                    return;
+                };
+                for rn in root_nodes {
+                    if let AesopNode::Set {
+                        id: r_id,
+                        block_type: r_bt,
+                        values: r_vals,
+                        ..
+                    } = rn
+                    {
+                        let matching: Vec<(&'a Entry, Option<&'a IndexMap<String, FieldValue>>)> =
+                            local_vals
+                                .iter()
+                                .map(|(e, opt)| {
+                                    let found = match opt {
+                                        Some(FieldValue::Aesop(nodes)) => {
+                                            nodes.iter().find_map(|n| match n {
+                                                AesopNode::Set {
+                                                    id,
+                                                    block_type,
+                                                    values,
+                                                    ..
+                                                } if id == r_id && block_type == r_bt => {
+                                                    Some(values)
+                                                }
+                                                _ => None,
+                                            })
+                                        }
+                                        _ => None,
+                                    };
+                                    (*e, found)
+                                })
+                                .collect();
+                        self.visit_partially_localizable_block_terms(
+                            r_bt,
+                            root_entry,
+                            r_vals,
+                            &matching,
+                            site,
+                            depth + 1,
+                            visit,
+                        );
+                    }
+                }
+            }
+            _ => {
+                if let Some(val) = root_val {
+                    self.visit_field_terms(field, val, site, depth, &mut |id| {
+                        visit(id, root_entry)
+                    });
+                }
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn visit_partially_localizable_block_terms<'a>(
+        &'a self,
+        block_type: &str,
+        root_entry: &'a Entry,
+        root_values: &'a IndexMap<String, FieldValue>,
+        local_block_values: &[(&'a Entry, Option<&'a IndexMap<String, FieldValue>>)],
+        site: &str,
+        depth: usize,
+        visit: &mut dyn FnMut(&str, &'a Entry),
+    ) {
+        let Some(resolved) = self
+            .blocks
+            .get(block_type)
+            .and_then(|block| self.resolved_fields_for_blueprint(block))
+        else {
+            return;
+        };
+        for rf in resolved.iter() {
+            let child_root = root_values.get(&rf.field.handle);
+            let child_locals: Vec<(&'a Entry, Option<&'a FieldValue>)> = local_block_values
+                .iter()
+                .map(|(e, m)| (*e, m.and_then(|map| map.get(&rf.field.handle))))
+                .collect();
+            self.visit_partially_localizable_field_terms(
+                &rf.field,
+                root_entry,
+                child_root,
+                &child_locals,
+                site,
+                depth,
+                visit,
+            );
         }
     }
 
@@ -555,22 +774,12 @@ impl ContentGraph {
         {
             changed |= self.strip_from_fields(
                 &entry.site,
+                entry.origin_id.is_some(),
                 resolved.iter().map(|rf| &rf.field),
                 &mut data,
                 term_ids,
                 0,
             );
-            // Without its key, the entry would take the origin's value or the field's default.
-            for field in resolved.iter().map(|rf| &rf.field) {
-                let falls_back =
-                    field.default.is_some() || (entry.origin_id.is_some() && field.localizable);
-                if falls_back
-                    && entry.data.contains_key(&field.handle)
-                    && !data.contains_key(&field.handle)
-                {
-                    data.insert(field.handle.clone(), FieldValue::Null);
-                }
-            }
         }
 
         let taxonomies: BTreeSet<&str> = term_ids
@@ -601,6 +810,7 @@ impl ContentGraph {
     fn strip_from_fields<'a>(
         &self,
         site: &str,
+        has_origin: bool,
         fields: impl Iterator<Item = &'a FieldDefinition>,
         data: &mut IndexMap<String, FieldValue>,
         term_ids: &HashSet<String>,
@@ -614,8 +824,16 @@ impl ContentGraph {
             match field.field_type {
                 FieldType::Terms => {
                     let allowed = extract_string_array_config(&field.config, "taxonomies");
-                    changed |=
+                    let had_key = data.contains_key(&field.handle);
+                    let field_changed =
                         self.strip_references_at(site, &field.handle, &allowed, data, term_ids);
+                    if field_changed {
+                        changed = true;
+                        let falls_back = field.default.is_some() || (has_origin && field.localizable);
+                        if falls_back && had_key && !data.contains_key(&field.handle) {
+                            data.insert(field.handle.clone(), FieldValue::Null);
+                        }
+                    }
                 }
                 FieldType::Group => {
                     if let Some(FieldValue::Map(children)) = data.get_mut(&field.handle)
@@ -623,6 +841,7 @@ impl ContentGraph {
                     {
                         changed |= self.strip_from_fields(
                             site,
+                            has_origin,
                             defs.iter(),
                             children,
                             term_ids,
@@ -635,6 +854,7 @@ impl ContentGraph {
                         for block in blocks {
                             changed |= self.strip_from_block(
                                 site,
+                                has_origin,
                                 &block.block_type,
                                 &mut block.values,
                                 term_ids,
@@ -650,8 +870,14 @@ impl ContentGraph {
                                 block_type, values, ..
                             } = node
                             {
-                                changed |=
-                                    self.strip_from_block(site, block_type, values, term_ids, depth);
+                                changed |= self.strip_from_block(
+                                    site,
+                                    has_origin,
+                                    block_type,
+                                    values,
+                                    term_ids,
+                                    depth,
+                                );
                             }
                         }
                     }
@@ -665,6 +891,7 @@ impl ContentGraph {
     fn strip_from_block(
         &self,
         site: &str,
+        has_origin: bool,
         block_type: &str,
         values: &mut IndexMap<String, FieldValue>,
         term_ids: &HashSet<String>,
@@ -676,6 +903,7 @@ impl ContentGraph {
             .is_some_and(|resolved| {
                 self.strip_from_fields(
                     site,
+                    has_origin,
                     resolved.iter().map(|rf| &rf.field),
                     values,
                     term_ids,

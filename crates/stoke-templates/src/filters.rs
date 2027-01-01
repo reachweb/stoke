@@ -23,7 +23,7 @@ use minijinja::{Environment, Error, ErrorKind, State, Value};
 use serde::{Deserialize, Serialize};
 use stoke_core::augment::{render_markdown, sanitize_html};
 
-use crate::engine::current_render_scope_site_url;
+use crate::engine::{current_render_scope_site_prefix, current_render_scope_site_url};
 
 /// Default reading speed in words per minute used by the `reading_time` filter.
 const DEFAULT_READING_WPM: usize = 200;
@@ -67,10 +67,39 @@ pub struct ResolvedImageMeta {
     pub width: Option<u32>,
     /// Intrinsic pixel height.
     pub height: Option<u32>,
-    /// Alternative text from asset sidecar metadata.
+    /// Alternative text from asset sidecar metadata (single-language or default fallback).
     pub alt: Option<String>,
+    /// Optional per-site localized alt text (`alt: { el: "...", en: "..." }`) from sidecar metadata.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub alt_by_site: Option<indexmap::IndexMap<String, String>>,
     /// Optional normalized focal point `[x, y]`.
     pub focal_point: Option<[f32; 2]>,
+    /// Optional verified MIME type from asset sidecar metadata (e.g. `"image/svg+xml"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mime_type: Option<String>,
+}
+
+impl ResolvedImageMeta {
+    /// Resolves alt text for the given ordered `site_chain` (e.g., `["en", "el"]`),
+    /// checking [`Self::alt_by_site`] first and falling back to [`Self::alt`].
+    #[must_use]
+    pub fn alt_for_sites(&self, site_chain: &[&str]) -> Option<&str> {
+        if let Some(ref map) = self.alt_by_site {
+            for site in site_chain {
+                if let Some(val) = map.get(*site)
+                    && !val.trim().is_empty()
+                {
+                    return Some(val.as_str());
+                }
+            }
+            if let Some(first) = map.values().find(|v| !v.trim().is_empty()) {
+                return Some(first.as_str());
+            }
+        }
+        self.alt
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+    }
 }
 
 /// Decoupled resolver turning asset paths + [`ImageTransformRequest`] into served image URLs.
@@ -82,6 +111,12 @@ pub trait MediaUrlResolver: Send + Sync {
     /// Resolves a transform URL for `asset_path` and `request`.
     fn resolve_url(&self, asset_path: &str, request: &ImageTransformRequest) -> String;
 
+    /// Resolves the raw public asset URL (e.g. `"/assets/icons/logo.svg"`), bypassing raster
+    /// image transforms (used for SVGs, `organization_logo`, and non-raster assets).
+    fn resolve_raw_url(&self, asset_path: &str) -> String {
+        resolve_raw_asset_url_with_prefix(asset_path, "/assets")
+    }
+
     /// Optionally resolves intrinsic dimensions, alt text, and focal point for `asset_path`.
     fn resolve_metadata(&self, _asset_path: &str) -> Option<ResolvedImageMeta> {
         None
@@ -91,6 +126,197 @@ pub trait MediaUrlResolver: Send + Sync {
     fn preset_dimensions(&self, _preset: &str) -> Option<(Option<u32>, Option<u32>)> {
         None
     }
+
+    /// Maximum output pixel area (`width * height`) allowed for AVIF transforms
+    /// (defaults to `stoke_core::config::DEFAULT_MAX_AVIF_PIXELS` = 2,073,600).
+    fn max_avif_pixels(&self) -> u64 {
+        stoke_core::config::DEFAULT_MAX_AVIF_PIXELS
+    }
+}
+
+/// Resolves a raw public asset URL under `url_prefix` (default `"/assets"`), stripping any
+/// redundant leading `url_prefix` so both `"logo.svg"` and `"/assets/logo.svg"` emit
+/// `"/assets/logo.svg"`.
+#[must_use]
+pub fn resolve_raw_asset_url_with_prefix(asset_path: &str, url_prefix: &str) -> String {
+    let trimmed = asset_path.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let clean_prefix = url_prefix.trim().trim_end_matches('/');
+    let prefix_with_slash = if clean_prefix.is_empty() || clean_prefix == "/" {
+        "/assets".to_owned()
+    } else if clean_prefix.starts_with('/')
+        || clean_prefix.starts_with("http://")
+        || clean_prefix.starts_with("https://")
+    {
+        clean_prefix.to_owned()
+    } else {
+        format!("/{clean_prefix}")
+    };
+
+    let prefix_strip_rel = prefix_with_slash.trim_start_matches('/');
+    let without_dup_prefix = if let Some(rest) = trimmed.strip_prefix(&format!("{prefix_with_slash}/")) {
+        rest
+    } else if !prefix_strip_rel.is_empty()
+        && let Some(rest) = trimmed.strip_prefix(&format!("{prefix_strip_rel}/"))
+    {
+        rest
+    } else {
+        trimmed
+    };
+
+    let Some(clean_path) = sanitize_asset_path(without_dup_prefix) else {
+        return String::new();
+    };
+    let encoded_path = percent_encode_path_segments(&clean_path);
+    format!("{prefix_with_slash}/{encoded_path}")
+}
+
+/// Returns `true` when `url` is a safe root-relative (`/assets/...`, never `//...`, `/\...`,
+/// `..` segments, or `,`) or valid `http(s)://` URL free of whitespace and control characters.
+#[must_use]
+pub(crate) fn is_safe_raw_asset_url(url: &str) -> bool {
+    let trimmed = url.trim();
+    if trimmed.is_empty()
+        || trimmed.starts_with("//")
+        || trimmed.contains('\\')
+        || trimmed.contains(',')
+        || trimmed.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
+        return false;
+    }
+    let path_only = trimmed.split(['?', '#']).next().unwrap_or(trimmed);
+    if trimmed.starts_with('/') {
+        return !path_only.split('/').any(|seg| seg == "..");
+    }
+    if let Some(valid) = crate::seo::validate_http_url(trimmed) {
+        let after_scheme = valid
+            .split_once("://")
+            .map_or("", |(_, rest)| rest);
+        let path_part = after_scheme
+            .find('/')
+            .map_or("", |idx| &after_scheme[idx..])
+            .split(['?', '#'])
+            .next()
+            .unwrap_or("");
+        return !path_part.split('/').any(|seg| seg == "..");
+    }
+    false
+}
+
+/// Estimates output `(width, height)` for an image transform request mirroring
+/// `stoke_media::transform::compute_geometry` across `cover`, `crop`, `contain`, and `inside`.
+///
+/// Used by both `picture()` and `LinkChecker` so AVIF pixel-limit checks agree with the runtime
+/// encoder across aspect ratios and `fit` modes.
+#[must_use]
+pub(crate) fn estimate_avif_output_dims(
+    req_w: Option<u32>,
+    req_h: Option<u32>,
+    fit: Option<&str>,
+    src_dims: Option<(u32, u32)>,
+    constrained_aspect: Option<(u32, u32)>,
+) -> Option<(u32, u32)> {
+    let target_w = req_w.filter(|&w| w > 0);
+    let target_h = req_h.filter(|&h| h > 0);
+    let fit_mode = fit
+        .map(str::trim)
+        .unwrap_or("cover")
+        .to_ascii_lowercase();
+
+    match fit_mode.as_str() {
+        "crop" => {
+            if let Some((sw, sh)) = src_dims.filter(|&(w, h)| w > 0 && h > 0) {
+                let dw = target_w.unwrap_or(sw).clamp(1, sw);
+                let dh = target_h.unwrap_or(sh).clamp(1, sh);
+                return Some((dw, dh));
+            }
+            match (target_w, target_h) {
+                (Some(w), Some(h)) => Some((w, h)),
+                (Some(w), None) => Some((w, w)),
+                (None, Some(h)) => Some((h, h)),
+                (None, None) => None,
+            }
+        }
+        "contain" | "inside" => {
+            if let Some((sw, sh)) = src_dims.filter(|&(w, h)| w > 0 && h > 0) {
+                let sw_f = f64::from(sw);
+                let sh_f = f64::from(sh);
+                let scale_x = target_w.map_or(f64::INFINITY, |w| f64::from(w) / sw_f);
+                let scale_y = target_h.map_or(f64::INFINITY, |h| f64::from(h) / sh_f);
+                let mut scale = scale_x.min(scale_y);
+                if !scale.is_finite() {
+                    scale = 1.0;
+                }
+                if fit_mode == "inside" {
+                    scale = scale.min(1.0);
+                }
+                #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                let dw = (sw_f * scale).round().clamp(1.0, f64::from(u32::MAX)) as u32;
+                #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                let dh = (sh_f * scale).round().clamp(1.0, f64::from(u32::MAX)) as u32;
+                return Some((dw, dh));
+            }
+            match (target_w, target_h) {
+                (Some(w), Some(h)) => Some((w, h)),
+                (Some(w), None) => Some((w, w)),
+                (None, Some(h)) => Some((h, h)),
+                (None, None) => None,
+            }
+        }
+        _ => {
+            // `cover` (default)
+            let aspect = constrained_aspect
+                .filter(|&(w, h)| w > 0 && h > 0)
+                .or_else(|| src_dims.filter(|&(w, h)| w > 0 && h > 0));
+            match (target_w, target_h) {
+                (Some(w), Some(h)) => Some((w, h)),
+                (Some(w), None) => {
+                    if let Some((aw, ah)) = aspect {
+                        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                        let dh = ((f64::from(w) * f64::from(ah)) / f64::from(aw))
+                            .round()
+                            .clamp(1.0, f64::from(u32::MAX)) as u32;
+                        Some((w, dh))
+                    } else {
+                        Some((w, w))
+                    }
+                }
+                (None, Some(h)) => {
+                    if let Some((aw, ah)) = aspect {
+                        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                        let dw = ((f64::from(h) * f64::from(aw)) / f64::from(ah))
+                            .round()
+                            .clamp(1.0, f64::from(u32::MAX)) as u32;
+                        Some((dw, h))
+                    } else {
+                        Some((h, h))
+                    }
+                }
+                (None, None) => src_dims.filter(|&(w, h)| w > 0 && h > 0),
+            }
+        }
+    }
+}
+
+/// Returns `true` when an asset is an SVG (by verified `mime_type` or `.svg` extension).
+#[must_use]
+pub(crate) fn is_svg_asset(asset_path: &str, mime_type: Option<&str>) -> bool {
+    if mime_type.is_some_and(|m| {
+        m.split(';')
+            .next()
+            .unwrap_or("")
+            .trim()
+            .eq_ignore_ascii_case("image/svg+xml")
+    }) {
+        return true;
+    }
+    let path_without_query = asset_path.split(['?', '#']).next().unwrap_or(asset_path);
+    Path::new(path_without_query)
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("svg"))
 }
 
 /// Default unsigned URL resolver used when no custom HMAC signer is attached.
@@ -490,7 +716,27 @@ fn filter_absolute_url(
         return Ok(trimmed.to_owned());
     };
 
-    let base_clean = base.trim_end_matches('/');
+    let mut base_clean = base.trim_end_matches('/');
+    if base_url.is_none() && trimmed.starts_with('/') {
+        let site_prefix = state
+            .lookup("site")
+            .and_then(|site| site.get_attr("url_prefix").ok())
+            .and_then(|p| p.as_str().map(str::trim).map(str::to_owned))
+            .or_else(current_render_scope_site_prefix);
+        if let Some(prefix) = site_prefix {
+            let clean_prefix = stoke_core::store::graph::normalize_uri(&prefix);
+            if clean_prefix != "/"
+                && (trimmed == clean_prefix
+                    || trimmed
+                        .strip_prefix(clean_prefix.as_str())
+                        .is_some_and(|rest| rest.starts_with(['/', '?', '#'])))
+                && let Some(origin) = base_clean.strip_suffix(clean_prefix.as_str())
+                && origin.contains("://")
+            {
+                base_clean = origin.trim_end_matches('/');
+            }
+        }
+    }
     if trimmed.is_empty() {
         return Ok(base_clean.to_owned());
     }
@@ -529,6 +775,24 @@ fn filter_image(
         return Ok(String::new());
     };
 
+    // SVGs cannot be raster-transformed; return the raw public asset URL directly.
+    let sidecar_mime = media_resolver
+        .resolve_metadata(&asset_path)
+        .and_then(|m| m.mime_type);
+    if is_svg_asset(
+        &asset_path,
+        sidecar_mime.as_deref().or(extracted.mime_type.as_deref()),
+    ) {
+        let resolved_raw = media_resolver.resolve_raw_url(&asset_path);
+        if sanitize_asset_path(&asset_path).is_none() {
+            return Ok(String::new());
+        }
+        return Ok(extracted
+            .url
+            .filter(|u| is_safe_raw_asset_url(u) && u.starts_with('/'))
+            .unwrap_or(resolved_raw));
+    }
+
     let focal_point = focal_kw
         .as_ref()
         .and_then(parse_focal_point_value)
@@ -554,10 +818,12 @@ fn filter_image(
 #[derive(Debug, Default)]
 pub(crate) struct ExtractedAsset {
     pub path: Option<String>,
+    pub url: Option<String>,
     pub alt: Option<String>,
     pub width: Option<u32>,
     pub height: Option<u32>,
     pub focal_point: Option<[f32; 2]>,
+    pub mime_type: Option<String>,
 }
 
 pub(crate) fn extract_asset_input(value: &Value) -> ExtractedAsset {
@@ -570,18 +836,17 @@ pub(crate) fn extract_asset_input(value: &Value) -> ExtractedAsset {
     }
 
     if value.kind() == ValueKind::Map {
+        let url = value
+            .get_attr("url")
+            .ok()
+            .and_then(|v| v.as_str().map(str::trim).map(str::to_owned))
+            .filter(|s| !s.is_empty());
         let path = value
             .get_attr("path")
             .ok()
             .and_then(|v| v.as_str().map(str::trim).map(str::to_owned))
             .filter(|s| !s.is_empty())
-            .or_else(|| {
-                value
-                    .get_attr("url")
-                    .ok()
-                    .and_then(|v| v.as_str().map(str::trim).map(str::to_owned))
-                    .filter(|s| !s.is_empty())
-            });
+            .or_else(|| url.clone());
         let alt = value
             .get_attr("alt")
             .ok()
@@ -598,13 +863,20 @@ pub(crate) fn extract_asset_input(value: &Value) -> ExtractedAsset {
             .get_attr("focal_point")
             .ok()
             .and_then(|v| parse_focal_point_value(&v));
+        let mime_type = value
+            .get_attr("mime_type")
+            .ok()
+            .and_then(|v| v.as_str().map(str::trim).map(str::to_owned))
+            .filter(|s| !s.is_empty());
 
         return ExtractedAsset {
             path,
+            url,
             alt,
             width,
             height,
             focal_point,
+            mime_type,
         };
     }
 

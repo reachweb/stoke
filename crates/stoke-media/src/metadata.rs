@@ -8,6 +8,7 @@ use std::path::{Component, Path};
 use chrono::{DateTime, Utc};
 use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
+use stoke_core::media::LocalizedText;
 use stoke_core::schema::{AesopNode, FieldValue};
 
 use crate::disk::MediaError;
@@ -32,8 +33,11 @@ const ATOMIC_TEMP_PREFIX: &str = ".tmp.";
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AssetMeta {
     /// Alternative text for accessibility (`<img alt="...">`).
+    ///
+    /// Supports either a single plain string (`alt: "..."`) or a per-site map
+    /// (`alt: { el: "...", en: "..." }`) for multi-site projects.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub alt: Option<String>,
+    pub alt: Option<LocalizedText>,
     /// Optional editorial caption displayed beneath the asset.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub caption: Option<String>,
@@ -70,9 +74,52 @@ const fn default_focal_point() -> [f32; 2] {
 }
 
 impl AssetMeta {
+    /// Returns the default/single alt text (or first non-empty localized entry when no site
+    /// context is provided).
+    #[must_use]
+    pub fn alt_text(&self) -> Option<&str> {
+        self.alt.as_ref().and_then(LocalizedText::default_text)
+    }
+
+    /// Resolves alt text along an ordered `site_chain` (e.g., `["en", "el"]`).
+    #[must_use]
+    pub fn alt_for_site(&self, site_chain: &[&str]) -> Option<&str> {
+        self.alt.as_ref().and_then(|a| a.resolve(site_chain))
+    }
+
+    /// Resolves alt text strictly for `site` (returns plain string for single-language alt, or
+    /// only the exact site entry for localized alt).
+    #[must_use]
+    pub fn alt_for_exact_site(&self, site: &str) -> Option<&str> {
+        self.alt.as_ref().and_then(|a| a.resolve_exact(site))
+    }
+
+    /// Returns the per-site alt map when localized, or `None` when single-language / unset.
+    #[must_use]
+    pub fn alt_by_site(&self) -> Option<&IndexMap<String, String>> {
+        self.alt.as_ref().and_then(LocalizedText::as_map)
+    }
+
+    /// Returns `true` when non-empty alt text is defined (single or localized).
+    #[must_use]
+    pub fn has_alt(&self) -> bool {
+        self.alt.as_ref().is_some_and(|a| !a.is_empty())
+    }
+
     /// Validates semantic invariants on this [`AssetMeta`] instance.
     pub fn validate(&self) -> Result<(), MediaError> {
         validate_focal_point(self.focal_point)?;
+
+        if let Some(LocalizedText::Localized(ref map)) = self.alt {
+            for site_key in map.keys() {
+                if !is_valid_alt_site_key(site_key) {
+                    return Err(MediaError::SidecarParse(format!(
+                        "invalid site handle `{}` in localized `alt` map",
+                        site_key.escape_debug()
+                    )));
+                }
+            }
+        }
 
         let mime = self.mime.trim();
         if mime.is_empty()
@@ -104,9 +151,22 @@ impl AssetMeta {
 /// intentionally excluded so metadata edits never corrupt stored file properties.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct AssetMetaUpdate {
-    /// Update or clear `alt` text.
+    /// Replace or clear the entire `alt` field (plain string or per-site map).
     #[serde(default)]
-    pub alt: Option<Option<String>>,
+    pub alt: Option<Option<LocalizedText>>,
+    /// Atomically update or clear plain `alt` under `MediaService::write_lock` while preserving
+    /// sibling languages whenever the existing sidecar already stores a [`LocalizedText::Localized`]
+    /// map (updating only [`Self::alt_default_site`] / `"default"` in that case).
+    #[serde(default)]
+    pub alt_preserve_localized: Option<Option<String>>,
+    /// Incrementally update or clear individual site keys in `alt` under `MediaService::write_lock`
+    /// without clobbering sibling languages.
+    #[serde(default)]
+    pub alt_site_updates: IndexMap<String, Option<String>>,
+    /// Default site handle used when promoting a single-string `alt` into a localized map during
+    /// [`Self::alt_site_updates`] or updating a localized map via [`Self::alt_preserve_localized`].
+    #[serde(default)]
+    pub alt_default_site: Option<String>,
     /// Update or clear `caption`.
     #[serde(default)]
     pub caption: Option<Option<String>>,
@@ -135,10 +195,43 @@ impl AssetMetaUpdate {
         Self::default()
     }
 
-    /// Sets or clears `alt`.
+    /// Sets or clears `alt` (accepts a plain string, `LocalizedText`, or per-site map).
     #[must_use]
-    pub fn with_alt(mut self, alt: Option<impl Into<String>>) -> Self {
+    pub fn with_alt(mut self, alt: Option<impl Into<LocalizedText>>) -> Self {
         self.alt = Some(alt.map(Into::into));
+        self
+    }
+
+    /// Incrementally updates or clears `alt` for a single `site` handle without clobbering other
+    /// languages. Pass `default_site` so an existing single-string `alt` is preserved under the
+    /// default site when promoted to a localized map.
+    #[must_use]
+    pub fn with_alt_for_site(
+        mut self,
+        site: impl Into<String>,
+        alt: Option<impl Into<String>>,
+        default_site: Option<impl Into<String>>,
+    ) -> Self {
+        self.alt_site_updates
+            .insert(site.into(), alt.map(Into::into));
+        if let Some(ds) = default_site {
+            self.alt_default_site = Some(ds.into());
+        }
+        self
+    }
+
+    /// Atomically sets or clears plain `alt` under `MediaService::write_lock` without clobbering
+    /// sibling languages when the existing sidecar already stores a per-site localized map.
+    #[must_use]
+    pub fn with_alt_preserving_localized(
+        mut self,
+        alt: Option<impl Into<String>>,
+        default_site: Option<impl Into<String>>,
+    ) -> Self {
+        self.alt_preserve_localized = Some(alt.map(Into::into));
+        if let Some(ds) = default_site {
+            self.alt_default_site = Some(ds.into());
+        }
         self
     }
 
@@ -193,7 +286,26 @@ impl AssetMetaUpdate {
     /// Returns `true` if applying this patch to `meta` would leave all editable fields unchanged.
     #[must_use]
     pub fn is_noop_for(&self, meta: &AssetMeta) -> bool {
-        if !self.alt.as_ref().is_none_or(|v| &meta.alt == v)
+        let mut next_alt = match &self.alt {
+            Some(v) => v.clone(),
+            None => meta.alt.clone(),
+        };
+        if let Some(ref val) = self.alt_preserve_localized {
+            next_alt = LocalizedText::apply_preserving_localized(
+                next_alt,
+                val.clone(),
+                self.alt_default_site.as_deref(),
+            );
+        }
+        for (site, val) in &self.alt_site_updates {
+            next_alt = LocalizedText::apply_site_update(
+                next_alt,
+                site,
+                val.clone(),
+                self.alt_default_site.as_deref(),
+            );
+        }
+        if next_alt != meta.alt
             || !self.caption.as_ref().is_none_or(|v| &meta.caption == v)
             || !self.credit.as_ref().is_none_or(|v| &meta.credit == v)
             || !self.focal_point.is_none_or(|fp| meta.focal_point == fp)
@@ -223,6 +335,33 @@ impl AssetMetaUpdate {
         if let Some(focal) = self.focal_point {
             validate_focal_point(focal)?;
         }
+        if let Some(Some(LocalizedText::Localized(ref map))) = self.alt {
+            for site_key in map.keys() {
+                if !is_valid_alt_site_key(site_key) {
+                    return Err(MediaError::SidecarParse(format!(
+                        "invalid site handle `{}` in localized `alt` update",
+                        site_key.escape_debug()
+                    )));
+                }
+            }
+        }
+        for site_key in self.alt_site_updates.keys() {
+            if !is_valid_alt_site_key(site_key) {
+                return Err(MediaError::SidecarParse(format!(
+                    "invalid site handle `{}` in localized `alt` update",
+                    site_key.escape_debug()
+                )));
+            }
+        }
+        if let Some(ref default_site) = self.alt_default_site {
+            let trimmed = default_site.trim();
+            if !trimmed.is_empty() && !is_valid_alt_site_key(trimmed) {
+                return Err(MediaError::SidecarParse(format!(
+                    "invalid default site handle `{}` in localized `alt` update",
+                    default_site.escape_debug()
+                )));
+            }
+        }
         if let Some(ref custom) = self.custom {
             validate_custom_values(custom)?;
         }
@@ -232,6 +371,21 @@ impl AssetMetaUpdate {
 
         if let Some(alt) = self.alt {
             meta.alt = alt;
+        }
+        if let Some(val) = self.alt_preserve_localized {
+            meta.alt = LocalizedText::apply_preserving_localized(
+                meta.alt.take(),
+                val,
+                self.alt_default_site.as_deref(),
+            );
+        }
+        for (site, val) in self.alt_site_updates {
+            meta.alt = LocalizedText::apply_site_update(
+                meta.alt.take(),
+                &site,
+                val,
+                self.alt_default_site.as_deref(),
+            );
         }
         if let Some(caption) = self.caption {
             meta.caption = caption;
@@ -267,6 +421,14 @@ pub fn validate_focal_point(focal: [f32; 2]) -> Result<(), MediaError> {
         return Err(MediaError::InvalidFocalPoint { x, y });
     }
     Ok(())
+}
+
+fn is_valid_alt_site_key(key: &str) -> bool {
+    !key.is_empty()
+        && key.len() <= 64
+        && key
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
 }
 
 fn validate_custom_values(map: &IndexMap<String, FieldValue>) -> Result<(), MediaError> {
@@ -561,7 +723,7 @@ mod tests {
         );
 
         AssetMeta {
-            alt: Some("Mountain sunrise over alpine ridge".to_owned()),
+            alt: Some(LocalizedText::from("Mountain sunrise over alpine ridge")),
             caption: Some("Captured at dawn.".to_owned()),
             credit: Some("Stoke Studio".to_owned()),
             focal_point: [0.25, 0.75],
@@ -772,7 +934,7 @@ bytes: 10
             meta.apply_update(bad_patch),
             Err(MediaError::InvalidFocalPoint { .. })
         ));
-        assert_eq!(meta.alt.as_deref(), Some("Mountain sunrise over alpine ridge"));
+        assert_eq!(meta.alt_text(), Some("Mountain sunrise over alpine ridge"));
 
         // Valid patch updates editable fields and preserves intrinsic properties.
         let mut new_custom = IndexMap::new();
@@ -784,7 +946,7 @@ bytes: 10
             .with_custom(new_custom.clone());
         meta.apply_update(patch).unwrap();
 
-        assert_eq!(meta.alt.as_deref(), Some("Updated alt"));
+        assert_eq!(meta.alt_text(), Some("Updated alt"));
         assert_eq!(meta.caption, None);
         assert_eq!(meta.credit.as_deref(), Some("Stoke Studio"));
         assert_eq!(meta.focal_point, [0.8, 0.2]);
@@ -849,8 +1011,39 @@ bytes: 10
         assert_eq!(etag_a, etag_b);
         assert_eq!(etag_a.len(), 64);
 
-        meta.alt = Some("Updated alt text".to_owned());
+        meta.alt = Some(LocalizedText::from("Updated alt text"));
         let etag_c = asset_meta_etag(&meta).expect("updated etag");
         assert_ne!(etag_a, etag_c);
+    }
+
+    #[test]
+    fn localized_alt_map_roundtrips_and_supports_per_site_updates() {
+        let yaml = "\
+alt:
+  el: Ανατολή στο λιμάνι
+  en: Sunrise over harbor
+mime_type: image/jpeg
+bytes: 4096
+";
+        let mut meta = parse_sidecar_yaml(yaml).unwrap();
+        assert_eq!(meta.alt_for_site(&["el"]), Some("Ανατολή στο λιμάνι"));
+        assert_eq!(meta.alt_for_site(&["en", "el"]), Some("Sunrise over harbor"));
+        assert_eq!(meta.alt_for_site(&["fr", "el"]), Some("Ανατολή στο λιμάνι"));
+
+        // Per-site patch updates only `fr` while keeping `el` and `en` intact.
+        let patch = AssetMetaUpdate::new().with_alt_for_site(
+            "fr",
+            Some("Lever de soleil"),
+            Some("el"),
+        );
+        assert!(!patch.is_noop_for(&meta));
+        meta.apply_update(patch).unwrap();
+        assert_eq!(meta.alt_for_exact_site("el"), Some("Ανατολή στο λιμάνι"));
+        assert_eq!(meta.alt_for_exact_site("en"), Some("Sunrise over harbor"));
+        assert_eq!(meta.alt_for_exact_site("fr"), Some("Lever de soleil"));
+
+        let out_yaml = serialize_sidecar_yaml(&meta).unwrap();
+        let reparsed = parse_sidecar_yaml(&out_yaml).unwrap();
+        assert_eq!(reparsed.alt, meta.alt);
     }
 }

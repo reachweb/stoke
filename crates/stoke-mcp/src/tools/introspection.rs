@@ -1330,8 +1330,8 @@ impl StokeMcpServer {
                         || item.meta.as_ref().is_some_and(|m| {
                             m.mime.to_ascii_lowercase().contains(q)
                                 || m.alt
-                                    .as_deref()
-                                    .is_some_and(|a| a.to_ascii_lowercase().contains(q))
+                                    .as_ref()
+                                    .is_some_and(|a| a.contains_ascii_case_insensitive(q))
                                 || m.caption
                                     .as_deref()
                                     .is_some_and(|c| c.to_ascii_lowercase().contains(q))

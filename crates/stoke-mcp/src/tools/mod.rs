@@ -1049,14 +1049,10 @@ tree:
         media
             .update_meta(
                 "heroes/banner.png",
-                stoke_media::AssetMetaUpdate {
-                    alt: Some(Some("Studio hero banner".to_owned())),
-                    caption: Some(Some("Primary banner".to_owned())),
-                    credit: None,
-                    focal_point: Some([0.25, 0.75]),
-                    custom: None,
-                    ..Default::default()
-                },
+                stoke_media::AssetMetaUpdate::new()
+                    .with_alt(Some("Studio hero banner"))
+                    .with_caption(Some("Primary banner"))
+                    .with_focal_point([0.25, 0.75]),
             )
             .await
             .expect("update fixture png meta");

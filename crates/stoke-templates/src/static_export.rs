@@ -16,7 +16,7 @@
 //! - Enforces strict [`SafePath`] containment and atomic file writes on every output path,
 //!   followed by a post-export on-disk link & asset integrity verification pass.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::fs;
@@ -107,11 +107,29 @@ pub trait StaticImageRenderer: Send + Sync {
     ) -> BoxFuture<'a, Result<Option<Vec<u8>>, String>> {
         Box::pin(async { Ok(None) })
     }
+
+    /// Optionally lists all non-hidden raw asset relative paths on the active media disk
+    /// (used when `StaticExportOptions::include_all_assets` is enabled).
+    fn list_raw_assets<'a>(&'a self) -> BoxFuture<'a, Result<Vec<String>, String>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
 }
 
 // =============================================================================
 // Options, Report & Error Types
 // =============================================================================
+
+/// Output layout for exported static HTML files.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StaticHtmlStyle {
+    /// Directory-index layout: `/support` -> `support/index.html`, `/en` -> `en/index.html`.
+    #[default]
+    Directory,
+    /// Flat-file layout for Cloudflare Pages / Netlify pretty URLs:
+    /// `/support` -> `support.html`, `/en` -> `en.html`, `/en/support` -> `en/support.html`, `/` -> `index.html`.
+    File,
+}
 
 /// Configuration options controlling [`StaticExporter::export`].
 #[derive(Debug, Clone)]
@@ -132,6 +150,11 @@ pub struct StaticExportOptions {
     /// When provided and any exported HTML page references it, written automatically to
     /// `out_dir/vendor/stoke-forms/forms.js` so static link verification and progressive forms succeed.
     pub forms_js_bytes: Option<Vec<u8>>,
+    /// Copy every non-hidden asset on the active local public disk into `out_dir`, even if not
+    /// directly referenced in static HTML attributes (default `false`).
+    pub include_all_assets: bool,
+    /// HTML output filename layout (`directory` -> `about/index.html`, `file` -> `about.html`).
+    pub html_style: StaticHtmlStyle,
 }
 
 impl Default for StaticExportOptions {
@@ -144,6 +167,8 @@ impl Default for StaticExportOptions {
             export_404: true,
             verify_links: true,
             forms_js_bytes: None,
+            include_all_assets: false,
+            html_style: StaticHtmlStyle::Directory,
         }
     }
 }
@@ -153,6 +178,20 @@ impl StaticExportOptions {
     #[must_use]
     pub const fn with_clean(mut self, clean: bool) -> Self {
         self.clean = clean;
+        self
+    }
+
+    /// Copies every non-hidden asset from the active local public disk into `out_dir`.
+    #[must_use]
+    pub const fn with_include_all_assets(mut self, include_all_assets: bool) -> Self {
+        self.include_all_assets = include_all_assets;
+        self
+    }
+
+    /// Sets the exported HTML filename style (`Directory` -> `about/index.html`, `File` -> `about.html`).
+    #[must_use]
+    pub const fn with_html_style(mut self, html_style: StaticHtmlStyle) -> Self {
+        self.html_style = html_style;
         self
     }
 
@@ -388,6 +427,13 @@ impl StaticExporter {
         )?;
 
         let mut warnings: Vec<String> = Vec::new();
+        if export_config.trailing_slash == stoke_core::config::TrailingSlashMode::Always
+            && self.options.html_style == StaticHtmlStyle::File
+        {
+            warnings.push(
+                "Config sets `trailing_slash: always` while `--html-style file` emits flat `.html` files; use `--html-style directory` (default) so exported paths match trailing-slash canonicals.".to_owned(),
+            );
+        }
         let mut written_files: BTreeSet<String> = BTreeSet::new();
         let mut pages_written = 0usize;
         let mut seo_files_written = 0usize;
@@ -413,7 +459,8 @@ impl StaticExporter {
                 continue;
             }
 
-            let rel_html_path = uri_to_static_html_path(&route.uri)?;
+            let rel_html_path =
+                uri_to_static_html_path_with_style(&route.uri, self.options.html_style)?;
             if let Some(existing_uri) = claimed_html_paths.get(&rel_html_path) {
                 warnings.push(format!(
                     "Route '{}' (site '{}') maps to '{}' already written by '{}'; skipping duplicate output path.",
@@ -456,35 +503,39 @@ impl StaticExporter {
             });
         }
 
-        // 4. Optional `404.html` error page when `errors/404.html` or `404.html` exists.
+        // 4. Optional localized `404.html` error pages (root `404.html` plus `{prefix}/404.html`
+        //    for each path-prefixed site) when `errors/404.html` or `404.html` exists.
         if self.options.export_404
             && let Some(template) = NOT_FOUND_TEMPLATES
                 .iter()
                 .copied()
                 .find(|cand| self.templates.has_template(cand))
         {
-            let default_site = export_config
-                .default_site()
-                .or_else(|| export_config.sites.first())
-                .cloned()
-                .unwrap_or_default();
-            let host = normalize_host(&default_site.url);
-            let html = render_404_html(
-                &export_graph,
-                &self.templates,
-                &default_site,
-                &host,
-                template,
-                now,
-                self.options.base_url.as_deref(),
-            )?;
-            claimed_html_paths.insert("404.html".to_owned(), "/404.html".to_owned());
-            rendered_pages.push(RenderedPage {
-                uri: "/404.html".to_owned(),
-                rel_path: "404.html".to_owned(),
-                site: default_site,
-                html,
-            });
+            for site in ordered_sites(&export_config) {
+                let uri_404 = join_site_prefix(&site.url_prefix, "/404.html");
+                let rel_404 = uri_to_static_html_path_with_style(&uri_404, self.options.html_style)?;
+                if claimed_html_paths.contains_key(&rel_404) {
+                    continue;
+                }
+                let host = normalize_host(&site.url);
+                let html = render_404_html(
+                    &export_graph,
+                    &self.templates,
+                    &site,
+                    &host,
+                    template,
+                    &uri_404,
+                    now,
+                    self.options.base_url.as_deref(),
+                )?;
+                claimed_html_paths.insert(rel_404.clone(), uri_404.clone());
+                rendered_pages.push(RenderedPage {
+                    uri: uri_404,
+                    rel_path: rel_404,
+                    site,
+                    html,
+                });
+            }
         }
 
         // 5. Discover all `/img/*` derivatives and local `/assets/*` references across rendered HTML.
@@ -504,7 +555,41 @@ impl StaticExporter {
                     &disk_url_prefixes,
                     &mut discovered_images,
                     &mut discovered_raw_assets,
+                    true,
                 )?;
+            }
+            for raw_url in extracted.links.into_iter().chain(extracted.data_urls) {
+                classify_and_record_media_url(
+                    &raw_url,
+                    &page.uri,
+                    &site_origins,
+                    &disk_url_prefixes,
+                    &mut discovered_images,
+                    &mut discovered_raw_assets,
+                    false,
+                )?;
+            }
+        }
+
+        if self.options.include_all_assets
+            && let Some(renderer) = &self.image_renderer
+            && let Some(primary_prefix) = disk_url_prefixes.first()
+        {
+            match renderer.list_raw_assets().await {
+                Ok(all_assets) => {
+                    let prefix_rel = primary_prefix.trim_start_matches('/');
+                    for asset_rel in all_assets {
+                        if let Ok(clean) = validate_safe_asset_rel_path(&asset_rel, &asset_rel) {
+                            let out_rel = format!("{prefix_rel}/{clean}");
+                            discovered_raw_assets.entry(out_rel).or_insert(clean);
+                        }
+                    }
+                }
+                Err(err) => {
+                    warnings.push(format!(
+                        "Failed to enumerate assets for --include-all-assets: {err}"
+                    ));
+                }
             }
         }
 
@@ -607,14 +692,16 @@ impl StaticExporter {
             }
         }
 
-        // Sort rewrites longest-first so shorter substrings cannot partially clobber longer URLs.
+        // Precompute sorted custom-URL rewrite variants once outside the page loop so static
+        // export avoids O(pages * rewrites) sorting and string allocations.
         url_rewrites.sort_by(|a, b| b.0.len().cmp(&a.0.len()).then_with(|| a.0.cmp(&b.0)));
         url_rewrites.dedup();
+        let precomputed_rewrites = build_custom_url_rewrite_table(&url_rewrites);
 
         // 7. Rewrite custom image URLs and write all HTML pages atomically inside `out_dir`.
         for page in &mut rendered_pages {
-            if !url_rewrites.is_empty() {
-                page.html = apply_custom_url_rewrites(&page.html, &url_rewrites);
+            if !precomputed_rewrites.is_empty() && page.html.contains("custom") {
+                page.html = apply_precomputed_custom_url_rewrites(&page.html, &precomputed_rewrites);
             }
             let safe_dest = resolve_export_safe_path(&canonical_out_dir, &page.rel_path)?;
             let write_res =
@@ -735,7 +822,12 @@ impl StaticExporter {
 
         // 9. Post-export on-disk internal link & asset integrity verification pass.
         let broken_links = if self.options.verify_links {
-            verify_exported_links(&canonical_out_dir, &rendered_pages, &site_origins)?
+            verify_exported_links(
+                &canonical_out_dir,
+                &rendered_pages,
+                &site_origins,
+                &disk_url_prefixes,
+            )?
         } else {
             Vec::new()
         };
@@ -1278,12 +1370,21 @@ fn should_skip_public_export_path(rel_posix: &str) -> bool {
 // Clean URL Mapping & Route Discovery
 // =============================================================================
 
-/// Maps a normalized public route URI to its clean static HTML relative path inside `out_dir`:
-/// - `/` -> `index.html`
-/// - `/about` -> `about/index.html`
-/// - `/articles/hello` -> `articles/hello/index.html`
-/// - `/404.html` -> `404.html`
+/// Maps a normalized public route URI to its clean static HTML relative path inside `out_dir`
+/// using directory-index layout (`/` -> `index.html`, `/about` -> `about/index.html`).
 pub fn uri_to_static_html_path(uri: &str) -> Result<String, StaticExportError> {
+    uri_to_static_html_path_with_style(uri, StaticHtmlStyle::Directory)
+}
+
+/// Maps a normalized public route URI to its static HTML relative path inside `out_dir`
+/// honoring [`StaticHtmlStyle`]:
+/// - `Directory`: `/` -> `index.html`, `/support` -> `support/index.html`, `/en` -> `en/index.html`
+/// - `File`: `/` -> `index.html`, `/support` -> `support.html`, `/en` -> `en.html`, `/en/support` -> `en/support.html`
+/// - Explicit `.html` / `.htm` paths (e.g. `/404.html`, `/en/404.html`) always stay direct files.
+pub fn uri_to_static_html_path_with_style(
+    uri: &str,
+    style: StaticHtmlStyle,
+) -> Result<String, StaticExportError> {
     if uri.contains('\0') || uri.contains('\\') || uri.chars().any(char::is_control) {
         return Err(StaticExportError::UnsafePath {
             path: uri.to_owned(),
@@ -1314,7 +1415,10 @@ pub fn uri_to_static_html_path(uri: &str) -> Result<String, StaticExportError> {
     if lower.ends_with(".html") || lower.ends_with(".htm") {
         Ok(trimmed.to_owned())
     } else {
-        Ok(format!("{trimmed}/index.html"))
+        match style {
+            StaticHtmlStyle::Directory => Ok(format!("{trimmed}/index.html")),
+            StaticHtmlStyle::File => Ok(format!("{trimmed}.html")),
+        }
     }
 }
 
@@ -1542,12 +1646,14 @@ fn render_matched_route_html(
         })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_404_html(
     graph: &Arc<ContentGraph>,
     templates: &TemplateEngine,
     site: &SiteConfig,
     host: &str,
     template: &str,
+    uri_404: &str,
     now: DateTime<Utc>,
     base_url: Option<&str>,
 ) -> Result<String, StaticExportError> {
@@ -1557,7 +1663,7 @@ fn render_404_html(
         template: template.to_owned(),
         template_candidates: NOT_FOUND_TEMPLATES.iter().map(|s| (*s).to_owned()).collect(),
     };
-    let cascade_req = CascadeRequest::from_uri(host, "/404.html");
+    let cascade_req = CascadeRequest::from_uri(host, uri_404);
     let augmenter = Augmenter::new(graph);
     let cascade = DataCascade::assemble_with_options(&augmenter, &route_match, &cascade_req, false, now);
 
@@ -1581,7 +1687,7 @@ fn render_404_html(
     templates
         .render_with_graph(template, MiniJinjaValue::from_object(ctx), scope)
         .map_err(|source| StaticExportError::TemplateRender {
-            uri: "/404.html".to_owned(),
+            uri: uri_404.to_owned(),
             source,
         })
 }
@@ -1653,17 +1759,90 @@ fn term_resolved_uri(taxonomy: &TaxonomyConfig, term: &Term) -> String {
 struct ExtractedExportHtml {
     links: Vec<String>,
     media_urls: Vec<String>,
+    /// Candidate URLs discovered inside `data-*` attributes and `<script type="application/ld+json">`
+    /// blocks. Only entries targeting `/img/*` or a configured local asset prefix (`/assets/*`)
+    /// are exported and verified so arbitrary non-media `data-*` values never cause false positives.
+    data_urls: Vec<String>,
 }
 
 struct ExportHtmlSink {
     extracted: RefCell<ExtractedExportHtml>,
+    in_json_ld_script: Cell<bool>,
+    json_ld_buf: RefCell<String>,
 }
 
 impl ExportHtmlSink {
     fn new() -> Self {
         Self {
             extracted: RefCell::new(ExtractedExportHtml::default()),
+            in_json_ld_script: Cell::new(false),
+            json_ld_buf: RefCell::new(String::new()),
         }
+    }
+}
+
+fn is_json_ld_url_key(key: &str) -> bool {
+    matches!(
+        key,
+        "url"
+            | "contentUrl"
+            | "thumbnailUrl"
+            | "embedUrl"
+            | "image"
+            | "logo"
+            | "screenshot"
+            | "audio"
+            | "video"
+            | "associatedMedia"
+            | "encoding"
+            | "sameAs"
+            | "item"
+            | "target"
+            | "mainEntityOfPage"
+            | "downloadUrl"
+            | "installUrl"
+    )
+}
+
+fn is_candidate_opportunistic_url(trimmed: &str) -> bool {
+    !trimmed.is_empty()
+        && (trimmed.starts_with('/')
+            || trimmed.starts_with("http://")
+            || trimmed.starts_with("https://"))
+        && !trimmed
+            .chars()
+            .any(|c| c.is_ascii_whitespace() || c.is_control() || matches!(c, '{' | '}'))
+}
+
+fn collect_json_string_urls(
+    val: &serde_json::Value,
+    in_url_key: bool,
+    out: &mut Vec<String>,
+) {
+    match val {
+        serde_json::Value::String(s) if in_url_key => {
+            let trimmed = s.trim();
+            if is_candidate_opportunistic_url(trimmed) {
+                out.push(trimmed.to_owned());
+            }
+        }
+        serde_json::Value::Array(items) => {
+            for item in items {
+                collect_json_string_urls(item, in_url_key, out);
+            }
+        }
+        serde_json::Value::Object(map) => {
+            for (k, v) in map {
+                let child_is_url = is_json_ld_url_key(k);
+                // Recurse into nested objects/arrays unconditionally (e.g. `@graph`, `author`,
+                // `publisher`, `itemListElement`), but only harvest string leaves under URL keys.
+                if child_is_url || matches!(v, serde_json::Value::Object(_) | serde_json::Value::Array(_))
+                {
+                    collect_json_string_urls(v, child_is_url, out);
+                }
+            }
+        }
+        _ => {}
     }
 }
 
@@ -1671,9 +1850,58 @@ impl TokenSink for ExportHtmlSink {
     type Handle = ();
 
     fn process_token(&self, token: Token, _line_number: u64) -> TokenSinkResult<Self::Handle> {
+        if self.in_json_ld_script.get() {
+            match &token {
+                Token::CharacterTokens(text) => {
+                    let mut buf = self.json_ld_buf.borrow_mut();
+                    if buf.len() + text.len() <= 512 * 1024 {
+                        buf.push_str(text);
+                    }
+                    return TokenSinkResult::Continue;
+                }
+                Token::TagToken(tag) if tag.kind == TagKind::EndTag && &*tag.name == "script" => {
+                    self.in_json_ld_script.set(false);
+                    let raw_json = std::mem::take(&mut *self.json_ld_buf.borrow_mut());
+                    if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&raw_json) {
+                        collect_json_string_urls(
+                            &parsed,
+                            false,
+                            &mut self.extracted.borrow_mut().data_urls,
+                        );
+                    }
+                    return TokenSinkResult::Continue;
+                }
+                _ => {}
+            }
+        }
+
         if let Token::TagToken(tag) = token
             && tag.kind == TagKind::StartTag
         {
+            // Scan `data-*` attributes on every element for `/assets/*` or `/img/*` references
+            // (e.g. `data-wide="/assets/video/hero.mp4"` or `data-srcset="..."`).
+            {
+                let mut out = self.extracted.borrow_mut();
+                for attr in &tag.attrs {
+                    let name = &*attr.name.local;
+                    if let Some(rest) = name.strip_prefix("data-") {
+                        let val = attr.value.trim();
+                        if val.is_empty() {
+                            continue;
+                        }
+                        if rest.eq_ignore_ascii_case("srcset")
+                            || rest.to_ascii_lowercase().ends_with("-srcset")
+                        {
+                            for candidate in parse_srcset_urls(val) {
+                                out.data_urls.push(candidate);
+                            }
+                        } else if is_candidate_opportunistic_url(val) {
+                            out.data_urls.push(val.to_owned());
+                        }
+                    }
+                }
+            }
+
             match &*tag.name {
                 "a" => {
                     for attr in &tag.attrs {
@@ -1702,6 +1930,39 @@ impl TokenSink for ExportHtmlSink {
                                 }
                             }
                             _ => {}
+                        }
+                    }
+                }
+                "audio" | "track" | "embed" => {
+                    let mut out = self.extracted.borrow_mut();
+                    for attr in &tag.attrs {
+                        if &*attr.name.local == "src" {
+                            let val = attr.value.trim();
+                            if !val.is_empty() {
+                                out.media_urls.push(val.to_owned());
+                            }
+                        }
+                    }
+                }
+                "video" => {
+                    let mut out = self.extracted.borrow_mut();
+                    for attr in &tag.attrs {
+                        if matches!(&*attr.name.local, "src" | "poster") {
+                            let val = attr.value.trim();
+                            if !val.is_empty() {
+                                out.media_urls.push(val.to_owned());
+                            }
+                        }
+                    }
+                }
+                "object" => {
+                    let mut out = self.extracted.borrow_mut();
+                    for attr in &tag.attrs {
+                        if &*attr.name.local == "data" {
+                            let val = attr.value.trim();
+                            if !val.is_empty() {
+                                out.media_urls.push(val.to_owned());
+                            }
                         }
                     }
                 }
@@ -1777,17 +2038,36 @@ impl TokenSink for ExportHtmlSink {
                     return TokenSinkResult::RawData(html5ever::tokenizer::states::RawKind::Rcdata);
                 }
                 "script" => {
+                    let mut is_json_ld = false;
                     for attr in &tag.attrs {
-                        if &*attr.name.local == "src" {
-                            let val = attr.value.trim();
-                            if !val.is_empty() {
-                                self.extracted
-                                    .borrow_mut()
-                                    .media_urls
-                                    .push(val.to_owned());
+                        match &*attr.name.local {
+                            "src" => {
+                                let val = attr.value.trim();
+                                if !val.is_empty() {
+                                    self.extracted
+                                        .borrow_mut()
+                                        .media_urls
+                                        .push(val.to_owned());
+                                }
                             }
-                            break;
+                            "type" => {
+                                let ty = attr
+                                    .value
+                                    .split(';')
+                                    .next()
+                                    .unwrap_or("")
+                                    .trim()
+                                    .to_ascii_lowercase();
+                                if ty == "application/ld+json" {
+                                    is_json_ld = true;
+                                }
+                            }
+                            _ => {}
                         }
+                    }
+                    if is_json_ld {
+                        self.json_ld_buf.borrow_mut().clear();
+                        self.in_json_ld_script.set(true);
                     }
                     return TokenSinkResult::RawData(
                         html5ever::tokenizer::states::RawKind::ScriptData,
@@ -1915,6 +2195,7 @@ fn classify_and_record_media_url(
     disk_url_prefixes: &[String],
     discovered_images: &mut BTreeMap<DiscoveredImageKey, DiscoveredImageRef>,
     discovered_raw_assets: &mut BTreeMap<String, String>,
+    strict: bool,
 ) -> Result<(), StaticExportError> {
     let Some(local_path_and_query) =
         extract_local_path_and_query(raw_url, current_uri, site_origins)
@@ -1931,8 +2212,24 @@ fn classify_and_record_media_url(
     let raw_path = raw_path.split_once('#').map_or(raw_path, |(p, _)| p);
     let raw_query = raw_query.map(|q| q.split_once('#').map_or(q, |(before, _)| before));
 
+    // Always fail closed on explicit path traversal or control/backslash injection, even in
+    // opportunistic `<a href>` / `data-*` / JSON-LD candidates.
+    let has_hard_traversal_or_ctrl = raw_path.contains('\0')
+        || raw_path.contains('\\')
+        || raw_path.chars().any(char::is_control)
+        || raw_path.split('/').any(|seg| seg == "..");
+
     if let Some(rest) = raw_path.strip_prefix("/img/") {
+        if has_hard_traversal_or_ctrl {
+            return Err(StaticExportError::UnsafePath {
+                path: raw_url.to_owned(),
+                reason: "disallowed traversal or control character in /img/ URL".to_owned(),
+            });
+        }
         let Some((preset_raw, encoded_asset_path)) = rest.split_once('/') else {
+            if !strict {
+                return Ok(());
+            }
             return Err(StaticExportError::UnsafePath {
                 path: raw_url.to_owned(),
                 reason: "malformed /img/ URL (expected /img/{preset}/{path})".to_owned(),
@@ -1940,19 +2237,37 @@ fn classify_and_record_media_url(
         };
 
         if !is_safe_preset_token(preset_raw) {
+            if !strict {
+                return Ok(());
+            }
             return Err(StaticExportError::UnsafePath {
                 path: raw_url.to_owned(),
                 reason: format!("invalid image preset token '{preset_raw}'"),
             });
         }
 
-        let decoded_asset = percent_decode_utf8(encoded_asset_path).ok_or_else(|| {
-            StaticExportError::UnsafePath {
+        let Some(decoded_asset) = percent_decode_utf8(encoded_asset_path) else {
+            if !strict {
+                return Ok(());
+            }
+            return Err(StaticExportError::UnsafePath {
                 path: raw_url.to_owned(),
                 reason: "invalid percent-encoding in /img/ asset path".to_owned(),
+            });
+        };
+        let clean_asset = match validate_safe_asset_rel_path(&decoded_asset, raw_url) {
+            Ok(clean) => clean,
+            Err(err) => {
+                if strict
+                    || decoded_asset.split('/').any(|seg| seg == "..")
+                    || decoded_asset.contains('\0')
+                    || decoded_asset.contains('\\')
+                {
+                    return Err(err);
+                }
+                return Ok(());
             }
-        })?;
-        let clean_asset = validate_safe_asset_rel_path(&decoded_asset, raw_url)?;
+        };
 
         let request = if preset_raw == "custom" {
             let query_str = raw_query.unwrap_or("").to_owned();
@@ -1988,13 +2303,38 @@ fn classify_and_record_media_url(
         if let Some(encoded_asset_path) = raw_path.strip_prefix(&with_slash)
             && !encoded_asset_path.is_empty()
         {
-            let decoded_asset = percent_decode_utf8(encoded_asset_path).ok_or_else(|| {
-                StaticExportError::UnsafePath {
+            if has_hard_traversal_or_ctrl {
+                return Err(StaticExportError::UnsafePath {
+                    path: raw_url.to_owned(),
+                    reason: "disallowed traversal or control character in asset path".to_owned(),
+                });
+            }
+            // Directory-style links (e.g. `<a href="/assets/downloads/">`) are not raw asset files.
+            if !strict && encoded_asset_path.ends_with('/') {
+                return Ok(());
+            }
+            let Some(decoded_asset) = percent_decode_utf8(encoded_asset_path) else {
+                if !strict {
+                    return Ok(());
+                }
+                return Err(StaticExportError::UnsafePath {
                     path: raw_url.to_owned(),
                     reason: "invalid percent-encoding in asset path".to_owned(),
+                });
+            };
+            let clean_asset = match validate_safe_asset_rel_path(&decoded_asset, raw_url) {
+                Ok(clean) => clean,
+                Err(err) => {
+                    if strict
+                        || decoded_asset.split('/').any(|seg| seg == "..")
+                        || decoded_asset.contains('\0')
+                        || decoded_asset.contains('\\')
+                    {
+                        return Err(err);
+                    }
+                    return Ok(());
                 }
-            })?;
-            let clean_asset = validate_safe_asset_rel_path(&decoded_asset, raw_url)?;
+            };
             let out_rel = format!("{}/{clean_asset}", prefix.trim_start_matches('/'));
             discovered_raw_assets.insert(out_rel, clean_asset);
             return Ok(());
@@ -2140,22 +2480,91 @@ fn build_custom_static_rel_path(
     Ok(format!("img/custom/{dir_prefix}{stem}-{short_hash}.{clean_ext}"))
 }
 
-fn apply_custom_url_rewrites(html: &str, rewrites: &[(String, String)]) -> String {
-    let mut out = html.to_owned();
+fn build_custom_url_rewrite_table(rewrites: &[(String, String)]) -> Vec<(String, String)> {
+    let mut table: Vec<(String, String)> = Vec::with_capacity(rewrites.len() * 4);
     for (original, replacement) in rewrites {
-        if out.contains(original.as_str()) {
-            out = out.replace(original.as_str(), replacement);
+        for variant in custom_url_rewrite_variants(original) {
+            table.push((variant, replacement.clone()));
         }
-        let html_escaped = original.replace('&', "&amp;");
-        if html_escaped != *original && out.contains(html_escaped.as_str()) {
-            out = out.replace(html_escaped.as_str(), replacement);
-        }
-        let json_ld_escaped = original.replace('&', "\\u0026");
-        if json_ld_escaped != *original && out.contains(json_ld_escaped.as_str()) {
-            out = out.replace(json_ld_escaped.as_str(), replacement);
+    }
+    table.sort_by(|a, b| b.0.len().cmp(&a.0.len()).then_with(|| a.0.cmp(&b.0)));
+    table.dedup_by(|a, b| a.0 == b.0);
+    table
+}
+
+#[cfg(test)]
+fn apply_custom_url_rewrites(html: &str, rewrites: &[(String, String)]) -> String {
+    let table = build_custom_url_rewrite_table(rewrites);
+    apply_precomputed_custom_url_rewrites(html, &table)
+}
+
+fn apply_precomputed_custom_url_rewrites(html: &str, table: &[(String, String)]) -> String {
+    let mut out = html.to_owned();
+    for (variant, replacement) in table {
+        if out.contains(variant.as_str()) {
+            out = replace_url_delimited(&out, variant, replacement);
         }
     }
     out
+}
+
+/// Replaces occurrences of `needle` with `replacement` only when followed by a URL delimiter
+/// boundary (EOF, quote, whitespace, `,`, `<`, `>`, `#`, `)`, or JSON closing escape) so shorter
+/// URL prefixes cannot corrupt longer unrewritten URLs (e.g. `?w=10` inside `?w=100`).
+fn replace_url_delimited(input: &str, needle: &str, replacement: &str) -> String {
+    if needle.is_empty() {
+        return input.to_owned();
+    }
+    let mut out = String::with_capacity(input.len());
+    let mut cursor = 0usize;
+    while let Some(rel) = input[cursor..].find(needle) {
+        let match_start = cursor + rel;
+        let match_end = match_start + needle.len();
+        let next_char = input[match_end..].chars().next();
+        let is_boundary = match next_char {
+            None => true,
+            Some(c) => {
+                c.is_whitespace() || matches!(c, '"' | '\'' | ',' | '<' | '>' | '#' | ')' | '}')
+            }
+        };
+        out.push_str(&input[cursor..match_start]);
+        if is_boundary {
+            out.push_str(replacement);
+        } else {
+            out.push_str(needle);
+        }
+        cursor = match_end;
+    }
+    out.push_str(&input[cursor..]);
+    out
+}
+
+fn custom_url_rewrite_variants(original: &str) -> Vec<String> {
+    let mut variants = Vec::with_capacity(13);
+    let mut push_unique = |candidate: String| {
+        if !variants.contains(&candidate) {
+            variants.push(candidate);
+        }
+    };
+
+    push_unique(original.to_owned());
+    let amp = original.replace('&', "&amp;");
+    push_unique(amp.clone());
+    push_unique(original.replace('&', "\\u0026"));
+
+    // Defense in depth: also rewrite HTML-entity-encoded slashes (`&#x2f;`, `&#x2F;`, `&#X2F;`,
+    // `&#47;`) and JSON-escaped slashes (`\/`) if upstream markup produced entity-escaped URLs.
+    for slash_entity in ["&#x2f;", "&#x2F;", "&#X2F;", "&#47;"] {
+        let encoded_raw = original.replace('/', slash_entity);
+        let encoded_amp = amp.replace('/', slash_entity);
+        push_unique(encoded_amp);
+        push_unique(encoded_raw);
+    }
+    let json_slash_raw = original.replace('/', "\\/");
+    push_unique(json_slash_raw.replace('&', "\\u0026"));
+    push_unique(json_slash_raw);
+
+    variants
 }
 
 fn is_safe_preset_token(s: &str) -> bool {
@@ -2252,6 +2661,7 @@ fn verify_exported_links(
     canonical_out_dir: &Path,
     pages: &[RenderedPage],
     site_origins: &[Url],
+    disk_url_prefixes: &[String],
 ) -> Result<Vec<StaticBrokenLink>, StaticExportError> {
     let mut broken = Vec::new();
 
@@ -2287,8 +2697,45 @@ fn verify_exported_links(
             }
         }
 
-        // 2. Verify every local/same-origin image/asset URL exists on disk inside `out_dir`.
-        for raw_media in extracted.media_urls {
+        // 2. Verify every local/same-origin image/asset URL exists on disk inside `out_dir`,
+        //    plus any `data-*` or JSON-LD URLs targeting `/img/*` or configured disk prefixes.
+        let mut media_candidates = extracted.media_urls;
+        for raw_data_url in extracted.data_urls {
+            let Some(local_path_and_query) =
+                extract_local_path_and_query(&raw_data_url, &page.uri, site_origins)
+            else {
+                continue;
+            };
+            let clean_path = local_path_and_query
+                .split_once('?')
+                .map_or(local_path_and_query.as_str(), |(p, _)| p);
+            let clean_path = clean_path.split_once('#').map_or(clean_path, |(p, _)| p);
+            let targets_media = if let Some(rest) = clean_path.strip_prefix("/img/") {
+                rest.split_once('/')
+                    .is_some_and(|(preset_raw, asset_raw)| {
+                        is_safe_preset_token(preset_raw)
+                            && percent_decode_utf8(asset_raw)
+                                .is_some_and(|d| validate_safe_asset_rel_path(&d, clean_path).is_ok())
+                    })
+            } else {
+                disk_url_prefixes.iter().any(|prefix| {
+                    clean_path
+                        .strip_prefix(&format!("{prefix}/"))
+                        .is_some_and(|asset_raw| {
+                            !asset_raw.is_empty()
+                                && !asset_raw.ends_with('/')
+                                && percent_decode_utf8(asset_raw).is_some_and(|d| {
+                                    validate_safe_asset_rel_path(&d, clean_path).is_ok()
+                                })
+                        })
+                })
+            };
+            if targets_media {
+                media_candidates.push(raw_data_url);
+            }
+        }
+
+        for raw_media in media_candidates {
             let Some(local_path_and_query) =
                 extract_local_path_and_query(&raw_media, &page.uri, site_origins)
             else {
@@ -2425,14 +2872,15 @@ fn exported_target_exists_on_disk(
         return true;
     }
 
-    // 2. Clean URL directory index match (e.g., `/about` -> `about/index.html`).
+    // 2. Clean URL directory index or flat-file match (`/about` -> `about/index.html` or `about.html`).
     if allow_clean_url_index {
-        let index_rel = format!("{rel}/index.html");
-        if let Ok(safe) = SafePath::resolve(canonical_out_dir, &index_rel)
-            && safe.as_path().is_file()
-            && fs::metadata(safe.as_path()).is_ok_and(|m| m.len() > 0)
-        {
-            return true;
+        for candidate in [format!("{rel}/index.html"), format!("{rel}.html")] {
+            if let Ok(safe) = SafePath::resolve(canonical_out_dir, &candidate)
+                && safe.as_path().is_file()
+                && fs::metadata(safe.as_path()).is_ok_and(|m| m.len() > 0)
+            {
+                return true;
+            }
         }
     }
 
@@ -2796,5 +3244,71 @@ sites:
             sentinel.is_file(),
             "must not modify or clean files outside workspace"
         );
+    }
+
+    #[test]
+    fn custom_url_rewrites_handle_html_entity_encoded_slashes_and_amps() {
+        let original = "/img/custom/heroes/studio.png?w=180&fm=webp&q=80&s=abc123";
+        let replacement = "/img/custom/heroes/studio-deadbeef01234567.webp";
+        let html = r#"
+            <img src="&#x2f;img&#x2f;custom&#x2f;heroes&#x2f;studio.png?w=180&amp;fm=webp&amp;q=80&amp;s=abc123">
+            <img src="&#47;img&#47;custom&#47;heroes&#47;studio.png?w=180&amp;fm=webp&amp;q=80&amp;s=abc123">
+            <img src="/img/custom/heroes/studio.png?w=180&amp;fm=webp&amp;q=80&amp;s=abc123">
+            <script type="application/ld+json">{"image":"\/img\/custom\/heroes\/studio.png?w=180\u0026fm=webp\u0026q=80\u0026s=abc123"}</script>
+        "#;
+        let rewritten =
+            apply_custom_url_rewrites(html, &[(original.to_owned(), replacement.to_owned())]);
+        assert_eq!(rewritten.matches(replacement).count(), 4, "got: {rewritten}");
+        assert!(!rewritten.contains("s=abc123"), "got: {rewritten}");
+
+        // Boundary check: a shorter rewritten URL (`?w=10`) must NOT corrupt a longer unrewritten
+        // URL sharing that prefix (`?w=100`), and mixed-case `&#x2F;` is also rewritten.
+        let short_orig = "/img/custom/hero.png?w=10";
+        let short_rep = "/img/custom/hero-short.webp";
+        let mixed = r#"<img src="&#x2F;img&#x2F;custom&#x2F;hero.png?w=10"><img src="https://other.example/img/custom/hero.png?w=100">"#;
+        let out = apply_custom_url_rewrites(mixed, &[(short_orig.to_owned(), short_rep.to_owned())]);
+        assert!(out.contains(r#"src="/img/custom/hero-short.webp""#), "got: {out}");
+        assert!(
+            out.contains(r#"src="https://other.example/img/custom/hero.png?w=100""#),
+            "longer unrewritten URL was corrupted: {out}"
+        );
+    }
+
+    #[test]
+    fn json_ld_prose_and_trailing_slash_asset_links_do_not_abort_export_discovery() {
+        let mut discovered_images = BTreeMap::new();
+        let mut discovered_raw_assets = BTreeMap::new();
+        let origins = vec![Url::parse("https://example.com").unwrap()];
+        let prefixes = vec!["/assets".to_owned()];
+
+        let html = r#"
+            <a href="/assets/downloads/">Downloads folder</a>
+            <code data-example="/assets/.meta/hero.png.yaml">meta</code>
+            <script type="application/ld+json">
+            {
+              "@context": "https://schema.org",
+              "@graph": [{
+                "@type": "WebPage",
+                "description": "/img/{preset}/{path} resizes images and /assets/ stores files",
+                "image": { "@type": "ImageObject", "url": "https://example.com/assets/hero.png" }
+              }]
+            }
+            </script>
+        "#;
+        let extracted = extract_export_html_refs(html);
+        for url in extracted.links.into_iter().chain(extracted.data_urls) {
+            classify_and_record_media_url(
+                &url,
+                "/docs",
+                &origins,
+                &prefixes,
+                &mut discovered_images,
+                &mut discovered_raw_assets,
+                false,
+            )
+            .expect("prose description and trailing-slash directory link must not abort export");
+        }
+        assert!(discovered_raw_assets.contains_key("assets/hero.png"));
+        assert_eq!(discovered_raw_assets.len(), 1);
     }
 }

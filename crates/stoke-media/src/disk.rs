@@ -32,7 +32,7 @@ use crate::sniff::{guess_content_type, is_raster_image_mime, normalize_declared_
 
 pub use crate::backlinks::{find_all_asset_backlinks, find_asset_backlinks};
 pub use crate::sniff::{mime_matches_allowlist, sniff_mime_type};
-pub use crate::svg::{SvgUploadPolicy, sanitize_svg_bytes};
+pub use crate::svg::{SvgUploadPolicy, inspect_svg_dimensions, sanitize_svg_bytes};
 
 /// Boxed `Send` future alias used by object-safe [`MediaDisk`] methods.
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
@@ -672,23 +672,30 @@ fn collect_files(
         if file_type.is_symlink() {
             continue;
         }
-        let name = entry.file_name().into_string().map_err(|raw| {
-            MediaError::Storage(format!(
-                "non-UTF-8 file name in storage directory: `{}`",
-                raw.to_string_lossy()
-            ))
-        })?;
+        let Ok(name) = entry.file_name().into_string() else {
+            warn!(
+                raw_name = %entry.file_name().to_string_lossy(),
+                "skipping non-UTF-8 entry in storage directory"
+            );
+            continue;
+        };
         if is_reserved_temp_name(&name) {
             continue;
         }
 
         let relative = if prefix.is_empty() {
-            name
+            name.clone()
         } else {
             format!("{prefix}/{name}")
         };
 
         if file_type.is_dir() {
+            // Skip hidden directories (e.g. `.git`, `.Trash`, `.drafts`) except sidecar `.meta`.
+            if name.starts_with('.')
+                && !name.eq_ignore_ascii_case(crate::metadata::SIDECAR_DIR_NAME)
+            {
+                continue;
+            }
             if recursive {
                 collect_files(&entry.path(), &relative, true, depth + 1, out)?;
             }
@@ -753,6 +760,48 @@ fn collect_directories(
     }
 
     Ok(())
+}
+
+/// Options controlling [`MediaService::sync_metadata`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SyncMetadataOptions {
+    /// Optional relative subfolder to scan (`""` scans the entire disk).
+    #[serde(default)]
+    pub folder: String,
+    /// When `true`, computes and reports planned sidecar changes without writing or deleting files.
+    #[serde(default)]
+    pub dry_run: bool,
+    /// When `true`, rewrites sidecars even if intrinsic fields already match (still preserving editorial metadata).
+    #[serde(default)]
+    pub force: bool,
+    /// When `true`, removes orphaned `.meta/*.yaml` sidecars whose corresponding asset no longer exists.
+    #[serde(default)]
+    pub prune: bool,
+}
+
+/// Asset skipped during [`MediaService::sync_metadata`] due to validation, size, or sidecar error.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SyncSkippedAsset {
+    pub path: String,
+    pub reason: String,
+}
+
+/// Summary report returned by [`MediaService::sync_metadata`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SyncMetadataReport {
+    pub created: Vec<String>,
+    pub updated: Vec<String>,
+    pub unchanged: Vec<String>,
+    pub pruned: Vec<String>,
+    pub skipped: Vec<SyncSkippedAsset>,
+}
+
+impl SyncMetadataReport {
+    /// Returns `true` when any sidecar was (or would be) created, updated, or pruned.
+    #[must_use]
+    pub fn has_changes(&self) -> bool {
+        !self.created.is_empty() || !self.updated.is_empty() || !self.pruned.is_empty()
+    }
 }
 
 /// Asset item returned by [`MediaService`] operations.
@@ -1040,6 +1089,11 @@ impl MediaService {
                 });
             }
             (Some(eff_w), Some(eff_h))
+        } else if detected_mime == "image/svg+xml" {
+            match inspect_svg_dimensions(&final_bytes) {
+                Some((w, h)) => (Some(w), Some(h)),
+                None => (None, None),
+            }
         } else {
             (None, None)
         };
@@ -1516,16 +1570,31 @@ impl MediaService {
         };
 
         let file_name = normalized.rsplit('/').next().unwrap_or(normalized);
-        let mime = sniff_mime_type(&bytes, file_name)
-            .ok()
-            .or_else(|| guess_content_type(normalized).map(str::to_owned))
-            .unwrap_or_else(|| "application/octet-stream".to_owned());
+        let mime = match sniff_mime_type(&bytes, file_name) {
+            Ok(detected) => detected,
+            // Only fall back to extension MIME inference for unrecognized benign binary/text files
+            // (e.g. `.woff2`, `.csv`, `.vtt`). Never swallow `MimeMismatch` or executable/HTML/PHP
+            // rejections, so spoofed payloads are skipped rather than stamped as safe images.
+            Err(MediaError::DisallowedMimeType { ref mime })
+                if mime == "application/octet-stream" =>
+            {
+                guess_content_type(normalized)
+                    .unwrap_or("application/octet-stream")
+                    .to_owned()
+            }
+            Err(err) => return Err(err),
+        };
 
         let (width, height) = if is_raster_image_mime(&mime) {
             crate::transform::inspect_oriented_raster_dimensions(&bytes)
                 .ok()
                 .map(|(_, (eff_w, eff_h))| (Some(eff_w), Some(eff_h)))
                 .unwrap_or((None, None))
+        } else if mime == "image/svg+xml" {
+            match inspect_svg_dimensions(&bytes) {
+                Some((w, h)) => (Some(w), Some(h)),
+                None => (None, None),
+            }
         } else {
             (None, None)
         };
@@ -1544,6 +1613,244 @@ impl MediaService {
             updated_at: Some(Utc::now()),
             custom: IndexMap::new(),
         })
+    }
+
+    /// Scans the media disk (or a relative `folder`) and creates or refreshes `.meta/*.yaml`
+    /// sidecar files for hand-copied or modified assets while strictly preserving existing
+    /// editorial metadata (`alt`, `caption`, `credit`, `focal_point`, `custom`).
+    ///
+    /// Unchanged assets are left untouched on disk (zero-byte Git diff). Hidden dotfiles
+    /// (`.DS_Store`, `.gitkeep`, etc.) and symlinks are automatically ignored.
+    pub async fn sync_metadata(
+        &self,
+        options: SyncMetadataOptions,
+    ) -> Result<SyncMetadataReport, MediaError> {
+        let normalized_dir = normalize_dir_rel_path(&options.folder)?;
+        let _guard = self.write_lock.lock().await;
+
+        let mut all_files = self.disk.list_files(&normalized_dir, true).await?;
+        all_files.sort();
+
+        let mut asset_paths = Vec::new();
+        let mut sidecar_paths = Vec::new();
+        let mut asset_set = std::collections::HashSet::new();
+
+        for path in all_files {
+            if path.is_empty() || path.ends_with('/') {
+                continue;
+            }
+            if is_sidecar_path(&path) {
+                // Ignore sidecars located under hidden directories (e.g. `.drafts/.meta/foo.yaml`).
+                let has_hidden_parent = asset_path_from_sidecar(&path)
+                    .is_none_or(|owner| has_hidden_path_segment(&owner));
+                if !has_hidden_parent {
+                    sidecar_paths.push(path);
+                }
+                continue;
+            }
+            if has_hidden_path_segment(&path) {
+                continue;
+            }
+            asset_set.insert(path.clone());
+            asset_paths.push(path);
+        }
+
+        let mut report = SyncMetadataReport::default();
+
+        for path in asset_paths {
+            let normalized = match normalize_asset_rel_path(&path) {
+                Ok(n) => n,
+                Err(err) => {
+                    report.skipped.push(SyncSkippedAsset {
+                        path,
+                        reason: err.to_string(),
+                    });
+                    continue;
+                }
+            };
+
+            let intrinsic = match self.reconstruct_intrinsic_meta(&normalized).await {
+                Ok(meta) => meta,
+                Err(err) => {
+                    report.skipped.push(SyncSkippedAsset {
+                        path: normalized,
+                        reason: err.to_string(),
+                    });
+                    continue;
+                }
+            };
+
+            let mut rebuilt_corrupt_sidecar = false;
+            let existing = match load_meta_from_disk(self.disk.as_ref(), &normalized).await {
+                Ok(meta) => meta,
+                Err(err) => {
+                    if options.force {
+                        rebuilt_corrupt_sidecar = true;
+                        None
+                    } else {
+                        report.skipped.push(SyncSkippedAsset {
+                            path: normalized,
+                            reason: format!(
+                                "existing sidecar could not be parsed (pass --force to rebuild): {err}"
+                            ),
+                        });
+                        continue;
+                    }
+                }
+            };
+
+            let sidecar_path = match sidecar_path_for(&normalized) {
+                Ok(p) => p,
+                Err(err) => {
+                    report.skipped.push(SyncSkippedAsset {
+                        path: normalized,
+                        reason: err.to_string(),
+                    });
+                    continue;
+                }
+            };
+
+            match existing {
+                None => {
+                    if !options.dry_run {
+                        let yaml = match serialize_sidecar_yaml(&intrinsic) {
+                            Ok(y) => y,
+                            Err(err) => {
+                                report.skipped.push(SyncSkippedAsset {
+                                    path: normalized,
+                                    reason: err.to_string(),
+                                });
+                                continue;
+                            }
+                        };
+                        if let Err(err) = self.disk.put(&sidecar_path, yaml.into_bytes()).await {
+                            report.skipped.push(SyncSkippedAsset {
+                                path: normalized,
+                                reason: err.to_string(),
+                            });
+                            continue;
+                        }
+                    }
+                    if rebuilt_corrupt_sidecar {
+                        report.updated.push(normalized);
+                    } else {
+                        report.created.push(normalized);
+                    }
+                }
+                Some(prev) => {
+                    let intrinsic_changed = prev.mime != intrinsic.mime
+                        || prev.bytes != intrinsic.bytes
+                        || prev.content_hash != intrinsic.content_hash
+                        || prev.width != intrinsic.width
+                        || prev.height != intrinsic.height;
+
+                    if !options.force && !intrinsic_changed {
+                        report.unchanged.push(normalized);
+                        continue;
+                    }
+
+                    let merged = AssetMeta {
+                        alt: prev.alt,
+                        caption: prev.caption,
+                        credit: prev.credit,
+                        focal_point: prev.focal_point,
+                        width: intrinsic.width,
+                        height: intrinsic.height,
+                        mime: intrinsic.mime,
+                        bytes: intrinsic.bytes,
+                        content_hash: intrinsic.content_hash,
+                        updated_at: Some(Utc::now()),
+                        custom: prev.custom,
+                    };
+                    if !options.dry_run {
+                        let yaml = match serialize_sidecar_yaml(&merged) {
+                            Ok(y) => y,
+                            Err(err) => {
+                                report.skipped.push(SyncSkippedAsset {
+                                    path: normalized,
+                                    reason: err.to_string(),
+                                });
+                                continue;
+                            }
+                        };
+                        if let Err(err) = self.disk.put(&sidecar_path, yaml.into_bytes()).await {
+                            report.skipped.push(SyncSkippedAsset {
+                                path: normalized,
+                                reason: err.to_string(),
+                            });
+                            continue;
+                        }
+                    }
+                    report.updated.push(normalized);
+                }
+            }
+        }
+
+        if options.prune {
+            for sidecar_path in sidecar_paths {
+                let Some(raw_owner) = asset_path_from_sidecar(&sidecar_path) else {
+                    continue;
+                };
+                let Ok(owner_path) = normalize_asset_rel_path(&raw_owner) else {
+                    continue;
+                };
+                if asset_set.contains(&owner_path) {
+                    continue;
+                }
+                let owner_exists = match self.disk.exists(&owner_path).await {
+                    Ok(exists) => exists,
+                    Err(err) => {
+                        report.skipped.push(SyncSkippedAsset {
+                            path: sidecar_path,
+                            reason: format!("could not check owner asset '{owner_path}': {err}"),
+                        });
+                        continue;
+                    }
+                };
+                if !owner_exists {
+                    if !options.dry_run
+                        && let Err(err) = self.disk.delete(&sidecar_path).await
+                    {
+                        report.skipped.push(SyncSkippedAsset {
+                            path: sidecar_path,
+                            reason: format!("failed to delete orphaned sidecar: {err}"),
+                        });
+                        continue;
+                    }
+                    report.pruned.push(sidecar_path);
+                }
+            }
+        }
+
+        Ok(report)
+    }
+}
+
+fn has_hidden_path_segment(path: &str) -> bool {
+    path.split('/').any(|seg| seg.starts_with('.'))
+}
+
+fn asset_path_from_sidecar(sidecar_path: &str) -> Option<String> {
+    let trimmed = sidecar_path.trim().trim_start_matches('/');
+    let without_yaml = trimmed
+        .strip_suffix(".yaml")
+        .or_else(|| trimmed.strip_suffix(".YAML"))?;
+    let segments: Vec<&str> = without_yaml.split('/').collect();
+    if segments.len() < 2 {
+        return None;
+    }
+    let meta_idx = segments.len() - 2;
+    if !segments[meta_idx].eq_ignore_ascii_case(crate::metadata::SIDECAR_DIR_NAME) {
+        return None;
+    }
+    let filename = segments[segments.len() - 1];
+    if filename.is_empty() {
+        return None;
+    }
+    if meta_idx == 0 {
+        Some(filename.to_owned())
+    } else {
+        Some(format!("{}/{filename}", segments[..meta_idx].join("/")))
     }
 }
 
@@ -1930,7 +2237,7 @@ mod tests {
             )
             .await
             .unwrap();
-        assert_eq!(updated.alt.as_deref(), Some("Hero cover image"));
+        assert_eq!(updated.alt_text(), Some("Hero cover image"));
         assert_eq!(updated.focal_point, [0.2, 0.8]);
         assert_eq!(updated.width, Some(1920));
         assert_eq!(updated.height, Some(1080));
@@ -1939,7 +2246,7 @@ mod tests {
         // Reload via `get_meta`.
         let reloaded = svc.get_meta("heroes/cover.jpg").await.unwrap().unwrap();
         assert_eq!(reloaded.focal_point, [0.2, 0.8]);
-        assert_eq!(reloaded.alt.as_deref(), Some("Hero cover image"));
+        assert_eq!(reloaded.alt_text(), Some("Hero cover image"));
 
         // Non-recursive root listing only returns `root.png` (no `.meta/*.yaml`).
         let root_items = svc.list_folder("", false).await.unwrap();
@@ -2220,7 +2527,7 @@ sections:
         assert_eq!(moved.path, "archive/cover-v2.png");
         assert_eq!(moved.url, "/assets/archive/cover-v2.png");
         assert_eq!(
-            moved.meta.as_ref().unwrap().alt.as_deref(),
+            moved.meta.as_ref().unwrap().alt_text(),
             Some("Keep this alt")
         );
         assert_eq!(moved.meta.as_ref().unwrap().focal_point, [0.3, 0.7]);
@@ -2305,7 +2612,7 @@ sections:
         assert_eq!(updated.mime, "image/png");
         assert_eq!(updated.width, Some(640));
         assert_eq!(updated.height, Some(360));
-        assert_eq!(updated.alt.as_deref(), Some("Legacy photo"));
+        assert_eq!(updated.alt_text(), Some("Legacy photo"));
         assert_eq!(updated.focal_point, [0.1, 0.9]);
 
         assert!(matches!(
@@ -2583,7 +2890,7 @@ sections:
             .await
             .unwrap();
         let meta = replaced.meta.unwrap();
-        assert_eq!(meta.alt.as_deref(), Some("Editorial Alt"));
+        assert_eq!(meta.alt_text(), Some("Editorial Alt"));
         assert_eq!(meta.credit.as_deref(), Some("Studio"));
         assert_eq!(meta.focal_point, [0.2, 0.8]);
         assert_eq!(meta.width, Some(1280));
@@ -2596,7 +2903,7 @@ sections:
             .unwrap();
         assert_eq!(renamed.path, "heroes/banner.jpg");
         assert_eq!(
-            renamed.meta.as_ref().unwrap().alt.as_deref(),
+            renamed.meta.as_ref().unwrap().alt_text(),
             Some("Editorial Alt")
         );
         assert!(svc.disk().exists("heroes/banner.jpg").await.unwrap());
@@ -2977,7 +3284,7 @@ sections:
             )
             .await
             .unwrap();
-        assert_eq!(updated.alt.as_deref(), Some("Atomic alt update"));
+        assert_eq!(updated.alt_text(), Some("Atomic alt update"));
         let new_etag = asset_meta_etag(&updated).expect("new etag");
         assert_ne!(new_etag, initial_etag);
 

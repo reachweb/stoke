@@ -37,7 +37,8 @@ use crate::engine::{
     with_optional_render_scope, with_render_scope,
 };
 use crate::filters::{
-    ImageTransformRequest, MediaUrlResolver, extract_asset_input, parse_focal_point_value,
+    ImageTransformRequest, MediaUrlResolver, extract_asset_input, is_safe_raw_asset_url,
+    parse_focal_point_value,
 };
 use crate::lazy_entry::{LazyEntry, raw_field_value_to_minijinja, term_to_value};
 use crate::router::{is_entry_visible, normalize_request_path};
@@ -256,6 +257,7 @@ pub(crate) fn register_functions(
     env.add_function("nav", fn_nav);
     env.add_function("taxonomy", fn_taxonomy);
     env.add_function("global", fn_global);
+    env.add_function("translations", fn_translations);
     env.add_function("stoke_field", fn_stoke_field);
     env.add_function("stoke_block", fn_stoke_block);
 
@@ -486,7 +488,7 @@ fn fn_taxonomy(_state: &State<'_, '_>, handle: &str) -> Result<Value, Error> {
         for term in terms_by_slug.values() {
             let entry_count = counts_by_slug.get(&term.slug).copied().unwrap_or(0);
 
-            let base_term = term_to_value(term);
+            let base_term = term_to_value(&scope.graph, Some(&scope.site), term);
             let mut pairs: Vec<(String, Value)> = Vec::new();
             if let Ok(keys) = base_term.try_iter() {
                 for k in keys {
@@ -540,31 +542,174 @@ fn fn_taxonomy(_state: &State<'_, '_>, handle: &str) -> Result<Value, Error> {
     })
 }
 
+/// Returns a deterministic list of localized links for the current page (or an explicit `entry`),
+/// ordered by `config.sites`.
+///
+/// Supports optional `entry=...` and `fallback="home"` (include sites lacking a translation by
+/// linking to their site home with `is_fallback: true` and `exists: false`).
+fn fn_translations(state: &State<'_, '_>, kwargs: Kwargs) -> Result<Value, Error> {
+    let explicit_entry: Option<Value> = kwargs.get("entry")?;
+    let fallback: Option<String> = kwargs.get("fallback")?;
+    kwargs.assert_all_used()?;
+
+    let fallback_home = match fallback.as_deref().map(str::trim) {
+        None | Some("") => false,
+        Some(mode) if mode.eq_ignore_ascii_case("home") => true,
+        Some(other) => {
+            return Err(Error::new(
+                ErrorKind::InvalidOperation,
+                format!("unsupported translations() fallback `{other}` (expected `\"home\"`)"),
+            ));
+        }
+    };
+
+    with_render_scope(|scope| {
+        let now = scope.effective_now();
+        let active_site = scope.site.as_str();
+
+        // 1. Explicit `entry` kwarg takes precedence.
+        if let Some(ref ev) = explicit_entry
+            && !ev.is_undefined()
+            && !ev.is_none()
+        {
+            if let Some(id) = ev
+                .get_attr("id")
+                .ok()
+                .and_then(|v| v.as_str().map(str::to_owned))
+                && let Some(entry) = scope.graph.entry(&id)
+            {
+                let items: Vec<Value> = crate::seo::hreflang::collect_entry_translations(
+                    &scope.graph,
+                    entry,
+                    active_site,
+                    scope.include_drafts,
+                    now,
+                    fallback_home,
+                )
+                .into_iter()
+                .map(crate::seo::hreflang::ResolvedTranslation::into_minijinja_value)
+                .collect();
+                return Value::from(items);
+            }
+            return Value::from(Vec::<Value>::new());
+        }
+
+        // 2. Current page entry from template state.
+        if let Some(ev) = state.lookup("entry")
+            && !ev.is_undefined()
+            && !ev.is_none()
+            && let Some(id) = ev
+                .get_attr("id")
+                .ok()
+                .and_then(|v| v.as_str().map(str::to_owned))
+            && let Some(entry) = scope.graph.entry(&id)
+        {
+            let items: Vec<Value> = crate::seo::hreflang::collect_entry_translations(
+                &scope.graph,
+                entry,
+                active_site,
+                scope.include_drafts,
+                now,
+                fallback_home,
+            )
+            .into_iter()
+            .map(crate::seo::hreflang::ResolvedTranslation::into_minijinja_value)
+            .collect();
+            return Value::from(items);
+        }
+
+        // 3. Taxonomy term archive page.
+        if let Some(tv) = state.lookup("term")
+            && !tv.is_undefined()
+            && !tv.is_none()
+            && let (Some(tax_handle), Some(slug)) = (
+                tv.get_attr("taxonomy")
+                    .ok()
+                    .and_then(|v| v.as_str().map(str::to_owned)),
+                tv.get_attr("slug")
+                    .ok()
+                    .and_then(|v| v.as_str().map(str::to_owned)),
+            )
+        {
+            let items: Vec<Value> = crate::seo::hreflang::collect_term_translations(
+                &scope.graph,
+                &tax_handle,
+                &slug,
+                active_site,
+                fallback_home,
+            )
+            .into_iter()
+            .map(crate::seo::hreflang::ResolvedTranslation::into_minijinja_value)
+            .collect();
+            return Value::from(items);
+        }
+
+        // 4. Collection archive page.
+        if let Some(cv) = state.lookup("collection")
+            && !cv.is_undefined()
+            && !cv.is_none()
+            && let Some(col_handle) = cv
+                .get_attr("handle")
+                .ok()
+                .and_then(|v| v.as_str().map(str::to_owned))
+        {
+            let items: Vec<Value> = crate::seo::hreflang::collect_collection_archive_translations(
+                &scope.graph,
+                &col_handle,
+                active_site,
+                fallback_home,
+            )
+            .into_iter()
+            .map(crate::seo::hreflang::ResolvedTranslation::into_minijinja_value)
+            .collect();
+            return Value::from(items);
+        }
+
+        // 5. Taxonomy index page.
+        if let Some(tv) = state.lookup("taxonomy")
+            && !tv.is_undefined()
+            && !tv.is_none()
+            && let Some(tax_handle) = tv
+                .get_attr("handle")
+                .ok()
+                .and_then(|v| v.as_str().map(str::to_owned))
+        {
+            let items: Vec<Value> = crate::seo::hreflang::collect_taxonomy_index_translations(
+                &scope.graph,
+                &tax_handle,
+                active_site,
+                fallback_home,
+            )
+            .into_iter()
+            .map(crate::seo::hreflang::ResolvedTranslation::into_minijinja_value)
+            .collect();
+            return Value::from(items);
+        }
+
+        // 6. Error / custom page without a matched CMS resource.
+        if fallback_home {
+            let items: Vec<Value> =
+                crate::seo::hreflang::collect_site_home_translations(&scope.graph, active_site)
+                    .into_iter()
+                    .map(crate::seo::hreflang::ResolvedTranslation::into_minijinja_value)
+                    .collect();
+            Value::from(items)
+        } else {
+            Value::from(Vec::<Value>::new())
+        }
+    })
+}
+
 /// Returns merged global set fields for the active site across its fallback chain.
 fn fn_global(_state: &State<'_, '_>, handle: &str) -> Result<Value, Error> {
     with_render_scope(|scope| {
-        let site_chain = scope.graph.resolve_site_fallback_chain(&scope.site);
-        let mut merged: IndexMap<String, Value> = IndexMap::new();
-        let mut found = false;
-
-        // Walk furthest fallback -> primary site so local site values override fallbacks.
-        for candidate_site in site_chain.iter().rev() {
-            if let Some(global_set) = scope
-                .graph
-                .globals
-                .get(&(candidate_site.clone(), handle.to_owned()))
-            {
-                found = true;
-                for (k, fv) in &global_set.data {
-                    merged.insert(k.clone(), raw_field_value_to_minijinja(fv));
-                }
-            }
-        }
-
-        if !found {
+        let Some(effective) = scope.graph.merged_global_data(&scope.site, handle) else {
             return Value::from(());
-        }
-
+        };
+        let merged: IndexMap<String, Value> = effective
+            .iter()
+            .map(|(k, fv)| (k.clone(), raw_field_value_to_minijinja(fv)))
+            .collect();
         Value::from_iter(merged)
     })
 }
@@ -591,12 +736,30 @@ fn fn_picture(
     let quality_kw: Option<u8> = kwargs.get("quality")?;
     let sizes: Option<String> = kwargs.get("sizes")?;
     let class: Option<String> = kwargs.get("class")?;
+    let style: Option<String> = kwargs.get("style")?;
+    let picture_class: Option<String> = kwargs.get("picture_class")?;
     let loading: Option<String> = kwargs.get("loading")?;
     let decoding: Option<String> = kwargs.get("decoding")?;
+    let fetchpriority: Option<String> = kwargs.get("fetchpriority")?;
     let alt_kw: Option<String> = kwargs.get("alt")?;
     let widths_val: Option<Value> = kwargs.get("widths")?;
     let focal_kw: Option<Value> = kwargs.get("focal")?;
+    let sources_val: Option<Value> = kwargs.get("sources")?;
     kwargs.assert_all_used()?;
+
+    if let Some(ref fp) = fetchpriority
+        && !matches!(
+            fp.trim().to_ascii_lowercase().as_str(),
+            "high" | "low" | "auto"
+        )
+    {
+        return Err(Error::new(
+            ErrorKind::InvalidOperation,
+            format!(
+                "picture() 'fetchpriority' must be \"high\", \"low\", or \"auto\" (got `{fp}`)"
+            ),
+        ));
+    }
 
     if asset.is_undefined() || asset.is_none() {
         return Ok(Value::from_safe_string(String::new()));
@@ -608,6 +771,133 @@ fn fn_picture(
     };
 
     let resolved_meta = media_resolver.resolve_metadata(&asset_path);
+    let site_chain_owned: Vec<String> =
+        with_optional_render_scope(|sc| sc.graph.global_fallback_chain(&sc.site))
+            .unwrap_or_default();
+    let site_chain_refs: Vec<&str> = site_chain_owned.iter().map(String::as_str).collect();
+    let sidecar_alt = resolved_meta
+        .as_ref()
+        .and_then(|m| m.alt_for_sites(&site_chain_refs))
+        .map(str::to_owned);
+    let loading_attr = loading.as_deref().unwrap_or("lazy");
+    let decoding_attr = decoding.as_deref().unwrap_or("async");
+
+    // SVG assets cannot be raster-transformed to AVIF/WebP; emit a plain `<img>` (or `<picture>`
+    // when art-direction `sources` are provided) pointing to the raw public asset URL instead of
+    // broken `/img/*` `<source>` elements.
+    if crate::filters::is_svg_asset(
+        &asset_path,
+        resolved_meta
+            .as_ref()
+            .and_then(|m| m.mime_type.as_deref())
+            .or(extracted.mime_type.as_deref()),
+    ) {
+        if crate::filters::sanitize_asset_path(&asset_path).is_none() {
+            return Ok(Value::from_safe_string(String::new()));
+        }
+        let raw_src = extracted
+            .url
+            .filter(|u| is_safe_raw_asset_url(u) && u.starts_with('/'))
+            .unwrap_or_else(|| media_resolver.resolve_raw_url(&asset_path));
+        if raw_src.is_empty() {
+            return Ok(Value::from_safe_string(String::new()));
+        }
+        let base_for_art = ImageTransformRequest {
+            width: w.or(width_kw).filter(|&v| v > 0),
+            height: h.or(height_kw).filter(|&v| v > 0),
+            preset,
+            fit,
+            format: None,
+            quality: q.or(quality_kw),
+            focal_point: focal_kw
+                .as_ref()
+                .and_then(parse_focal_point_value)
+                .or(extracted.focal_point),
+        };
+        let art_sources = parse_art_direction_sources(
+            sources_val.as_ref(),
+            &asset_path,
+            &base_for_art,
+            sizes.as_deref(),
+            media_resolver,
+        )?;
+        let alt_text = alt_kw
+            .or(extracted.alt)
+            .or(sidecar_alt)
+            .unwrap_or_default();
+        let svg_w = w
+            .or(width_kw)
+            .or(extracted.width)
+            .or_else(|| resolved_meta.as_ref().and_then(|m| m.width))
+            .filter(|&v| v > 0);
+        let svg_h = h
+            .or(height_kw)
+            .or(extracted.height)
+            .or_else(|| resolved_meta.as_ref().and_then(|m| m.height))
+            .filter(|&v| v > 0);
+
+        let mut html = String::with_capacity(128);
+        if !art_sources.is_empty() {
+            html.push_str("<picture");
+            if let Some(pcls) = picture_class.as_deref().filter(|s| !s.trim().is_empty()) {
+                html.push_str(" class=\"");
+                push_escaped_attr(&mut html, pcls);
+                html.push('"');
+            }
+            html.push('>');
+            for src_tag in &art_sources {
+                html.push_str("<source media=\"");
+                push_escaped_attr(&mut html, &src_tag.media);
+                html.push_str("\" type=\"");
+                push_escaped_attr(&mut html, src_tag.mime_type);
+                html.push_str("\" srcset=\"");
+                push_escaped_attr(&mut html, &src_tag.srcset);
+                html.push('"');
+                if let Some(sz) = src_tag.sizes.as_deref() {
+                    html.push_str(" sizes=\"");
+                    push_escaped_attr(&mut html, sz);
+                    html.push('"');
+                }
+                html.push('>');
+            }
+        }
+        html.push_str("<img src=\"");
+        push_escaped_attr(&mut html, &raw_src);
+        html.push_str("\" alt=\"");
+        push_escaped_attr(&mut html, &alt_text);
+        html.push('"');
+        if let Some(iw) = svg_w {
+            html.push_str(&format!(" width=\"{iw}\""));
+        }
+        if let Some(ih) = svg_h {
+            html.push_str(&format!(" height=\"{ih}\""));
+        }
+        if let Some(cls) = class.as_deref() {
+            html.push_str(" class=\"");
+            push_escaped_attr(&mut html, cls);
+            html.push('"');
+        }
+        if let Some(st) = style.as_deref().filter(|s| !s.trim().is_empty()) {
+            html.push_str(" style=\"");
+            push_escaped_attr(&mut html, st);
+            html.push('"');
+        }
+        if let Some(fp) = fetchpriority.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            html.push_str(" fetchpriority=\"");
+            push_escaped_attr(&mut html, &fp.to_ascii_lowercase());
+            html.push('"');
+        }
+        html.push_str(" loading=\"");
+        push_escaped_attr(&mut html, loading_attr);
+        html.push_str("\" decoding=\"");
+        push_escaped_attr(&mut html, decoding_attr);
+        html.push_str("\">");
+        if !art_sources.is_empty() {
+            html.push_str("</picture>");
+        }
+        return Ok(Value::from_safe_string(html));
+    }
+
     let preset_dims = preset.as_deref().and_then(|name| {
         media_resolver
             .preset_dimensions(name)
@@ -626,12 +916,37 @@ fn fn_picture(
         .or_else(|| resolved_meta.as_ref().and_then(|m| m.height))
         .filter(|&v| v > 0);
 
-    let (intrinsic_width, intrinsic_height) =
-        compute_picture_intrinsic_dims(explicit_w, explicit_h, preset_dims, src_w, src_h);
+    let widths = parse_widths_list(widths_val.as_ref())?;
+    // When called without a preset and without explicit width/height, constrain the fallback
+    // `<img src>` to a sensible width (largest requested width <= 1600px, or smallest requested
+    // width, or 1600px if the known source exceeds 1600px) so legacy browsers never download a
+    // full-size 3200px original.
+    let fallback_width = if preset.is_none() && explicit_w.is_none() && explicit_h.is_none() {
+        if !widths.is_empty() {
+            widths
+                .iter()
+                .copied()
+                .filter(|&cw| cw <= 1600)
+                .max()
+                .or_else(|| widths.iter().copied().min())
+        } else {
+            src_w.filter(|&sw| sw > 1600).map(|_| 1600)
+        }
+    } else {
+        None
+    };
+
+    let (intrinsic_width, intrinsic_height) = compute_picture_intrinsic_dims(
+        explicit_w.or(fallback_width),
+        explicit_h,
+        preset_dims,
+        src_w,
+        src_h,
+    );
 
     let alt_text = alt_kw
         .or(extracted.alt)
-        .or_else(|| resolved_meta.as_ref().and_then(|m| m.alt.clone()))
+        .or(sidecar_alt)
         .unwrap_or_default();
 
     // Only pass explicit focal point overrides (from kwarg or AssetRef) in the transform request;
@@ -650,7 +965,6 @@ fn fn_picture(
         });
 
     let quality = q.or(quality_kw);
-    let widths = parse_widths_list(widths_val.as_ref())?;
     let target_aspect = match (intrinsic_width, intrinsic_height) {
         (Some(tw), Some(th)) if tw > 0 && th > 0 => Some((tw, th)),
         _ => None,
@@ -666,25 +980,44 @@ fn fn_picture(
         focal_point,
     };
 
-    let fallback_src = media_resolver.resolve_url(&asset_path, &base_request);
+    let mut fallback_request = base_request.clone();
+    if let Some(fw) = fallback_width {
+        fallback_request.width = Some(fw);
+    }
+
+    let fallback_src = media_resolver.resolve_url(&asset_path, &fallback_request);
     if fallback_src.is_empty() {
         return Ok(Value::from_safe_string(String::new()));
     }
 
-    let avif_srcset = build_srcset(
+    let src_dims = match (src_w, src_h) {
+        (Some(sw), Some(sh)) => Some((sw, sh)),
+        _ => None,
+    };
+    let art_sources = parse_art_direction_sources(
+        sources_val.as_ref(),
         &asset_path,
         &base_request,
+        sizes.as_deref(),
+        media_resolver,
+    )?;
+
+    let avif_srcset = build_srcset(
+        &asset_path,
+        &fallback_request,
         "avif",
         &widths,
         target_aspect,
+        src_dims,
         media_resolver,
     );
     let webp_srcset = build_srcset(
         &asset_path,
-        &base_request,
+        &fallback_request,
         "webp",
         &widths,
         target_aspect,
+        src_dims,
         media_resolver,
     );
     let fallback_srcset = if widths.is_empty() {
@@ -700,18 +1033,40 @@ fn fn_picture(
         (!s.is_empty()).then_some(s)
     };
 
-    let loading_attr = loading.as_deref().unwrap_or("lazy");
-    let decoding_attr = decoding.as_deref().unwrap_or("async");
-
     let mut html = String::with_capacity(256);
-    html.push_str("<picture>");
+    html.push_str("<picture");
+    if let Some(pcls) = picture_class.as_deref().filter(|s| !s.trim().is_empty()) {
+        html.push_str(" class=\"");
+        push_escaped_attr(&mut html, pcls);
+        html.push('"');
+    }
+    html.push('>');
+
+    // Art-direction `<source media="...">` elements first (HTML matches top-to-bottom).
+    for src_tag in &art_sources {
+        html.push_str("<source media=\"");
+        push_escaped_attr(&mut html, &src_tag.media);
+        html.push_str("\" type=\"");
+        push_escaped_attr(&mut html, src_tag.mime_type);
+        html.push_str("\" srcset=\"");
+        push_escaped_attr(&mut html, &src_tag.srcset);
+        html.push('"');
+        if let Some(sz) = src_tag.sizes.as_deref() {
+            html.push_str(" sizes=\"");
+            push_escaped_attr(&mut html, sz);
+            html.push('"');
+        }
+        html.push('>');
+    }
 
     // AVIF source
     if !avif_srcset.is_empty() {
         html.push_str("<source type=\"image/avif\" srcset=\"");
         push_escaped_attr(&mut html, &avif_srcset);
         html.push('"');
-        if let Some(sizes_attr) = sizes.as_deref() {
+        if !widths.is_empty()
+            && let Some(sizes_attr) = sizes.as_deref()
+        {
             html.push_str(" sizes=\"");
             push_escaped_attr(&mut html, sizes_attr);
             html.push('"');
@@ -724,7 +1079,9 @@ fn fn_picture(
         html.push_str("<source type=\"image/webp\" srcset=\"");
         push_escaped_attr(&mut html, &webp_srcset);
         html.push('"');
-        if let Some(sizes_attr) = sizes.as_deref() {
+        if !widths.is_empty()
+            && let Some(sizes_attr) = sizes.as_deref()
+        {
             html.push_str(" sizes=\"");
             push_escaped_attr(&mut html, sizes_attr);
             html.push('"');
@@ -741,11 +1098,11 @@ fn fn_picture(
         html.push_str(" srcset=\"");
         push_escaped_attr(&mut html, srcset);
         html.push('"');
-    }
-    if let Some(sizes_attr) = sizes.as_deref() {
-        html.push_str(" sizes=\"");
-        push_escaped_attr(&mut html, sizes_attr);
-        html.push('"');
+        if let Some(sizes_attr) = sizes.as_deref() {
+            html.push_str(" sizes=\"");
+            push_escaped_attr(&mut html, sizes_attr);
+            html.push('"');
+        }
     }
 
     html.push_str(" alt=\"");
@@ -761,6 +1118,16 @@ fn fn_picture(
     if let Some(cls) = class.as_deref() {
         html.push_str(" class=\"");
         push_escaped_attr(&mut html, cls);
+        html.push('"');
+    }
+    if let Some(st) = style.as_deref().filter(|s| !s.trim().is_empty()) {
+        html.push_str(" style=\"");
+        push_escaped_attr(&mut html, st);
+        html.push('"');
+    }
+    if let Some(fp) = fetchpriority.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        html.push_str(" fetchpriority=\"");
+        push_escaped_attr(&mut html, &fp.to_ascii_lowercase());
         html.push('"');
     }
 
@@ -876,17 +1243,60 @@ fn build_srcset_request(
     req
 }
 
+fn avif_request_within_pixel_limit(
+    req: &ImageTransformRequest,
+    target_aspect: Option<(u32, u32)>,
+    src_dims: Option<(u32, u32)>,
+    resolver: &dyn MediaUrlResolver,
+) -> bool {
+    let max_pixels = resolver
+        .max_avif_pixels()
+        .clamp(1, stoke_core::config::HARD_MAX_AVIF_PIXELS);
+    let preset_dims = req
+        .preset
+        .as_deref()
+        .and_then(|name| resolver.preset_dimensions(name).or_else(|| lookup_preset_dimensions(name)));
+    let eff_w = req.width.or_else(|| preset_dims.and_then(|(pw, _)| pw));
+    let eff_h = req.height.or_else(|| preset_dims.and_then(|(_, ph)| ph));
+
+    // Only use `target_aspect` when explicit height or a named preset constrains the aspect ratio;
+    // otherwise use exact `src_dims` so intermediate `fallback_width` rounding cannot underestimate
+    // output dimensions and emit an AVIF URL that fails runtime/export encoding.
+    let constrained_aspect = if req.height.is_some() || req.preset.is_some() {
+        target_aspect
+    } else {
+        None
+    };
+
+    let Some((est_w, est_h)) = crate::filters::estimate_avif_output_dims(
+        eff_w,
+        eff_h,
+        req.fit.as_deref(),
+        src_dims,
+        constrained_aspect,
+    ) else {
+        return true;
+    };
+
+    u64::from(est_w).saturating_mul(u64::from(est_h)) <= max_pixels
+}
+
 fn build_srcset(
     asset_path: &str,
     base: &ImageTransformRequest,
     format: &str,
     widths: &[u32],
     target_aspect: Option<(u32, u32)>,
+    src_dims: Option<(u32, u32)>,
     resolver: &dyn MediaUrlResolver,
 ) -> String {
+    let check_avif = format.eq_ignore_ascii_case("avif");
     if widths.is_empty() {
         let mut req = base.clone();
         req.format = Some(format.to_owned());
+        if check_avif && !avif_request_within_pixel_limit(&req, target_aspect, src_dims, resolver) {
+            return String::new();
+        }
         return resolver.resolve_url(asset_path, &req);
     }
 
@@ -894,6 +1304,11 @@ fn build_srcset(
         .iter()
         .filter_map(|&w| {
             let req = build_srcset_request(base, w, Some(format), target_aspect);
+            if check_avif
+                && !avif_request_within_pixel_limit(&req, target_aspect, src_dims, resolver)
+            {
+                return None;
+            }
             let url = resolver.resolve_url(asset_path, &req);
             (!url.is_empty()).then(|| format!("{url} {w}w"))
         })
@@ -917,6 +1332,216 @@ fn build_srcset_unformatted(
         })
         .collect::<Vec<_>>()
         .join(", ")
+}
+
+struct ArtDirectionSourceTag {
+    media: String,
+    mime_type: &'static str,
+    srcset: String,
+    sizes: Option<String>,
+}
+
+fn parse_art_direction_sources(
+    sources_val: Option<&Value>,
+    default_asset_path: &str,
+    outer_base: &ImageTransformRequest,
+    outer_sizes: Option<&str>,
+    media_resolver: &dyn MediaUrlResolver,
+) -> Result<Vec<ArtDirectionSourceTag>, Error> {
+    let Some(v) = sources_val else {
+        return Ok(Vec::new());
+    };
+    if v.is_undefined() || v.is_none() {
+        return Ok(Vec::new());
+    }
+    let iter = v.try_iter().map_err(|_| {
+        Error::new(
+            ErrorKind::InvalidOperation,
+            "picture() 'sources' must be a sequence of source objects with 'media'",
+        )
+    })?;
+
+    let mut out = Vec::new();
+    for item in iter {
+        if item.kind() != ValueKind::Map {
+            return Err(Error::new(
+                ErrorKind::InvalidOperation,
+                "each entry in picture() 'sources' must be a map/object",
+            ));
+        }
+        let media = item
+            .get_attr("media")
+            .ok()
+            .and_then(|m| m.as_str().map(str::trim).map(str::to_owned))
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                Error::new(
+                    ErrorKind::InvalidOperation,
+                    "each entry in picture() 'sources' requires a non-empty 'media' query",
+                )
+            })?;
+
+        let src_val = item.get_attr("src").ok().filter(|s| !s.is_undefined() && !s.is_none());
+        let (src_path, extracted_opt) = if let Some(ref sv) = src_val {
+            let ext = extract_asset_input(sv);
+            let Some(p) = ext.path.clone() else {
+                continue;
+            };
+            (p, Some(ext))
+        } else {
+            (default_asset_path.to_owned(), None)
+        };
+
+        let resolved_meta = media_resolver.resolve_metadata(&src_path);
+        let src_mime = resolved_meta
+            .as_ref()
+            .and_then(|m| m.mime_type.as_deref())
+            .or_else(|| extracted_opt.as_ref().and_then(|e| e.mime_type.as_deref()));
+
+        if crate::filters::is_svg_asset(&src_path, src_mime) {
+            if crate::filters::sanitize_asset_path(&src_path).is_none() {
+                continue;
+            }
+            let raw_url = extracted_opt
+                .as_ref()
+                .and_then(|e| e.url.clone())
+                .filter(|u| is_safe_raw_asset_url(u) && u.starts_with('/'))
+                .unwrap_or_else(|| media_resolver.resolve_raw_url(&src_path));
+            if !raw_url.is_empty() {
+                out.push(ArtDirectionSourceTag {
+                    media,
+                    mime_type: "image/svg+xml",
+                    srcset: raw_url.replace(',', "%2C"),
+                    sizes: None,
+                });
+            }
+            continue;
+        }
+
+        let str_attr = |k: &str| -> Option<String> {
+            item.get_attr(k)
+                .ok()
+                .and_then(|v| v.as_str().map(str::trim).map(str::to_owned))
+                .filter(|s| !s.is_empty())
+        };
+        let u32_attr = |k: &str| -> Option<u32> {
+            item.get_attr(k)
+                .ok()
+                .and_then(|v| v.as_i64())
+                .and_then(|n| u32::try_from(n).ok())
+                .filter(|&v| v > 0)
+        };
+        let u8_attr = |k: &str| -> Option<u8> {
+            item.get_attr(k)
+                .ok()
+                .and_then(|v| v.as_i64())
+                .and_then(|n| u8::try_from(n).ok())
+        };
+
+        let preset = str_attr("preset").or_else(|| {
+            if src_val.is_none() {
+                outer_base.preset.clone()
+            } else {
+                None
+            }
+        });
+        let w = u32_attr("w").or_else(|| u32_attr("width"));
+        let h = u32_attr("h").or_else(|| u32_attr("height"));
+        let fit = str_attr("fit").or_else(|| outer_base.fit.clone());
+        let quality = u8_attr("q")
+            .or_else(|| u8_attr("quality"))
+            .or(outer_base.quality);
+        let sizes = str_attr("sizes").or_else(|| outer_sizes.map(str::to_owned));
+        let focal = item
+            .get_attr("focal")
+            .ok()
+            .and_then(|v| parse_focal_point_value(&v))
+            .or_else(|| extracted_opt.as_ref().and_then(|e| e.focal_point))
+            .or_else(|| {
+                if preset.is_some() {
+                    None
+                } else {
+                    resolved_meta.as_ref().and_then(|m| m.focal_point)
+                }
+            });
+        let widths_v = item
+            .get_attr("widths")
+            .ok()
+            .filter(|v| !v.is_undefined() && !v.is_none());
+        let widths = parse_widths_list(widths_v.as_ref())?;
+
+        let preset_dims = preset.as_deref().and_then(|name| {
+            media_resolver
+                .preset_dimensions(name)
+                .or_else(|| lookup_preset_dimensions(name))
+        });
+        let src_w = extracted_opt
+            .as_ref()
+            .and_then(|e| e.width)
+            .or_else(|| resolved_meta.as_ref().and_then(|m| m.width))
+            .filter(|&v| v > 0);
+        let src_h = extracted_opt
+            .as_ref()
+            .and_then(|e| e.height)
+            .or_else(|| resolved_meta.as_ref().and_then(|m| m.height))
+            .filter(|&v| v > 0);
+        let (iw, ih) = compute_picture_intrinsic_dims(w, h, preset_dims, src_w, src_h);
+        let target_aspect = match (iw, ih) {
+            (Some(tw), Some(th)) if tw > 0 && th > 0 => Some((tw, th)),
+            _ => None,
+        };
+        let src_dims = match (src_w, src_h) {
+            (Some(sw), Some(sh)) => Some((sw, sh)),
+            _ => None,
+        };
+
+        let req = ImageTransformRequest {
+            width: w,
+            height: h,
+            preset,
+            fit,
+            format: None,
+            quality,
+            focal_point: focal,
+        };
+
+        let source_sizes = (!widths.is_empty()).then_some(sizes).flatten();
+        let avif_srcset = build_srcset(
+            &src_path,
+            &req,
+            "avif",
+            &widths,
+            target_aspect,
+            src_dims,
+            media_resolver,
+        );
+        if !avif_srcset.is_empty() {
+            out.push(ArtDirectionSourceTag {
+                media: media.clone(),
+                mime_type: "image/avif",
+                srcset: avif_srcset,
+                sizes: source_sizes.clone(),
+            });
+        }
+        let webp_srcset = build_srcset(
+            &src_path,
+            &req,
+            "webp",
+            &widths,
+            target_aspect,
+            src_dims,
+            media_resolver,
+        );
+        if !webp_srcset.is_empty() {
+            out.push(ArtDirectionSourceTag {
+                media,
+                mime_type: "image/webp",
+                srcset: webp_srcset,
+                sizes: source_sizes,
+            });
+        }
+    }
+    Ok(out)
 }
 
 fn parse_widths_list(val: Option<&Value>) -> Result<Vec<u32>, Error> {
@@ -2022,7 +2647,9 @@ mod tests {
                     width: Some(1600),
                     height: Some(900),
                     alt: Some("Meta \"quoted\" <alt>".to_owned()),
+                    alt_by_site: None,
                     focal_point: Some([0.4, 0.6]),
+                    mime_type: Some("image/jpeg".to_owned()),
                 })
             } else {
                 None
@@ -2037,6 +2664,7 @@ mod tests {
                     handle: "en".to_owned(),
                     name: "English".to_owned(),
                     locale: "en".to_owned(),
+                    og_locale: None,
                     url_prefix: "/".to_owned(),
                     url: "https://example.com".to_owned(),
                     default: true,
@@ -2046,6 +2674,7 @@ mod tests {
                     handle: "fr".to_owned(),
                     name: "Français".to_owned(),
                     locale: "fr".to_owned(),
+                    og_locale: None,
                     url_prefix: "/fr".to_owned(),
                     url: "https://example.com".to_owned(),
                     default: false,
@@ -2938,8 +3567,8 @@ GLOB:{{ g.tagline }}/{{ g.copyright }}
             )
             .unwrap();
         assert!(
-            rendered.contains("&lt;script&gt;ada&lt;&#x2f;script&gt;")
-                && rendered.contains("&lt;SCRIPT&gt;ADA&lt;&#x2f;SCRIPT&gt;")
+            rendered.contains("&lt;script&gt;ada&lt;/script&gt;")
+                && rendered.contains("&lt;SCRIPT&gt;ADA&lt;/SCRIPT&gt;")
                 && !rendered.contains("<script>"),
             "translated output must remain HTML auto-escaped: {rendered}"
         );
@@ -3026,5 +3655,441 @@ GLOB:{{ g.tagline }}/{{ g.copyright }}
             .render_template("none_placeholder.html", context! {})
             .unwrap();
         assert_eq!(none_out, "Hello !|By .");
+    }
+
+    #[tokio::test]
+    async fn multisite_entry_uri_includes_site_prefix_across_templates_and_helpers() {
+        let dir = TempDir::new().unwrap();
+        let write = |rel: &str, body: &str| {
+            let p = dir.path().join(rel);
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            fs::write(p, body).unwrap();
+        };
+
+        write(
+            "blueprints/collections/home/home.yaml",
+            r#"
+handle: home
+namespace: collections/home
+title: Home
+sections:
+  main:
+    display: Main
+    fields:
+      - handle: title
+        display: Title
+        type: text
+        required: true
+        localizable: true
+"#,
+        );
+        write(
+            "blueprints/collections/pages/page.yaml",
+            r#"
+handle: page
+namespace: collections/pages
+title: Page
+sections:
+  main:
+    display: Main
+    fields:
+      - handle: title
+        display: Title
+        type: text
+        required: true
+        localizable: true
+      - handle: cta
+        display: CTA
+        type: link
+        localizable: true
+"#,
+        );
+        write(
+            "content/collections/home/collection.yaml",
+            "title: Home\nroute: /\ntemplate: page.html\ndefault_blueprint: collections/home/home\n",
+        );
+        write(
+            "content/collections/pages/collection.yaml",
+            "title: Pages\nroute: /{slug}\ntemplate: page.html\ndefault_blueprint: collections/pages/page\n",
+        );
+        write(
+            "content/collections/home/el/home.md",
+            "---\nid: home_el\nblueprint: collections/home/home\ntitle: Αρχική\nslug: home\nstatus: published\n---\n",
+        );
+        write(
+            "content/collections/home/en/home.md",
+            "---\nid: home_en\norigin_id: home_el\nblueprint: collections/home/home\ntitle: Home\nslug: home\nstatus: published\n---\n",
+        );
+        write(
+            "content/collections/pages/el/support.md",
+            "---\nid: sup_el\nblueprint: collections/pages/page\ntitle: Υποστήριξη\nslug: support\nstatus: published\n---\n",
+        );
+        write(
+            "content/collections/pages/en/support.md",
+            "---\nid: sup_en\norigin_id: sup_el\nblueprint: collections/pages/page\ntitle: Support\nslug: support\nstatus: published\ncta:\n  kind: entry\n  entry_id: home_en\n  label: Back\n---\n",
+        );
+        write(
+            "templates/page.html",
+            "URI={{ entry.uri }}|LOCAL={{ entry.local_uri }}|BYID={{ entry_by_id('home_en').uri }}|SUP={{ collection('pages')[0].uri }}|ABS={{ entry.uri | absolute_url }}|CTA={{ entry.cta.url }}|SEO={{ seo_head() }}",
+        );
+
+        let cfg = StokeConfig {
+            sites: vec![
+                SiteConfig {
+                    handle: "el".to_owned(),
+                    name: "Ελληνικά".to_owned(),
+                    locale: "el".to_owned(),
+                    og_locale: None,
+                    url_prefix: "/".to_owned(),
+                    url: "https://syllaboom.example".to_owned(),
+                    default: true,
+                    fallback_site: None,
+                },
+                SiteConfig {
+                    handle: "en".to_owned(),
+                    name: "English".to_owned(),
+                    locale: "en".to_owned(),
+                    og_locale: None,
+                    url_prefix: "/en".to_owned(),
+                    url: "https://syllaboom.example".to_owned(),
+                    default: false,
+                    fallback_site: Some("el".to_owned()),
+                },
+            ],
+            ..StokeConfig::default()
+        };
+
+        let graph = Arc::new(ContentGraph::build(dir.path(), cfg).await.unwrap());
+        let engine = TemplateEngine::new(dir.path().join("templates")).unwrap();
+        let router = crate::SiteRouter::new();
+
+        let render_page = |path: &str, local_path: &str| -> String {
+            let resolved = router.resolve_request(&graph, "syllaboom.example", path, false);
+            let req = crate::CascadeRequest::from_uri("syllaboom.example", path);
+            let cascade = crate::DataCascade::assemble(&graph, &resolved, &req);
+            let mut base = IndexMap::new();
+            for (k, v) in cascade.variables() {
+                base.insert(k.clone(), Value::from_serialize(v));
+            }
+            let lazy_entry = match &resolved {
+                crate::RouteMatch::Entry { entry, .. } => Some(Arc::new(
+                    crate::lazy_entry::LazyEntry::new(Arc::clone(&graph), Arc::clone(entry)),
+                )),
+                _ => None,
+            };
+            let ctx = Value::from_object(crate::LazyCascadeContext::new(base, lazy_entry));
+            engine
+                .render_with_graph(
+                    "page.html",
+                    ctx,
+                    RenderScope::new(Arc::clone(&graph), "en", local_path),
+                )
+                .unwrap()
+        };
+
+        let en_home_html = render_page("/en", "/");
+        assert!(en_home_html.contains("URI=/en|"), "got: {en_home_html}");
+        assert!(en_home_html.contains("LOCAL=/|"), "got: {en_home_html}");
+        assert!(en_home_html.contains("BYID=/en|"), "got: {en_home_html}");
+        assert!(en_home_html.contains("SUP=/en/support|"), "got: {en_home_html}");
+        assert!(
+            en_home_html.contains("ABS=https://syllaboom.example/en|"),
+            "got: {en_home_html}"
+        );
+        assert!(
+            en_home_html.contains(r#"<link rel="canonical" href="https://syllaboom.example/en">"#),
+            "canonical must not double-prefix: {en_home_html}"
+        );
+
+        let en_sup_html = render_page("/en/support", "/support");
+        assert!(en_sup_html.contains("URI=/en/support|"), "got: {en_sup_html}");
+        assert!(en_sup_html.contains("LOCAL=/support|"), "got: {en_sup_html}");
+        assert!(en_sup_html.contains("CTA=/en|"), "got: {en_sup_html}");
+        assert!(
+            en_sup_html
+                .contains(r#"<link rel="canonical" href="https://syllaboom.example/en/support">"#),
+            "got: {en_sup_html}"
+        );
+    }
+
+    #[tokio::test]
+    async fn entry_translations_and_translations_helper_support_different_slugs_and_fallbacks() {
+        let dir = TempDir::new().unwrap();
+        let write = |rel: &str, body: &str| {
+            let p = dir.path().join(rel);
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            fs::write(p, body).unwrap();
+        };
+
+        write(
+            "blueprints/collections/pages/page.yaml",
+            r#"
+handle: page
+namespace: collections/pages
+title: Page
+sections:
+  main:
+    display: Main
+    fields:
+      - handle: title
+        display: Title
+        type: text
+        required: true
+        localizable: true
+"#,
+        );
+        write(
+            "content/collections/pages/collection.yaml",
+            "title: Pages\nroute: /{slug}\ntemplate: page.html\ndefault_blueprint: collections/pages/page\n",
+        );
+        write(
+            "content/collections/pages/el/ypostirixi.md",
+            "---\nid: sup_el\nblueprint: collections/pages/page\ntitle: Υποστήριξη\nslug: ypostirixi\nstatus: published\n---\n",
+        );
+        write(
+            "content/collections/pages/en/support.md",
+            "---\nid: sup_en\norigin_id: sup_el\nblueprint: collections/pages/page\ntitle: Support\nslug: support\nstatus: published\n---\n",
+        );
+        // Untranslated Greek-only page + draft English sibling (must stay hidden on public requests).
+        write(
+            "content/collections/pages/el/only-el.md",
+            "---\nid: only_el\nblueprint: collections/pages/page\ntitle: Μόνο Ελληνικά\nslug: only-el\nstatus: published\n---\n",
+        );
+        write(
+            "content/collections/pages/en/only-en-draft.md",
+            "---\nid: only_en_draft\norigin_id: only_el\nblueprint: collections/pages/page\ntitle: English Draft\nslug: only-en-draft\nstatus: draft\n---\n",
+        );
+        write(
+            "templates/page.html",
+            concat!(
+                "ENTRY=[{% for t in entry.translations %}{{ t.site }}:{{ t.locale }}:{{ t.uri }}:{{ t.is_current }}:{{ t.exists }}:{{ t.title }};{% endfor %}]|",
+                "FN=[{% for t in translations() %}{{ t.site }}:{{ t.uri }}:{{ t.is_current }};{% endfor %}]|",
+                "FB=[{% for t in translations(fallback='home') %}{{ t.site }}:{{ t.uri }}:{{ t.exists }}:{{ t.is_fallback }};{% endfor %}]"
+            ),
+        );
+        write(
+            "templates/errors/404.html",
+            "NF=[{% for t in translations(fallback='home') %}{{ t.site }}:{{ t.uri }}:{{ t.is_current }}:{{ t.is_fallback }};{% endfor %}]",
+        );
+
+        let cfg = StokeConfig {
+            sites: vec![
+                SiteConfig {
+                    handle: "el".to_owned(),
+                    name: "Ελληνικά".to_owned(),
+                    locale: "el".to_owned(),
+                    og_locale: None,
+                    url_prefix: "/".to_owned(),
+                    url: "https://syllaboom.example".to_owned(),
+                    default: true,
+                    fallback_site: None,
+                },
+                SiteConfig {
+                    handle: "en".to_owned(),
+                    name: "English".to_owned(),
+                    locale: "en".to_owned(),
+                    og_locale: None,
+                    url_prefix: "/en".to_owned(),
+                    url: "https://syllaboom.example".to_owned(),
+                    default: false,
+                    fallback_site: Some("el".to_owned()),
+                },
+            ],
+            ..StokeConfig::default()
+        };
+
+        let graph = Arc::new(ContentGraph::build(dir.path(), cfg).await.unwrap());
+        let engine = TemplateEngine::new(dir.path().join("templates")).unwrap();
+        let router = crate::SiteRouter::new();
+
+        let render = |path: &str, site: &str, local: &str, tpl: &str| -> String {
+            let resolved = router.resolve_request(&graph, "syllaboom.example", path, false);
+            let req = crate::CascadeRequest::from_uri("syllaboom.example", path);
+            let cascade = crate::DataCascade::assemble(&graph, &resolved, &req);
+            let mut base = IndexMap::new();
+            for (k, v) in cascade.variables() {
+                base.insert(k.clone(), Value::from_serialize(v));
+            }
+            let lazy_entry = match &resolved {
+                crate::RouteMatch::Entry { entry, .. } => Some(Arc::new(
+                    crate::lazy_entry::LazyEntry::new(Arc::clone(&graph), Arc::clone(entry)),
+                )),
+                _ => None,
+            };
+            let ctx = Value::from_object(crate::LazyCascadeContext::new(base, lazy_entry));
+            engine
+                .render_with_graph(tpl, ctx, RenderScope::new(Arc::clone(&graph), site, local))
+                .unwrap()
+        };
+
+        // 1. Translated page with different slugs across el (`/ypostirixi`) and en (`/en/support`).
+        let en_html = render("/en/support", "en", "/support", "page.html");
+        assert!(
+            en_html.contains(
+                "ENTRY=[el:el:/ypostirixi:False:True:Υποστήριξη;en:en:/en/support:True:True:Support;]"
+            ),
+            "got: {en_html}"
+        );
+        assert!(
+            en_html.contains("FN=[el:/ypostirixi:False;en:/en/support:True;]"),
+            "got: {en_html}"
+        );
+
+        // 2. Untranslated entry (draft English sibling hidden on public render); fallback='home' links `/en`.
+        let only_el_html = render("/only-el", "el", "/only-el", "page.html");
+        assert!(
+            only_el_html.contains("FN=[el:/only-el:True;]"),
+            "draft sibling must not appear in public translations(): {only_el_html}"
+        );
+        assert!(
+            only_el_html.contains("FB=[el:/only-el:True:False;en:/en:False:True;]"),
+            "fallback='home' should fall back to /en: {only_el_html}"
+        );
+
+        // 3. 404 page with fallback='home' returns site home links.
+        let nf_html = render("/en/nope", "en", "/nope", "errors/404.html");
+        assert_eq!(nf_html, "NF=[el:/:False:True;en:/en:True:True;]");
+    }
+
+    #[test]
+    fn svg_in_picture_emits_plain_img_and_image_filter_returns_raw_asset_url() {
+        let dir = TempDir::new().unwrap();
+        let tpl_dir = dir.path().join("templates");
+        fs::create_dir_all(&tpl_dir).unwrap();
+        fs::write(
+            tpl_dir.join("svg.html"),
+            concat!(
+                "PIC={{ picture('icons/logo.svg', class='brand', alt='Brand Logo', widths=[200, 400]) }}|",
+                "FILT={{ 'icons/logo.svg' | image(preset='card') }}"
+            ),
+        )
+        .unwrap();
+
+        let engine = TemplateEngine::new(&tpl_dir).unwrap();
+        let out = engine.render_template("svg.html", context! {}).unwrap();
+        assert_eq!(
+            out,
+            r#"PIC=<img src="/assets/icons/logo.svg" alt="Brand Logo" class="brand" loading="lazy" decoding="async">|FILT=/assets/icons/logo.svg"#
+        );
+        assert!(!out.contains("<picture>"));
+        assert!(!out.contains("image/avif"));
+        assert!(!out.contains("image/webp"));
+    }
+
+    #[test]
+    fn picture_skips_avif_widths_exceeding_max_avif_pixels() {
+        struct WideHeroResolver {
+            max_avif: u64,
+        }
+        impl MediaUrlResolver for WideHeroResolver {
+            fn resolve_url(&self, asset_path: &str, request: &ImageTransformRequest) -> String {
+                crate::filters::DefaultMediaUrlResolver.resolve_url(asset_path, request)
+            }
+            fn resolve_metadata(&self, _asset_path: &str) -> Option<ResolvedImageMeta> {
+                // Exact Syllaboom dimensions: 2640x1088 = 2,872,320 px (> 2,073,600 default cap).
+                Some(ResolvedImageMeta {
+                    width: Some(2640),
+                    height: Some(1088),
+                    alt: Some("Wide banner".to_owned()),
+                    alt_by_site: None,
+                    focal_point: None,
+                    mime_type: Some("image/png".to_owned()),
+                })
+            }
+            fn max_avif_pixels(&self) -> u64 {
+                self.max_avif
+            }
+        }
+
+        let dir = TempDir::new().unwrap();
+        let tpl_dir = dir.path().join("templates");
+        fs::create_dir_all(&tpl_dir).unwrap();
+        fs::write(
+            tpl_dir.join("wide.html"),
+            "{{ picture('hero.png', widths=[800, 1600, 2640]) }}",
+        )
+        .unwrap();
+        fs::write(
+            tpl_dir.join("too_wide_all.html"),
+            "{{ picture('hero.png', widths=[2640]) }}",
+        )
+        .unwrap();
+
+        let engine_default = TemplateEngine::with_config(
+            &tpl_dir,
+            crate::TemplateEngineConfig::default().with_media_resolver(Arc::new(WideHeroResolver {
+                max_avif: stoke_core::config::DEFAULT_MAX_AVIF_PIXELS,
+            })),
+        )
+        .unwrap();
+        let html = engine_default.render_template("wide.html", context! {}).unwrap();
+        // AVIF keeps 800w and 1600w (1600*659 = 1,054,400 <= 2,073,600), skips 2640w (2,872,320 > 2,073,600).
+        let avif_end = html.find("<source type=\"image/webp\"").expect("webp source");
+        let avif_section = &html[..avif_end];
+        assert!(avif_section.contains("800w"), "got: {avif_section}");
+        assert!(avif_section.contains("1600w"), "got: {avif_section}");
+        assert!(
+            !avif_section.contains("2640w"),
+            "2640w must be skipped for AVIF: {avif_section}"
+        );
+        // WebP still includes all widths including 2640w.
+        let webp_section = &html[avif_end..];
+        assert!(webp_section.contains("2640w"), "got: {webp_section}");
+
+        // When every width exceeds the AVIF cap, omit <source type="image/avif"> cleanly.
+        let html_no_avif = engine_default
+            .render_template("too_wide_all.html", context! {})
+            .unwrap();
+        assert!(
+            !html_no_avif.contains("image/avif"),
+            "expected no AVIF source: {html_no_avif}"
+        );
+        assert!(html_no_avif.contains("image/webp"));
+
+        // Raising `media.max_avif_pixels` allows 2640w AVIF.
+        let engine_high = TemplateEngine::with_config(
+            &tpl_dir,
+            crate::TemplateEngineConfig::default().with_media_resolver(Arc::new(WideHeroResolver {
+                max_avif: 4_000_000,
+            })),
+        )
+        .unwrap();
+        let html_high = engine_high.render_template("wide.html", context! {}).unwrap();
+        let avif_end_high = html_high.find("<source type=\"image/webp\"").unwrap();
+        assert!(html_high[..avif_end_high].contains("2640w"));
+    }
+
+    #[test]
+    fn picture_caps_fallback_src_width_and_supports_style_fetchpriority_and_art_direction() {
+        let dir = TempDir::new().unwrap();
+        let tpl_dir = dir.path().join("templates");
+        fs::create_dir_all(&tpl_dir).unwrap();
+        fs::write(
+            tpl_dir.join("art.html"),
+            r#"{{ picture('hero-desktop.jpg', widths=[800, 1400, 2400], sizes='100vw', q=88, style='object-position: top', fetchpriority='high', picture_class='hero-wrap', sources=[{'media': '(max-width: 767px)', 'src': 'hero-mobile.jpg', 'widths': [400, 760], 'sizes': '100vw'}]) }}"#,
+        )
+        .unwrap();
+
+        let engine = TemplateEngine::new(&tpl_dir).unwrap();
+        let html = engine.render_template("art.html", context! {}).unwrap();
+
+        // Fallback `<img src>` without preset uses largest width <= 1600 (1400), NOT unconstrained original!
+        assert!(
+            html.contains(r#"<img src="/img/custom/hero-desktop.jpg?w=1400&amp;q=88""#),
+            "expected constrained fallback width 1400 with q=88: {html}"
+        );
+        assert!(html.contains(r#"<picture class="hero-wrap">"#), "got: {html}");
+        assert!(html.contains(r#"style="object-position: top""#), "got: {html}");
+        assert!(html.contains(r#"fetchpriority="high""#), "got: {html}");
+
+        // Art-direction mobile `<source media="(max-width: 767px)">` appears BEFORE desktop sources.
+        let mobile_avif = html
+            .find(r#"<source media="(max-width: 767px)" type="image/avif""#)
+            .expect("mobile avif source");
+        let desktop_webp = html
+            .find(r#"<source type="image/webp""#)
+            .expect("desktop webp source");
+        assert!(mobile_avif < desktop_webp, "mobile art direction must precede desktop: {html}");
+        assert!(html.contains("hero-mobile.jpg?w=400&amp;fm=avif&amp;q=88 400w"));
     }
 }

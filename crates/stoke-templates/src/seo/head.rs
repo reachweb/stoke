@@ -13,6 +13,7 @@ use stoke_core::schema::{EntryStatus, FieldValue};
 use stoke_core::store::{ContentGraph, normalize_uri};
 
 use crate::engine::{RenderScope, with_optional_render_scope};
+use crate::functions::TemplateTranslator;
 use crate::filters::{ImageTransformRequest, MediaUrlResolver, extract_asset_input};
 use crate::router::normalize_request_path;
 
@@ -24,7 +25,7 @@ use super::json_ld::{JsonLdInput, build_json_ld_graph};
 use super::{
     DEFAULT_OG_HEIGHT, DEFAULT_OG_WIDTH, MAX_DESCRIPTION_CHARS, OG_MIME_TYPE, collapse_whitespace,
     collection_allows_site, entry_is_seo_noindex, format_og_locale, get_string_attr,
-    is_unsafe_url_scheme, join_site_asset_url, join_site_page_url, lookup_global_field,
+    is_unsafe_url_scheme, join_site_asset_url, join_site_page_url_with_mode, lookup_global_field,
     lookup_global_string, lookup_seo_global_str, markdown_to_meta_description, non_empty_trimmed,
     push_escaped_html, push_meta_name, push_meta_property, resolve_entry_title, rss_feed_url,
     serialize_json_ld_safe, static_prefix_before_placeholder, strip_html_tags,
@@ -35,9 +36,10 @@ use super::{
 pub(crate) fn register_seo_function(
     env: &mut Environment<'static>,
     media_resolver: Arc<dyn MediaUrlResolver>,
+    translator: Arc<dyn TemplateTranslator>,
 ) {
     env.add_function("seo_head", move |state: &State<'_, '_>, kwargs: Kwargs| {
-        fn_seo_head(state, kwargs, media_resolver.as_ref())
+        fn_seo_head(state, kwargs, media_resolver.as_ref(), translator.as_ref())
     });
 }
 
@@ -233,7 +235,21 @@ impl<'a> SeoContext<'a> {
         if let Some(uri) = self
             .state_entry
             .as_ref()
+            .and_then(|ev| get_string_attr(ev, "local_uri"))
+        {
+            return normalize_request_path(&uri);
+        }
+        if let Some(uri) = self
+            .state_entry
+            .as_ref()
             .and_then(|ev| get_string_attr(ev, "uri"))
+        {
+            return stoke_core::store::graph::strip_site_url_prefix(&self.site.url_prefix, &uri);
+        }
+        if let Some(uri) = self
+            .state_term
+            .as_ref()
+            .and_then(|tv| get_string_attr(tv, "local_uri"))
         {
             return normalize_request_path(&uri);
         }
@@ -242,7 +258,7 @@ impl<'a> SeoContext<'a> {
             .as_ref()
             .and_then(|tv| get_string_attr(tv, "uri"))
         {
-            return normalize_request_path(&uri);
+            return stoke_core::store::graph::strip_site_url_prefix(&self.site.url_prefix, &uri);
         }
         if let Some(mp) = self
             .state_request
@@ -261,7 +277,7 @@ impl<'a> SeoContext<'a> {
             .as_ref()
             .and_then(|rv| get_string_attr(rv, "path"))
         {
-            return normalize_request_path(&p);
+            return stoke_core::store::graph::strip_site_url_prefix(&self.site.url_prefix, &p);
         }
         "/".to_owned()
     }
@@ -492,11 +508,19 @@ impl<'a> SeoContext<'a> {
             candidates.push(c);
         }
 
+        let site_chain_owned: Vec<String> = if let Some(g) = self.graph() {
+            g.global_fallback_chain(&self.site.handle)
+        } else {
+            vec![self.site.handle.clone()]
+        };
+        let site_chain: Vec<&str> = site_chain_owned.iter().map(String::as_str).collect();
+
         for (raw_path, inline_alt) in candidates {
             if let Some(resolved) = resolve_single_og_image(
                 &raw_path,
                 inline_alt,
                 &self.site,
+                &site_chain,
                 media_resolver,
                 fallback_alt,
             ) {
@@ -507,14 +531,36 @@ impl<'a> SeoContext<'a> {
         None
     }
 
-    fn build_breadcrumbs(&self, page_kind: PageKind, current_label: &str) -> Vec<BreadcrumbItem> {
+    fn trailing_slash(&self) -> stoke_core::config::TrailingSlashMode {
+        self.graph()
+            .map_or(stoke_core::config::TrailingSlashMode::Never, |g| {
+                g.config.trailing_slash
+            })
+    }
+
+    fn build_breadcrumbs(
+        &self,
+        page_kind: PageKind,
+        current_label: &str,
+        translator: &dyn TemplateTranslator,
+    ) -> Vec<BreadcrumbItem> {
         if matches!(page_kind, PageKind::Homepage | PageKind::Error) {
             return Vec::new();
         }
+        let ts = self.trailing_slash();
+
+        let home_label = {
+            let t = translator.translate(Some(&self.site.locale), "Home", &[]);
+            if t.trim().is_empty() {
+                "Home".to_owned()
+            } else {
+                t
+            }
+        };
 
         let mut crumbs = vec![BreadcrumbItem {
-            name: "Home".to_owned(),
-            url: Some(join_site_page_url(&self.site, "/")),
+            name: home_label,
+            url: Some(join_site_page_url_with_mode(&self.site, "/", ts)),
         }];
 
         match page_kind {
@@ -536,14 +582,22 @@ impl<'a> SeoContext<'a> {
                         }
                         let anc_title =
                             get_string_attr(&anc, "title").or_else(|| get_string_attr(&anc, "slug"));
-                        let anc_uri = get_string_attr(&anc, "uri");
+                        let anc_uri = get_string_attr(&anc, "local_uri").or_else(|| {
+                            get_string_attr(&anc, "uri").map(|u| {
+                                stoke_core::store::graph::strip_site_url_prefix(
+                                    &self.site.url_prefix,
+                                    &u,
+                                )
+                            })
+                        });
                         if let Some(name) = anc_title {
                             if anc_uri.as_deref().map(normalize_uri).as_deref() == Some("/") {
                                 continue;
                             }
                             crumbs.push(BreadcrumbItem {
                                 name,
-                                url: anc_uri.map(|u| join_site_page_url(&self.site, &u)),
+                                url: anc_uri
+                                    .map(|u| join_site_page_url_with_mode(&self.site, &u, ts)),
                             });
                             added_ancestors = true;
                         }
@@ -557,7 +611,7 @@ impl<'a> SeoContext<'a> {
                 {
                     crumbs.push(BreadcrumbItem {
                         name: col_title,
-                        url: Some(join_site_page_url(&self.site, &archive_path)),
+                        url: Some(join_site_page_url_with_mode(&self.site, &archive_path, ts)),
                     });
                 }
 
@@ -596,7 +650,8 @@ impl<'a> SeoContext<'a> {
                         .or_else(|| tax_handle.map(|h| format!("/{h}")));
                     crumbs.push(BreadcrumbItem {
                         name: tax_title,
-                        url: tax_index_path.map(|p| join_site_page_url(&self.site, &p)),
+                        url: tax_index_path
+                            .map(|p| join_site_page_url_with_mode(&self.site, &p, ts)),
                     });
                 }
                 crumbs.push(BreadcrumbItem {
@@ -709,13 +764,24 @@ fn fn_seo_head(
     state: &State<'_, '_>,
     kwargs: Kwargs,
     media_resolver: &dyn MediaUrlResolver,
+    translator: &dyn TemplateTranslator,
 ) -> Result<Value, Error> {
     let kw_title: Option<String> = kwargs.get("title")?;
     let kw_description: Option<String> = kwargs.get("description")?;
     let kw_image: Option<Value> = kwargs.get("image")?;
     let kw_noindex: Option<bool> = kwargs.get("noindex")?;
     let kw_canonical: Option<String> = kwargs.get("canonical")?;
+    let kw_json_ld: Option<Value> = kwargs.get("json_ld")?;
     kwargs.assert_all_used()?;
+
+    let extra_json_ld_source = kw_json_ld
+        .filter(|v| !v.is_undefined() && !v.is_none())
+        .or_else(|| {
+            state
+                .lookup("seo_json_ld")
+                .filter(|v| !v.is_undefined() && !v.is_none())
+        });
+    let extra_json_ld_nodes = parse_extra_json_ld_nodes(extra_json_ld_source.as_ref())?;
 
     let ctx = SeoContext::from_state(state);
     let local_path = ctx.local_path();
@@ -725,9 +791,13 @@ fn fn_seo_head(
     // Title resolution
     // -------------------------------------------------------------------------
     let entry_raw_title = ctx.resolve_entry_title();
+    let state_seo_title = lookup_defined(state, "seo_title")
+        .and_then(|v| v.as_str().map(str::to_owned))
+        .and_then(|s| non_empty_trimmed(Some(&s)).map(str::to_owned));
     let explicit_title = non_empty_trimmed(kw_title.as_deref())
         .map(str::to_owned)
-        .or_else(|| ctx.resolve_entry_seo_string("seo_title"));
+        .or_else(|| ctx.resolve_entry_seo_string("seo_title"))
+        .or(state_seo_title);
 
     let resolved_title = if let Some(override_title) = explicit_title {
         override_title
@@ -761,13 +831,7 @@ fn fn_seo_head(
                 Some(t) if !t.is_empty() => format!("{t} — {}", ctx.site.name),
                 _ => ctx.site.name.clone(),
             },
-            PageKind::Error => {
-                if let Some(code) = ctx.http_status {
-                    format!("{code} — {}", ctx.site.name)
-                } else {
-                    ctx.site.name.clone()
-                }
-            }
+            PageKind::Error => resolve_error_page_title(&ctx, translator),
         }
     };
 
@@ -781,7 +845,7 @@ fn fn_seo_head(
     // -------------------------------------------------------------------------
     let description = ctx.resolve_description(kw_description.as_deref());
 
-    let self_url = join_site_page_url(&ctx.site, &local_path);
+    let self_url = join_site_page_url_with_mode(&ctx.site, &local_path, ctx.trailing_slash());
     let kw_canonical_valid = kw_canonical.as_deref().and_then(validate_http_url);
     let entry_canonical_valid = ctx
         .resolve_entry_seo_string("seo_canonical")
@@ -851,12 +915,12 @@ fn fn_seo_head(
         if !members.is_empty() {
             hreflang_links = build_hreflang_links(&sc.graph, &cluster_key, &members);
 
-            let current_og_locale = format_og_locale(&ctx.site.locale);
+            let current_og_locale = format_og_locale(ctx.site.effective_og_locale());
             let mut seen_alt_locales: HashSet<String> = HashSet::new();
             seen_alt_locales.insert(current_og_locale);
             for member in &members {
                 if member.site.handle != ctx.site.handle {
-                    let alt_locale = format_og_locale(&member.site.locale);
+                    let alt_locale = format_og_locale(member.site.effective_og_locale());
                     if seen_alt_locales.insert(alt_locale.clone()) {
                         og_locale_alternates.push(alt_locale);
                     }
@@ -919,7 +983,11 @@ fn fn_seo_head(
     if !ctx.site.name.is_empty() {
         push_meta_property(&mut html, "og:site_name", &ctx.site.name);
     }
-    push_meta_property(&mut html, "og:locale", &format_og_locale(&ctx.site.locale));
+    push_meta_property(
+        &mut html,
+        "og:locale",
+        &format_og_locale(ctx.site.effective_og_locale()),
+    );
     for alt_loc in &og_locale_alternates {
         push_meta_property(&mut html, "og:locale:alternate", alt_loc);
     }
@@ -1022,8 +1090,11 @@ fn fn_seo_head(
 
     // 2026-Compliant JSON-LD `@graph` (omitted on 404/500 error pages)
     if page_kind != PageKind::Error {
-        let breadcrumbs =
-            ctx.build_breadcrumbs(page_kind, entry_raw_title.as_deref().unwrap_or(&resolved_title));
+        let breadcrumbs = ctx.build_breadcrumbs(
+            page_kind,
+            entry_raw_title.as_deref().unwrap_or(&resolved_title),
+            translator,
+        );
         let author = if page_kind == PageKind::DatedEntry {
             ctx.resolve_author()
         } else {
@@ -1047,6 +1118,7 @@ fn fn_seo_head(
             breadcrumbs: &breadcrumbs,
             author: author.as_ref(),
             article_schema_type,
+            extra_nodes: &extra_json_ld_nodes,
         });
 
         if let Ok(safe_json) = serialize_json_ld_safe(&json_ld) {
@@ -1063,6 +1135,7 @@ fn resolve_single_og_image(
     raw_path: &str,
     inline_alt: Option<String>,
     site: &SiteConfig,
+    site_chain: &[&str],
     media_resolver: &dyn MediaUrlResolver,
     fallback_alt: &str,
 ) -> Option<ResolvedSeoImage> {
@@ -1096,7 +1169,7 @@ fn resolve_single_og_image(
 
     let sidecar_alt = media_resolver
         .resolve_metadata(trimmed)
-        .and_then(|m| m.alt)
+        .and_then(|m| m.alt_for_sites(site_chain).map(str::to_owned))
         .and_then(|s| non_empty_trimmed(Some(&s)).map(str::to_owned));
 
     let alt = inline_alt
@@ -1200,10 +1273,18 @@ fn extract_author_from_value(
             }
         }
         let name = get_string_attr(val, "name").or_else(|| get_string_attr(val, "title"))?;
+        let ts = graph.map_or(stoke_core::config::TrailingSlashMode::Never, |g| {
+            g.config.trailing_slash
+        });
         let url = get_string_attr(val, "url")
-            .and_then(|u| validate_safe_page_or_http_url(site, &u))
+            .and_then(|u| validate_safe_page_or_http_url(site, &u, ts))
             .or_else(|| {
-                get_string_attr(val, "uri").and_then(|u| validate_safe_page_or_http_url(site, &u))
+                get_string_attr(val, "local_uri")
+                    .map(|u| join_site_page_url_with_mode(site, &u, ts))
+            })
+            .or_else(|| {
+                get_string_attr(val, "uri")
+                    .and_then(|u| validate_safe_page_or_http_url(site, &u, ts))
             });
         return Some(AuthorInfo { name, url });
     }
@@ -1230,11 +1311,14 @@ fn extract_author_from_field_value(
                     FieldValue::String(s) => non_empty_trimmed(Some(s.as_str())).map(str::to_owned),
                     _ => None,
                 })?;
+            let ts = graph.map_or(stoke_core::config::TrailingSlashMode::Never, |g| {
+                g.config.trailing_slash
+            });
             let url = map
                 .get("url")
                 .or_else(|| map.get("uri"))
                 .and_then(|v| match v {
-                    FieldValue::String(s) => validate_safe_page_or_http_url(site, s),
+                    FieldValue::String(s) => validate_safe_page_or_http_url(site, s, ts),
                     _ => None,
                 });
             Some(AuthorInfo { name, url })
@@ -1266,13 +1350,158 @@ fn resolve_author_string(
         let url = author_entry
             .uri
             .as_deref()
-            .map(|uri| join_site_page_url(site, uri));
+            .map(|uri| join_site_page_url_with_mode(site, uri, g.config.trailing_slash));
         return Some(AuthorInfo { name, url });
     }
     Some(AuthorInfo {
         name: trimmed.to_owned(),
         url: None,
     })
+}
+
+fn parse_extra_json_ld_nodes(
+    val: Option<&Value>,
+) -> Result<Vec<serde_json::Value>, Error> {
+    let Some(v) = val else {
+        return Ok(Vec::new());
+    };
+    if v.is_undefined() || v.is_none() {
+        return Ok(Vec::new());
+    }
+    let json = serde_json::to_value(v).map_err(|err| {
+        Error::new(
+            minijinja::ErrorKind::InvalidOperation,
+            format!("seo_head() 'json_ld' could not be serialized to JSON: {err}"),
+        )
+    })?;
+    let push_object_nodes = |mut obj: serde_json::Map<String, serde_json::Value>,
+                             out: &mut Vec<serde_json::Value>|
+     -> Result<(), Error> {
+        obj.remove("@context");
+        if obj.is_empty() {
+            return Err(Error::new(
+                minijinja::ErrorKind::InvalidOperation,
+                "seo_head() 'json_ld' object must not be empty",
+            ));
+        }
+        // Flatten standard `{ "@context": "...", "@graph": [ ... ] }` wrappers directly into `@graph`.
+        if obj.len() == 1 && obj.contains_key("@graph") {
+            let graph_val = obj.remove("@graph");
+            let Some(serde_json::Value::Array(items)) = graph_val else {
+                return Err(Error::new(
+                    minijinja::ErrorKind::InvalidOperation,
+                    "seo_head() 'json_ld' '@graph' must be an array of JSON-LD objects",
+                ));
+            };
+            if items.is_empty() {
+                return Err(Error::new(
+                    minijinja::ErrorKind::InvalidOperation,
+                    "seo_head() 'json_ld' '@graph' must contain at least one object",
+                ));
+            }
+            for item in items {
+                match item {
+                    serde_json::Value::Object(mut inner) => {
+                        inner.remove("@context");
+                        if inner.is_empty() {
+                            return Err(Error::new(
+                                minijinja::ErrorKind::InvalidOperation,
+                                "every element in seo_head() 'json_ld' '@graph' must be a non-empty object",
+                            ));
+                        }
+                        out.push(serde_json::Value::Object(inner));
+                    }
+                    _ => {
+                        return Err(Error::new(
+                            minijinja::ErrorKind::InvalidOperation,
+                            "every element in seo_head() 'json_ld' '@graph' must be an object/map",
+                        ));
+                    }
+                }
+            }
+            return Ok(());
+        }
+        out.push(serde_json::Value::Object(obj));
+        Ok(())
+    };
+    let mut nodes = Vec::new();
+    match json {
+        serde_json::Value::Object(map) => {
+            push_object_nodes(map, &mut nodes)?;
+            Ok(nodes)
+        }
+        serde_json::Value::Array(items) => {
+            for item in items {
+                match item {
+                    serde_json::Value::Object(map) => push_object_nodes(map, &mut nodes)?,
+                    _ => {
+                        return Err(Error::new(
+                            minijinja::ErrorKind::InvalidOperation,
+                            "every element in seo_head() 'json_ld' list must be a JSON-LD object/map",
+                        ));
+                    }
+                }
+            }
+            Ok(nodes)
+        }
+        _ => Err(Error::new(
+            minijinja::ErrorKind::InvalidOperation,
+            "seo_head() 'json_ld' must be a JSON-LD object/map or list of objects",
+        )),
+    }
+}
+
+fn resolve_error_page_title(ctx: &SeoContext<'_>, translator: &dyn TemplateTranslator) -> String {
+    let site_name = ctx.site.name.trim();
+    let format_with_site = |label: &str| -> String {
+        if site_name.is_empty() || label.contains(site_name) {
+            label.to_owned()
+        } else {
+            format!("{label} — {site_name}")
+        }
+    };
+
+    let Some(code) = ctx.http_status else {
+        return ctx.site.name.clone();
+    };
+
+    // 1. Optional localized `globals.seo` key (e.g. `not_found_title` / `error_404_title`).
+    let global_keys: &[&str] = match code {
+        404 => &["not_found_title", "error_404_title"],
+        500 => &["error_500_title"],
+        _ => &[],
+    };
+    for key in global_keys {
+        if let Some(val) = lookup_seo_global_str(
+            ctx.graph(),
+            &ctx.site.handle,
+            ctx.state_globals.as_ref(),
+            key,
+        ) {
+            return format_with_site(&val);
+        }
+    }
+
+    // 2. Active site locale translation (`lang/<locale>.json` / `lang/<locale>/errors.json`):
+    //    try `errors.{code}.title` first, then `"Page not found"` for 404.
+    let err_key = format!("errors.{code}.title");
+    let translated_key = translator.translate(Some(&ctx.site.locale), &err_key, &[]);
+    if !translated_key.trim().is_empty() && translated_key.trim() != err_key {
+        return format_with_site(translated_key.trim());
+    }
+    if code == 404 {
+        let translated_phrase =
+            translator.translate(Some(&ctx.site.locale), "Page not found", &[]);
+        if !translated_phrase.trim().is_empty() && translated_phrase.trim() != "Page not found" {
+            return format_with_site(translated_phrase.trim());
+        }
+    }
+
+    if site_name.is_empty() {
+        code.to_string()
+    } else {
+        format!("{code} — {site_name}")
+    }
 }
 
 fn resolve_article_schema_type(ctx: &SeoContext<'_>) -> &'static str {
@@ -1319,6 +1548,9 @@ fn resolve_effective_site(state: &State<'_, '_>, scope: Option<&RenderScope>) ->
         }
         if let Some(l) = get_string_attr(&site_val, "locale") {
             site.locale = l;
+        }
+        if let Some(og) = get_string_attr(&site_val, "og_locale") {
+            site.og_locale = Some(og);
         }
         if let Some(u) = get_string_attr(&site_val, "url") {
             site.url = u;

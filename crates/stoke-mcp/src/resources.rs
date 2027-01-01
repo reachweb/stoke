@@ -583,11 +583,7 @@ async fn read_assets_missing_alt_resource(
     let missing: Vec<MissingAltItem> = all_assets
         .into_iter()
         .filter_map(|item| {
-            let has_alt = item
-                .meta
-                .as_ref()
-                .and_then(|m| m.alt.as_deref())
-                .is_some_and(|a| !a.trim().is_empty());
+            let has_alt = item.meta.as_ref().is_some_and(stoke_media::AssetMeta::has_alt);
             if has_alt {
                 return None;
             }

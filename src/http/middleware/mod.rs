@@ -4,5 +4,7 @@ pub mod html_cache;
 pub mod inertia;
 pub mod mcp_auth;
 pub mod require_permission;
+pub mod response_optimization;
 pub mod reverb_hardening;
 pub mod security_headers;
+pub mod trailing_slash;

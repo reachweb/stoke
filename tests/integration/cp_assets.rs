@@ -1809,7 +1809,7 @@ async fn put_meta_with_only_focal_point_preserves_alt_caption_credit_and_custom_
 
         // Verify custom metadata is also preserved on disk.
         let meta = state.media_service.get_meta("studio.png").await.unwrap().unwrap();
-        assert_eq!(meta.alt.as_deref(), Some("Initial alt"));
+        assert_eq!(meta.alt_text(), Some("Initial alt"));
         assert_eq!(meta.caption.as_deref(), Some("Initial caption"));
         assert_eq!(meta.credit.as_deref(), Some("Mei Lin Wong"));
         assert_eq!(

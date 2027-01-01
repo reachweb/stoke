@@ -1483,11 +1483,7 @@ pub async fn asset_alt_text_bulk(
                 .as_ref()
                 .map(|m| m.mime.as_str())
                 .unwrap_or_else(|| guess_mime_from_filename(filename));
-            let has_alt = item
-                .meta
-                .as_ref()
-                .and_then(|m| m.alt.as_deref())
-                .is_some_and(|s| !s.trim().is_empty());
+            let has_alt = item.meta.as_ref().is_some_and(stoke_media::AssetMeta::has_alt);
             if is_alt_text_raster_mime(mime) && !has_alt && seen_targets.insert(item.path.clone()) {
                 targets.push(item.path);
                 if targets.len() >= MAX_BULK_ALT_TEXT_BATCH {

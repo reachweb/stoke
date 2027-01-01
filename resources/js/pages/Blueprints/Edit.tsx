@@ -942,7 +942,7 @@ export default function BlueprintEditPage() {
         return doc.sections[selection.sectionIndex]?.fields[selection.fieldIndex] ?? null;
     }, [doc.sections, selection]);
 
-    // Group the 18 fieldtypes by category for the left library rail.
+    // Group the 20 fieldtypes by category for the left library rail.
     const groupedFieldTypes = React.useMemo(() => {
         const q = libraryFilter.trim().toLowerCase();
         const groups = new Map<string, typeof props.fieldTypes>();
@@ -1109,7 +1109,7 @@ export default function BlueprintEditPage() {
             >
                 {activeTab === 'layout' ? (
                     <div className="flex h-[calc(100vh-52px)] w-full overflow-hidden">
-                        {/* Left Fieldtype Library (All 18 Native Stoke Fieldtypes + Fieldset Imports) */}
+                        {/* Left Fieldtype Library (All 20 Native Stoke Fieldtypes + Fieldset Imports) */}
                         <aside className="hidden w-[252px] shrink-0 flex-col border-r border-border bg-surface lg:flex">
                             <div className="border-b border-border p-3 space-y-2">
                                 <div className="text-[11px] font-semibold uppercase tracking-[0.06em] text-ink-muted">

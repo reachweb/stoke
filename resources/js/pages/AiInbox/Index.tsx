@@ -177,6 +177,9 @@ function proposalHasNonAltChanges(proposal: AiAltTextProposalDto): boolean {
             proposal.clearAlt ||
             proposal.clearCaption ||
             proposal.clearCredit ||
+            (proposal.proposedSite && proposal.proposedSite.trim().length > 0) ||
+            (proposal.proposedAltBySite &&
+                Object.keys(proposal.proposedAltBySite).length > 0) ||
             (proposal.proposedCaption && proposal.proposedCaption.trim().length > 0) ||
             (proposal.proposedCredit && proposal.proposedCredit.trim().length > 0) ||
             proposal.proposedFocalPoint,
@@ -2509,9 +2512,14 @@ export default function AiInboxPage() {
                                                             placeholder={
                                                                 proposal.clearAlt
                                                                     ? 'Alt text will be cleared on approval (or enter replacement)'
-                                                                    : !hasProposedAlt && hasNonAlt
-                                                                      ? 'Leave blank to keep existing alt text'
-                                                                      : undefined
+                                                                    : proposal.proposedAltBySite &&
+                                                                        Object.keys(
+                                                                            proposal.proposedAltBySite,
+                                                                        ).length > 0
+                                                                      ? 'Leave blank to apply localized alt map (or enter plain override)'
+                                                                      : !hasProposedAlt && hasNonAlt
+                                                                        ? 'Leave blank to keep existing alt text'
+                                                                        : undefined
                                                             }
                                                             disabled={
                                                                 !proposal.canDecide ||
@@ -2536,6 +2544,23 @@ export default function AiInboxPage() {
                                                                         Clears alt text
                                                                     </span>
                                                                 )}
+                                                                {proposal.proposedSite && (
+                                                                    <span className="inline-flex items-center rounded-xs border border-border bg-subtle px-1.5 py-0.5 font-mono text-ink-secondary">
+                                                                        Site: {proposal.proposedSite}
+                                                                    </span>
+                                                                )}
+                                                                {proposal.proposedAltBySite &&
+                                                                    Object.entries(
+                                                                        proposal.proposedAltBySite,
+                                                                    ).map(([siteKey, altVal]) => (
+                                                                        <span
+                                                                            key={siteKey}
+                                                                            className="inline-flex max-w-full items-center truncate rounded-xs border border-border bg-subtle px-1.5 py-0.5 text-ink-secondary"
+                                                                        >
+                                                                            Alt ({siteKey}):{' '}
+                                                                            {altVal}
+                                                                        </span>
+                                                                    ))}
                                                                 {proposal.proposedCaption && (
                                                                     <span className="inline-flex max-w-full items-center truncate rounded-xs border border-border bg-subtle px-1.5 py-0.5 text-ink-secondary">
                                                                         Caption:{' '}

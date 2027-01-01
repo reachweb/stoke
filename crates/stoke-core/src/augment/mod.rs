@@ -332,7 +332,7 @@ impl<'a> Augmenter<'a> {
             site: entry.site.clone(),
             origin_id: entry.origin_id.clone(),
             slug: entry.slug.clone(),
-            uri: entry.uri.clone(),
+            uri: self.graph.public_entry_uri(entry),
             title,
             status: entry.status,
             published_at: entry.published_at,
@@ -360,7 +360,7 @@ impl<'a> Augmenter<'a> {
             collection: entry.collection.clone(),
             site: entry.site.clone(),
             slug: entry.slug.clone(),
-            uri: entry.uri.clone(),
+            uri: self.graph.public_entry_uri(entry),
             title,
             status: entry.status,
             published_at: entry.published_at,
@@ -375,6 +375,19 @@ impl<'a> Augmenter<'a> {
     /// control characters, and escaping symlinks before constructing `AssetRef.url`.
     #[must_use]
     pub fn resolve_asset(&self, disk: &str, raw_path: &str) -> AssetRef {
+        self.resolve_asset_for_site(disk, raw_path, None)
+    }
+
+    /// Hydrates an [`AssetRef`] for `raw_path` on `disk`, resolving localized sidecar `alt` maps
+    /// (`alt: { el: "...", en: "..." }`) along `site`'s fallback chain (or the default site when
+    /// `site` is `None`).
+    #[must_use]
+    pub fn resolve_asset_for_site(
+        &self,
+        disk: &str,
+        raw_path: &str,
+        site: Option<&str>,
+    ) -> AssetRef {
         let disk_settings = self.graph.config.storage.disks.get(disk);
         let url_prefix = disk_settings
             .and_then(|d| d.url.as_deref())
@@ -413,11 +426,27 @@ impl<'a> Augmenter<'a> {
             .mime_type
             .or_else(|| infer_mime_from_extension(Path::new(&safe_rel_path)));
 
+        let site_chain_owned: Vec<String> = match site {
+            Some(s) => self.graph.global_fallback_chain(s),
+            None => self
+                .graph
+                .config
+                .default_site()
+                .map(|s| vec![s.handle.clone()])
+                .unwrap_or_default(),
+        };
+        let site_chain_refs: Vec<&str> = site_chain_owned.iter().map(String::as_str).collect();
+        let alt = sidecar
+            .alt
+            .as_ref()
+            .and_then(|a| a.resolve(&site_chain_refs))
+            .map(str::to_owned);
+
         AssetRef {
             disk: disk.to_owned(),
             path: safe_rel_path,
             url,
-            alt: sidecar.alt,
+            alt,
             caption: sidecar.caption,
             width: sidecar.width,
             height: sidecar.height,
@@ -485,15 +514,15 @@ impl<'a> Augmenter<'a> {
                         .unwrap_or(&self.graph.config.storage.default_disk);
                     return match value {
                         FieldValue::String(path) => {
-                            AugmentedValue::Asset(self.resolve_asset(disk, path))
+                            AugmentedValue::Asset(self.resolve_asset_for_site(disk, path, Some(site)))
                         }
                         FieldValue::List(items) => AugmentedValue::List(
                             items
                                 .iter()
                                 .map(|item| match item {
-                                    FieldValue::String(path) => {
-                                        AugmentedValue::Asset(self.resolve_asset(disk, path))
-                                    }
+                                    FieldValue::String(path) => AugmentedValue::Asset(
+                                        self.resolve_asset_for_site(disk, path, Some(site)),
+                                    ),
                                     other => self.augment_untyped_value(other, site, depth, visited),
                                 })
                                 .collect(),
@@ -800,7 +829,9 @@ impl<'a> Augmenter<'a> {
         site: &str,
     ) -> AugmentedValue {
         if let Some(term) = self.resolve_related_term(slug_or_id, allowed_taxonomies, site) {
-            AugmentedValue::Term(Box::new((*term).clone()))
+            let mut hydrated = (*term).clone();
+            hydrated.uri = Some(self.graph.public_term_uri_for_site(site, &term));
+            AugmentedValue::Term(Box::new(hydrated))
         } else {
             AugmentedValue::String(slug_or_id.to_owned())
         }
@@ -881,7 +912,7 @@ impl<'a> Augmenter<'a> {
             "entry" => entry_id
                 .as_deref()
                 .and_then(|ref_id| self.resolve_related_entry(ref_id, allowed_collections, site))
-                .and_then(|target| target.uri.clone())
+                .and_then(|target| self.graph.public_entry_uri(&target))
                 .or(explicit_url),
             "email" => email
                 .as_deref()
@@ -907,7 +938,7 @@ impl<'a> Augmenter<'a> {
 
 #[derive(Debug, Default)]
 struct AssetSidecarMeta {
-    alt: Option<String>,
+    alt: Option<crate::media::LocalizedText>,
     caption: Option<String>,
     width: Option<u32>,
     height: Option<u32>,
@@ -1024,14 +1055,47 @@ fn read_asset_sidecar_from_safe(
         .get("focal_point")
         .or_else(|| nested_data.and_then(|d| d.get("focal_point")));
 
+    let alt_val = obj
+        .get("alt")
+        .or_else(|| nested_data.and_then(|d| d.get("alt")));
+    let alt = alt_val.and_then(parse_localized_text);
+
     Some(AssetSidecarMeta {
-        alt: lookup_str("alt"),
+        alt,
         caption: lookup_str("caption"),
         width: lookup_u32("width"),
         height: lookup_u32("height"),
-        mime_type: lookup_str("mime_type"),
+        mime_type: lookup_str("mime_type").or_else(|| lookup_str("mime")),
         focal_point: focal_val.and_then(parse_focal_point),
     })
+}
+
+fn parse_localized_text(val: &Value) -> Option<crate::media::LocalizedText> {
+    match val {
+        Value::String(s) => {
+            if s.is_empty() {
+                None
+            } else {
+                Some(crate::media::LocalizedText::Single(s.clone()))
+            }
+        }
+        Value::Object(map) => {
+            let mut out = IndexMap::with_capacity(map.len());
+            for (k, v) in map {
+                if let Some(s) = v.as_str()
+                    && !s.is_empty()
+                {
+                    out.insert(k.clone(), s.to_owned());
+                }
+            }
+            if out.is_empty() {
+                None
+            } else {
+                Some(crate::media::LocalizedText::Localized(out))
+            }
+        }
+        _ => None,
+    }
 }
 
 fn parse_focal_point(val: &Value) -> Option<(f64, f64)> {
@@ -1070,34 +1134,7 @@ fn parse_focal_point(val: &Value) -> Option<(f64, f64)> {
 }
 
 fn infer_mime_from_extension(path: &Path) -> Option<String> {
-    let ext = path.extension()?.to_str()?.to_ascii_lowercase();
-    let mime = match ext.as_str() {
-        "jpg" | "jpeg" => "image/jpeg",
-        "png" => "image/png",
-        "gif" => "image/gif",
-        "webp" => "image/webp",
-        "avif" => "image/avif",
-        "svg" => "image/svg+xml",
-        "ico" => "image/x-icon",
-        "pdf" => "application/pdf",
-        "mp4" => "video/mp4",
-        "webm" => "video/webm",
-        "mp3" => "audio/mpeg",
-        "wav" => "audio/wav",
-        "json" => "application/json",
-        "txt" => "text/plain",
-        "md" => "text/markdown",
-        "html" | "htm" => "text/html",
-        "css" => "text/css",
-        "js" | "mjs" => "application/javascript",
-        "xml" => "application/xml",
-        "zip" => "application/zip",
-        "csv" => "text/csv",
-        "woff" => "font/woff",
-        "woff2" => "font/woff2",
-        _ => return None,
-    };
-    Some(mime.to_owned())
+    crate::media::infer_mime_from_extension(path).map(str::to_owned)
 }
 
 fn extract_string_array_config(config: &IndexMap<String, Value>, key: &str) -> Vec<String> {
@@ -1246,6 +1283,7 @@ mod tests {
                     handle: "en".to_owned(),
                     name: "English".to_owned(),
                     locale: "en".to_owned(),
+                    og_locale: None,
                     url_prefix: "/".to_owned(),
                     url: "https://example.com".to_owned(),
                     default: true,
@@ -1255,6 +1293,7 @@ mod tests {
                     handle: "fr".to_owned(),
                     name: "French".to_owned(),
                     locale: "fr".to_owned(),
+                    og_locale: None,
                     url_prefix: "/fr".to_owned(),
                     url: "https://example.com".to_owned(),
                     default: false,
@@ -1787,5 +1826,36 @@ status: published
         assert_eq!(escaped.url, "");
         assert!(escaped.mime_type.is_none());
         assert!(escaped.alt.is_none());
+    }
+
+    #[tokio::test]
+    async fn resolve_asset_for_site_resolves_localized_alt_map_along_fallback_chain() {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path();
+
+        let img_path = root.join("storage/app/public/assets/heroes/cover.jpg");
+        fs::create_dir_all(img_path.parent().unwrap()).unwrap();
+        fs::write(&img_path, "fake-jpg-bytes").unwrap();
+
+        let meta_path = root.join("storage/app/public/assets/heroes/.meta/cover.jpg.yaml");
+        fs::create_dir_all(meta_path.parent().unwrap()).unwrap();
+        fs::write(
+            &meta_path,
+            "alt:\n  en: Sunrise over the harbor\n  fr: Lever de soleil sur le port\nmime_type: image/jpeg\nbytes: 14\n",
+        )
+        .unwrap();
+
+        let graph = ContentGraph::build(root, multi_site_config()).await.unwrap();
+        let augmenter = Augmenter::new(&graph);
+
+        let en = augmenter.resolve_asset_for_site("public", "heroes/cover.jpg", Some("en"));
+        assert_eq!(en.alt.as_deref(), Some("Sunrise over the harbor"));
+
+        let fr = augmenter.resolve_asset_for_site("public", "heroes/cover.jpg", Some("fr"));
+        assert_eq!(fr.alt.as_deref(), Some("Lever de soleil sur le port"));
+
+        // Default site fallback when site is None
+        let def = augmenter.resolve_asset("public", "heroes/cover.jpg");
+        assert_eq!(def.alt.as_deref(), Some("Sunrise over the harbor"));
     }
 }

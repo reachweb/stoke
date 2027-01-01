@@ -44,7 +44,7 @@ use crate::store::graph::{
 use crate::store::readback;
 use crate::validation::{
     DiagnosticCategory, DiagnosticSeverity, ValidationContext, ValidationDiagnostic,
-    truncate_actual, validate_data,
+    truncate_actual,
 };
 
 /// Default TTL for [`EchoSuppressionRing`] entries (5 seconds).
@@ -1055,17 +1055,27 @@ impl ContentStore {
                 }
             }
 
-            // Per R1.1 §1.3, strip local overrides on non-localizable fields when saving a
-            // localized entry (`origin_id.is_some()`). `slug` is always per-site/localizable.
+            // Per R1.1 §1.3, strip local overrides on non-localizable fields (and non-localizable
+            // child/block fields inside partially localizable containers) when saving a localized
+            // entry (`origin_id.is_some()`). `slug` is always per-site/localizable.
             if input.origin_id.is_some()
                 && let Some(resolved) = current.resolved_fields_for_blueprint(bp)
             {
-                let non_localizable: HashSet<&str> = resolved
+                let field_map: HashMap<&str, &crate::schema::FieldDefinition> = resolved
                     .iter()
-                    .filter(|rf| !rf.field.localizable && rf.field.handle != "slug")
-                    .map(|rf| rf.field.handle.as_str())
+                    .map(|rf| (rf.field.handle.as_str(), &rf.field))
                     .collect();
-                data.retain(|k, _| !non_localizable.contains(k.as_str()));
+                let mut next_data = IndexMap::with_capacity(data.len());
+                for (k, v) in data {
+                    if let Some(def) = field_map.get(k.as_str()) {
+                        if let Some(kept) = current.strip_non_localizable_override(def, &v) {
+                            next_data.insert(k, kept);
+                        }
+                    } else {
+                        next_data.insert(k, v);
+                    }
+                }
+                data = next_data;
             }
 
             data
@@ -2054,7 +2064,9 @@ impl ContentStore {
                 .with_file(&canonical_rel)
                 .with_site(&global.site)
                 .with_referential(current.as_ref());
-            let errors: Vec<ValidationDiagnostic> = validate_data(bp, &global.data, &ctx)
+            let effective_data = current.build_effective_global_data(&global);
+            let errors: Vec<ValidationDiagnostic> = current
+                .validate_data_for_blueprint(bp, &effective_data, &ctx)
                 .into_iter()
                 .filter(|d| d.severity == DiagnosticSeverity::Error)
                 .collect();
@@ -5372,6 +5384,7 @@ ai:
                     handle: "fr".to_owned(),
                     name: "French".to_owned(),
                     locale: "fr".to_owned(),
+                    og_locale: None,
                     url_prefix: "/fr".to_owned(),
                     url: "https://fr.example.com".to_owned(),
                     default: false,
@@ -5443,5 +5456,238 @@ ai:
         assert!(reloaded_presets.media.presets.contains_key("hero"));
         assert!(reloaded_presets.media.presets.contains_key("og"));
         assert!(reloaded_presets.media.presets.contains_key("banner"));
+    }
+
+    #[tokio::test]
+    async fn save_global_accepts_inherited_required_fields_on_secondary_site() {
+        let dir = TempDir::new().unwrap();
+        let write = |rel: &str, body: &str| {
+            let p = dir.path().join(rel);
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            fs::write(p, body).unwrap();
+        };
+        write(
+            "config/stoke.yaml",
+            r#"
+sites:
+  - handle: el
+    name: Ελληνικά
+    locale: el
+    url_prefix: /
+    url: https://syllaboom.example
+    default: true
+  - handle: en
+    name: English
+    locale: en
+    url_prefix: /en
+    url: https://syllaboom.example
+"#,
+        );
+        write(
+            "blueprints/globals/site.yaml",
+            r#"
+handle: site
+namespace: globals
+title: Site Settings
+sections:
+  main:
+    display: Main
+    fields:
+      - handle: maker_name
+        display: Maker Name
+        type: text
+        required: true
+        localizable: false
+      - handle: tagline
+        display: Tagline
+        type: text
+        required: true
+        localizable: true
+"#,
+        );
+
+        let cfg =
+            StokeConfig::load_from_file_or_default(dir.path().join("config/stoke.yaml")).unwrap();
+        let store = ContentStore::open(dir.path(), cfg).await.unwrap();
+
+        // 1. Default site MUST still supply required `maker_name`.
+        let mut missing_default = GlobalSet {
+            handle: "site".to_owned(),
+            site: "el".to_owned(),
+            title: None,
+            blueprint: "globals/site".to_owned(),
+            updated_at: Utc::now(),
+            data: IndexMap::from([("tagline".to_owned(), FieldValue::String("Ελληνικά".into()))]),
+            source_path: PathBuf::new(),
+            content_hash: String::new(),
+        };
+        assert!(
+            matches!(
+                store.save_global(missing_default.clone(), None).await,
+                Err(StoreError::ValidationFailed { .. })
+            ),
+            "default site must reject missing required maker_name"
+        );
+
+        // Save complete default-site global.
+        missing_default
+            .data
+            .insert("maker_name".to_owned(), FieldValue::String("Syllaboom".into()));
+        store.save_global(missing_default, None).await.unwrap();
+
+        // 2. Secondary site `en` omits non-localizable required `maker_name` -> inherits from `el` and succeeds!
+        let en_global = GlobalSet {
+            handle: "site".to_owned(),
+            site: "en".to_owned(),
+            title: None,
+            blueprint: "globals/site".to_owned(),
+            updated_at: Utc::now(),
+            data: IndexMap::from([(
+                "tagline".to_owned(),
+                FieldValue::String("Learn Greek syllables".into()),
+            )]),
+            source_path: PathBuf::new(),
+            content_hash: String::new(),
+        };
+        let saved = store
+            .save_global(en_global, None)
+            .await
+            .expect("secondary global inheriting required maker_name should save cleanly");
+        assert!(!saved.data.contains_key("maker_name"));
+
+        // Reload graph and verify zero validation errors + effective merged data.
+        let graph = store.load();
+        let errors: Vec<_> = graph
+            .validation_issues
+            .iter()
+            .filter(|d| d.severity == DiagnosticSeverity::Error)
+            .collect();
+        assert!(errors.is_empty(), "unexpected validation errors: {errors:#?}");
+        let effective = graph.build_effective_global_data(&saved);
+        assert_eq!(
+            effective.get("maker_name"),
+            Some(&FieldValue::String("Syllaboom".into()))
+        );
+        assert_eq!(
+            effective.get("tagline"),
+            Some(&FieldValue::String("Learn Greek syllables".into()))
+        );
+    }
+
+    #[tokio::test]
+    async fn save_global_does_not_merge_incompatible_link_field_kinds_across_sites() {
+        let dir = TempDir::new().unwrap();
+        let write = |rel: &str, body: &str| {
+            let p = dir.path().join(rel);
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            fs::write(p, body).unwrap();
+        };
+        write(
+            "config/stoke.yaml",
+            r#"
+sites:
+  - handle: el
+    name: Greek
+    locale: el
+    url_prefix: /
+    url: https://example.com
+    default: true
+  - handle: en
+    name: English
+    locale: en
+    url_prefix: /en
+    url: https://example.com
+"#,
+        );
+        write(
+            "blueprints/globals/nav.yaml",
+            r#"
+handle: nav
+namespace: globals
+title: Nav
+sections:
+  main:
+    display: Main
+    fields:
+      - handle: cta
+        display: CTA
+        type: link
+        required: true
+"#,
+        );
+        write(
+            "content/collections/pages/collection.yaml",
+            "title: Pages\nroute: /{slug}\n",
+        );
+        write(
+            "content/collections/pages/en/start.md",
+            "---\nid: home_en\nslug: start\nstatus: published\ntitle: Start\n---\n",
+        );
+
+        let cfg =
+            StokeConfig::load_from_file_or_default(dir.path().join("config/stoke.yaml")).unwrap();
+        let store = ContentStore::open(dir.path(), cfg).await.unwrap();
+
+        // Default site sets a `url` link with `new_tab: true`.
+        let el_global = GlobalSet {
+            handle: "nav".to_owned(),
+            site: "el".to_owned(),
+            title: None,
+            blueprint: "globals/nav".to_owned(),
+            updated_at: Utc::now(),
+            data: IndexMap::from([(
+                "cta".to_owned(),
+                FieldValue::Map(IndexMap::from([
+                    ("kind".to_owned(), FieldValue::String("url".into())),
+                    (
+                        "url".to_owned(),
+                        FieldValue::String("https://example.com/start".into()),
+                    ),
+                    ("new_tab".to_owned(), FieldValue::Bool(true)),
+                ])),
+            )]),
+            source_path: PathBuf::new(),
+            content_hash: String::new(),
+        };
+        store.save_global(el_global, None).await.unwrap();
+
+        // Secondary site switches `cta` to an `entry` link — must replace atomically without
+        // leaking `url` or `new_tab` from `el` into validation or merged data.
+        let en_global = GlobalSet {
+            handle: "nav".to_owned(),
+            site: "en".to_owned(),
+            title: None,
+            blueprint: "globals/nav".to_owned(),
+            updated_at: Utc::now(),
+            data: IndexMap::from([(
+                "cta".to_owned(),
+                FieldValue::Map(IndexMap::from([
+                    ("kind".to_owned(), FieldValue::String("entry".into())),
+                    ("entry_id".to_owned(), FieldValue::String("home_en".into())),
+                    ("label".to_owned(), FieldValue::String("Start".into())),
+                ])),
+            )]),
+            source_path: PathBuf::new(),
+            content_hash: String::new(),
+        };
+        let saved = store
+            .save_global(en_global, None)
+            .await
+            .expect("switching Link kind on secondary site global must succeed");
+        let graph = store.load();
+        let merged = graph.merged_global_data("en", "nav").unwrap();
+        match merged.get("cta") {
+            Some(FieldValue::Map(m)) => {
+                assert_eq!(m.get("kind"), Some(&FieldValue::String("entry".into())));
+                assert_eq!(m.get("entry_id"), Some(&FieldValue::String("home_en".into())));
+                assert!(!m.contains_key("url"), "stale url leaked from fallback: {m:?}");
+                assert!(
+                    !m.contains_key("new_tab"),
+                    "stale new_tab leaked from fallback: {m:?}"
+                );
+            }
+            other => panic!("expected Link map, got {other:?}"),
+        }
+        let _ = saved;
     }
 }

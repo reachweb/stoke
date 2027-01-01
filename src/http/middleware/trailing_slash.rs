@@ -1,0 +1,394 @@
+//! Outer HTTP layer enforcing canonical trailing-slash `301 Moved Permanently` redirects
+//! before `laravel-rust`'s `KernelLayer::trim_trailing_slashes` normalizes request URIs.
+//!
+//! - Under default `trailing_slash: never`: `/en/` -> `301 /en`, `/support/` -> `301 /support`
+//!   (preserving query strings, keeping `/` at `200 OK`, and passing 404s through directly).
+//! - Under `trailing_slash: always`: `/en` -> `301 /en/`, `/support` -> `301 /support/`,
+//!   while `/en/` and `/support/` pass through to `KernelLayer` and render `200 OK` with zero loop.
+
+use std::net::{IpAddr, SocketAddr};
+use std::sync::Arc;
+
+use laravel::axum::Router;
+use laravel::axum::extract::{ConnectInfo, Request as AxumRequest, State};
+use laravel::axum::http::header::{CACHE_CONTROL, HOST, HeaderName, LOCATION};
+use laravel::axum::http::{HeaderValue, Method, StatusCode};
+use laravel::axum::middleware::{self, Next};
+use laravel::axum::response::{IntoResponse as _, Response as AxumResponse};
+use laravel::config::Config;
+use laravel::config::app::Environment;
+use stoke_core::fs::SafePath;
+use stoke_core::store::graph::{apply_trailing_slash, normalize_uri};
+
+use crate::http::middleware::security_headers::StokeSecurityHeaders;
+use crate::state::AppState;
+
+const HEADER_X_FORWARDED_HOST: HeaderName = HeaderName::from_static("x-forwarded-host");
+
+#[derive(Clone)]
+struct TrailingSlashLayerState {
+    app_state: Arc<AppState>,
+    /// Allowed host patterns enforced in non-local/non-testing environments (mirrors `TrustHosts`).
+    trusted_hosts: Option<Vec<String>>,
+    /// Whether `STOKE_TRUSTED_PROXIES=*` trusts forwarded headers from any peer.
+    trust_all_proxies: bool,
+    /// Specific trusted proxy IPs parsed from `STOKE_TRUSTED_PROXIES`.
+    trusted_proxy_ips: Vec<IpAddr>,
+    /// Whether `X-Forwarded-Host` is honored from trusted proxies.
+    trust_forwarded_host: bool,
+}
+
+impl TrailingSlashLayerState {
+    fn from_state(app_state: Arc<AppState>, app_config: Option<&Config>) -> Self {
+        let trusted_hosts = app_config.and_then(|cfg| {
+            if matches!(cfg.app.env, Environment::Local | Environment::Testing) {
+                return None;
+            }
+            let mut hosts: Vec<String> = Vec::new();
+            if let Ok(parsed) = url::Url::parse(&cfg.app.url)
+                && let Some(host) = parsed.host_str()
+            {
+                let lower = host.to_ascii_lowercase();
+                if !hosts.contains(&lower) {
+                    hosts.push(lower.clone());
+                }
+                let wildcard = format!("*.{lower}");
+                if !hosts.contains(&wildcard) {
+                    hosts.push(wildcard);
+                }
+            }
+            for site in &app_state.config.sites {
+                if let Ok(parsed) = url::Url::parse(&site.url)
+                    && let Some(host) = parsed.host_str()
+                {
+                    let lower = host.to_ascii_lowercase();
+                    if !hosts.contains(&lower) {
+                        hosts.push(lower);
+                    }
+                }
+            }
+            (!hosts.is_empty()).then_some(hosts)
+        });
+
+        let raw_proxies = std::env::var("STOKE_TRUSTED_PROXIES").unwrap_or_default();
+        let mut trust_all_proxies = false;
+        let mut trusted_proxy_ips = Vec::new();
+        for tok in raw_proxies.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+            if tok == "*" {
+                trust_all_proxies = true;
+            } else if let Ok(ip) = tok.parse::<IpAddr>() {
+                trusted_proxy_ips.push(ip);
+            }
+        }
+        let raw_headers = std::env::var("STOKE_TRUSTED_PROXIES_HEADERS").unwrap_or_default();
+        let trust_forwarded_host = (trust_all_proxies || !trusted_proxy_ips.is_empty())
+            && (raw_headers.trim().is_empty()
+                || raw_headers.split(',').any(|h| {
+                    let t = h.trim();
+                    t.eq_ignore_ascii_case("x-forwarded-host")
+                        || t.eq_ignore_ascii_case("all")
+                        || t == "*"
+                }));
+
+        Self {
+            app_state,
+            trusted_hosts,
+            trust_all_proxies,
+            trusted_proxy_ips,
+            trust_forwarded_host,
+        }
+    }
+
+    fn peer_is_trusted_proxy(&self, request: &AxumRequest) -> bool {
+        if !self.trust_forwarded_host {
+            return false;
+        }
+        if self.trust_all_proxies {
+            return true;
+        }
+        request
+            .extensions()
+            .get::<ConnectInfo<SocketAddr>>()
+            .is_some_and(|ci| self.trusted_proxy_ips.contains(&ci.0.ip()))
+    }
+
+    fn host_is_trusted(&self, host_with_optional_port: &str) -> bool {
+        let Some(ref allowed) = self.trusted_hosts else {
+            return true;
+        };
+        let host = strip_port(host_with_optional_port).to_ascii_lowercase();
+        if host.is_empty() {
+            return false;
+        }
+        allowed.iter().any(|pattern| {
+            if let Some(suffix) = pattern.strip_prefix("*.") {
+                host.ends_with(&format!(".{suffix}")) && host.len() > suffix.len() + 1
+            } else {
+                host == *pattern
+            }
+        })
+    }
+}
+
+/// Wraps a built `laravel-rust` [`Router`] with Stoke's outer canonical trailing-slash redirect layer.
+///
+/// Must be applied outside `Application::into_router()` (which already embeds `KernelLayer`)
+/// so redirects observe the raw incoming path before `trim_trailing_slashes` mutates the URI and
+/// before `StaticHtmlCacheMiddleware` serves cached entries.
+pub fn wrap_public_router(router: Router, state: Arc<AppState>) -> Router {
+    let layer_state = TrailingSlashLayerState::from_state(state, None);
+    router.layer(middleware::from_fn_with_state(
+        layer_state,
+        redirect_non_canonical_trailing_slash,
+    ))
+}
+
+/// Same as [`wrap_public_router`], additionally enforcing `TrustHosts` and `TrustProxies`
+/// alignment with `app_config` in production deployments (`stoke serve`).
+pub fn wrap_public_router_with_config(
+    router: Router,
+    state: Arc<AppState>,
+    app_config: &Config,
+) -> Router {
+    let layer_state = TrailingSlashLayerState::from_state(state, Some(app_config));
+    router.layer(middleware::from_fn_with_state(
+        layer_state,
+        redirect_non_canonical_trailing_slash,
+    ))
+}
+
+async fn redirect_non_canonical_trailing_slash(
+    State(layer_state): State<TrailingSlashLayerState>,
+    request: AxumRequest,
+    next: Next,
+) -> AxumResponse {
+    if !matches!(*request.method(), Method::GET | Method::HEAD) {
+        return next.run(request).await;
+    }
+
+    let raw_path = request.uri().path();
+    if raw_path.is_empty() || raw_path == "/" {
+        return next.run(request).await;
+    }
+
+    let state = &layer_state.app_state;
+    // Use boot-time `state.config` for mounted system prefixes (matching Axum's actual mounts).
+    let cp_prefix = state.config.brand.cp_prefix.as_str();
+    let mcp_path = state.config.mcp.http_path.as_str();
+    let asset_prefix = state.config.storage.active_local_public_url_prefix();
+
+    if is_reserved_or_non_cms_path(raw_path, cp_prefix, mcp_path, asset_prefix.as_deref()) {
+        return next.run(request).await;
+    }
+
+    let graph = state.content_store.load();
+    let mode = graph.config.trailing_slash;
+    let canonical_path = apply_trailing_slash(raw_path, mode);
+    if canonical_path == raw_path {
+        return next.run(request).await;
+    }
+
+    // Respect `TrustProxies` (`X-Forwarded-Host`) and `TrustHosts` before issuing redirects so
+    // untrusted hosts fall through to `TrustHosts` (`400 Bad Request`) instead of getting a 301.
+    let host = extract_effective_host(&request, &layer_state);
+    if !layer_state.host_is_trusted(&host) {
+        return next.run(request).await;
+    }
+
+    // Never redirect existing files or directories under `public/` (offload fs check off worker).
+    let root_dir = state.root().to_path_buf();
+    let raw_path_owned = raw_path.to_owned();
+    let exists_in_public = tokio::task::spawn_blocking(move || {
+        path_exists_in_public_dir(&root_dir, &raw_path_owned)
+    })
+    .await
+    .unwrap_or(false);
+    if exists_in_public {
+        return next.run(request).await;
+    }
+
+    // Only issue a 301 redirect when the canonical path resolves to a real public CMS route
+    // (avoiding 301 -> 404 chains on mistyped URLs).
+    let lookup_path = normalize_uri(raw_path);
+    let route_match = state.site_router.resolve_request_with_templates(
+        &graph,
+        &host,
+        &lookup_path,
+        false,
+        &state.templates,
+    );
+    if route_match.is_not_found() {
+        return next.run(request).await;
+    }
+
+    // Defense-in-depth: guarantee a single leading `/` (never protocol-relative `//evil.com` or `\`).
+    if !canonical_path.starts_with('/')
+        || canonical_path.starts_with("//")
+        || canonical_path.contains('\\')
+    {
+        return next.run(request).await;
+    }
+
+    let has_query = request.uri().query().is_some_and(|q| !q.is_empty());
+    let location = match request.uri().query() {
+        Some(q) if !q.is_empty() => format!("{canonical_path}?{q}"),
+        _ => canonical_path,
+    };
+    let Ok(location_hdr) = HeaderValue::from_str(&location) else {
+        return next.run(request).await;
+    };
+
+    let mut resp = StatusCode::MOVED_PERMANENTLY.into_response();
+    let headers = resp.headers_mut();
+    headers.insert(LOCATION, location_hdr);
+    // Never publicly cache redirects carrying query strings (e.g. signed `?preview_token=...`).
+    let cache_ctrl = if has_query {
+        "private, no-store"
+    } else {
+        "public, max-age=3600"
+    };
+    headers.insert(CACHE_CONTROL, HeaderValue::from_static(cache_ctrl));
+    StokeSecurityHeaders::apply_baseline_headers(headers);
+    resp
+}
+
+fn extract_effective_host(request: &AxumRequest, layer_state: &TrailingSlashLayerState) -> String {
+    if layer_state.peer_is_trusted_proxy(request)
+        && let Some(xfh) = request
+            .headers()
+            .get(&HEADER_X_FORWARDED_HOST)
+            .and_then(|v| v.to_str().ok())
+        && let Some(first) = xfh
+            .split(',')
+            .next()
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !s.chars().any(|c| c.is_control() || c.is_whitespace()))
+    {
+        return first.to_owned();
+    }
+    request
+        .headers()
+        .get(HOST)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| request.uri().host())
+        .unwrap_or("localhost")
+        .to_owned()
+}
+
+fn strip_port(host: &str) -> &str {
+    let trimmed = host.trim();
+    if let Some(rest) = trimmed.strip_prefix('[') {
+        rest.split_once(']').map_or(trimmed, |(inner, _)| inner)
+    } else if let Some((h, port)) = trimmed.rsplit_once(':')
+        && port.chars().all(|c| c.is_ascii_digit())
+    {
+        h
+    } else {
+        trimmed
+    }
+}
+
+fn matches_prefix(path: &str, prefix: &str) -> bool {
+    let clean = prefix.trim().trim_end_matches('/');
+    if clean.is_empty() || clean == "/" {
+        return false;
+    }
+    let normalized = normalize_uri(path);
+    normalized == clean
+        || normalized
+            .strip_prefix(clean)
+            .is_some_and(|rest| rest.starts_with('/'))
+}
+
+fn is_reserved_or_non_cms_path(
+    raw_path: &str,
+    cp_prefix: &str,
+    mcp_path: &str,
+    asset_prefix: Option<&str>,
+) -> bool {
+    if matches_prefix(raw_path, cp_prefix) || matches_prefix(raw_path, mcp_path) {
+        return true;
+    }
+    if let Some(ap) = asset_prefix
+        && matches_prefix(raw_path, ap)
+    {
+        return true;
+    }
+    for prefix in [
+        "/api",
+        "/mcp",
+        "/img",
+        "/vendor",
+        "/forms",
+        "/broadcasting",
+        "/up",
+        "/_",
+        "/f",
+    ] {
+        if matches_prefix(raw_path, prefix) {
+            return true;
+        }
+    }
+    false
+}
+
+fn path_exists_in_public_dir(workspace_root: &std::path::Path, raw_path: &str) -> bool {
+    let public_dir = workspace_root.join("public");
+    if !public_dir.is_dir() {
+        return false;
+    }
+    let rel = raw_path.trim_start_matches('/').trim_end_matches('/');
+    if rel.is_empty() {
+        return true;
+    }
+    SafePath::resolve(&public_dir, rel)
+        .map(|safe| safe.as_path().exists())
+        .unwrap_or(false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use stoke_core::config::TrailingSlashMode;
+
+    #[test]
+    fn canonical_trailing_slash_helper_guards_against_open_redirects() {
+        assert_eq!(
+            apply_trailing_slash("//evil.com/", TrailingSlashMode::Never),
+            "/evil.com"
+        );
+        assert_eq!(
+            apply_trailing_slash("/en/", TrailingSlashMode::Never),
+            "/en"
+        );
+        assert_eq!(
+            apply_trailing_slash("/support/", TrailingSlashMode::Never),
+            "/support"
+        );
+        assert_eq!(
+            apply_trailing_slash("/en", TrailingSlashMode::Always),
+            "/en/"
+        );
+        assert_eq!(
+            apply_trailing_slash("/support", TrailingSlashMode::Always),
+            "/support/"
+        );
+        assert_eq!(
+            apply_trailing_slash("/sitemap.xml", TrailingSlashMode::Always),
+            "/sitemap.xml"
+        );
+    }
+
+    #[test]
+    fn reserved_prefixes_are_not_redirected() {
+        assert!(is_reserved_or_non_cms_path("/cp/", "/cp", "/mcp", Some("/assets")));
+        assert!(is_reserved_or_non_cms_path("/ai-mcp/", "/cp", "/ai-mcp", Some("/assets")));
+        assert!(is_reserved_or_non_cms_path("/api/v1/", "/cp", "/mcp", Some("/assets")));
+        assert!(is_reserved_or_non_cms_path("/assets/video/", "/cp", "/mcp", Some("/assets")));
+        assert!(is_reserved_or_non_cms_path("/img/thumb/", "/cp", "/mcp", Some("/assets")));
+        assert!(!is_reserved_or_non_cms_path("/en/", "/cp", "/mcp", Some("/assets")));
+        assert!(!is_reserved_or_non_cms_path("/support/", "/cp", "/mcp", Some("/assets")));
+    }
+}

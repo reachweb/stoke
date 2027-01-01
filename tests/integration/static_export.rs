@@ -202,6 +202,7 @@ Do not leak before 2099.
 <article>
   <h1 {{ stoke_field('title') }}>{{ entry.title }}</h1>
   <img src="{{ 'heroes/studio.png' | image(preset='thumb') }}" alt="Studio thumbnail" loading="lazy">
+  <img src="{{ 'heroes/studio.png' | image(w=180, fm='webp', q=80) }}" alt="Studio custom filter" loading="lazy">
   {{ picture('heroes/studio.png', preset='card', widths=[160, 240], sizes='(min-width: 768px) 240px, 160px') }}
   <div class="prose">{{ entry.body_html | safe }}</div>
   <p><a href="/articles">Back to articles</a> | <a href="/rss/articles.xml">RSS Feed</a></p>
@@ -867,5 +868,341 @@ async fn static_export_omits_templateless_archives_reports_broken_links_and_erro
     assert!(
         matches!(err, StaticExportError::MissingTemplate { ref uri, .. } if uri == "/notes/broken"),
         "expected MissingTemplate for /notes/broken, got: {err:?}"
+    );
+}
+
+#[tokio::test]
+async fn static_export_discovers_audio_video_data_attrs_download_links_json_ld_and_include_all_assets()
+{
+    let workspace = TempDir::new().expect("workspace");
+    let root = workspace.path();
+    let dist_dir = TempDir::new().expect("dist dir");
+
+    write_file(
+        root,
+        "config/stoke.yaml",
+        "sites:\n  - handle: default\n    name: Media Site\n    url: https://media.example.com\n    locale: en\n    url_prefix: /\n    default: true\n",
+    );
+    write_file(
+        root,
+        "content/collections/home/collection.yaml",
+        "title: Home\nroute: /\ntemplate: pages/home.html\n",
+    );
+    write_file(
+        root,
+        "content/collections/home/home.md",
+        "---\nid: home_1\nslug: home\nstatus: published\ntitle: Media Home\n---\n",
+    );
+
+    // Raw assets referenced across `<audio src>`, `<video data-wide poster>`, `<a href>`, JSON-LD,
+    // plus one unreferenced asset tested via `--include-all-assets`.
+    let assets_dir = root.join("storage/app/public/assets");
+    fs::create_dir_all(assets_dir.join("audio")).unwrap();
+    fs::create_dir_all(assets_dir.join("video")).unwrap();
+    fs::create_dir_all(assets_dir.join("docs")).unwrap();
+    fs::write(assets_dir.join("audio/clip.m4a"), b"fake-m4a").unwrap();
+    fs::write(assets_dir.join("video/hero.mp4"), b"fake-mp4").unwrap();
+    fs::write(assets_dir.join("video/poster.png"), generate_test_png(64, 64)).unwrap();
+    fs::write(assets_dir.join("docs/brochure.pdf"), b"%PDF-1.4\n").unwrap();
+    fs::write(assets_dir.join("brand-logo.png"), generate_test_png(64, 64)).unwrap();
+    fs::write(assets_dir.join("js-only.json"), br#"{"ok":true}"#).unwrap();
+
+    write_file(
+        root,
+        "templates/pages/home.html",
+        r#"<!doctype html>
+<html>
+<head>
+  <script type="application/ld+json">{"@context":"https://schema.org","@type":"Organization","logo":"https://media.example.com/assets/brand-logo.png"}</script>
+</head>
+<body>
+  <audio src="/assets/audio/clip.m4a" controls></audio>
+  <video data-wide="/assets/video/hero.mp4" poster="/assets/video/poster.png" data-state="idle" data-route="/not-an-asset"></video>
+  <a href="/assets/docs/brochure.pdf">Download Brochure</a>
+</body>
+</html>"#,
+    );
+
+    let config =
+        stoke_core::config::StokeConfig::load_from_file_or_default(root.join("config/stoke.yaml"))
+            .unwrap();
+    let state = AppState::from_config(root, config);
+    let renderer = Arc::new(MediaImageRenderer::new(
+        Arc::clone(&state.image_transformer),
+        app::state::resolve_media_signing_key(),
+    ));
+
+    let dist = dist_dir.path().join("dist");
+    let report = StaticExporter::new(
+        state.content_store.load(),
+        Arc::clone(&state.templates),
+        Arc::clone(&state.site_router),
+        Arc::clone(&state.config),
+        &dist,
+    )
+    .with_image_renderer(renderer.clone())
+    .with_options(StaticExportOptions::default().with_clean(true).with_workspace_root(root))
+    .export()
+    .await
+    .expect("export should succeed");
+
+    assert!(
+        report.broken_links.is_empty(),
+        "expected zero broken links (non-asset data-* ignored): {:#?}",
+        report.broken_links
+    );
+    assert!(dist.join("assets/audio/clip.m4a").is_file());
+    assert!(dist.join("assets/video/hero.mp4").is_file());
+    assert!(dist.join("assets/video/poster.png").is_file());
+    assert!(dist.join("assets/docs/brochure.pdf").is_file());
+    assert!(dist.join("assets/brand-logo.png").is_file());
+    assert!(
+        !dist.join("assets/js-only.json").exists(),
+        "unreferenced asset should not be copied without include_all_assets"
+    );
+
+    // Enabling `include_all_assets` copies unreferenced assets as well.
+    let report_all = StaticExporter::new(
+        state.content_store.load(),
+        Arc::clone(&state.templates),
+        Arc::clone(&state.site_router),
+        Arc::clone(&state.config),
+        &dist,
+    )
+    .with_image_renderer(renderer.clone())
+    .with_options(
+        StaticExportOptions::default()
+            .with_clean(true)
+            .with_include_all_assets(true)
+            .with_workspace_root(root),
+    )
+    .export()
+    .await
+    .expect("export with include_all_assets should succeed");
+    assert!(report_all.broken_links.is_empty());
+    assert!(dist.join("assets/js-only.json").is_file());
+
+    // Missing asset in `data-wide` or `<audio src>` is reported (never silently omitted).
+    write_file(
+        root,
+        "templates/pages/home.html",
+        r#"<!doctype html><html><body><audio src="/assets/audio/missing.m4a"></audio><video data-wide="/assets/video/missing.mp4"></video></body></html>"#,
+    );
+    state.templates.reload().unwrap();
+    let report_missing = StaticExporter::new(
+        state.content_store.load(),
+        Arc::clone(&state.templates),
+        Arc::clone(&state.site_router),
+        Arc::clone(&state.config),
+        &dist,
+    )
+    .with_image_renderer(renderer)
+    .with_options(StaticExportOptions::default().with_clean(true).with_workspace_root(root))
+    .export()
+    .await
+    .expect("export returns broken_links report");
+    let broken_targets: Vec<&str> = report_missing
+        .broken_links
+        .iter()
+        .map(|b| b.resolved_target.as_str())
+        .collect();
+    assert!(
+        broken_targets.contains(&"/assets/audio/missing.m4a")
+            && broken_targets.contains(&"/assets/video/missing.mp4"),
+        "expected missing audio and data-wide assets to be reported, got: {broken_targets:?}"
+    );
+}
+
+#[tokio::test]
+async fn static_export_supports_file_html_style_and_trailing_slash_always_consistently() {
+    let workspace = TempDir::new().expect("workspace");
+    let root = workspace.path();
+    let dist_dir = TempDir::new().expect("dist dir");
+
+    write_file(
+        root,
+        "config/stoke.yaml",
+        r#"
+sites:
+  - handle: el
+    name: Ελληνικά
+    locale: el
+    url_prefix: /
+    url: https://pages.example.com
+    default: true
+  - handle: en
+    name: English
+    locale: en
+    url_prefix: /en
+    url: https://pages.example.com
+    fallback_site: el
+"#,
+    );
+    write_file(
+        root,
+        "content/collections/home/collection.yaml",
+        "title: Home\nroute: /\ntemplate: page.html\n",
+    );
+    write_file(
+        root,
+        "content/collections/pages/collection.yaml",
+        "title: Pages\nroute: /{slug}\ntemplate: page.html\n",
+    );
+    write_file(
+        root,
+        "content/collections/home/el/home.md",
+        "---\nid: h_el\nslug: home\nstatus: published\ntitle: Αρχική\n---\n",
+    );
+    write_file(
+        root,
+        "content/collections/home/en/home.md",
+        "---\nid: h_en\norigin_id: h_el\nslug: home\nstatus: published\ntitle: Home\n---\n",
+    );
+    write_file(
+        root,
+        "content/collections/pages/el/support.md",
+        "---\nid: s_el\nslug: support\nstatus: published\ntitle: Υποστήριξη\n---\n",
+    );
+    write_file(
+        root,
+        "content/collections/pages/en/support.md",
+        "---\nid: s_en\norigin_id: s_el\nslug: support\nstatus: published\ntitle: Support\n---\n",
+    );
+    write_file(
+        root,
+        "templates/page.html",
+        r#"<!doctype html>
+<html>
+<head>{{ seo_head() }}</head>
+<body>
+  <h1>{{ entry.title }}</h1>
+  {% for p in collection('pages') %}<a class="page-link" href="{{ p.uri }}">{{ p.title }}</a>{% endfor %}
+  {% for t in translations() %}<a class="lang-link" href="{{ t.uri }}">{{ t.name }}</a>{% endfor %}
+</body>
+</html>"#,
+    );
+
+    write_file(
+        root,
+        "templates/errors/404.html",
+        r#"<!doctype html><html lang="{{ site.locale }}"><head>{{ seo_head() }}</head><body><h1>404 {{ site.name }}</h1></body></html>"#,
+    );
+
+    // 1. Default `trailing_slash: never` + `--html-style file` (Cloudflare Pages flat HTML).
+    let cfg_never =
+        stoke_core::config::StokeConfig::load_from_file_or_default(root.join("config/stoke.yaml"))
+            .unwrap();
+    let state_never = AppState::from_config(root, cfg_never);
+    let file_dist = dist_dir.path().join("dist-file");
+    let report_file = StaticExporter::new(
+        state_never.content_store.load(),
+        Arc::clone(&state_never.templates),
+        Arc::clone(&state_never.site_router),
+        Arc::clone(&state_never.config),
+        &file_dist,
+    )
+    .with_options(
+        StaticExportOptions::default()
+            .with_clean(true)
+            .with_html_style(stoke_templates::StaticHtmlStyle::File)
+            .with_workspace_root(root),
+    )
+    .export()
+    .await
+    .expect("file-style export should succeed");
+    assert!(
+        report_file.broken_links.is_empty(),
+        "unexpected broken links in file style: {:#?}",
+        report_file.broken_links
+    );
+    assert!(file_dist.join("index.html").is_file());
+    assert!(file_dist.join("support.html").is_file());
+    assert!(file_dist.join("en.html").is_file());
+    assert!(file_dist.join("en/support.html").is_file());
+    assert!(file_dist.join("404.html").is_file());
+    assert!(file_dist.join("en/404.html").is_file());
+    assert!(
+        fs::read_to_string(file_dist.join("404.html"))
+            .unwrap()
+            .contains(r#"<html lang="el">"#)
+    );
+    assert!(
+        fs::read_to_string(file_dist.join("en/404.html"))
+            .unwrap()
+            .contains(r#"<html lang="en">"#)
+    );
+    assert!(!file_dist.join("support/index.html").exists());
+    let en_sup_file_html = fs::read_to_string(file_dist.join("en/support.html")).unwrap();
+    assert!(
+        en_sup_file_html.contains(r#"<link rel="canonical" href="https://pages.example.com/en/support">"#),
+        "got: {en_sup_file_html}"
+    );
+
+    // 2. `trailing_slash: always` + default `directory` style: links, canonicals, hreflang, sitemap, and files all agree.
+    write_file(
+        root,
+        "config/stoke.yaml",
+        r#"
+trailing_slash: always
+sites:
+  - handle: el
+    name: Ελληνικά
+    locale: el
+    url_prefix: /
+    url: https://pages.example.com
+    default: true
+  - handle: en
+    name: English
+    locale: en
+    url_prefix: /en
+    url: https://pages.example.com
+    fallback_site: el
+"#,
+    );
+    let cfg_always =
+        stoke_core::config::StokeConfig::load_from_file_or_default(root.join("config/stoke.yaml"))
+            .unwrap();
+    let state_always = AppState::from_config(root, cfg_always);
+    let dir_dist = dist_dir.path().join("dist-dir");
+    let report_dir = StaticExporter::new(
+        state_always.content_store.load(),
+        Arc::clone(&state_always.templates),
+        Arc::clone(&state_always.site_router),
+        Arc::clone(&state_always.config),
+        &dir_dist,
+    )
+    .with_options(StaticExportOptions::default().with_clean(true).with_workspace_root(root))
+    .export()
+    .await
+    .expect("directory-style export with trailing_slash: always should succeed");
+    assert!(
+        report_dir.broken_links.is_empty(),
+        "unexpected broken links with trailing_slash: always: {:#?}",
+        report_dir.broken_links
+    );
+    assert!(dir_dist.join("support/index.html").is_file());
+    assert!(dir_dist.join("en/index.html").is_file());
+    assert!(dir_dist.join("en/support/index.html").is_file());
+
+    let en_sup_dir_html = fs::read_to_string(dir_dist.join("en/support/index.html")).unwrap();
+    assert!(
+        en_sup_dir_html.contains(r#"<link rel="canonical" href="https://pages.example.com/en/support/">"#),
+        "expected trailing-slash canonical: {en_sup_dir_html}"
+    );
+    assert!(
+        en_sup_dir_html.contains(r#"href="https://pages.example.com/support/""#),
+        "expected trailing-slash hreflang: {en_sup_dir_html}"
+    );
+    assert!(
+        en_sup_dir_html.contains(r#"href="/en/support/""#),
+        "expected trailing-slash entry.uri / translations link: {en_sup_dir_html}"
+    );
+
+    let sitemap = fs::read_to_string(dir_dist.join("sitemap.xml")).unwrap();
+    assert!(
+        sitemap.contains("<loc>https://pages.example.com/support/</loc>")
+            && sitemap.contains("<loc>https://pages.example.com/en/</loc>")
+            && sitemap.contains("<loc>https://pages.example.com/en/support/</loc>"),
+        "expected trailing-slash sitemap locs: {sitemap}"
     );
 }

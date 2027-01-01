@@ -508,6 +508,8 @@ impl AssetMetaReviewSink for SqlAssetMetaReviewSink {
                         "source": "mcp",
                         "actorId": request.actor_id,
                         "alt": request.alt,
+                        "altBySite": request.alt_by_site,
+                        "site": request.site,
                         "caption": request.caption,
                         "credit": request.credit,
                         "focalPoint": request.focal_point,

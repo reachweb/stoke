@@ -10,8 +10,8 @@ use stoke_core::schema::EntryStatus;
 use stoke_core::store::{ContentGraph, MAX_LINEAGE_HOPS};
 
 use super::{
-    collection_allows_site, entry_is_seo_noindex, entry_seo_canonical, join_site_page_url,
-    normalize_bcp47_locale,
+    collection_allows_site, entry_is_seo_noindex, entry_seo_canonical,
+    join_site_page_url_with_mode, normalize_bcp47_locale,
 };
 
 #[derive(Debug, Clone)]
@@ -85,7 +85,7 @@ pub(crate) fn is_entry_indexable_for_cluster(
         return None;
     }
     let uri = entry.uri.as_deref().filter(|u| !u.trim().is_empty())?;
-    let self_url = join_site_page_url(site, uri);
+    let self_url = join_site_page_url_with_mode(site, uri, graph.config.trailing_slash);
 
     // Exclude entries with a valid `seo_canonical` pointing to a different URL.
     if let Some(override_url) = entry_seo_canonical(entry)
@@ -225,4 +225,329 @@ pub(crate) fn build_hreflang_links(
     }
 
     links
+}
+
+/// Template-facing translation link returned by `entry.translations` and `translations()`.
+#[derive(Debug, Clone)]
+pub(crate) struct ResolvedTranslation {
+    pub(crate) site: String,
+    pub(crate) locale: String,
+    pub(crate) name: String,
+    pub(crate) uri: String,
+    pub(crate) local_uri: String,
+    pub(crate) url: String,
+    pub(crate) is_current: bool,
+    pub(crate) is_default: bool,
+    pub(crate) is_fallback: bool,
+    pub(crate) exists: bool,
+    pub(crate) id: Option<String>,
+    pub(crate) slug: Option<String>,
+    pub(crate) title: Option<String>,
+    pub(crate) status: Option<EntryStatus>,
+}
+
+impl ResolvedTranslation {
+    pub(crate) fn into_minijinja_value(self) -> minijinja::Value {
+        use minijinja::Value;
+        Value::from_iter([
+            ("site".to_owned(), Value::from(self.site)),
+            ("locale".to_owned(), Value::from(self.locale)),
+            ("name".to_owned(), Value::from(self.name)),
+            ("uri".to_owned(), Value::from(self.uri)),
+            ("local_uri".to_owned(), Value::from(self.local_uri)),
+            ("url".to_owned(), Value::from(self.url)),
+            ("is_current".to_owned(), Value::from(self.is_current)),
+            ("is_default".to_owned(), Value::from(self.is_default)),
+            ("is_fallback".to_owned(), Value::from(self.is_fallback)),
+            ("exists".to_owned(), Value::from(self.exists)),
+            (
+                "id".to_owned(),
+                self.id.map(Value::from).unwrap_or_else(|| Value::from(())),
+            ),
+            (
+                "slug".to_owned(),
+                self.slug
+                    .map(Value::from)
+                    .unwrap_or_else(|| Value::from(())),
+            ),
+            (
+                "title".to_owned(),
+                self.title
+                    .map(Value::from)
+                    .unwrap_or_else(|| Value::from(())),
+            ),
+            (
+                "status".to_owned(),
+                self.status
+                    .map(Value::from_serialize)
+                    .unwrap_or_else(|| Value::from(())),
+            ),
+        ])
+    }
+}
+
+fn site_home_fallback(
+    graph: &ContentGraph,
+    site: &SiteConfig,
+    active_site: &str,
+) -> ResolvedTranslation {
+    ResolvedTranslation {
+        site: site.handle.clone(),
+        locale: normalize_bcp47_locale(&site.locale),
+        name: site.name.clone(),
+        uri: graph.public_uri_for_site(&site.handle, "/"),
+        local_uri: "/".to_owned(),
+        url: join_site_page_url_with_mode(site, "/", graph.config.trailing_slash),
+        is_current: site.handle == active_site,
+        is_default: site.default,
+        is_fallback: true,
+        exists: false,
+        id: None,
+        slug: None,
+        title: Some(site.name.clone()),
+        status: None,
+    }
+}
+
+/// Collects visible sibling translations for `entry` in configured `config.sites` order.
+pub(crate) fn collect_entry_translations(
+    graph: &ContentGraph,
+    entry: &Entry,
+    active_site: &str,
+    include_drafts: bool,
+    now: DateTime<Utc>,
+    fallback_home: bool,
+) -> Vec<ResolvedTranslation> {
+    let target_cluster = cluster_root_key(graph, entry);
+    let mut by_site: HashMap<&str, &Arc<Entry>> = HashMap::new();
+
+    // `origin_id` clusters cannot cross collections, so scanning only `entry.collection` avoids
+    // full-graph O(N) traversals on multi-collection workspaces.
+    let candidates: Box<dyn Iterator<Item = &Arc<Entry>> + '_> =
+        if let Some(col_ids) = graph.entries_by_collection.get(&entry.collection) {
+            Box::new(col_ids.iter().filter_map(|id| graph.entries_by_id.get(id)))
+        } else {
+            Box::new(graph.entries_by_id.values())
+        };
+
+    for candidate in candidates {
+        if cluster_root_key(graph, candidate) != target_cluster {
+            continue;
+        }
+        if graph.config.site(&candidate.site).is_none() {
+            continue;
+        }
+        if let Some(col) = graph.collections.get(&candidate.collection)
+            && !collection_allows_site(col, &candidate.site)
+        {
+            continue;
+        }
+        if !crate::router::is_entry_visible(candidate, include_drafts, now) {
+            continue;
+        }
+        if candidate
+            .uri
+            .as_deref()
+            .is_none_or(|u| u.trim().is_empty())
+        {
+            continue;
+        }
+        by_site
+            .entry(candidate.site.as_str())
+            .and_modify(|existing| {
+                if candidate.id < existing.id {
+                    *existing = candidate;
+                }
+            })
+            .or_insert(candidate);
+    }
+
+    let mut out = Vec::with_capacity(graph.config.sites.len());
+    for site in &graph.config.sites {
+        if let Some(member) = by_site.get(site.handle.as_str()) {
+            let local_uri = member.uri.clone().unwrap_or_else(|| "/".to_owned());
+            let uri = graph.public_uri_for_site(&site.handle, &local_uri);
+            let url = join_site_page_url_with_mode(site, &local_uri, graph.config.trailing_slash);
+            let title = match graph.resolve_entry_field(member, "title") {
+                stoke_core::schema::FieldValue::String(s) if !s.is_empty() => Some(s),
+                _ => None,
+            };
+            out.push(ResolvedTranslation {
+                site: site.handle.clone(),
+                locale: normalize_bcp47_locale(&site.locale),
+                name: site.name.clone(),
+                uri,
+                local_uri,
+                url,
+                is_current: site.handle == active_site,
+                is_default: site.default,
+                is_fallback: false,
+                exists: true,
+                id: Some(member.id.clone()),
+                slug: Some(member.slug.clone()),
+                title,
+                status: Some(member.status),
+            });
+        } else if fallback_home {
+            out.push(site_home_fallback(graph, site, active_site));
+        }
+    }
+    out
+}
+
+/// Collects matching taxonomy term URLs across configured sites (matched by slug).
+pub(crate) fn collect_term_translations(
+    graph: &ContentGraph,
+    taxonomy_handle: &str,
+    term_slug: &str,
+    active_site: &str,
+    fallback_home: bool,
+) -> Vec<ResolvedTranslation> {
+    let Some(tax) = graph.taxonomies.get(taxonomy_handle) else {
+        return Vec::new();
+    };
+    let mut out = Vec::with_capacity(graph.config.sites.len());
+    for site in &graph.config.sites {
+        let allowed = tax.sites.is_empty() || tax.sites.iter().any(|s| s == &site.handle);
+        let matched_term = if allowed {
+            // Only link sites that define this term directly (matching `StaticExporter` routes)
+            // using O(1) deterministic `term_by_slug`; sites without a local term fall back to
+            // `site_home_fallback` when `fallback_home` is enabled.
+            graph.term_by_slug(taxonomy_handle, &site.handle, term_slug)
+        } else {
+            None
+        };
+
+        if let Some(term) = matched_term {
+            let local_uri = term.uri.clone().unwrap_or_else(|| {
+                stoke_core::store::graph::normalize_uri(&format!(
+                    "/{taxonomy_handle}/{}",
+                    term.slug.trim_matches('/')
+                ))
+            });
+            let uri = graph.public_uri_for_site(&site.handle, &local_uri);
+            let url = join_site_page_url_with_mode(site, &local_uri, graph.config.trailing_slash);
+            out.push(ResolvedTranslation {
+                site: site.handle.clone(),
+                locale: normalize_bcp47_locale(&site.locale),
+                name: site.name.clone(),
+                uri,
+                local_uri,
+                url,
+                is_current: site.handle == active_site,
+                is_default: site.default,
+                is_fallback: false,
+                exists: true,
+                id: Some(term.id.clone()),
+                slug: Some(term.slug.clone()),
+                title: Some(term.title.clone()),
+                status: None,
+            });
+        } else if fallback_home {
+            out.push(site_home_fallback(graph, site, active_site));
+        }
+    }
+    out
+}
+
+/// Collects collection archive URLs across sites that allow `collection_handle`.
+pub(crate) fn collect_collection_archive_translations(
+    graph: &ContentGraph,
+    collection_handle: &str,
+    active_site: &str,
+    fallback_home: bool,
+) -> Vec<ResolvedTranslation> {
+    let Some(col) = graph.collections.get(collection_handle) else {
+        return Vec::new();
+    };
+    let local_uri = col
+        .route
+        .as_deref()
+        .and_then(super::static_prefix_before_placeholder)
+        .unwrap_or_else(|| format!("/{collection_handle}"));
+
+    let mut out = Vec::with_capacity(graph.config.sites.len());
+    for site in &graph.config.sites {
+        if collection_allows_site(col, &site.handle) {
+            out.push(ResolvedTranslation {
+                site: site.handle.clone(),
+                locale: normalize_bcp47_locale(&site.locale),
+                name: site.name.clone(),
+                uri: graph.public_uri_for_site(&site.handle, &local_uri),
+                local_uri: local_uri.clone(),
+                url: join_site_page_url_with_mode(site, &local_uri, graph.config.trailing_slash),
+                is_current: site.handle == active_site,
+                is_default: site.default,
+                is_fallback: false,
+                exists: true,
+                id: None,
+                slug: None,
+                title: Some(col.title.clone()),
+                status: None,
+            });
+        } else if fallback_home {
+            out.push(site_home_fallback(graph, site, active_site));
+        }
+    }
+    out
+}
+
+/// Collects taxonomy index URLs across sites that allow `taxonomy_handle`.
+pub(crate) fn collect_taxonomy_index_translations(
+    graph: &ContentGraph,
+    taxonomy_handle: &str,
+    active_site: &str,
+    fallback_home: bool,
+) -> Vec<ResolvedTranslation> {
+    let Some(tax) = graph.taxonomies.get(taxonomy_handle) else {
+        return Vec::new();
+    };
+    let local_uri = tax
+        .route
+        .as_deref()
+        .and_then(|pattern| {
+            let expanded = pattern.replace("{taxonomy}", &tax.handle);
+            super::static_prefix_before_placeholder(&expanded)
+        })
+        .unwrap_or_else(|| format!("/{taxonomy_handle}"));
+
+    let mut out = Vec::with_capacity(graph.config.sites.len());
+    for site in &graph.config.sites {
+        let allowed = tax.sites.is_empty() || tax.sites.iter().any(|s| s == &site.handle);
+        if allowed {
+            out.push(ResolvedTranslation {
+                site: site.handle.clone(),
+                locale: normalize_bcp47_locale(&site.locale),
+                name: site.name.clone(),
+                uri: graph.public_uri_for_site(&site.handle, &local_uri),
+                local_uri: local_uri.clone(),
+                url: join_site_page_url_with_mode(site, &local_uri, graph.config.trailing_slash),
+                is_current: site.handle == active_site,
+                is_default: site.default,
+                is_fallback: false,
+                exists: true,
+                id: None,
+                slug: None,
+                title: Some(tax.title.clone()),
+                status: None,
+            });
+        } else if fallback_home {
+            out.push(site_home_fallback(graph, site, active_site));
+        }
+    }
+    out
+}
+
+/// Emits site homepage links for every configured site (used by `translations(fallback='home')`
+/// on error or non-localized pages).
+pub(crate) fn collect_site_home_translations(
+    graph: &ContentGraph,
+    active_site: &str,
+) -> Vec<ResolvedTranslation> {
+    graph
+        .config
+        .sites
+        .iter()
+        .map(|site| site_home_fallback(graph, site, active_site))
+        .collect()
 }

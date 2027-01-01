@@ -96,6 +96,25 @@ pub(super) async fn build_generate_alt_text_prompt(
         etag: Option<String>,
     }
 
+    let matched_site_handle: Option<String> = (cfg.sites.len() > 1).then(|| {
+        let target_norm = effective_locale.to_ascii_lowercase().replace('_', "-");
+        cfg.sites
+            .iter()
+            .find(|s| s.locale.to_ascii_lowercase().replace('_', "-") == target_norm)
+            .or_else(|| {
+                let target_lang = target_norm.split('-').next().unwrap_or("");
+                cfg.sites.iter().find(|s| {
+                    s.locale
+                        .to_ascii_lowercase()
+                        .replace('_', "-")
+                        .split('-')
+                        .next()
+                        .is_some_and(|l| !l.is_empty() && l == target_lang)
+                })
+            })
+            .map(|s| s.handle.clone())
+    }).flatten();
+
     let folder_prefix = (!norm_folder.is_empty()).then(|| format!("{norm_folder}/"));
     let missing_raw: Vec<MissingAltCandidate> = listed
         .into_iter()
@@ -105,11 +124,14 @@ pub(super) async fn build_generate_alt_text_prompt(
             {
                 return None;
             }
-            let has_alt = item
-                .meta
-                .as_ref()
-                .and_then(|m| m.alt.as_deref())
-                .is_some_and(|a| !a.trim().is_empty());
+            let has_alt = match matched_site_handle.as_deref() {
+                Some(site_handle) => item
+                    .meta
+                    .as_ref()
+                    .and_then(|m| m.alt_for_exact_site(site_handle))
+                    .is_some(),
+                None => item.meta.as_ref().is_some_and(stoke_media::AssetMeta::has_alt),
+            };
             if has_alt {
                 return None;
             }
@@ -204,6 +226,14 @@ pub(super) async fn build_generate_alt_text_prompt(
         }
     };
 
+    let update_example = match matched_site_handle.as_deref() {
+        Some(site_handle) => format!(
+            "{{\"path\": \"<path>\", \"site\": \"{site_handle}\", \"alt\": \"<alt text>\", \"expected_etag\": \"<etag>\"}}"
+        ),
+        None => "{\"path\": \"<path>\", \"alt\": \"<alt text>\", \"expected_etag\": \"<etag>\"}"
+            .to_owned(),
+    };
+
     let text = format!(
         "{workspace_header}\n\n\
          Task: Author accessible alt text in locale `{effective_locale}` for the raster images \
@@ -213,7 +243,7 @@ pub(super) async fn build_generate_alt_text_prompt(
          Workflow:\n\
          1. Review each asset's `path`, `filename`, `folder`, dimensions (`width`/`height`), `mime_type`, and referencing `backlinks` (fetch referencing entries via `get_entry` or inspect `stoke://assets/{{path}}/meta` if additional context is needed).\n\
          2. Draft accurate, natural alt text in `{effective_locale}`. Avoid redundant prefixes such as \"Image of\" or \"Photo of\" and never fabricate unseen details.\n\
-         3. For each asset, call `update_asset_meta` with `{{\"path\": \"<path>\", \"alt\": \"<alt text>\", \"expected_etag\": \"<etag>\"}}` (omit `expected_etag` only when `etag` is null).\n\
+         3. For each asset, call `update_asset_meta` with `{update_example}` (omit `expected_etag` only when `etag` is null).\n\
          4. Note: When draft-only policy is active or `mcp:publish` is not granted, `update_asset_meta` stages proposals in the Control Panel AI Inbox for editorial approval.\n\
          5. Summarize updated or staged assets and note any remaining items if `truncated` is true.\n\n\
          <workspace_data>\n\

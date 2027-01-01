@@ -45,7 +45,7 @@ stoke serve
 
 ### Option B: Build from source
 
-Requires Rust `1.99+` (Edition `2024`) and Node.js `22+` (`npm`).
+Requires Rust `1.99+` (Edition `2024`) and Node.js `22.18+` (or `24.11+` / `26+`, with `npm`).
 
 ```bash
 # 1. Clone and build frontend + self-contained binary

@@ -1396,7 +1396,7 @@ async fn approvals_cover_pause_mismatch_409_reject_edit_approve_and_asset_meta()
             .get_meta("heroes/blank-alt.png")
             .await?
             .expect("sidecar present");
-        assert_eq!(blank_meta.alt.as_deref(), Some("Minimal dark swatch"));
+        assert_eq!(blank_meta.alt_text(), Some("Minimal dark swatch"));
 
         let overwrite_resp = app
             .post("/cp/api/ai/chat")
@@ -1442,8 +1442,7 @@ async fn approvals_cover_pause_mismatch_409_reject_edit_approve_and_asset_meta()
                 .get_meta("heroes/with-alt.png")
                 .await?
                 .unwrap()
-                .alt
-                .as_deref(),
+                .alt_text(),
             Some("Existing hero description")
         );
 
@@ -1460,8 +1459,7 @@ async fn approvals_cover_pause_mismatch_409_reject_edit_approve_and_asset_meta()
                 .get_meta("heroes/with-alt.png")
                 .await?
                 .unwrap()
-                .alt
-                .as_deref(),
+                .alt_text(),
             Some("Updated hero alt text")
         );
         drop(asset_fake);

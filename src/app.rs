@@ -1009,6 +1009,12 @@ pub fn configure_with_root(root_dir: impl Into<PathBuf>) -> ApplicationBuilder {
             middleware
                 .remove::<laravel::http::middleware::SecurityHeaders>()
                 .prepend(
+                    crate::http::middleware::response_optimization::ResponseOptimizationMiddleware::with_mcp_path(
+                        cp_prefix,
+                        &active_stoke.mcp.http_path,
+                    ),
+                )
+                .prepend(
                     StokeSecurityHeaders::from_config_with_reverb_public_url(
                         cp_prefix,
                         config,

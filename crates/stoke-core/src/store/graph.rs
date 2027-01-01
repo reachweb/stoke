@@ -627,12 +627,18 @@ impl ContentGraph {
         }
 
         let field_def = self.resolved_field_for_entry(entry, field_handle);
-        let (localizable, default_val) = match field_def {
-            Some(f) => (f.localizable, f.default),
+        let (localizable, default_val) = match &field_def {
+            Some(f) => (f.localizable, f.default.clone()),
             None => (field_handle == "title", None),
         };
 
         if !localizable {
+            if let Some(ref f) = field_def
+                && entry.origin_id.is_some()
+                && self.field_has_nested_localizable(f)
+            {
+                return self.resolve_partially_localizable_field(entry, f);
+            }
             // Walk origin_id chain to root origin (cycle-safe, max 16 hops).
             let root = self.walk_to_root_origin(entry);
             if let Some(val) = root.data.get(field_handle) {
@@ -698,6 +704,622 @@ impl ContentGraph {
         }
 
         None
+    }
+
+    /// Returns the public site-prefixed URI for a site-local path (e.g. `("/en", "/")` -> `"/en"`,
+    /// `("/en", "/support")` -> `"/en/support"`, or `"/en/"` / `"/en/support/"` when
+    /// `trailing_slash: always`).
+    ///
+    /// Idempotent when `local_uri` already carries the site's `url_prefix`.
+    #[must_use]
+    pub fn public_uri_for_site(&self, site_handle: &str, local_uri: &str) -> String {
+        let prefix = self
+            .config
+            .site(site_handle)
+            .map_or("/", |s| s.url_prefix.as_str());
+        let prefixed = prefix_site_url_path(prefix, local_uri);
+        apply_trailing_slash(&prefixed, self.config.trailing_slash)
+    }
+
+    /// Returns the public site-prefixed URI for `entry`, if routed.
+    #[must_use]
+    pub fn public_entry_uri(&self, entry: &Entry) -> Option<String> {
+        entry
+            .uri
+            .as_deref()
+            .map(|uri| self.public_uri_for_site(&entry.site, uri))
+    }
+
+    /// Returns `true` when `field` is a `group`, `replicator`, or `aesop` container containing at
+    /// least one nested `localizable: true` field.
+    #[must_use]
+    pub fn field_has_nested_localizable(&self, field: &FieldDefinition) -> bool {
+        field.has_nested_localizable_with_resolved(
+            &self.fieldsets,
+            &self.blocks,
+            Some(&self.resolved_blueprints),
+        )
+    }
+
+    /// Returns `true` when `field` is directly `localizable: true` OR contains nested
+    /// `localizable: true` child/block fields.
+    #[must_use]
+    pub fn field_is_effectively_localizable(&self, field: &FieldDefinition) -> bool {
+        field.localizable || self.field_has_nested_localizable(field)
+    }
+
+    /// Strips non-localizable overrides from `val` for a localized entry save.
+    ///
+    /// Returns `None` when the field has no localizable overrides left and should be omitted from
+    /// the localized entry's frontmatter. Undeclared keys inside partially-localizable containers
+    /// are preserved so downstream `unknown_field` validation rejects typos rather than silently
+    /// discarding user edits.
+    #[must_use]
+    pub fn strip_non_localizable_override(
+        &self,
+        field: &FieldDefinition,
+        val: &FieldValue,
+    ) -> Option<FieldValue> {
+        self.strip_non_localizable_override_inner(field, val, 0)
+    }
+
+    fn strip_non_localizable_override_inner(
+        &self,
+        field: &FieldDefinition,
+        val: &FieldValue,
+        depth: usize,
+    ) -> Option<FieldValue> {
+        if field.localizable || (depth == 0 && field.handle == "slug") {
+            return Some(val.clone());
+        }
+        if depth >= MAX_NESTING_DEPTH || !self.field_has_nested_localizable(field) {
+            return None;
+        }
+
+        match (field.field_type, val) {
+            (FieldType::Group, FieldValue::Map(map)) => {
+                let children = field.resolve_group_children(&self.fieldsets, &self.blocks);
+                let child_map: HashMap<&str, &FieldDefinition> = children
+                    .iter()
+                    .map(|c| (c.handle.as_str(), c))
+                    .collect();
+                let mut out = IndexMap::new();
+                for (k, child_val) in map {
+                    if let Some(child) = child_map.get(k.as_str()) {
+                        if let Some(kept) =
+                            self.strip_non_localizable_override_inner(child, child_val, depth + 1)
+                        {
+                            out.insert(k.clone(), kept);
+                        }
+                    } else {
+                        // Preserve undeclared keys so `unknown_field` validation rejects typos.
+                        out.insert(k.clone(), child_val.clone());
+                    }
+                }
+                if out.is_empty() {
+                    None
+                } else {
+                    Some(FieldValue::Map(out))
+                }
+            }
+            (FieldType::Replicator, FieldValue::Replicator(blocks)) => {
+                let mut kept_blocks = Vec::new();
+                for block in blocks {
+                    let Some(stripped_values) =
+                        self.strip_block_non_localizable(&block.block_type, &block.values, depth + 1)
+                    else {
+                        continue;
+                    };
+                    kept_blocks.push(crate::schema::ReplicatorBlock {
+                        id: block.id.clone(),
+                        block_type: block.block_type.clone(),
+                        // `enabled` is non-localizable (always taken from origin at runtime);
+                        // normalize to `true` so local `enabled: false` isn't silently stored.
+                        enabled: true,
+                        values: stripped_values,
+                    });
+                }
+                if kept_blocks.is_empty() {
+                    None
+                } else {
+                    Some(FieldValue::Replicator(kept_blocks))
+                }
+            }
+            (FieldType::Aesop, FieldValue::Aesop(nodes)) => {
+                let mut kept_nodes = Vec::new();
+                for node in nodes {
+                    if let crate::schema::AesopNode::Set {
+                        id,
+                        block_type,
+                        values,
+                        ..
+                    } = node
+                        && let Some(stripped_values) =
+                            self.strip_block_non_localizable(block_type, values, depth + 1)
+                    {
+                        kept_nodes.push(crate::schema::AesopNode::Set {
+                            id: id.clone(),
+                            block_type: block_type.clone(),
+                            enabled: true,
+                            values: stripped_values,
+                        });
+                    }
+                }
+                if kept_nodes.is_empty() {
+                    None
+                } else {
+                    Some(FieldValue::Aesop(kept_nodes))
+                }
+            }
+            _ => None,
+        }
+    }
+
+    fn strip_block_non_localizable(
+        &self,
+        block_type: &str,
+        values: &IndexMap<String, FieldValue>,
+        depth: usize,
+    ) -> Option<IndexMap<String, FieldValue>> {
+        let Some(block_bp) = self.blocks.get(block_type) else {
+            return (!values.is_empty()).then(|| values.clone());
+        };
+        let resolved = self.resolved_fields_for_blueprint(block_bp)?;
+        let field_map: HashMap<&str, &FieldDefinition> = resolved
+            .iter()
+            .map(|rf| (rf.field.handle.as_str(), &rf.field))
+            .collect();
+        let mut out = IndexMap::new();
+        for (k, child_val) in values {
+            if let Some(def) = field_map.get(k.as_str()) {
+                if let Some(kept) = self.strip_non_localizable_override_inner(def, child_val, depth)
+                {
+                    out.insert(k.clone(), kept);
+                }
+            } else {
+                // Preserve undeclared keys so `unknown_field` validation rejects typos.
+                out.insert(k.clone(), child_val.clone());
+            }
+        }
+        if out.is_empty() { None } else { Some(out) }
+    }
+
+    /// Collects the lineage chain starting at `entry` down to (and including) its root origin,
+    /// with cycle protection (`MAX_LINEAGE_HOPS`).
+    fn collect_lineage_chain<'a>(&'a self, entry: &'a Entry) -> Vec<&'a Entry> {
+        let mut chain = Vec::new();
+        let mut visited: HashSet<&str> = HashSet::new();
+        let mut current = entry;
+        visited.insert(current.id.as_str());
+        chain.push(current);
+
+        for _ in 0..MAX_LINEAGE_HOPS {
+            let Some(oid) = current.origin_id.as_deref() else {
+                break;
+            };
+            if !visited.insert(oid) {
+                break;
+            }
+            let Some(parent) = self.entries_by_id.get(oid) else {
+                break;
+            };
+            current = parent.as_ref();
+            chain.push(current);
+        }
+
+        chain
+    }
+
+    fn resolve_partially_localizable_field(
+        &self,
+        entry: &Entry,
+        field: &FieldDefinition,
+    ) -> FieldValue {
+        self.resolve_partially_localizable_field_with_options(entry, field, false)
+    }
+
+    fn resolve_partially_localizable_field_with_options(
+        &self,
+        entry: &Entry,
+        field: &FieldDefinition,
+        preserve_unknown_locals: bool,
+    ) -> FieldValue {
+        let chain = self.collect_lineage_chain(entry);
+        let Some((&root, local_chain)) = chain.split_last() else {
+            return field.default.clone().unwrap_or(FieldValue::Null);
+        };
+        let root_val = root.data.get(&field.handle);
+        let local_vals: Vec<Option<&FieldValue>> = local_chain
+            .iter()
+            .map(|e| e.data.get(&field.handle))
+            .collect();
+        self.merge_partially_localizable_value(
+            field,
+            root_val,
+            &local_vals,
+            0,
+            preserve_unknown_locals,
+        )
+        .unwrap_or_else(|| field.default.clone().unwrap_or(FieldValue::Null))
+    }
+
+    fn merge_partially_localizable_value(
+        &self,
+        field: &FieldDefinition,
+        root_val: Option<&FieldValue>,
+        local_vals: &[Option<&FieldValue>],
+        depth: usize,
+        preserve_unknown_locals: bool,
+    ) -> Option<FieldValue> {
+        if field.localizable {
+            if let Some(val) = local_vals.iter().flatten().next() {
+                return Some((*val).clone());
+            }
+            return root_val.cloned().or_else(|| field.default.clone());
+        }
+        if depth >= MAX_NESTING_DEPTH || !self.field_has_nested_localizable(field) {
+            return root_val.cloned().or_else(|| field.default.clone());
+        }
+
+        match field.field_type {
+            FieldType::Group => {
+                let root_map = match root_val {
+                    Some(FieldValue::Map(m)) => Some(m),
+                    _ => None,
+                };
+                let local_maps: Vec<Option<&IndexMap<String, FieldValue>>> = local_vals
+                    .iter()
+                    .map(|opt| match opt {
+                        Some(FieldValue::Map(m)) => Some(m),
+                        _ => None,
+                    })
+                    .collect();
+
+                if root_map.is_none() && local_maps.iter().all(Option::is_none) {
+                    return field.default.clone();
+                }
+
+                let children = field.resolve_group_children(&self.fieldsets, &self.blocks);
+                let declared: HashSet<&str> = children.iter().map(|c| c.handle.as_str()).collect();
+                let mut merged = IndexMap::new();
+                for child in &children {
+                    let child_root = root_map.and_then(|m| m.get(&child.handle));
+                    let child_locals: Vec<Option<&FieldValue>> = local_maps
+                        .iter()
+                        .map(|m| m.and_then(|map| map.get(&child.handle)))
+                        .collect();
+                    if let Some(v) = self.merge_partially_localizable_value(
+                        child,
+                        child_root,
+                        &child_locals,
+                        depth + 1,
+                        preserve_unknown_locals,
+                    ) {
+                        merged.insert(child.handle.clone(), v);
+                    }
+                }
+                // Preserve any undeclared root keys (e.g. legacy keys not yet in blueprint).
+                if let Some(rmap) = root_map {
+                    for (k, v) in rmap {
+                        if !merged.contains_key(k) {
+                            merged.insert(k.clone(), v.clone());
+                        }
+                    }
+                }
+                // During validation, preserve undeclared local keys on the leaf entry so
+                // `unknown_field` validation rejects typos inside partially-localizable groups.
+                if preserve_unknown_locals
+                    && let Some(Some(leaf_map)) = local_maps.first()
+                {
+                    for (k, v) in *leaf_map {
+                        if !declared.contains(k.as_str()) && !merged.contains_key(k) {
+                            merged.insert(k.clone(), v.clone());
+                        }
+                    }
+                }
+                Some(FieldValue::Map(merged))
+            }
+            FieldType::Replicator => {
+                let Some(FieldValue::Replicator(root_blocks)) = root_val else {
+                    return root_val.cloned().or_else(|| field.default.clone());
+                };
+                let local_block_lists: Vec<Option<&[crate::schema::ReplicatorBlock]>> = local_vals
+                    .iter()
+                    .map(|opt| match opt {
+                        Some(FieldValue::Replicator(blocks)) => Some(blocks.as_slice()),
+                        _ => None,
+                    })
+                    .collect();
+
+                let mut merged_blocks = Vec::with_capacity(root_blocks.len());
+                for root_block in root_blocks {
+                    let matching_local_blocks: Vec<Option<&IndexMap<String, FieldValue>>> =
+                        local_block_lists
+                            .iter()
+                            .map(|list| {
+                                list.and_then(|blocks| {
+                                    blocks
+                                        .iter()
+                                        .find(|b| {
+                                            b.id == root_block.id
+                                                && b.block_type == root_block.block_type
+                                        })
+                                        .map(|b| &b.values)
+                                })
+                            })
+                            .collect();
+                    let merged_values = self.merge_block_values(
+                        &root_block.block_type,
+                        &root_block.values,
+                        &matching_local_blocks,
+                        depth + 1,
+                        preserve_unknown_locals,
+                    );
+                    merged_blocks.push(crate::schema::ReplicatorBlock {
+                        id: root_block.id.clone(),
+                        block_type: root_block.block_type.clone(),
+                        enabled: root_block.enabled,
+                        values: merged_values,
+                    });
+                }
+                Some(FieldValue::Replicator(merged_blocks))
+            }
+            FieldType::Aesop => {
+                let Some(FieldValue::Aesop(root_nodes)) = root_val else {
+                    return root_val.cloned().or_else(|| field.default.clone());
+                };
+                let local_node_lists: Vec<Option<&[crate::schema::AesopNode]>> = local_vals
+                    .iter()
+                    .map(|opt| match opt {
+                        Some(FieldValue::Aesop(nodes)) => Some(nodes.as_slice()),
+                        _ => None,
+                    })
+                    .collect();
+
+                let mut merged_nodes = Vec::with_capacity(root_nodes.len());
+                for node in root_nodes {
+                    match node {
+                        crate::schema::AesopNode::Set {
+                            id: root_id,
+                            block_type: root_block_type,
+                            enabled: root_enabled,
+                            values: root_values,
+                        } => {
+                            let matching_local_blocks: Vec<Option<&IndexMap<String, FieldValue>>> =
+                                local_node_lists
+                                    .iter()
+                                    .map(|list| {
+                                        list.and_then(|nodes| {
+                                            nodes.iter().find_map(|n| match n {
+                                                crate::schema::AesopNode::Set {
+                                                    id,
+                                                    block_type,
+                                                    values,
+                                                    ..
+                                                } if id == root_id
+                                                    && block_type == root_block_type =>
+                                                {
+                                                    Some(values)
+                                                }
+                                                _ => None,
+                                            })
+                                        })
+                                    })
+                                    .collect();
+                            let merged_values = self.merge_block_values(
+                                root_block_type,
+                                root_values,
+                                &matching_local_blocks,
+                                depth + 1,
+                                preserve_unknown_locals,
+                            );
+                            merged_nodes.push(crate::schema::AesopNode::Set {
+                                id: root_id.clone(),
+                                block_type: root_block_type.clone(),
+                                enabled: *root_enabled,
+                                values: merged_values,
+                            });
+                        }
+                        other => merged_nodes.push(other.clone()),
+                    }
+                }
+                Some(FieldValue::Aesop(merged_nodes))
+            }
+            _ => root_val.cloned().or_else(|| field.default.clone()),
+        }
+    }
+
+    fn merge_block_values(
+        &self,
+        block_type: &str,
+        root_values: &IndexMap<String, FieldValue>,
+        local_block_values: &[Option<&IndexMap<String, FieldValue>>],
+        depth: usize,
+        preserve_unknown_locals: bool,
+    ) -> IndexMap<String, FieldValue> {
+        let Some(block_bp) = self.blocks.get(block_type) else {
+            return root_values.clone();
+        };
+        let Some(resolved) = self.resolved_fields_for_blueprint(block_bp) else {
+            return root_values.clone();
+        };
+
+        let declared: HashSet<&str> = resolved.iter().map(|rf| rf.field.handle.as_str()).collect();
+        let mut merged = IndexMap::with_capacity(root_values.len().max(resolved.len()));
+        for rf in resolved.iter() {
+            let child_root = root_values.get(&rf.field.handle);
+            let child_locals: Vec<Option<&FieldValue>> = local_block_values
+                .iter()
+                .map(|m| m.and_then(|map| map.get(&rf.field.handle)))
+                .collect();
+            if let Some(v) = self.merge_partially_localizable_value(
+                &rf.field,
+                child_root,
+                &child_locals,
+                depth,
+                preserve_unknown_locals,
+            ) {
+                merged.insert(rf.field.handle.clone(), v);
+            }
+        }
+        for (k, v) in root_values {
+            if !merged.contains_key(k) {
+                merged.insert(k.clone(), v.clone());
+            }
+        }
+        if preserve_unknown_locals
+            && let Some(Some(leaf_map)) = local_block_values.first()
+        {
+            for (k, v) in *leaf_map {
+                if !declared.contains(k.as_str()) && !merged.contains_key(k) {
+                    merged.insert(k.clone(), v.clone());
+                }
+            }
+        }
+        merged
+    }
+
+    /// Returns deeply merged global field data for `(site, handle)` across
+    /// [`Self::global_fallback_chain`], or `None` when no site in the chain defines `handle`.
+    ///
+    /// Uses Blueprint field metadata (when registered) so `FieldType::Group` maps deep-merge
+    /// sibling keys while atomic map fields such as `FieldType::Link` (and `localizable: true`
+    /// groups) replace cleanly without leaking stale fallback keys.
+    #[must_use]
+    pub fn merged_global_data(
+        &self,
+        site: &str,
+        handle: &str,
+    ) -> Option<IndexMap<String, FieldValue>> {
+        let chain = self.global_fallback_chain(site);
+        let bp_fields = self.resolved_global_field_defs(handle);
+        let mut merged = IndexMap::new();
+        let mut found = false;
+        for candidate_site in chain.iter().rev() {
+            if let Some(g) = self.globals.get(&(candidate_site.clone(), handle.to_owned())) {
+                found = true;
+                self.merge_global_field_maps_with_schema(
+                    &mut merged,
+                    &g.data,
+                    bp_fields.as_deref(),
+                    0,
+                );
+            }
+        }
+        found.then_some(merged)
+    }
+
+    /// Walks `SiteConfig.fallback_site` starting at `site` and appends the configured default site
+    /// as a final fallback when `site` is a secondary site without a path to the default site.
+    ///
+    /// Used for global set inheritance and validation so secondary-site globals consistently inherit
+    /// default-site values both at render time and during `save_global` / `upsert_global` validation.
+    #[must_use]
+    pub fn global_fallback_chain(&self, site: &str) -> Vec<String> {
+        let mut chain = self.resolve_site_fallback_chain(site);
+        if let Some(default_site) = self.config.default_site()
+            && !chain.iter().any(|s| s == &default_site.handle)
+        {
+            chain.push(default_site.handle.clone());
+        }
+        chain
+    }
+
+    /// Builds an effective merged global data map for `global` by layering inherited values from
+    /// [`ContentGraph::global_fallback_chain`] beneath `global.data`.
+    ///
+    /// Uses Blueprint field metadata so non-localizable `FieldType::Group` maps merge sibling keys
+    /// while atomic map fields such as `FieldType::Link` (and `localizable: true` groups) replace
+    /// cleanly without leaking incompatible keys from fallback sites.
+    #[must_use]
+    pub fn build_effective_global_data(
+        &self,
+        global: &GlobalSet,
+    ) -> IndexMap<String, FieldValue> {
+        let chain = self.global_fallback_chain(&global.site);
+        if chain.len() <= 1 {
+            return global.data.clone();
+        }
+
+        let bp_fields = self
+            .blueprint_for_global(global)
+            .and_then(|bp| self.resolved_fields_for_blueprint(bp))
+            .map(|rfs| rfs.iter().map(|rf| rf.field.clone()).collect::<Vec<_>>());
+        let mut merged: IndexMap<String, FieldValue> = IndexMap::new();
+        for fallback_site in chain[1..].iter().rev() {
+            if let Some(fallback_global) = self
+                .globals
+                .get(&(fallback_site.clone(), global.handle.clone()))
+            {
+                self.merge_global_field_maps_with_schema(
+                    &mut merged,
+                    &fallback_global.data,
+                    bp_fields.as_deref(),
+                    0,
+                );
+            }
+        }
+        self.merge_global_field_maps_with_schema(
+            &mut merged,
+            &global.data,
+            bp_fields.as_deref(),
+            0,
+        );
+        merged
+    }
+
+    fn resolved_global_field_defs(&self, handle: &str) -> Option<Vec<FieldDefinition>> {
+        let bp_key = format!("globals/{handle}");
+        let bp = self
+            .blueprints
+            .get(&bp_key)
+            .or_else(|| {
+                self.globals
+                    .iter()
+                    .find(|((_, h), _)| h == handle)
+                    .and_then(|(_, g)| self.blueprint_for_global(g))
+            })?;
+        self.resolved_fields_for_blueprint(bp)
+            .map(|rfs| rfs.iter().map(|rf| rf.field.clone()).collect())
+    }
+
+    fn merge_global_field_maps_with_schema(
+        &self,
+        base: &mut IndexMap<String, FieldValue>,
+        overlay: &IndexMap<String, FieldValue>,
+        fields: Option<&[FieldDefinition]>,
+        depth: usize,
+    ) {
+        for (key, val) in overlay {
+            let field_def = fields.and_then(|fs| fs.iter().find(|f| f.handle == *key));
+            let should_merge_group = depth < MAX_NESTING_DEPTH
+                && match (base.get(key), val, field_def) {
+                    (Some(FieldValue::Map(_)), FieldValue::Map(_), Some(def)) => {
+                        def.field_type == FieldType::Group && !def.localizable
+                    }
+                    (Some(FieldValue::Map(base_map)), FieldValue::Map(overlay_map), None) => {
+                        // Zero-blueprint fallback: never merge `Link`-like `{ kind: ... }` maps.
+                        !base_map.contains_key("kind") && !overlay_map.contains_key("kind")
+                    }
+                    _ => false,
+                };
+
+            if should_merge_group
+                && let (Some(FieldValue::Map(base_map)), FieldValue::Map(overlay_map)) =
+                    (base.get_mut(key), val)
+            {
+                let child_defs =
+                    field_def.map(|def| def.resolve_group_children(&self.fieldsets, &self.blocks));
+                self.merge_global_field_maps_with_schema(
+                    base_map,
+                    overlay_map,
+                    child_defs.as_deref(),
+                    depth + 1,
+                );
+            } else {
+                base.insert(key.clone(), val.clone());
+            }
+        }
     }
 
     /// Walks `SiteConfig.fallback_site` starting at `site` with cycle protection.
@@ -1588,7 +2210,8 @@ impl ContentGraph {
             }
         }
 
-        // 3. Validate all globals that have a matching blueprint.
+        // 3. Validate all globals that have a matching blueprint (merging fallback-site values for
+        //    secondary sites so inherited required fields pass validation).
         let mut global_keys: Vec<&(String, String)> = self.globals.keys().collect();
         global_keys.sort();
         for key in global_keys {
@@ -1599,7 +2222,8 @@ impl ContentGraph {
                     .with_file(file)
                     .with_site(&global.site)
                     .with_referential(&lookup);
-                issues.extend(self.validate_data_for_blueprint(bp, &global.data, &ctx));
+                let effective = self.build_effective_global_data(global);
+                issues.extend(self.validate_data_for_blueprint(bp, &effective, &ctx));
             }
         }
 
@@ -1796,35 +2420,386 @@ impl ContentGraph {
         if let Some(bp) = self.blueprint_for_entry(entry)
             && let Some(resolved) = self.resolved_fields_for_blueprint(bp)
         {
+            let root = self.walk_to_root_origin(entry);
             for rf in resolved.iter() {
                 if !rf.field.localizable
                     && rf.field.handle != "slug"
                     && let Some(val) = entry.data.get(&rf.field.handle)
                 {
                     let field_path = join_field_path("data", &rf.field.handle);
-                    issues.push(ValidationDiagnostic {
-                        severity: DiagnosticSeverity::Warning,
-                        category: DiagnosticCategory::Lineage,
-                        file: file.clone(),
-                        field_path: Some(field_path.clone()),
-                        rule: "non_localizable_override".to_owned(),
-                        expected: "Omitted on localized entry (inherited from origin_id)"
-                            .to_owned(),
-                        actual: summarize_field_value(val),
-                        message: format!(
-                            "Localized entry '{}' sets non-localizable field '{}' locally; it is ignored at runtime in favor of origin '{}'.",
-                            entry.id, rf.field.handle, direct_origin_id
-                        ),
-                        fix_hint: format!(
-                            "Remove '{}' from localized entry '{}' so it inherits cleanly from origin '{}', or mark the field localizable: true in the blueprint.",
-                            rf.field.handle, entry.id, direct_origin_id
-                        ),
-                    });
+                    if self.field_has_nested_localizable(&rf.field) {
+                        self.validate_nested_localizable_overrides(
+                            entry,
+                            root.data.get(&rf.field.handle),
+                            &root.id,
+                            &file,
+                            &rf.field,
+                            val,
+                            &field_path,
+                            0,
+                            issues,
+                        );
+                    } else {
+                        issues.push(ValidationDiagnostic {
+                            severity: DiagnosticSeverity::Warning,
+                            category: DiagnosticCategory::Lineage,
+                            file: file.clone(),
+                            field_path: Some(field_path.clone()),
+                            rule: "non_localizable_override".to_owned(),
+                            expected: "Omitted on localized entry (inherited from origin_id)"
+                                .to_owned(),
+                            actual: summarize_field_value(val),
+                            message: format!(
+                                "Localized entry '{}' sets non-localizable field '{}' locally; it is ignored at runtime in favor of origin '{}'.",
+                                entry.id, rf.field.handle, direct_origin_id
+                            ),
+                            fix_hint: format!(
+                                "Remove '{}' from localized entry '{}' so it inherits cleanly from origin '{}', or mark the field localizable: true in the blueprint.",
+                                rf.field.handle, entry.id, direct_origin_id
+                            ),
+                        });
+                    }
                 }
             }
         }
 
         has_error
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn validate_nested_localizable_overrides(
+        &self,
+        entry: &Entry,
+        root_val: Option<&FieldValue>,
+        root_origin_id: &str,
+        file: &str,
+        field: &FieldDefinition,
+        local_val: &FieldValue,
+        field_path: &str,
+        depth: usize,
+        issues: &mut Vec<ValidationDiagnostic>,
+    ) {
+        if depth >= MAX_NESTING_DEPTH {
+            return;
+        }
+        match (field.field_type, local_val) {
+            (FieldType::Group, FieldValue::Map(map)) => {
+                let root_map = match root_val {
+                    Some(FieldValue::Map(m)) => Some(m),
+                    _ => None,
+                };
+                for child in field.resolve_group_children(&self.fieldsets, &self.blocks) {
+                    if !child.localizable
+                        && let Some(cv) = map.get(&child.handle)
+                    {
+                        let child_path = format!("{field_path}.{}", child.handle);
+                        if self.field_has_nested_localizable(&child) {
+                            self.validate_nested_localizable_overrides(
+                                entry,
+                                root_map.and_then(|m| m.get(&child.handle)),
+                                root_origin_id,
+                                file,
+                                &child,
+                                cv,
+                                &child_path,
+                                depth + 1,
+                                issues,
+                            );
+                        } else {
+                            issues.push(ValidationDiagnostic {
+                                severity: DiagnosticSeverity::Warning,
+                                category: DiagnosticCategory::Lineage,
+                                file: file.to_owned(),
+                                field_path: Some(child_path.clone()),
+                                rule: "non_localizable_override".to_owned(),
+                                expected: "Omitted on localized entry (inherited from origin_id)"
+                                    .to_owned(),
+                                actual: summarize_field_value(cv),
+                                message: format!(
+                                    "Localized entry '{}' sets non-localizable nested field '{}' locally; it is ignored at runtime in favor of origin '{}'.",
+                                    entry.id, child_path, root_origin_id
+                                ),
+                                fix_hint: format!(
+                                    "Remove '{}' from localized entry '{}' or mark it localizable: true in the blueprint.",
+                                    child_path, entry.id
+                                ),
+                            });
+                        }
+                    }
+                }
+            }
+            (FieldType::Replicator, FieldValue::Replicator(local_blocks)) => {
+                let root_blocks = match root_val {
+                    Some(FieldValue::Replicator(b)) => b.as_slice(),
+                    _ => &[],
+                };
+                let mut seen_ids: HashSet<(&str, &str)> = HashSet::new();
+                for (idx, lb) in local_blocks.iter().enumerate() {
+                    let matched_root = root_blocks
+                        .iter()
+                        .find(|rb| rb.id == lb.id && rb.block_type == lb.block_type);
+                    let block_path = format!("{field_path}[{idx}]");
+                    let Some(rb) = matched_root else {
+                        issues.push(ValidationDiagnostic {
+                            severity: DiagnosticSeverity::Warning,
+                            category: DiagnosticCategory::Lineage,
+                            file: file.to_owned(),
+                            field_path: Some(block_path),
+                            rule: "orphaned_block_localization".to_owned(),
+                            expected: format!(
+                                "Block id matching an origin block in '{}'",
+                                root_origin_id
+                            ),
+                            actual: format!("id={} (type={})", lb.id, lb.block_type),
+                            message: format!(
+                                "Localized entry '{}' contains block '{}' (type '{}') that does not exist on origin '{}'; it is ignored at runtime.",
+                                entry.id, lb.id, lb.block_type, root_origin_id
+                            ),
+                            fix_hint: format!(
+                                "Match block ids with origin '{}', remove the orphaned block, or mark '{}' localizable: true to manage blocks independently per site.",
+                                root_origin_id, field.handle
+                            ),
+                        });
+                        continue;
+                    };
+                    if !seen_ids.insert((lb.id.as_str(), lb.block_type.as_str())) {
+                        issues.push(ValidationDiagnostic {
+                            severity: DiagnosticSeverity::Warning,
+                            category: DiagnosticCategory::Lineage,
+                            file: file.to_owned(),
+                            field_path: Some(block_path.clone()),
+                            rule: "duplicate_block_localization".to_owned(),
+                            expected: format!("Unique localized override per origin block id '{}'", lb.id),
+                            actual: format!("duplicate id={} (type={})", lb.id, lb.block_type),
+                            message: format!(
+                                "Localized entry '{}' declares duplicate override for block '{}' (type '{}'); only the first entry is applied at runtime.",
+                                entry.id, lb.id, lb.block_type
+                            ),
+                            fix_hint: format!(
+                                "Remove the duplicate block '{}' entry from '{}'.",
+                                lb.id, field_path
+                            ),
+                        });
+                        continue;
+                    }
+                    if lb.enabled != rb.enabled {
+                        issues.push(ValidationDiagnostic {
+                            severity: DiagnosticSeverity::Warning,
+                            category: DiagnosticCategory::Lineage,
+                            file: file.to_owned(),
+                            field_path: Some(format!("{block_path}.enabled")),
+                            rule: "non_localizable_override".to_owned(),
+                            expected: format!("enabled={} (inherited from origin '{}')", rb.enabled, root_origin_id),
+                            actual: format!("enabled={}", lb.enabled),
+                            message: format!(
+                                "Localized entry '{}' overrides block '{}.enabled' locally; block visibility is inherited from origin '{}'.",
+                                entry.id, block_path, root_origin_id
+                            ),
+                            fix_hint: format!(
+                                "Remove 'enabled' from localized block '{}' or mark '{}' localizable: true.",
+                                lb.id, field.handle
+                            ),
+                        });
+                    }
+                    if let Some(block_bp) = self.blocks.get(&lb.block_type)
+                        && let Some(resolved) = self.resolved_fields_for_blueprint(block_bp)
+                    {
+                        for rf in resolved.iter() {
+                            if !rf.field.localizable
+                                && let Some(bv) = lb.values.get(&rf.field.handle)
+                            {
+                                let bv_path = format!("{block_path}.{}", rf.field.handle);
+                                if self.field_has_nested_localizable(&rf.field) {
+                                    self.validate_nested_localizable_overrides(
+                                        entry,
+                                        rb.values.get(&rf.field.handle),
+                                        root_origin_id,
+                                        file,
+                                        &rf.field,
+                                        bv,
+                                        &bv_path,
+                                        depth + 1,
+                                        issues,
+                                    );
+                                } else {
+                                    issues.push(ValidationDiagnostic {
+                                        severity: DiagnosticSeverity::Warning,
+                                        category: DiagnosticCategory::Lineage,
+                                        file: file.to_owned(),
+                                        field_path: Some(bv_path.clone()),
+                                        rule: "non_localizable_override".to_owned(),
+                                        expected: "Omitted on localized entry (inherited from origin_id)"
+                                            .to_owned(),
+                                        actual: summarize_field_value(bv),
+                                        message: format!(
+                                            "Localized entry '{}' sets non-localizable block field '{}' locally; it is ignored at runtime in favor of origin '{}'.",
+                                            entry.id, bv_path, root_origin_id
+                                        ),
+                                        fix_hint: format!(
+                                            "Remove '{}' from localized entry '{}' or mark it localizable: true in blocks/{}.yaml.",
+                                            rf.field.handle, entry.id, lb.block_type
+                                        ),
+                                    });
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            (FieldType::Aesop, FieldValue::Aesop(local_nodes)) => {
+                let root_nodes = match root_val {
+                    Some(FieldValue::Aesop(n)) => n.as_slice(),
+                    _ => &[],
+                };
+                let mut seen_ids: HashSet<(&str, &str)> = HashSet::new();
+                for (idx, ln) in local_nodes.iter().enumerate() {
+                    let block_path = format!("{field_path}[{idx}]");
+                    let AesopNode::Set {
+                        id,
+                        block_type,
+                        enabled,
+                        values,
+                    } = ln
+                    else {
+                        issues.push(ValidationDiagnostic {
+                            severity: DiagnosticSeverity::Warning,
+                            category: DiagnosticCategory::Lineage,
+                            file: file.to_owned(),
+                            field_path: Some(block_path),
+                            rule: "non_localizable_override".to_owned(),
+                            expected: format!(
+                                "Omitted on localized entry (prose nodes are inherited from origin '{}')",
+                                root_origin_id
+                            ),
+                            actual: "prose".to_owned(),
+                            message: format!(
+                                "Localized entry '{}' contains a local Aesop prose node in non-localizable field '{}'; it is ignored at runtime in favor of origin '{}'.",
+                                entry.id, field.handle, root_origin_id
+                            ),
+                            fix_hint: format!(
+                                "Remove local prose nodes from '{}' or mark '{}' localizable: true in the blueprint.",
+                                entry.id, field.handle
+                            ),
+                        });
+                        continue;
+                    };
+                    let matched_root = root_nodes.iter().find_map(|rn| match rn {
+                        AesopNode::Set {
+                            id: r_id,
+                            block_type: r_bt,
+                            enabled: r_enabled,
+                            values: r_vals,
+                        } if r_id == id && r_bt == block_type => Some((*r_enabled, r_vals)),
+                        _ => None,
+                    });
+                    let Some((r_enabled, rb_values)) = matched_root else {
+                        issues.push(ValidationDiagnostic {
+                            severity: DiagnosticSeverity::Warning,
+                            category: DiagnosticCategory::Lineage,
+                            file: file.to_owned(),
+                            field_path: Some(block_path),
+                            rule: "orphaned_block_localization".to_owned(),
+                            expected: format!(
+                                "Block id matching an origin block in '{}'",
+                                root_origin_id
+                            ),
+                            actual: format!("id={id} (type={block_type})"),
+                            message: format!(
+                                "Localized entry '{}' contains block '{}' (type '{}') that does not exist on origin '{}'; it is ignored at runtime.",
+                                entry.id, id, block_type, root_origin_id
+                            ),
+                            fix_hint: format!(
+                                "Match block ids with origin '{}', remove the orphaned block, or mark '{}' localizable: true to manage blocks independently per site.",
+                                root_origin_id, field.handle
+                            ),
+                        });
+                        continue;
+                    };
+                    if !seen_ids.insert((id.as_str(), block_type.as_str())) {
+                        issues.push(ValidationDiagnostic {
+                            severity: DiagnosticSeverity::Warning,
+                            category: DiagnosticCategory::Lineage,
+                            file: file.to_owned(),
+                            field_path: Some(block_path.clone()),
+                            rule: "duplicate_block_localization".to_owned(),
+                            expected: format!("Unique localized override per origin block id '{id}'"),
+                            actual: format!("duplicate id={id} (type={block_type})"),
+                            message: format!(
+                                "Localized entry '{}' declares duplicate override for block '{id}' (type '{block_type}'); only the first entry is applied at runtime.",
+                                entry.id
+                            ),
+                            fix_hint: format!(
+                                "Remove the duplicate block '{id}' entry from '{field_path}'."
+                            ),
+                        });
+                        continue;
+                    }
+                    if *enabled != r_enabled {
+                        issues.push(ValidationDiagnostic {
+                            severity: DiagnosticSeverity::Warning,
+                            category: DiagnosticCategory::Lineage,
+                            file: file.to_owned(),
+                            field_path: Some(format!("{block_path}.enabled")),
+                            rule: "non_localizable_override".to_owned(),
+                            expected: format!("enabled={r_enabled} (inherited from origin '{root_origin_id}')"),
+                            actual: format!("enabled={enabled}"),
+                            message: format!(
+                                "Localized entry '{}' overrides block '{block_path}.enabled' locally; block visibility is inherited from origin '{root_origin_id}'.",
+                                entry.id
+                            ),
+                            fix_hint: format!(
+                                "Remove 'enabled' from localized block '{id}' or mark '{}' localizable: true.",
+                                field.handle
+                            ),
+                        });
+                    }
+                    if let Some(block_bp) = self.blocks.get(block_type)
+                        && let Some(resolved) = self.resolved_fields_for_blueprint(block_bp)
+                    {
+                        for rf in resolved.iter() {
+                            if !rf.field.localizable
+                                && let Some(bv) = values.get(&rf.field.handle)
+                            {
+                                let bv_path = format!("{block_path}.{}", rf.field.handle);
+                                if self.field_has_nested_localizable(&rf.field) {
+                                    self.validate_nested_localizable_overrides(
+                                        entry,
+                                        rb_values.get(&rf.field.handle),
+                                        root_origin_id,
+                                        file,
+                                        &rf.field,
+                                        bv,
+                                        &bv_path,
+                                        depth + 1,
+                                        issues,
+                                    );
+                                } else {
+                                    issues.push(ValidationDiagnostic {
+                                        severity: DiagnosticSeverity::Warning,
+                                        category: DiagnosticCategory::Lineage,
+                                        file: file.to_owned(),
+                                        field_path: Some(bv_path.clone()),
+                                        rule: "non_localizable_override".to_owned(),
+                                        expected: "Omitted on localized entry (inherited from origin_id)"
+                                            .to_owned(),
+                                        actual: summarize_field_value(bv),
+                                        message: format!(
+                                            "Localized entry '{}' sets non-localizable block field '{}' locally; it is ignored at runtime in favor of origin '{}'.",
+                                            entry.id, bv_path, root_origin_id
+                                        ),
+                                        fix_hint: format!(
+                                            "Remove '{}' from localized entry '{}' or mark it localizable: true in blocks/{}.yaml.",
+                                            rf.field.handle, entry.id, block_type
+                                        ),
+                                    });
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
     }
 
     /// Returns `true` if `blueprint` resolves a field with the given `handle`.
@@ -1896,9 +2871,15 @@ impl ContentGraph {
                     .unwrap_or_else(|| FieldValue::String(entry.slug.clone()));
                 merged.insert("slug".to_owned(), slug_val);
             } else if !rf.field.localizable {
-                let root = self.walk_to_root_origin(entry);
-                if let Some(val) = root.data.get(&rf.field.handle) {
-                    merged.insert(rf.field.handle.clone(), val.clone());
+                let resolved_val = if entry.origin_id.is_some()
+                    && self.field_has_nested_localizable(&rf.field)
+                {
+                    self.resolve_partially_localizable_field_with_options(entry, &rf.field, true)
+                } else {
+                    self.resolve_entry_field(entry, &rf.field.handle)
+                };
+                if !matches!(resolved_val, FieldValue::Null) {
+                    merged.insert(rf.field.handle.clone(), resolved_val);
                 }
             } else if let Some(val) = entry.data.get(&rf.field.handle) {
                 merged.insert(rf.field.handle.clone(), val.clone());
@@ -2491,6 +3472,115 @@ fn read_sorted_dir_names(dir: &Path) -> Result<Option<Vec<String>>, StoreError> 
 // Route Normalization, Asset Sidecar, & Field Extraction Helpers
 // =============================================================================
 
+/// Returns `true` when `ext` (without leading `.`) is a recognized static/downloadable file
+/// extension rather than a dotted page slug segment (e.g. `v1.2.0` -> `0`, `dr.smith` -> `smith`).
+fn is_known_static_file_extension(ext: &str) -> bool {
+    if crate::media::infer_mime_from_ext(ext).is_some() {
+        return true;
+    }
+    matches!(
+        ext.to_ascii_lowercase().as_str(),
+        "rss"
+            | "atom"
+            | "map"
+            | "webmanifest"
+            | "wasm"
+            | "gz"
+            | "br"
+            | "tar"
+            | "tgz"
+            | "yaml"
+            | "yml"
+            | "toml"
+            | "tsv"
+            | "ics"
+            | "vcf"
+            | "doc"
+            | "docx"
+            | "xls"
+            | "xlsx"
+            | "ppt"
+            | "pptx"
+            | "rtf"
+            | "epub"
+            | "cjs"
+            | "eot"
+            | "srt"
+    )
+}
+
+/// Applies [`crate::config::TrailingSlashMode`] to a normalized URI path (preserving any `?query`
+/// or `#fragment` suffix).
+///
+/// Root `"/"` always stays `"/"`, and file paths whose final segment carries a known file
+/// extension (e.g. `"/sitemap.xml"`, `"/404.html"`, `"/assets/file.pdf"`) never gain a trailing
+/// slash, while dotted page slugs (e.g. `"/releases/v1.2.0"`) follow the configured policy.
+#[must_use]
+pub fn apply_trailing_slash(path: &str, mode: crate::config::TrailingSlashMode) -> String {
+    let split_idx = path.find(['?', '#']).unwrap_or(path.len());
+    let (raw_path, suffix) = path.split_at(split_idx);
+    let normalized = normalize_uri(raw_path);
+    if mode == crate::config::TrailingSlashMode::Never || normalized == "/" {
+        return if suffix.is_empty() {
+            normalized
+        } else {
+            format!("{normalized}{suffix}")
+        };
+    }
+    let last_segment = normalized.rsplit('/').next().unwrap_or("");
+    if last_segment
+        .rsplit_once('.')
+        .is_some_and(|(stem, ext)| !stem.is_empty() && is_known_static_file_extension(ext))
+    {
+        return if suffix.is_empty() {
+            normalized
+        } else {
+            format!("{normalized}{suffix}")
+        };
+    }
+    if suffix.is_empty() {
+        format!("{normalized}/")
+    } else {
+        format!("{normalized}/{suffix}")
+    }
+}
+
+/// Prepends a site's normalized `url_prefix` (e.g. `"/en"`) to a site-local URI (e.g. `"/"` or
+/// `"/support"`, or `"/en/lessons"` -> `"/en/en/lessons"`).
+#[must_use]
+pub fn prefix_site_url_path(url_prefix: &str, local_uri: &str) -> String {
+    let normalized = normalize_uri(local_uri);
+    let prefix = normalize_uri(url_prefix);
+    if prefix == "/" {
+        return normalized;
+    }
+    if normalized == "/" {
+        prefix
+    } else {
+        format!("{prefix}{normalized}")
+    }
+}
+
+/// Strips a site's normalized `url_prefix` from a public URI path, returning the normalized
+/// site-local URI.
+#[must_use]
+pub fn strip_site_url_prefix(url_prefix: &str, path: &str) -> String {
+    let normalized = normalize_uri(path);
+    let prefix = normalize_uri(url_prefix);
+    if prefix == "/" {
+        return normalized;
+    }
+    if normalized == prefix {
+        "/".to_owned()
+    } else if let Some(rest) = normalized.strip_prefix(prefix.as_str())
+        && rest.starts_with('/')
+    {
+        rest.to_owned()
+    } else {
+        normalized
+    }
+}
+
 /// Normalizes a URI path: ensures leading `/`, collapses repeated `//`, strips trailing `/`
 /// except for `"/"`.
 #[must_use]
@@ -2746,42 +3836,15 @@ fn read_asset_sidecar_mime(disk_root: &Path, asset_rel: &Path) -> Option<String>
     }
     let text = String::from_utf8(buf).ok()?;
     let parsed: Value = serde_saphyr::from_str_with_options(&text, model_yaml_options()).ok()?;
-    parsed
-        .as_object()?
-        .get("mime_type")
+    let obj = parsed.as_object()?;
+    obj.get("mime_type")
+        .or_else(|| obj.get("mime"))
         .and_then(Value::as_str)
         .map(str::to_owned)
 }
 
 fn infer_mime_from_extension(path: &Path) -> Option<String> {
-    let ext = path.extension()?.to_str()?.to_ascii_lowercase();
-    let mime = match ext.as_str() {
-        "jpg" | "jpeg" => "image/jpeg",
-        "png" => "image/png",
-        "gif" => "image/gif",
-        "webp" => "image/webp",
-        "avif" => "image/avif",
-        "svg" => "image/svg+xml",
-        "ico" => "image/x-icon",
-        "pdf" => "application/pdf",
-        "mp4" => "video/mp4",
-        "webm" => "video/webm",
-        "mp3" => "audio/mpeg",
-        "wav" => "audio/wav",
-        "json" => "application/json",
-        "txt" => "text/plain",
-        "md" => "text/markdown",
-        "html" | "htm" => "text/html",
-        "css" => "text/css",
-        "js" | "mjs" => "application/javascript",
-        "xml" => "application/xml",
-        "zip" => "application/zip",
-        "csv" => "text/csv",
-        "woff" => "font/woff",
-        "woff2" => "font/woff2",
-        _ => return None,
-    };
-    Some(mime.to_owned())
+    crate::media::infer_mime_from_extension(path).map(str::to_owned)
 }
 
 #[cfg(test)]
@@ -2808,6 +3871,7 @@ mod tests {
                     handle: "en".to_owned(),
                     name: "English".to_owned(),
                     locale: "en".to_owned(),
+                    og_locale: None,
                     url_prefix: "/".to_owned(),
                     url: "https://example.com".to_owned(),
                     default: true,
@@ -2817,6 +3881,7 @@ mod tests {
                     handle: "fr".to_owned(),
                     name: "French".to_owned(),
                     locale: "fr".to_owned(),
+                    og_locale: None,
                     url_prefix: "/fr".to_owned(),
                     url: "https://example.com".to_owned(),
                     default: false,
@@ -2826,6 +3891,7 @@ mod tests {
                     handle: "fr_ca".to_owned(),
                     name: "French Canada".to_owned(),
                     locale: "fr-CA".to_owned(),
+                    og_locale: None,
                     url_prefix: "/fr-ca".to_owned(),
                     url: "https://example.com".to_owned(),
                     default: false,
@@ -3310,9 +4376,18 @@ Hello body!
             );
         }
 
-        // ReferentialLookup::asset_info checks sidecar & extension fallback
+        // ReferentialLookup::asset_info checks sidecar & extension fallback (including audio like .m4a)
         let info = graph.asset_info("public", "heroes/cover.jpg").unwrap();
         assert_eq!(info.mime_type.as_deref(), Some("image/jpeg"));
+        write(
+            dir.path(),
+            "storage/app/public/assets/audio/pronunciation.m4a",
+            "dummy-m4a",
+        );
+        let audio_info = graph
+            .asset_info("public", "audio/pronunciation.m4a")
+            .unwrap();
+        assert_eq!(audio_info.mime_type.as_deref(), Some("audio/mp4"));
         assert!(graph.asset_info("public", "../outside.jpg").is_none());
         assert!(graph.asset_info("public", "heroes/missing.jpg").is_none());
 
@@ -3695,5 +4770,294 @@ sections:
             ),
             Some("prod_b".to_owned())
         );
+    }
+
+    #[tokio::test]
+    async fn audio_asset_without_sidecar_passes_allowed_mime_types_wildcard() {
+        let dir = TempDir::new().unwrap();
+        write(
+            dir.path(),
+            "blueprints/collections/lessons/lesson.yaml",
+            r#"
+handle: lesson
+namespace: collections/lessons
+title: Lesson
+sections:
+  main:
+    display: Main
+    fields:
+      - handle: title
+        display: Title
+        type: text
+        required: true
+      - handle: pronunciation
+        display: Pronunciation
+        type: asset
+        required: true
+        validate:
+          - rule: allowed_mime_types
+            types:
+              - "audio/*"
+"#,
+        );
+        write(
+            dir.path(),
+            "content/collections/lessons/collection.yaml",
+            "title: Lessons\nroute: /lessons/{slug}\ndefault_blueprint: collections/lessons/lesson\n",
+        );
+        write(
+            dir.path(),
+            "storage/app/public/assets/audio/word.m4a",
+            "dummy-m4a-without-sidecar",
+        );
+        write(
+            dir.path(),
+            "content/collections/lessons/alpha.md",
+            r#"---
+id: 01JAUDIO000000000000000001
+blueprint: collections/lessons/lesson
+title: Alpha
+slug: alpha
+status: published
+pronunciation: audio/word.m4a
+---
+"#,
+        );
+
+        let graph = ContentGraph::build(dir.path(), StokeConfig::default())
+            .await
+            .unwrap();
+        let errors: Vec<_> = graph
+            .validation_issues
+            .iter()
+            .filter(|d| d.severity == DiagnosticSeverity::Error)
+            .collect();
+        assert!(
+            errors.is_empty(),
+            "expected .m4a without sidecar to satisfy allowed_mime_types [audio/*], got: {errors:#?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn nested_localizable_fields_merge_in_groups_and_replicator_blocks_by_id() {
+        let dir = TempDir::new().unwrap();
+        write(
+            dir.path(),
+            "blocks/feature.yaml",
+            r#"
+handle: feature
+namespace: blocks
+title: Feature
+sections:
+  main:
+    display: Main
+    fields:
+      - handle: image
+        display: Image
+        type: asset
+        required: true
+      - handle: heading
+        display: Heading
+        type: text
+        required: true
+        localizable: true
+"#,
+        );
+        write(
+            dir.path(),
+            "blueprints/collections/pages/page.yaml",
+            r#"
+handle: page
+namespace: collections/pages
+title: Page
+sections:
+  main:
+    display: Main
+    fields:
+      - handle: title
+        display: Title
+        type: text
+        required: true
+        localizable: true
+      - handle: hero
+        display: Hero
+        type: group
+        config:
+          fields:
+            - handle: cover
+              display: Cover
+              type: asset
+              required: true
+            - handle: headline
+              display: Headline
+              type: text
+              required: true
+              localizable: true
+      - handle: sections
+        display: Sections
+        type: replicator
+        config:
+          blocks:
+            - feature
+"#,
+        );
+        write(
+            dir.path(),
+            "content/collections/pages/collection.yaml",
+            "title: Pages\nroute: /{slug}\ndefault_blueprint: collections/pages/page\n",
+        );
+        write(dir.path(), "storage/app/public/assets/hero.png", "png");
+        write(dir.path(), "storage/app/public/assets/feat1.png", "png");
+        write(dir.path(), "storage/app/public/assets/feat2.png", "png");
+        write(
+            dir.path(),
+            "content/collections/pages/el/home.md",
+            r#"---
+id: home_el
+blueprint: collections/pages/page
+title: Αρχική
+slug: home
+status: published
+hero:
+  cover: hero.png
+  headline: Καλώς ήρθατε
+sections:
+  - id: blk_1
+    type: feature
+    image: feat1.png
+    heading: Πρώτο
+  - id: blk_2
+    type: feature
+    image: feat2.png
+    heading: Δεύτερο
+---
+"#,
+        );
+        write(
+            dir.path(),
+            "content/collections/pages/en/home.md",
+            r#"---
+id: home_en
+origin_id: home_el
+blueprint: collections/pages/page
+title: Home
+slug: home
+status: published
+hero:
+  headline: Welcome
+sections:
+  - id: blk_1
+    type: feature
+    heading: First
+---
+"#,
+        );
+
+        let cfg = StokeConfig {
+            sites: vec![
+                SiteConfig {
+                    handle: "el".to_owned(),
+                    name: "Greek".to_owned(),
+                    locale: "el".to_owned(),
+                    og_locale: None,
+                    url_prefix: "/".to_owned(),
+                    url: "https://example.com".to_owned(),
+                    default: true,
+                    fallback_site: None,
+                },
+                SiteConfig {
+                    handle: "en".to_owned(),
+                    name: "English".to_owned(),
+                    locale: "en".to_owned(),
+                    og_locale: None,
+                    url_prefix: "/en".to_owned(),
+                    url: "https://example.com".to_owned(),
+                    default: false,
+                    fallback_site: Some("el".to_owned()),
+                },
+            ],
+            ..StokeConfig::default()
+        };
+
+        let graph = ContentGraph::build(dir.path(), cfg).await.unwrap();
+        let errors: Vec<_> = graph
+            .validation_issues
+            .iter()
+            .filter(|d| d.severity == DiagnosticSeverity::Error)
+            .collect();
+        assert!(
+            errors.is_empty(),
+            "expected inherited required image in group/replicator to pass validation, got: {errors:#?}"
+        );
+        let non_loc_warnings: Vec<_> = graph
+            .validation_issues
+            .iter()
+            .filter(|d| d.rule == "non_localizable_override")
+            .collect();
+        assert!(
+            non_loc_warnings.is_empty(),
+            "nested localizable overrides must not emit non_localizable_override warnings: {non_loc_warnings:#?}"
+        );
+
+        let en_entry = graph.entry("home_en").unwrap();
+        // Group merges shared `cover` from origin + localized `headline` from English.
+        let resolved_hero = graph.resolve_entry_field(en_entry, "hero");
+        match resolved_hero {
+            FieldValue::Map(map) => {
+                assert_eq!(map.get("cover"), Some(&FieldValue::String("hero.png".into())));
+                assert_eq!(map.get("headline"), Some(&FieldValue::String("Welcome".into())));
+            }
+            other => panic!("expected Map for hero, got {other:?}"),
+        }
+
+        // Replicator merges blocks by `id`: blk_1 gets English heading + origin feat1.png,
+        // blk_2 falls back cleanly to origin heading + feat2.png.
+        let resolved_sections = graph.resolve_entry_field(en_entry, "sections");
+        match &resolved_sections {
+            FieldValue::Replicator(blocks) => {
+                assert_eq!(blocks.len(), 2);
+                assert_eq!(blocks[0].id, "blk_1");
+                assert_eq!(
+                    blocks[0].values.get("image"),
+                    Some(&FieldValue::String("feat1.png".into()))
+                );
+                assert_eq!(
+                    blocks[0].values.get("heading"),
+                    Some(&FieldValue::String("First".into()))
+                );
+                assert_eq!(blocks[1].id, "blk_2");
+                assert_eq!(
+                    blocks[1].values.get("image"),
+                    Some(&FieldValue::String("feat2.png".into()))
+                );
+                assert_eq!(
+                    blocks[1].values.get("heading"),
+                    Some(&FieldValue::String("Δεύτερο".into()))
+                );
+            }
+            other => panic!("expected Replicator for sections, got {other:?}"),
+        }
+
+        // Saving through ContentStore strips non-localizable child fields while preserving localized ones.
+        let bp = graph.blueprint_for_entry(en_entry).unwrap();
+        let resolved_fields = bp.resolve_fields(&graph.fieldsets, &graph.blocks).unwrap();
+        let sections_def = resolved_fields
+            .iter()
+            .find(|rf| rf.field.handle == "sections")
+            .unwrap();
+        let stripped = graph
+            .strip_non_localizable_override(&sections_def.field, &resolved_sections)
+            .expect("should keep localized heading values");
+        match stripped {
+            FieldValue::Replicator(blocks) => {
+                assert_eq!(blocks.len(), 2);
+                assert!(!blocks[0].values.contains_key("image"));
+                assert_eq!(
+                    blocks[0].values.get("heading"),
+                    Some(&FieldValue::String("First".into()))
+                );
+            }
+            other => panic!("expected stripped Replicator, got {other:?}"),
+        }
     }
 }

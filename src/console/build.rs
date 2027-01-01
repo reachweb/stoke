@@ -16,10 +16,10 @@ use stoke_core::validation::{DiagnosticSeverity, ValidationDiagnostic};
 use stoke_media::{ImageTransformer, TransformParams, verify_transform};
 use stoke_templates::{
     ProjectValidator, RenderedStaticImage, StaticExportOptions, StaticExportReport, StaticExporter,
-    StaticImageRenderer, StaticImageRequest,
+    StaticHtmlStyle, StaticImageRenderer, StaticImageRequest,
 };
 
-use crate::console::workspace_db::{parse_dotenv_file, resolve_workspace_asset_url};
+use crate::console::workspace_db::resolve_workspace_asset_url;
 use crate::state::{AppState, AppStateOptions, generate_ephemeral_signing_key};
 
 /// Structured output emitted by `stoke build --static --json`.
@@ -36,6 +36,25 @@ pub struct BuildCommandReport {
     /// Project validation errors that blocked static export, if any.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub validation_errors: Vec<ValidationDiagnostic>,
+}
+
+/// CLI argument selecting exported HTML file layout.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, clap::ValueEnum)]
+pub enum HtmlStyleArg {
+    /// Write directory indexes (`support/index.html`, `en/index.html`). Default.
+    #[default]
+    Directory,
+    /// Write flat `.html` files (`support.html`, `en.html`, `en/support.html`) for Cloudflare Pages pretty URLs.
+    File,
+}
+
+impl From<HtmlStyleArg> for StaticHtmlStyle {
+    fn from(value: HtmlStyleArg) -> Self {
+        match value {
+            HtmlStyleArg::Directory => Self::Directory,
+            HtmlStyleArg::File => Self::File,
+        }
+    }
 }
 
 /// CLI command exporting a Stoke CMS workspace into a static site directory.
@@ -65,6 +84,15 @@ pub struct BuildCommand {
     /// Optional workspace root override (defaults to AppState::root() or current directory).
     #[arg(long, alias = "root")]
     pub path: Option<PathBuf>,
+
+    /// HTML file layout (`directory` writes `support/index.html`; `file` writes `support.html` for Cloudflare Pages pretty URLs).
+    #[arg(long = "html-style", value_enum, default_value_t = HtmlStyleArg::Directory)]
+    pub html_style: HtmlStyleArg,
+
+    /// Copy every non-hidden asset on the active local public disk into the output directory,
+    /// even when referenced dynamically from JavaScript.
+    #[arg(long)]
+    pub include_all_assets: bool,
 
     /// Emit structured JSON summary only to stdout (zero non-JSON bytes on stdout).
     #[arg(long)]
@@ -138,15 +166,32 @@ async fn execute_build(cmd: BuildCommand, console: &mut Console) -> laravel::Res
         }
     };
 
-    let report = run_static_build(
+    let report = run_static_build_with_options(
         &workspace_root,
         &cmd.out,
-        cmd.clean,
-        cmd.base_url.as_deref(),
+        StaticBuildParams {
+            clean: cmd.clean,
+            base_url: cmd.base_url.as_deref(),
+            include_all_assets: cmd.include_all_assets,
+            html_style: cmd.html_style.into(),
+        },
     )
     .await;
 
     emit_result(console, cmd.json, report)
+}
+
+/// Optional parameters controlling [`run_static_build_with_options`].
+#[derive(Debug, Default, Clone, Copy)]
+pub struct StaticBuildParams<'a> {
+    /// Wipe existing files inside the output directory safely before exporting.
+    pub clean: bool,
+    /// Optional canonical base URL override.
+    pub base_url: Option<&'a str>,
+    /// Copy every non-hidden asset from the active local public disk into `out_dir`.
+    pub include_all_assets: bool,
+    /// Exported HTML filename layout (`Directory` or `File`).
+    pub html_style: StaticHtmlStyle,
 }
 
 /// Executes a standalone static build for `workspace_root` into `out_arg`.
@@ -156,6 +201,27 @@ pub async fn run_static_build(
     clean: bool,
     base_url: Option<&str>,
 ) -> BuildCommandReport {
+    run_static_build_with_options(
+        workspace_root,
+        out_arg,
+        StaticBuildParams {
+            clean,
+            base_url,
+            include_all_assets: false,
+            html_style: StaticHtmlStyle::Directory,
+        },
+    )
+    .await
+}
+
+/// Executes a standalone static build for `workspace_root` into `out_arg` with full options.
+pub async fn run_static_build_with_options(
+    workspace_root: &Path,
+    out_arg: &Path,
+    params: StaticBuildParams<'_>,
+) -> BuildCommandReport {
+    let clean = params.clean;
+    let base_url = params.base_url;
     // Reject `..` traversal in `--out` before resolving relative paths against `workspace_root`.
     let target_out_dir = match resolve_target_out_dir(workspace_root, out_arg) {
         Ok(dir) => dir,
@@ -188,7 +254,6 @@ pub async fn run_static_build(
     // Use configured signing key when available, else a per-build ephemeral key shared exclusively
     // between this build's template resolver and image renderer (signatures are stripped when
     // custom URLs are rewritten to query-free static filenames).
-    let dotenv = parse_dotenv_file(&workspace_root.join(".env"));
     let asset_url = resolve_workspace_asset_url(&dotenv);
     let signing_key = resolve_build_signing_key();
     let state = match AppState::try_from_config_with_options(
@@ -240,6 +305,8 @@ pub async fn run_static_build(
 
     let mut options = StaticExportOptions::default()
         .with_clean(clean)
+        .with_include_all_assets(params.include_all_assets)
+        .with_html_style(params.html_style)
         .with_workspace_root(workspace_root);
     if let Some(forms_js) = crate::embedded_cp::embedded_forms_script() {
         options = options.with_forms_js_bytes(forms_js);
@@ -477,13 +544,38 @@ impl StaticImageRenderer for MediaImageRenderer {
         asset_path: &'a str,
     ) -> stoke_templates::static_export::BoxFuture<'a, Result<Option<Vec<u8>>, String>> {
         Box::pin(async move {
-            let max_bytes = self.transformer.config().max_upload_bytes;
+            let max_bytes = self
+                .transformer
+                .config()
+                .max_upload_bytes
+                .max(64 * 1024 * 1024);
             self.transformer
                 .media_service()
                 .disk()
                 .get_bytes(asset_path, max_bytes)
                 .await
                 .map_err(|err| err.to_string())
+        })
+    }
+
+    fn list_raw_assets<'a>(
+        &'a self,
+    ) -> stoke_templates::static_export::BoxFuture<'a, Result<Vec<String>, String>> {
+        Box::pin(async move {
+            let files = self
+                .transformer
+                .media_service()
+                .disk()
+                .list_files("", true)
+                .await
+                .map_err(|err| err.to_string())?;
+            Ok(files
+                .into_iter()
+                .filter(|path| {
+                    !stoke_media::is_sidecar_path(path)
+                        && !path.split('/').any(|seg| seg.starts_with('.'))
+                })
+                .collect())
         })
     }
 }

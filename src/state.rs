@@ -465,6 +465,7 @@ pub struct SignedMediaUrlResolver {
     disk: Arc<dyn MediaDisk>,
     media_config: Arc<MediaConfig>,
     signing_key: Arc<[u8]>,
+    raw_url_prefix: String,
     remote_sidecar_cache: RemoteSidecarCache,
 }
 
@@ -504,8 +505,20 @@ impl SignedMediaUrlResolver {
             disk,
             media_config,
             signing_key,
+            raw_url_prefix: "/assets".to_owned(),
             remote_sidecar_cache: Arc::new(RwLock::new(HashMap::new())),
         }
+    }
+
+    /// Configures the public URL prefix used by [`MediaUrlResolver::resolve_raw_url`]
+    /// (e.g., `"/assets"` or an S3 CDN URL prefix).
+    #[must_use]
+    pub fn with_raw_url_prefix(mut self, prefix: impl Into<String>) -> Self {
+        let p = prefix.into();
+        if !p.trim().is_empty() {
+            self.raw_url_prefix = p.trim().trim_end_matches('/').to_owned();
+        }
+        self
     }
 
     /// Invalidates cached remote sidecar metadata for a single normalized `asset_path`, or clears
@@ -621,8 +634,26 @@ impl MediaUrlResolver for SignedMediaUrlResolver {
         signed_custom_url(&self.signing_key, &clean_path, &params)
     }
 
+    fn resolve_raw_url(&self, asset_path: &str) -> String {
+        stoke_templates::filters::resolve_raw_asset_url_with_prefix(
+            asset_path,
+            &self.raw_url_prefix,
+        )
+    }
+
     fn resolve_metadata(&self, asset_path: &str) -> Option<ResolvedImageMeta> {
-        let clean = sanitize_asset_rel_path(asset_path)?;
+        let stripped = {
+            let trimmed = asset_path.trim();
+            let prefix_with_slash = format!("{}/", self.raw_url_prefix.trim_end_matches('/'));
+            if prefix_with_slash != "/" {
+                trimmed
+                    .strip_prefix(prefix_with_slash.as_str())
+                    .unwrap_or(trimmed)
+            } else {
+                trimmed
+            }
+        };
+        let clean = sanitize_asset_rel_path(stripped)?;
         let sidecar_rel = sidecar_path_for(&clean).ok()?;
 
         // Prefer `Disk::path()` as an optional local fast path when `Some(path)`, falling back
@@ -677,6 +708,12 @@ impl MediaUrlResolver for SignedMediaUrlResolver {
             .get(preset)
             .map(|p| (p.width, p.height))
     }
+
+    fn max_avif_pixels(&self) -> u64 {
+        self.media_config
+            .max_avif_pixels
+            .clamp(1, stoke_core::config::HARD_MAX_AVIF_PIXELS)
+    }
 }
 
 fn parse_resolved_sidecar(buf: &[u8]) -> Option<ResolvedImageMeta> {
@@ -685,8 +722,10 @@ fn parse_resolved_sidecar(buf: &[u8]) -> Option<ResolvedImageMeta> {
     Some(ResolvedImageMeta {
         width: asset_meta.width,
         height: asset_meta.height,
-        alt: asset_meta.alt,
+        alt: asset_meta.alt_text().map(str::to_owned),
+        alt_by_site: asset_meta.alt_by_site().cloned(),
         focal_point: Some(asset_meta.focal_point),
+        mime_type: Some(asset_meta.mime),
     })
 }
 
@@ -1658,11 +1697,25 @@ impl AppState {
         let media_transform_state =
             MediaTransformState::new(Arc::clone(&image_transformer), signing_key.as_ref());
 
-        let media_resolver = Arc::new(SignedMediaUrlResolver::with_disk(
-            disk,
-            Arc::new(config.media.clone()),
-            Arc::clone(&signing_key),
-        ));
+        let raw_url_prefix = config
+            .storage
+            .active_local_public_url_prefix()
+            .or_else(|| {
+                config
+                    .storage
+                    .disks
+                    .get(&config.storage.default_disk)
+                    .and_then(|d| d.url.clone())
+            })
+            .unwrap_or_else(|| "/assets".to_owned());
+        let media_resolver = Arc::new(
+            SignedMediaUrlResolver::with_disk(
+                disk,
+                Arc::new(config.media.clone()),
+                Arc::clone(&signing_key),
+            )
+            .with_raw_url_prefix(raw_url_prefix),
+        );
         let template_config = TemplateEngineConfig::default()
             .with_media_resolver(Arc::clone(&media_resolver) as Arc<dyn MediaUrlResolver>)
             .with_translator(Arc::new(LaravelTemplateTranslator::new(root_dir.clone())))
@@ -2113,7 +2166,7 @@ mod tests {
         let sidecar_abs = asset_root.join(sidecar_rel);
         fs::create_dir_all(sidecar_abs.parent().unwrap()).unwrap();
         let meta = AssetMeta {
-            alt: Some("Mountain sunrise".to_owned()),
+            alt: Some(stoke_media::LocalizedText::from("Mountain sunrise")),
             caption: None,
             credit: None,
             focal_point: DEFAULT_FOCAL_POINT,
@@ -2140,11 +2193,11 @@ mod tests {
             .unwrap();
 
         assert!(
-            rendered.contains("PRESET=&#x2f;img&#x2f;hero&#x2f;heroes&#x2f;cover.jpg"),
+            rendered.contains("PRESET=/img/hero/heroes/cover.jpg"),
             "got: {rendered}"
         );
         assert!(
-            rendered.contains("CUSTOM=&#x2f;img&#x2f;custom&#x2f;heroes&#x2f;cover.jpg?"),
+            rendered.contains("CUSTOM=/img/custom/heroes/cover.jpg?"),
             "got: {rendered}"
         );
         assert!(
@@ -2165,7 +2218,7 @@ mod tests {
         // Single-axis width override on `hero` (1920x1080) scales height proportionally to 360 (not 1080).
         assert!(
             rendered.contains(
-                "SCALED=&#x2f;img&#x2f;custom&#x2f;heroes&#x2f;cover.jpg?w=640&amp;h=360&amp;"
+                "SCALED=/img/custom/heroes/cover.jpg?w=640&amp;h=360&amp;"
             ),
             "expected proportional height 360: {rendered}"
         );
@@ -2310,7 +2363,7 @@ mod tests {
 
     fn remote_sidecar_resolver_with_disk() -> (SignedMediaUrlResolver, Arc<RemoteOnlySidecarDisk>) {
         let meta = AssetMeta {
-            alt: Some("Remote S3 sunrise".to_owned()),
+            alt: Some(stoke_media::LocalizedText::from("Remote S3 sunrise")),
             caption: None,
             credit: None,
             focal_point: [0.3, 0.7],
@@ -2376,7 +2429,7 @@ mod tests {
 
         // Invalidation forces the next lookup to re-read updated metadata.
         let updated = AssetMeta {
-            alt: Some("Updated S3 sunset".to_owned()),
+            alt: Some(stoke_media::LocalizedText::from("Updated S3 sunset")),
             caption: None,
             credit: None,
             focal_point: [0.5, 0.5],

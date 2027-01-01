@@ -113,7 +113,7 @@ sudo install -m 755 -o stoke -g stoke "stoke-${VERSION}-${TARGET}/stoke" /srv/st
 
 ### Option B: Build from source
 
-Requires Rust `1.99+` (Edition `2024`), Node.js `22+` (for the embedded Control Panel), a C toolchain (`gcc`/`clang` for bundled `rusqlite` and `aws-lc-rs`), `nasm` on `x86_64` Linux (for `ravif` SIMD), and `cmake` if `aws-lc-rs` falls back to its CMake build (such as under `AWS_LC_SYS_NO_ASM=1` or custom targets).
+Requires Rust `1.99+` (Edition `2024`), Node.js `22.18+` (or `24.11+` / `26+`, for the embedded Control Panel and Vite+ starter), a C toolchain (`gcc`/`clang` for bundled `rusqlite` and `aws-lc-rs`), `nasm` on `x86_64` Linux (for `ravif` SIMD), and `cmake` if `aws-lc-rs` falls back to its CMake build (such as under `AWS_LC_SYS_NO_ASM=1` or custom targets).
 
 ```bash
 # Build Control Panel assets first so `build.rs` embeds `public/vendor/stoke-cp/` into `stoke`

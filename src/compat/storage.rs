@@ -653,7 +653,7 @@ mod tests {
             )
             .await
             .expect("update meta");
-        assert_eq!(updated.alt.as_deref(), Some("Hero pixel"));
+        assert_eq!(updated.alt_text(), Some("Hero pixel"));
         assert_eq!(updated.focal_point, [0.25, 0.75]);
 
         let listed = service

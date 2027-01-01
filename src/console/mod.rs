@@ -4,6 +4,7 @@ pub mod ai_alt_text;
 pub mod ai_seo_fill;
 pub mod ai_status;
 pub mod ai_translate;
+pub mod assets;
 pub mod build;
 pub mod dev;
 pub mod forms;
@@ -15,6 +16,7 @@ pub mod new;
 pub mod preflight;
 pub mod prune;
 pub mod reindex;
+pub mod serve;
 pub mod skills;
 pub mod token;
 pub mod token_revoke;
@@ -29,6 +31,7 @@ pub use ai_alt_text::{AiAltTextCliItem, AiAltTextCliReport, AiAltTextCommand};
 pub use ai_seo_fill::{AiSeoFillCliItem, AiSeoFillCliReport, AiSeoFillCommand};
 pub use ai_status::AiStatusCommand;
 pub use ai_translate::{AiTranslateCliItem, AiTranslateCliReport, AiTranslateCommand};
+pub use assets::{AssetsSyncCliReport, AssetsSyncCommand, run_assets_sync_at};
 pub use build::{BuildCommand, BuildCommandReport, MediaImageRenderer, run_static_build};
 pub use dev::{DevCommand, FrontendPm, FrontendRunner, has_package_dev_script, resolve_frontend_runner};
 pub use forms::{FormExportFormat, FormListCliRow, FormsExportCommand, FormsListCommand, FormsPruneCommand};
@@ -55,6 +58,7 @@ pub use prune::{
     MaintenancePruneCommand, MaintenancePruneReport, PruneRetentionConfig, PruneTableSummary,
 };
 pub use reindex::{SearchReindexCommand, SearchReindexReport, SemanticReindexSummary};
+pub use serve::ServeCommand;
 pub use skills::SkillsSyncCommand;
 pub use token::TokenCreateCommand;
 pub use token_revoke::TokenRevokeCommand;
@@ -553,6 +557,8 @@ where
                     | "stoke:ai:translate"
                     | "build"
                     | "stoke:build"
+                    | "assets:sync"
+                    | "stoke:assets:sync"
                     | "forms:list"
                     | "stoke:forms:list"
                     | "forms:prune"

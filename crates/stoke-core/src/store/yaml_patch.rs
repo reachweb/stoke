@@ -594,9 +594,7 @@ fn diff_sites(
                 continue;
             };
             for (field, a_field_val) in a_obj {
-                let Some(b_field_val) = b_obj.get(field) else {
-                    continue;
-                };
+                let b_field_val = b_obj.get(field).unwrap_or(&Value::Null);
                 if b_field_val == a_field_val {
                     continue;
                 }
@@ -613,6 +611,16 @@ fn diff_sites(
                         index: idx,
                         key: field.clone(),
                         value: Some(a_field_val.clone()),
+                    });
+                }
+            }
+            for (field, b_field_val) in b_obj {
+                if !a_obj.contains_key(field) && !b_field_val.is_null() {
+                    r_obj.shift_remove(field);
+                    edits.push(ConfigEdit::PatchSiteField {
+                        index: idx,
+                        key: field.clone(),
+                        value: None,
                     });
                 }
             }
@@ -675,12 +683,18 @@ fn diff_sites(
             used_raw[old_idx] = true;
             let mut merged = raw_obj.clone();
             for (field, a_fval) in a_obj {
-                if b_obj.get(field) != Some(a_fval) {
+                let b_fval = b_obj.get(field).unwrap_or(&Value::Null);
+                if b_fval != a_fval {
                     if a_fval.is_null() {
                         merged.shift_remove(field);
                     } else {
                         merged.insert(field.clone(), a_fval.clone());
                     }
+                }
+            }
+            for (field, b_fval) in b_obj {
+                if !a_obj.contains_key(field) && !b_fval.is_null() {
+                    merged.shift_remove(field);
                 }
             }
             new_raw_array.push(Value::Object(merged.clone()));

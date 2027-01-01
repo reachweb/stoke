@@ -14,10 +14,10 @@ use crate::router::normalize_host;
 
 use super::hreflang::{build_eligible_clusters, build_hreflang_links};
 use super::{
-    collapse_whitespace, collection_allows_site, entry_is_seo_noindex, join_site_page_url,
-    lookup_global_string, normalize_bcp47_locale, push_escaped_xml, resolve_entry_title,
-    rss_feed_url, site_matches_host, site_origin, static_prefix_before_placeholder,
-    strip_html_tags,
+    collapse_whitespace, collection_allows_site, entry_is_seo_noindex,
+    join_site_page_url_with_mode, lookup_global_string, normalize_bcp47_locale, push_escaped_xml,
+    resolve_entry_title, rss_feed_url, site_matches_host, site_origin,
+    static_prefix_before_placeholder, strip_html_tags,
 };
 
 /// Maximum URL entries allowed in a single sitemap per the Sitemaps.org protocol.
@@ -267,7 +267,7 @@ pub fn generate_rss_xml(
             continue;
         };
         let pub_dt = entry.published_at.unwrap_or(entry.updated_at);
-        let item_url = join_site_page_url(site, uri);
+        let item_url = join_site_page_url_with_mode(site, uri, graph.config.trailing_slash);
         items.push((entry, pub_dt, item_url));
     }
 
@@ -285,8 +285,10 @@ pub fn generate_rss_xml(
         .as_deref()
         .and_then(static_prefix_before_placeholder)
         .map_or_else(
-            || join_site_page_url(site, "/"),
-            |archive_path| join_site_page_url(site, &archive_path),
+            || join_site_page_url_with_mode(site, "/", graph.config.trailing_slash),
+            |archive_path| {
+                join_site_page_url_with_mode(site, &archive_path, graph.config.trailing_slash)
+            },
         );
     let channel_title = format!("{} — {}", site.name, collection.title);
     let channel_desc = lookup_global_string(graph, &site.handle, "seo", "default_description")

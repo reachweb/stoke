@@ -13,8 +13,8 @@ stoke init --name "Fieldnotes" --preset editorial
 ```
 
 Scaffolds:
-- `package.json`: scripts (`dev`, `build`, `check`, `check:fix`) using Vite+ (`vite-plus@^1.11.1`, `@tailwindcss/vite@^4.3.5`, `tailwindcss@^4.3.5`, `@tailwindcss/typography@^0.5.19`, `laravel-vite-plugin@^3.2.1`, pinned `@voidzero-dev/vite-plus-core@^8.4.4001`).
-- `vite.config.js`: configures `laravel-vite-plugin` (`input: ['resources/css/site.css', 'resources/js/site.js']`, `refresh: ['templates/**', 'content/**']`), `@tailwindcss/vite`, and `fmt`/`lint` ignores so `vp check --fix` skips Stoke's flat files (`content/`, `blueprints/`, `fieldsets/`, `blocks/`, `config/`, `templates/`, `.agents/`, `herd.yml`, `AGENTS.md`, `CLAUDE.md`).
+- `package.json`: declares `"engines": { "node": "^22.18.0 || ^24.11.0 || >=26.0.0" }` and scripts (`dev`, `build`, `check`, `check:fix`) using Vite+ (`vite-plus@^1.11.1`, `@tailwindcss/vite@^4.3.5`, `tailwindcss@^4.3.5`, `@tailwindcss/typography@^0.5.19`, `laravel-vite-plugin@^3.2.1`, pinned `@voidzero-dev/vite-plus-core@^8.4.4001`).
+- `vite.config.js`: configures `laravel-vite-plugin` (`input: ['resources/css/site.css', 'resources/js/site.js']`, `refresh: ['templates/**', 'content/**']`), `@tailwindcss/vite`, and `fmt`/`lint` ignores so `vp check --fix` skips Stoke's flat files and local AI directories (`content/`, `blueprints/`, `fieldsets/`, `blocks/`, `config/`, `templates/`, `.agents/`, `.claude/`, `herd.yml`, `AGENTS.md`, `CLAUDE.md`).
 - `resources/css/site.css`: Tailwind CSS v4 entry with `@plugin "@tailwindcss/typography"`, `@source` globs for `templates/**/*.html`, `templates/**/*.jinja`, and `resources/js/**/*.js`, plus `@theme` tokens.
 - `resources/js/site.js`: vanilla ES module for the mobile nav toggle (`[data-nav-toggle]` / `[data-nav-menu]`, `aria-expanded`, `Escape` key).
 - `public/favicon.svg`: starter SVG icon loaded via `{{ asset('favicon.svg') }}`.

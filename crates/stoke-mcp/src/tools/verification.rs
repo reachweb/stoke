@@ -472,11 +472,15 @@ fn render_preview_sync(
                 )
             };
 
-            let base_vars: IndexMap<String, MiniJinjaValue> = cascade
+            let mut base_vars: IndexMap<String, MiniJinjaValue> = cascade
                 .variables()
                 .iter()
                 .map(|(k, v)| (k.clone(), MiniJinjaValue::from_serialize(v)))
                 .collect();
+            if status == 404 {
+                base_vars.insert("http_status".to_owned(), MiniJinjaValue::from(404u16));
+                base_vars.insert("seo_noindex".to_owned(), MiniJinjaValue::from(true));
+            }
             let ctx = LazyCascadeContext::new(base_vars, lazy_entry);
             let scope = RenderScope::new(
                 Arc::clone(&graph),

@@ -547,6 +547,39 @@ async fn cloned_starter_without_vite_manifest_shows_local_diagnostic_and_generic
     assert!(readme.contains("npm install"));
     assert!(readme.contains("npm run build"));
 
+    // Starter package.json declares the required Node.js engine range for Vite+.
+    let pkg: serde_json::Value = serde_json::from_str(
+        &fs::read_to_string(workspace.path().join("package.json")).expect("read package.json"),
+    )
+    .expect("valid starter package.json");
+    assert_eq!(
+        pkg["engines"]["node"],
+        "^22.18.0 || ^24.11.0 || >=26.0.0"
+    );
+
+    // Starter vite.config.js ignores `.claude/**` (and `.agents/**`) for both fmt and lint,
+    // and `.gitignore` ignores `.claude/settings.local.json`.
+    let vite_cfg =
+        fs::read_to_string(workspace.path().join("vite.config.js")).expect("read vite.config.js");
+    assert_eq!(
+        vite_cfg.matches("'.claude/**'").count(),
+        2,
+        "vite.config.js must ignore .claude/** in both fmt and lint"
+    );
+    let gitignore =
+        fs::read_to_string(workspace.path().join(".gitignore")).expect("read .gitignore");
+    assert!(gitignore.contains(".claude/settings.local.json"));
+
+    // Starter AGENTS.md fieldtype count stays in sync with `FieldType::ALL.len()` (20).
+    let agents_md =
+        fs::read_to_string(workspace.path().join("AGENTS.md")).expect("read AGENTS.md");
+    let expected_ft_count = format!("{} fieldtypes", stoke_core::schema::FieldType::ALL.len());
+    assert!(
+        agents_md.contains(&expected_ft_count),
+        "starter AGENTS.md must mention '{expected_ft_count}', got:\n{agents_md}"
+    );
+    assert!(!agents_md.contains("18 fieldtypes"));
+
     // Simulate a fresh `git clone` where gitignored `public/build/` is absent.
     fs::remove_dir_all(workspace.path().join("public/build")).expect("remove public/build");
 

@@ -290,7 +290,13 @@ pub async fn generate_asset_alt_text_in_locale(
         .map(str::to_owned);
 
     let updated_meta = if apply {
-        let mut patch = AssetMetaUpdate::new().with_alt(Some(clean_alt.clone()));
+        let default_site_handle = state
+            .content_store
+            .config()
+            .default_site()
+            .map(|s| s.handle.clone());
+        let mut patch = AssetMetaUpdate::new()
+            .with_alt_preserving_localized(Some(clean_alt.clone()), default_site_handle);
         if let Some(ref cap) = clean_caption {
             patch = patch.with_caption(Some(cap.clone()));
         }

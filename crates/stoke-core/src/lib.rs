@@ -5,6 +5,7 @@ pub mod codec;
 pub mod config;
 pub mod fs;
 pub mod loader;
+pub mod media;
 pub mod models;
 pub mod net;
 mod parallel;

@@ -529,7 +529,7 @@ pub async fn verify_asset_alt_text(
             .media_service
             .get_meta(&normalized)
             .await?
-            .and_then(|m| m.alt)
+            .and_then(|m| m.alt_text().map(str::to_owned))
             .map(|s| s.trim().to_owned())
             .filter(|s| !s.is_empty())
             .ok_or_else(|| {

@@ -131,6 +131,8 @@ pub struct AssetItemDto {
     pub height: Option<u32>,
     pub dimensions: Option<String>,
     pub alt: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub alt_by_site: Option<indexmap::IndexMap<String, String>>,
     pub caption: Option<String>,
     pub credit: Option<String>,
     pub missing_alt: bool,
@@ -243,6 +245,10 @@ struct UpdateAssetMetaPayload {
     path: String,
     #[serde(default)]
     alt: Option<String>,
+    #[serde(default, alias = "alt_by_site")]
+    alt_by_site: Option<indexmap::IndexMap<String, String>>,
+    #[serde(default)]
+    site: Option<String>,
     #[serde(default)]
     caption: Option<String>,
     #[serde(default)]
@@ -403,34 +409,11 @@ fn asset_category_for_mime(mime: &str) -> &'static str {
 }
 
 pub(crate) fn guess_mime_from_filename(filename: &str) -> &'static str {
-    let ext = Path::new(filename)
-        .extension()
-        .and_then(|e| e.to_str())
-        .map(str::to_ascii_lowercase);
-    match ext.as_deref() {
-        Some("jpg" | "jpeg") => "image/jpeg",
-        Some("png") => "image/png",
-        Some("webp") => "image/webp",
-        Some("avif") => "image/avif",
-        Some("gif") => "image/gif",
-        Some("svg") => "image/svg+xml",
-        Some("ico") => "image/x-icon",
-        Some("pdf") => "application/pdf",
-        Some("txt") => "text/plain; charset=utf-8",
-        Some("csv") => "text/csv; charset=utf-8",
-        Some("json") => "application/json",
-        Some("zip") => "application/zip",
-        Some("woff") => "font/woff",
-        Some("woff2") => "font/woff2",
-        Some("mp4") => "video/mp4",
-        Some("webm") => "video/webm",
-        Some("mov") => "video/quicktime",
-        Some("mp3") => "audio/mpeg",
-        Some("wav") => "audio/wav",
-        Some("m4a") => "audio/mp4",
-        Some("ogg") => "audio/ogg",
-        Some("flac") => "audio/flac",
-        _ => "application/octet-stream",
+    match stoke_core::media::infer_mime_from_extension(Path::new(filename)) {
+        Some("text/plain") => "text/plain; charset=utf-8",
+        Some("text/csv") => "text/csv; charset=utf-8",
+        Some(mime) => mime,
+        None => "application/octet-stream",
     }
 }
 
@@ -1359,11 +1342,17 @@ pub(crate) fn build_asset_dto(
         _ => None,
     };
 
+    let default_site = graph
+        .config
+        .default_site()
+        .map_or("default", |s| s.handle.as_str());
     let alt = item
         .meta
         .as_ref()
-        .and_then(|m| m.alt.clone())
-        .filter(|s| !s.trim().is_empty());
+        .and_then(|m| m.alt_for_exact_site(default_site))
+        .filter(|s| !s.trim().is_empty())
+        .map(str::to_owned);
+    let alt_by_site = item.meta.as_ref().and_then(|m| m.alt_by_site().cloned());
     let caption = item
         .meta
         .as_ref()
@@ -1414,8 +1403,9 @@ pub(crate) fn build_asset_dto(
         width,
         height,
         dimensions,
-        missing_alt: is_image && alt.is_none(),
+        missing_alt: is_image && !item.meta.as_ref().is_some_and(stoke_media::AssetMeta::has_alt),
         alt,
+        alt_by_site,
         caption,
         credit,
         focal_point: normalized_to_percent_dto(focal_norm),
@@ -2978,7 +2968,7 @@ pub async fn crop(
     let mut core_patch = AssetMetaUpdate::new().with_focal_point(projected_focal);
     let mut custom_to_copy = None;
     if let Some(meta) = source_meta {
-        if let Some(alt) = meta.alt.filter(|s| !s.trim().is_empty()) {
+        if let Some(alt) = meta.alt.filter(|a| !a.is_empty()) {
             core_patch = core_patch.with_alt(Some(alt));
         }
         if let Some(caption) = meta.caption.filter(|s| !s.trim().is_empty()) {
@@ -3181,8 +3171,86 @@ pub async fn update_meta(
     }
 
     let mut patch = AssetMetaUpdate::new();
+    let default_site_handle = config.default_site().map(|s| s.handle.clone());
+    let target_site = payload
+        .site
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
 
-    if let Some(raw_alt) = payload.alt {
+    if let Some(ref site_handle) = target_site
+        && config.site(site_handle).is_none()
+    {
+        return Err(to_invalid_input(
+            &[FieldError::new(
+                "site",
+                format!("Unknown site handle '{site_handle}'."),
+            )],
+            None,
+        )
+        .into());
+    }
+
+    if let Some(raw_map) = payload.alt_by_site {
+        let mut clean_map = indexmap::IndexMap::with_capacity(raw_map.len());
+        let mut seen_sites = std::collections::HashSet::with_capacity(raw_map.len());
+        for (site_k, raw_v) in raw_map {
+            let trimmed_k = site_k.trim();
+            if trimmed_k.is_empty()
+                || trimmed_k.len() > 64
+                || !trimmed_k
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+            {
+                return Err(to_invalid_input(
+                    &[FieldError::new(
+                        "altBySite",
+                        format!("Invalid site key '{site_k}'."),
+                    )],
+                    None,
+                )
+                .into());
+            }
+            if config.site(trimmed_k).is_none() {
+                return Err(to_invalid_input(
+                    &[FieldError::new(
+                        "altBySite",
+                        format!("Unknown site handle '{trimmed_k}'."),
+                    )],
+                    None,
+                )
+                .into());
+            }
+            if !seen_sites.insert(trimmed_k.to_owned()) {
+                return Err(to_invalid_input(
+                    &[FieldError::new(
+                        "altBySite",
+                        format!("Duplicate site handle '{trimmed_k}' in localized alt map."),
+                    )],
+                    None,
+                )
+                .into());
+            }
+            let trimmed_v = raw_v.trim();
+            if trimmed_v.chars().count() > MAX_META_TEXT_CHARS {
+                return Err(to_invalid_input(
+                    &[FieldError::new(
+                        "altBySite",
+                        format!("Alt text cannot exceed {MAX_META_TEXT_CHARS} characters."),
+                    )],
+                    None,
+                )
+                .into());
+            }
+            if !trimmed_v.is_empty() {
+                clean_map.insert(trimmed_k.to_owned(), trimmed_v.to_owned());
+            }
+        }
+        patch = patch.with_alt(
+            (!clean_map.is_empty()).then_some(stoke_media::LocalizedText::Localized(clean_map)),
+        );
+    } else if let Some(raw_alt) = payload.alt {
         let trimmed = raw_alt.trim();
         if trimmed.chars().count() > MAX_META_TEXT_CHARS {
             return Err(to_invalid_input(
@@ -3194,7 +3262,20 @@ pub async fn update_meta(
             )
             .into());
         }
-        patch = patch.with_alt((!trimmed.is_empty()).then(|| trimmed.to_owned()));
+        if let Some(site_handle) = target_site {
+            patch = patch.with_alt_for_site(
+                site_handle,
+                (!trimmed.is_empty()).then(|| trimmed.to_owned()),
+                default_site_handle,
+            );
+        } else {
+            // Atomically preserve sibling languages under `MediaService::write_lock` when the
+            // existing sidecar already stores a localized map (no pre-lock TOCTOU race).
+            patch = patch.with_alt_preserving_localized(
+                (!trimmed.is_empty()).then(|| trimmed.to_owned()),
+                default_site_handle,
+            );
+        }
     }
 
     if let Some(raw_caption) = payload.caption {

@@ -34,7 +34,30 @@
                     width: Some(1920),
                     height: Some(1080),
                     alt: Some("Diagram of linear sRGB image pipeline".to_owned()),
+                    alt_by_site: None,
                     focal_point: Some([0.5, 0.5]),
+                    mime_type: Some("image/jpeg".to_owned()),
+                })
+            } else if asset_path.contains("logo.png") {
+                Some(ResolvedImageMeta {
+                    width: Some(512),
+                    height: Some(512),
+                    alt: Some("Brand logo".to_owned()),
+                    alt_by_site: None,
+                    focal_point: Some([0.5, 0.5]),
+                    mime_type: Some("image/png".to_owned()),
+                })
+            } else if asset_path.contains("bilingual.jpg") {
+                let mut map = indexmap::IndexMap::new();
+                map.insert("el".to_owned(), "Εικόνα ήρωα στα ελληνικά".to_owned());
+                map.insert("en".to_owned(), "Hero image in English".to_owned());
+                Some(ResolvedImageMeta {
+                    width: Some(1200),
+                    height: Some(630),
+                    alt: Some("Εικόνα ήρωα στα ελληνικά".to_owned()),
+                    alt_by_site: Some(map),
+                    focal_point: Some([0.5, 0.5]),
+                    mime_type: Some("image/jpeg".to_owned()),
                 })
             } else {
                 None
@@ -1396,5 +1419,503 @@ Corps.
             excerpt_desc.chars().count() <= 160 && excerpt_desc.ends_with("..."),
             "expected <= 160-char truncated excerpt, got ({} chars): {excerpt_desc}",
             excerpt_desc.chars().count()
+        );
+    }
+
+    #[tokio::test]
+    async fn json_ld_unifies_multisite_org_and_website_keeps_raw_logo_and_accepts_extra_nodes() {
+        let dir = TempDir::new().unwrap();
+        let (graph, engine) = build_multi_site_fixture(&dir).await;
+        let now = fixed_now();
+
+        write_file(
+            dir.path(),
+            "content/globals/en/seo.yaml",
+            "organization_name: Syllaboom\norganization_logo: brand/logo.png\n",
+        );
+        write_file(
+            dir.path(),
+            "templates/head_with_app.html",
+            r#"{{ seo_head(json_ld={
+                "@context": "https://schema.org",
+                "@type": "MobileApplication",
+                "@id": "https://example.com/#app",
+                "name": "Syllaboom",
+                "operatingSystem": "iOS",
+                "publisher": { "@id": "https://example.com/#organization" }
+            }) }}"#,
+        );
+        write_file(
+            dir.path(),
+            "templates/head_with_var.html",
+            r#"{% set seo_json_ld = [{ "@type": "SoftwareApplication", "name": "Syllaboom Web" }] %}{{ seo_head() }}"#,
+        );
+        engine.reload().unwrap();
+
+        let graph = Arc::new(
+            ContentGraph::build(dir.path(), (*graph.config).clone())
+                .await
+                .unwrap(),
+        );
+
+        let en_match =
+            SiteRouter::resolve_at(&graph, "example.com", "/articles/rust-seo", false, now);
+        let en_cascade = DataCascade::assemble_with_options(
+            &stoke_core::augment::Augmenter::new(&graph),
+            &en_match,
+            &CascadeRequest::from_uri("example.com", "/articles/rust-seo"),
+            false,
+            now,
+        );
+        let en_html = engine
+            .render_with_graph(
+                "head_with_app.html",
+                en_cascade.to_minijinja_value(),
+                RenderScope::new(Arc::clone(&graph), "en", "/articles/rust-seo").with_now(now),
+            )
+            .unwrap();
+
+        let fr_match =
+            SiteRouter::resolve_at(&graph, "example.com", "/fr/articles/guide-seo-rust", false, now);
+        let fr_cascade = DataCascade::assemble_with_options(
+            &stoke_core::augment::Augmenter::new(&graph),
+            &fr_match,
+            &CascadeRequest::from_uri("example.com", "/fr/articles/guide-seo-rust"),
+            false,
+            now,
+        );
+        let fr_html = engine
+            .render_with_graph(
+                "head_with_var.html",
+                fr_cascade.to_minijinja_value(),
+                RenderScope::new(Arc::clone(&graph), "fr", "/articles/guide-seo-rust").with_now(now),
+            )
+            .unwrap();
+
+        // Exactly ONE JSON-LD script tag per page, even with custom nodes added.
+        assert_eq!(en_html.matches("<script type=\"application/ld+json\">").count(), 1);
+        assert_eq!(fr_html.matches("<script type=\"application/ld+json\">").count(), 1);
+
+        let en_ld = extract_json_ld(&en_html);
+        let fr_ld = extract_json_ld(&fr_html);
+        let en_nodes = en_ld["@graph"].as_array().unwrap();
+        let fr_nodes = fr_ld["@graph"].as_array().unwrap();
+
+        let en_org = en_nodes.iter().find(|n| n["@type"] == "Organization").unwrap();
+        let fr_org = fr_nodes.iter().find(|n| n["@type"] == "Organization").unwrap();
+        // Both languages share the single root Organization @id and URL.
+        assert_eq!(en_org["@id"], "https://example.com/#organization");
+        assert_eq!(fr_org["@id"], "https://example.com/#organization");
+        assert_eq!(en_org["url"], "https://example.com/");
+        assert_eq!(fr_org["url"], "https://example.com/");
+        // Organization logo uses the raw uncropped asset URL (never `/img/og/`), preserving square dims.
+        assert_eq!(en_org["logo"]["url"], "https://example.com/assets/brand/logo.png");
+        assert_eq!(en_org["logo"]["width"], 512);
+        assert_eq!(en_org["logo"]["height"], 512);
+        assert!(!en_html.contains("/img/og/brand/logo.png"));
+
+        let en_site = en_nodes.iter().find(|n| n["@type"] == "WebSite").unwrap();
+        let fr_site = fr_nodes.iter().find(|n| n["@type"] == "WebSite").unwrap();
+        // Both languages on the same origin share one WebSite node listing both locales.
+        assert_eq!(en_site["@id"], "https://example.com/#website");
+        assert_eq!(fr_site["@id"], "https://example.com/#website");
+        assert_eq!(en_site["inLanguage"], json!(["en-US", "fr-FR"]));
+        assert_eq!(fr_site["inLanguage"], json!(["en-US", "fr-FR"]));
+
+        // Custom `MobileApplication` node appended to `@graph` with redundant `@context` stripped.
+        let app_node = en_nodes
+            .iter()
+            .find(|n| n["@type"] == "MobileApplication")
+            .expect("MobileApplication node missing from @graph");
+        assert_eq!(app_node["name"], "Syllaboom");
+        assert!(app_node.get("@context").is_none());
+
+        // `seo_json_ld` template variable also appends nodes to `@graph`.
+        let web_app_node = fr_nodes
+            .iter()
+            .find(|n| n["@type"] == "SoftwareApplication")
+            .expect("SoftwareApplication node missing from @graph");
+        assert_eq!(web_app_node["name"], "Syllaboom Web");
+    }
+
+    #[tokio::test]
+    async fn site_og_locale_override_applies_to_open_graph_without_altering_hreflang() {
+        let dir = TempDir::new().unwrap();
+        let config = StokeConfig::load_from_str(
+            r#"
+sites:
+  - handle: el
+    name: Syllaboom
+    locale: el
+    og_locale: el_GR
+    url_prefix: /
+    url: https://syllaboom.example
+    default: true
+  - handle: en
+    name: Syllaboom
+    locale: en
+    og_locale: en_US
+    url_prefix: /en
+    url: https://syllaboom.example
+    fallback_site: el
+"#,
+        )
+        .unwrap();
+
+        write_file(
+            dir.path(),
+            "content/collections/pages/collection.yaml",
+            "title: Pages\nroute: /{slug}\ndated: false\nsites:\n  - el\n  - en\n",
+        );
+        write_file(
+            dir.path(),
+            "content/collections/pages/el/support.md",
+            "---\nid: sup-el\nslug: support\ntitle: Υποστήριξη\nstatus: published\n---\n",
+        );
+        write_file(
+            dir.path(),
+            "content/collections/pages/en/support.md",
+            "---\nid: sup-en\norigin_id: sup-el\nslug: support\ntitle: Support\nstatus: published\n---\n",
+        );
+        write_file(dir.path(), "templates/head.html", "{{ seo_head() }}");
+
+        let graph = Arc::new(ContentGraph::build(dir.path(), config).await.unwrap());
+        let engine = TemplateEngine::new(dir.path().join("templates")).unwrap();
+        let now = fixed_now();
+
+        let el_match = SiteRouter::resolve_at(&graph, "syllaboom.example", "/support", false, now);
+        let el_cascade = DataCascade::assemble_with_options(
+            &stoke_core::augment::Augmenter::new(&graph),
+            &el_match,
+            &CascadeRequest::from_uri("syllaboom.example", "/support"),
+            false,
+            now,
+        );
+        let el_html = engine
+            .render_with_graph(
+                "head.html",
+                el_cascade.to_minijinja_value(),
+                RenderScope::new(Arc::clone(&graph), "el", "/support").with_now(now),
+            )
+            .unwrap();
+
+        // Open Graph uses configured `og_locale` (`el_GR` / `en_US`)
+        assert!(el_html.contains("<meta property=\"og:locale\" content=\"el_GR\">"));
+        assert!(el_html.contains("<meta property=\"og:locale:alternate\" content=\"en_US\">"));
+        // hreflang keeps the bare BCP 47 `locale` (`el` / `en`)
+        assert!(el_html.contains(
+            "<link rel=\"alternate\" hreflang=\"el\" href=\"https://syllaboom.example/support\">"
+        ));
+        assert!(el_html.contains(
+            "<link rel=\"alternate\" hreflang=\"en\" href=\"https://syllaboom.example/en/support\">"
+        ));
+    }
+
+    #[tokio::test]
+    async fn localized_asset_alt_resolves_per_site_in_seo_head_and_picture() {
+        let dir = TempDir::new().unwrap();
+        let config = StokeConfig::load_from_str(
+            r#"
+sites:
+  - handle: el
+    name: Syllaboom
+    locale: el
+    url_prefix: /
+    url: https://syllaboom.example
+    default: true
+  - handle: en
+    name: Syllaboom
+    locale: en
+    url_prefix: /en
+    url: https://syllaboom.example
+    fallback_site: el
+"#,
+        )
+        .unwrap();
+
+        write_file(
+            dir.path(),
+            "content/collections/pages/collection.yaml",
+            "title: Pages\nroute: /{slug}\ndated: false\nsites:\n  - el\n  - en\n",
+        );
+        write_file(
+            dir.path(),
+            "content/collections/pages/el/home.md",
+            "---\nid: home-el\nslug: home\ntitle: Αρχική\nfeatured_image: heroes/bilingual.jpg\nstatus: published\n---\n",
+        );
+        write_file(
+            dir.path(),
+            "content/collections/pages/en/home.md",
+            "---\nid: home-en\norigin_id: home-el\nslug: home\ntitle: Home\nfeatured_image: heroes/bilingual.jpg\nstatus: published\n---\n",
+        );
+        write_file(
+            dir.path(),
+            "templates/page.html",
+            "{{ seo_head() }}\n{{ picture('heroes/bilingual.jpg', widths=[640]) }}",
+        );
+
+        let graph = Arc::new(ContentGraph::build(dir.path(), config).await.unwrap());
+        let engine = TemplateEngine::with_config(
+            dir.path().join("templates"),
+            TemplateEngineConfig::default().with_media_resolver(Arc::new(MockMetaResolver)),
+        )
+        .unwrap();
+        let now = fixed_now();
+
+        let el_match = SiteRouter::resolve_at(&graph, "syllaboom.example", "/home", false, now);
+        let el_cascade = DataCascade::assemble_with_options(
+            &stoke_core::augment::Augmenter::new(&graph),
+            &el_match,
+            &CascadeRequest::from_uri("syllaboom.example", "/home"),
+            false,
+            now,
+        );
+        let el_html = engine
+            .render_with_graph(
+                "page.html",
+                el_cascade.to_minijinja_value(),
+                RenderScope::new(Arc::clone(&graph), "el", "/home").with_now(now),
+            )
+            .unwrap();
+        assert!(el_html.contains("<meta property=\"og:image:alt\" content=\"Εικόνα ήρωα στα ελληνικά\">"));
+        assert!(el_html.contains("<meta name=\"twitter:image:alt\" content=\"Εικόνα ήρωα στα ελληνικά\">"));
+        assert!(el_html.contains("alt=\"Εικόνα ήρωα στα ελληνικά\""));
+
+        let en_match = SiteRouter::resolve_at(&graph, "syllaboom.example", "/en/home", false, now);
+        let en_cascade = DataCascade::assemble_with_options(
+            &stoke_core::augment::Augmenter::new(&graph),
+            &en_match,
+            &CascadeRequest::from_uri("syllaboom.example", "/en/home"),
+            false,
+            now,
+        );
+        let en_html = engine
+            .render_with_graph(
+                "page.html",
+                en_cascade.to_minijinja_value(),
+                RenderScope::new(Arc::clone(&graph), "en", "/home").with_now(now),
+            )
+            .unwrap();
+        assert!(en_html.contains("<meta property=\"og:image:alt\" content=\"Hero image in English\">"));
+        assert!(en_html.contains("<meta name=\"twitter:image:alt\" content=\"Hero image in English\">"));
+        assert!(en_html.contains("alt=\"Hero image in English\""));
+    }
+
+    #[tokio::test]
+    async fn error_404_title_supports_locale_translations_globals_and_seo_title_var() {
+        struct BilingualTranslator;
+        impl crate::TemplateTranslator for BilingualTranslator {
+            fn translate(&self, locale: Option<&str>, key: &str, _args: &[(&str, String)]) -> String {
+                match (locale, key) {
+                    (Some("el"), "errors.404.title") => "Η σελίδα δεν βρέθηκε".to_owned(),
+                    (Some("en"), "errors.404.title") => "Page Not Found".to_owned(),
+                    _ => key.to_owned(),
+                }
+            }
+            fn choice(
+                &self,
+                _locale: Option<&str>,
+                _count: &str,
+                singular: &str,
+                _plural: &str,
+                _args: &[(&str, String)],
+            ) -> String {
+                singular.to_owned()
+            }
+        }
+
+        let dir = TempDir::new().unwrap();
+        write_file(dir.path(), "templates/404.html", "{{ seo_head() }}");
+        write_file(
+            dir.path(),
+            "templates/404_override.html",
+            "{% set seo_title = 'Custom Missing — Syllaboom' %}{{ seo_head() }}",
+        );
+
+        let engine = TemplateEngine::with_config(
+            dir.path().join("templates"),
+            TemplateEngineConfig::default().with_translator(Arc::new(BilingualTranslator)),
+        )
+        .unwrap();
+
+        // 1. Locale translator resolves localized 404 titles automatically.
+        let el_html = engine
+            .render_template(
+                "404.html",
+                minijinja::context! {
+                    site => minijinja::context! { handle => "el", name => "Syllaboom", locale => "el", url => "https://syllaboom.example", url_prefix => "/" },
+                    http_status => 404,
+                },
+            )
+            .unwrap();
+        assert!(el_html.contains("<title>Η σελίδα δεν βρέθηκε — Syllaboom</title>"));
+
+        let en_html = engine
+            .render_template(
+                "404.html",
+                minijinja::context! {
+                    site => minijinja::context! { handle => "en", name => "Syllaboom", locale => "en", url => "https://syllaboom.example", url_prefix => "/en" },
+                    http_status => 404,
+                },
+            )
+            .unwrap();
+        assert!(en_html.contains("<title>Page Not Found — Syllaboom</title>"));
+
+        // 2. `globals.seo.not_found_title` takes precedence over translator fallback.
+        let global_html = engine
+            .render_template(
+                "404.html",
+                minijinja::context! {
+                    site => minijinja::context! { handle => "el", name => "Syllaboom", locale => "el", url => "https://syllaboom.example", url_prefix => "/" },
+                    globals => minijinja::context! { seo => minijinja::context! { not_found_title => "Δεν υπάρχει αυτή η σελίδα" } },
+                    http_status => 404,
+                },
+            )
+            .unwrap();
+        assert!(global_html.contains("<title>Δεν υπάρχει αυτή η σελίδα — Syllaboom</title>"));
+
+        // 3. `{% set seo_title = ... %}` overrides `<title>` directly from a child template.
+        let var_html = engine
+            .render_template(
+                "404_override.html",
+                minijinja::context! {
+                    site => minijinja::context! { handle => "en", name => "Syllaboom", locale => "en", url => "https://syllaboom.example", url_prefix => "/en" },
+                    http_status => 404,
+                },
+            )
+            .unwrap();
+        assert!(var_html.contains("<title>Custom Missing — Syllaboom</title>"));
+    }
+
+    #[tokio::test]
+    async fn structured_ancestor_seo_title_does_not_hijack_child_page_title() {
+        let dir = TempDir::new().unwrap();
+        write_file(
+            dir.path(),
+            "blueprints/collections/pages/page.yaml",
+            r#"
+handle: page
+namespace: collections/pages
+title: Page
+sections:
+  main:
+    display: Main
+    fields:
+      - handle: title
+        display: Title
+        type: text
+        required: true
+      - handle: seo_title
+        display: SEO Title
+        type: text
+"#,
+        );
+        write_file(
+            dir.path(),
+            "content/collections/pages/collection.yaml",
+            "title: Pages\nroute: /{parent_uri}/{slug}\nstructured: true\ndefault_blueprint: collections/pages/page\ntemplate: page.html\n",
+        );
+        write_file(
+            dir.path(),
+            "content/collections/pages/docs.md",
+            "---\nid: docs_root\nslug: docs\nstatus: published\ntitle: Docs\nseo_title: Docs Hub — Acme\n---\n",
+        );
+        write_file(
+            dir.path(),
+            "content/collections/pages/getting-started.md",
+            "---\nid: docs_child\nslug: getting-started\nstatus: published\ntitle: Getting Started\n---\n",
+        );
+        write_file(
+            dir.path(),
+            "content/trees/collections/pages.yaml",
+            "tree:\n  - entry: docs_root\n    children:\n      - entry: docs_child\n",
+        );
+        write_file(dir.path(), "templates/page.html", "{{ seo_head() }}");
+
+        let config = StokeConfig {
+            sites: vec![SiteConfig {
+                handle: "default".to_owned(),
+                name: "Acme".to_owned(),
+                locale: "en".to_owned(),
+                og_locale: None,
+                url_prefix: "/".to_owned(),
+                url: "https://acme.example".to_owned(),
+                default: true,
+                fallback_site: None,
+            }],
+            ..StokeConfig::default()
+        };
+        let graph = Arc::new(ContentGraph::build(dir.path(), config).await.unwrap());
+        let engine = TemplateEngine::with_config(
+            dir.path().join("templates"),
+            TemplateEngineConfig::default(),
+        )
+        .unwrap();
+        let now = fixed_now();
+
+        let child_match =
+            SiteRouter::resolve_at(&graph, "acme.example", "/docs/getting-started", false, now);
+        let cascade = DataCascade::assemble_with_options(
+            &stoke_core::augment::Augmenter::new(&graph),
+            &child_match,
+            &CascadeRequest::from_uri("acme.example", "/docs/getting-started"),
+            false,
+            now,
+        );
+        let html = engine
+            .render_with_graph(
+                "page.html",
+                cascade.to_minijinja_value(),
+                RenderScope::new(Arc::clone(&graph), "default", "/docs/getting-started")
+                    .with_now(now),
+            )
+            .unwrap();
+
+        assert!(
+            html.contains("<title>Getting Started — Acme</title>"),
+            "parent seo_title must not hijack child page title; got: {html}"
+        );
+        assert!(!html.contains("Docs Hub — Acme"), "got: {html}");
+    }
+
+    #[test]
+    fn seo_head_extra_json_ld_escapes_script_breakout_and_flattens_nested_graph() {
+        let dir = TempDir::new().unwrap();
+        write_file(
+            dir.path(),
+            "templates/page.html",
+            "{{ seo_head(json_ld={'@context': 'https://schema.org', '@graph': [{'@type': 'Product', 'name': '</script><img src=x onerror=alert(1)>'}]}) }}",
+        );
+        let engine = TemplateEngine::with_config(
+            dir.path().join("templates"),
+            TemplateEngineConfig::default(),
+        )
+        .unwrap();
+        let html = engine
+            .render_template(
+                "page.html",
+                minijinja::context! {
+                    site => minijinja::context! { handle => "en", name => "Acme", locale => "en", url => "https://acme.example", url_prefix => "/" },
+                },
+            )
+            .unwrap();
+
+        assert!(
+            !html.contains("</script><img"),
+            "raw </script> breakout must never appear inside JSON-LD: {html}"
+        );
+        assert!(html.contains("\\u003c/script\\u003e"), "got: {html}");
+        let start = html.find("<script type=\"application/ld+json\">").unwrap()
+            + "<script type=\"application/ld+json\">".len();
+        let end = html[start..].find("</script>").unwrap() + start;
+        let parsed: serde_json::Value = serde_json::from_str(&html[start..end]).unwrap();
+        let graph = parsed["@graph"].as_array().unwrap();
+        assert!(
+            graph.iter().any(|n| n.get("@type").and_then(|t| t.as_str()) == Some("Product")),
+            "nested @graph should be flattened into outer @graph: {parsed}"
+        );
+        assert!(
+            !graph.iter().any(|n| n.get("@graph").is_some()),
+            "must not emit nested @graph inside @graph: {parsed}"
         );
     }

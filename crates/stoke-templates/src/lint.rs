@@ -694,7 +694,8 @@ fn validate_content_graph(
             .with_site(&global.site)
             .with_referential(&lookup)
             .with_strict(true);
-        for diag in validate_data(bp, &global.data, &ctx) {
+        let effective = graph.build_effective_global_data(global);
+        for diag in validate_data(bp, &effective, &ctx) {
             diagnostics.push(normalize_asset_diagnostic(diag));
         }
     }
@@ -1718,23 +1719,7 @@ pub(crate) fn path_to_posix(path: &Path) -> String {
 }
 
 fn infer_mime_from_extension(path: &Path) -> Option<String> {
-    let ext = path
-        .extension()
-        .and_then(|e| e.to_str())
-        .map(str::to_ascii_lowercase)?;
-    let mime = match ext.as_str() {
-        "jpg" | "jpeg" => "image/jpeg",
-        "png" => "image/png",
-        "webp" => "image/webp",
-        "avif" => "image/avif",
-        "gif" => "image/gif",
-        "svg" => "image/svg+xml",
-        "pdf" => "application/pdf",
-        "mp4" => "video/mp4",
-        "webm" => "video/webm",
-        _ => return None,
-    };
-    Some(mime.to_owned())
+    stoke_core::media::infer_mime_from_extension(path).map(str::to_owned)
 }
 
 // =============================================================================

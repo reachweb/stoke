@@ -380,8 +380,8 @@ pub async fn edit(
         .collect();
 
     let mut data_map: Map<String, Value> = build_default_field_data(&all_fields);
-    if let Some(g) = existing {
-        for (k, v) in &g.data {
+    if let Some(merged_fields) = graph.merged_global_data(&site, &handle) {
+        for (k, v) in &merged_fields {
             if let Ok(jv) = v.to_json_value() {
                 data_map.insert(k.clone(), jv);
             }

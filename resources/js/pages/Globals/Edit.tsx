@@ -586,7 +586,7 @@ function GlobalsEditContent() {
                         </div>
                     )}
 
-                    {/* BlueprintForm reusing all 18 Stoke fieldtypes (`frame:g1zk4a6erw`) */}
+                    {/* BlueprintForm reusing all 20 Stoke fieldtypes (`frame:g1zk4a6erw`) */}
                     <form
                         onSubmit={(e) => {
                             e.preventDefault();

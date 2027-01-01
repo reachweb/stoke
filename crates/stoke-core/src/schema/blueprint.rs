@@ -458,7 +458,7 @@ pub struct FieldDefinition {
     pub handle: String,
     /// Human-readable label shown in the Control Panel and JSON Schema `"title"`.
     pub display: String,
-    /// One of Stoke's 18 native field types (serialized as `"type"`).
+    /// One of Stoke's 20 native field types (serialized as `"type"`).
     #[serde(rename = "type")]
     pub field_type: FieldType,
     /// Optional helper instructions for editors and AI agents.
@@ -723,6 +723,178 @@ pub struct ResolvedField {
 }
 
 impl FieldDefinition {
+    /// Resolves inline and fieldset-imported child fields of a [`FieldType::Group`] field.
+    ///
+    /// Returns an empty `Vec` for non-group fields or malformed configs.
+    #[must_use]
+    pub fn resolve_group_children(
+        &self,
+        fieldsets: &HashMap<String, Arc<Fieldset>>,
+        blocks: &HashMap<String, Arc<Blueprint>>,
+    ) -> Vec<Self> {
+        if self.field_type != FieldType::Group {
+            return Vec::new();
+        }
+        let Ok(raw_entries) = parse_group_entries(&self.handle, &self.config) else {
+            return Vec::new();
+        };
+        let mut resolved = Vec::new();
+        let mut seen = HashMap::new();
+        let mut active_fieldsets = Vec::new();
+        let mut active_blocks = Vec::new();
+        let group_scope = format!("group '{}'", self.handle);
+        let source = format!("group '{}' (inline)", self.handle);
+        if expand_entries_into(
+            &raw_entries,
+            &group_scope,
+            &self.handle,
+            SectionPlacement::Main,
+            "",
+            &source,
+            fieldsets,
+            blocks,
+            &mut active_fieldsets,
+            &mut active_blocks,
+            0,
+            1,
+            &mut seen,
+            &mut resolved,
+        )
+        .is_err()
+        {
+            return Vec::new();
+        }
+        resolved.into_iter().map(|rf| rf.field).collect()
+    }
+
+    /// Returns `true` when this container field (`group`, `replicator`, or `aesop`) has at least
+    /// one nested descendant field marked `localizable: true`.
+    #[must_use]
+    pub fn has_nested_localizable(
+        &self,
+        fieldsets: &HashMap<String, Arc<Fieldset>>,
+        blocks: &HashMap<String, Arc<Blueprint>>,
+    ) -> bool {
+        self.has_nested_localizable_with_resolved(fieldsets, blocks, None)
+    }
+
+    /// Same as [`Self::has_nested_localizable`], reusing pre-resolved block blueprints when
+    /// available (e.g. from `ContentGraph::resolved_blueprints`) and memoizing negative block
+    /// outcomes by depth to prevent exponential backtracking on cyclic or unrestricted block graphs.
+    #[must_use]
+    pub fn has_nested_localizable_with_resolved(
+        &self,
+        fieldsets: &HashMap<String, Arc<Fieldset>>,
+        blocks: &HashMap<String, Arc<Blueprint>>,
+        resolved_blueprints: Option<&HashMap<String, Arc<Vec<ResolvedField>>>>,
+    ) -> bool {
+        // Maps block handle -> shallowest depth at which it was proven to have NO nested
+        // localizable field within `MAX_NESTING_DEPTH`. Because reaching a localizable leaf along
+        // any walk of length < MAX_NESTING_DEPTH is equivalent to reaching it along a simple path
+        // of length < MAX_NESTING_DEPTH, memoizing `(block, min_failed_depth)` is exact and bounds
+        // traversal to O(blocks * MAX_NESTING_DEPTH).
+        let mut min_failed_depth: HashMap<String, usize> = HashMap::new();
+        self.has_nested_localizable_inner(
+            fieldsets,
+            blocks,
+            resolved_blueprints,
+            0,
+            &mut min_failed_depth,
+        )
+    }
+
+    fn has_nested_localizable_inner(
+        &self,
+        fieldsets: &HashMap<String, Arc<Fieldset>>,
+        blocks: &HashMap<String, Arc<Blueprint>>,
+        resolved_blueprints: Option<&HashMap<String, Arc<Vec<ResolvedField>>>>,
+        depth: usize,
+        min_failed_depth: &mut HashMap<String, usize>,
+    ) -> bool {
+        if depth >= MAX_NESTING_DEPTH {
+            return false;
+        }
+        match self.field_type {
+            FieldType::Group => self
+                .resolve_group_children(fieldsets, blocks)
+                .iter()
+                .any(|child| {
+                    child.localizable
+                        || child.has_nested_localizable_inner(
+                            fieldsets,
+                            blocks,
+                            resolved_blueprints,
+                            depth + 1,
+                            min_failed_depth,
+                        )
+                }),
+            FieldType::Replicator | FieldType::Aesop => {
+                let key = if self.field_type == FieldType::Replicator {
+                    "blocks"
+                } else {
+                    "sets"
+                };
+                let allowed: Vec<String> = match extract_handle_list(&self.handle, &self.config, key)
+                {
+                    Ok(Some(list)) => list,
+                    Ok(None) => blocks.keys().cloned().collect(),
+                    Err(_) => return false,
+                };
+                for handle in allowed {
+                    if min_failed_depth
+                        .get(&handle)
+                        .is_some_and(|&failed_at| failed_at <= depth)
+                    {
+                        continue;
+                    }
+                    let Some(block_bp) = blocks.get(&handle) else {
+                        continue;
+                    };
+                    let cached_fields = resolved_blueprints
+                        .and_then(|map| map.get(&block_bp.key()))
+                        .cloned();
+                    let owned_fields;
+                    let fields_slice: &[ResolvedField] = if let Some(ref cached) = cached_fields {
+                        cached.as_slice()
+                    } else {
+                        match block_bp.resolve_fields(fieldsets, blocks) {
+                            Ok(fields) => {
+                                owned_fields = fields;
+                                owned_fields.as_slice()
+                            }
+                            Err(_) => {
+                                min_failed_depth
+                                    .entry(handle)
+                                    .and_modify(|d| *d = (*d).min(depth))
+                                    .or_insert(depth);
+                                continue;
+                            }
+                        }
+                    };
+                    let found = fields_slice.iter().any(|rf| {
+                        rf.field.localizable
+                            || rf.field.has_nested_localizable_inner(
+                                fieldsets,
+                                blocks,
+                                resolved_blueprints,
+                                depth + 1,
+                                min_failed_depth,
+                            )
+                    });
+                    if found {
+                        return true;
+                    }
+                    min_failed_depth
+                        .entry(handle)
+                        .and_modify(|d| *d = (*d).min(depth))
+                        .or_insert(depth);
+                }
+                false
+            }
+            _ => false,
+        }
+    }
+
     /// Evaluates field visibility (`show_when` && `!hide_when`) against a root data map.
     #[must_use]
     pub fn is_visible(&self, data: &IndexMap<String, FieldValue>) -> bool {
@@ -2762,7 +2934,7 @@ sections:
 "#,
         );
 
-        // Article blueprint with all 18 FieldTypes and all 13 ValidationRules.
+        // Article blueprint with all 20 FieldTypes and all ValidationRules.
         write_file(
             root,
             "blueprints/collections/articles/article.yaml",
@@ -2770,7 +2942,7 @@ sections:
 handle: article
 namespace: collections/articles
 title: Article
-description: Long-form technical article covering all 18 Stoke fieldtypes.
+description: Long-form technical article covering all 20 Stoke fieldtypes.
 icon: file-text
 color: "#4F46E5"
 sections:
@@ -2959,7 +3131,7 @@ sections:
             .resolve_fields(&registry.fieldsets, &registry.blocks)
             .unwrap();
 
-        // Confirm every one of the 18 FieldType variants appears in resolved fields.
+        // Confirm every one of the 20 FieldType variants appears in resolved fields.
         let seen_types: HashSet<FieldType> = resolved.iter().map(|rf| rf.field.field_type).collect();
         for expected_ty in FieldType::ALL {
             assert!(
@@ -4692,5 +4864,47 @@ sections:
             Blueprint::from_yaml_str(bad_items),
             Err(BlueprintError::InvalidFieldConfig { ref handle, .. }) if handle == "tags"
         ));
+    }
+
+    #[test]
+    fn has_nested_localizable_memoizes_unrestricted_cyclic_block_graphs() {
+        let mut blocks: HashMap<String, Arc<Blueprint>> = HashMap::new();
+        for idx in 0..12 {
+            let yaml = format!(
+                r#"
+handle: blk_{idx}
+namespace: blocks
+title: Block {idx}
+sections:
+  main:
+    display: Main
+    fields:
+      - handle: nested
+        display: Nested
+        type: replicator
+"#
+            );
+            let bp = Blueprint::from_yaml_str(&yaml).unwrap();
+            blocks.insert(format!("blk_{idx}"), Arc::new(bp));
+        }
+
+        let root_bp = Blueprint::from_yaml_str(
+            r#"
+handle: page
+title: Page
+sections:
+  main:
+    display: Main
+    fields:
+      - handle: sections
+        display: Sections
+        type: replicator
+"#,
+        )
+        .unwrap();
+        let resolved = root_bp.resolve_fields(&HashMap::new(), &blocks).unwrap();
+        let sections_field = &resolved[0].field;
+        // Without negative depth memoization, 12 unrestricted blocks would explore > 10^8 paths.
+        assert!(!sections_field.has_nested_localizable(&HashMap::new(), &blocks));
     }
 }

@@ -81,7 +81,7 @@ Stoke writes Markdown entries with system keys first (`id`, `blueprint`, `title`
 
 Valid `status` values: `draft`, `in_review`, `scheduled`, `published`, `archived`.
 
-For multi-site projects (more than one site under `sites:` in `config/stoke.yaml`), store localized files under `content/collections/<col>/<site>/<slug>.md`, `content/globals/<site>/<handle>.yaml`, and `content/trees/navigations/<site>/<handle>.yaml`. Set `origin_id: <origin_entry_id>` to link translations; fields with `localizable: false` (default) inherit from the origin entry.
+For multi-site projects (more than one site under `sites:` in `config/stoke.yaml`), **every** site — including the `default: true` site (even when its handle is renamed from `default`, e.g., `el`) — writes entries under `content/collections/<col>/<site>/<slug>.md`, globals under `content/globals/<site>/<handle>.yaml`, navigation trees under `content/trees/navigations/<site>/<handle>.yaml`, and structured collection trees under `content/trees/collections/<site>/<col>.yaml` (existing flat root files are still read as the default site and migrated into `<site>/` on save; taxonomy terms stay flat at `content/taxonomies/<tax>/<slug>.yaml` for the default site and `<site>/<slug>.yaml` for secondary sites). Set `origin_id: <origin_entry_id>` to link translations; fields with `localizable: false` (default) inherit from the origin entry.
 
 ## 3. Blueprint structure, sections, and fieldsets
 
@@ -291,7 +291,7 @@ Public pages render server-side from `templates/**/*.html` (or `.jinja`) with `A
 
 Merged from lowest to highest priority (protected keys `config`, `site`, `globals`, `nav`, `navs`, `collection`, `taxonomy`, `term`, `ancestors`, `entry`, `request` cannot be shadowed):
 
-1. `config` / `site` — `config.brand.*` and active `site.*` (`handle`, `name`, `locale`, `url_prefix`, `url`).
+1. `config` / `site` — `config.brand.*` and active `site.*` (`handle`, `name`, `locale`, `og_locale`, `url_prefix`, `url`).
 2. `globals` — `globals.<handle>.<field>` (with `globals.site` merged into `site.*`, protecting routing keys).
 3. `nav` / `navs` — Resolved navigation trees (`nav.<handle>`) with `title`, `url`, `target`, `is_current`, `is_parent`, `children`.
 4. `collection` / `taxonomy` / `term` — Route metadata, default `layout`, and `template`.
@@ -331,11 +331,12 @@ Merged from lowest to highest priority (protected keys `config`, `site`, `global
 | `nav` | `nav(handle)` | Returns resolved navigation nodes with `is_current` / `is_parent` |
 | `taxonomy` | `taxonomy(handle)` | Returns taxonomy metadata and terms with visible entry counts |
 | `global` | `global(handle)` | Returns the resolved global set map |
-| `picture` | `picture(asset, preset="hero", sizes="100vw", class="", loading="lazy", alt=none, widths=[...])` | Emits responsive `<picture>` with AVIF & WebP `<source>`, fallback `<img>`, intrinsic dimensions, and sidecar `alt` |
+| `translations` | `translations(entry=none, fallback=none)` | Returns sibling language links in `config.sites` order (`site`, `locale`, `name`, `uri`, `url`, `is_current`, `exists`, `is_fallback`, `title`, `slug`); also exposed as `entry.translations` |
+| `picture` | `picture(asset, preset=none, w=none, h=none, fit=none, q=none, widths=[...], sizes=none, class=none, style=none, picture_class=none, loading="lazy", decoding="async", fetchpriority=none, alt=none, focal=none, sources=[...])` | Emits responsive `<picture>` with AVIF & WebP `<source>` (omitting AVIF widths above `media.max_avif_pixels`), optional art-direction `<source media="...">` via `sources`, constrained fallback `<img>`, intrinsic dimensions, localized sidecar `alt`, or plain `<img>` for SVGs |
 | `render_blocks` | `render_blocks(entry.blocks)` | Dispatches enabled Replicator/Aesop blocks to `templates/blocks/<type>.html` (read block fields as `values.<field>`); auto-instruments root tags during CP Live Preview |
 | `stoke_field` | `stoke_field(path, label=none)` | Emits preview-only `data-stoke-field` (and optional `data-stoke-label`) in CP Live Preview; nothing on public SSR, static export, or MCP previews |
 | `stoke_block` | `stoke_block(block, field=none)` | Emits preview-only `data-stoke-block` / `data-stoke-block-type` for custom block loops in CP Live Preview; nothing outside CP Live Preview |
-| `seo_head` | `seo_head(title=none, description=none, image=none, canonical=none, noindex=none)` | Emits `<title>`, meta description, canonical, robots, Open Graph, Twitter Cards, reciprocal `hreflang`, RSS link, and `</script>`-safe JSON-LD `@graph` |
+| `seo_head` | `seo_head(title=none, description=none, image=none, canonical=none, noindex=none, json_ld=none)` | Emits `<title>`, meta description, canonical, robots, Open Graph, Twitter Cards, reciprocal `hreflang`, RSS link, and `</script>`-safe JSON-LD `@graph` (pass `json_ld` or set `seo_json_ld` to append custom `@graph` nodes) |
 | `vite` | `vite('resources/css/site.css', 'resources/js/site.js')` or `vite([...])` | Emits local Vite+ HMR tags in `APP_ENV=local` when `public/hot` is active, or hashed `/build/assets/*` tags (with `modulepreload` & SRI) from `public/build/manifest.json` in production, `stoke validate`, and `stoke build --static`. See [docs/FRONTEND.md](FRONTEND.md). |
 | `asset` | `asset('favicon.svg')` | Resolves a file under `public/` to a percent-encoded root-relative URL (`/favicon.svg`) |
 | `form` | `form(handle, entry=none, js=false, action=none, class="")` | Renders a complete WCAG 2.1 AA Zero-JS HTML form (`POST /forms/{handle}`, signed HMAC token, honeypot, PRG error/old-input recovery); set `js=true` to load `/vendor/stoke-forms/forms.js` |

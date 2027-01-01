@@ -519,12 +519,40 @@ impl LinkChecker {
                         resolved_asset,
                         reason,
                     });
+                } else if let Some(avif_diag) = check_avif_transform_url_limit(
+                    &local_src,
+                    &graph,
+                    &source_file,
+                    &route.uri,
+                    "img",
+                ) {
+                    diagnostics.push(avif_diag);
                 }
             }
             }
 
-            // Check local `<link rel="stylesheet|icon|apple-touch-icon|modulepreload">` and `<script src>`.
-            for asset_ref in extracted.public_assets {
+            // Check local `<link ...>`, `<script src>`, `<audio src>`, `<video src|poster>`,
+            // `<source src|srcset>`, `<track src>`, and `data-*` attributes targeting local assets.
+            let mut public_assets = extracted.public_assets;
+            for raw_data_url in extracted.data_assets {
+                let Some(resolved_uri) =
+                    resolve_internal_href(&raw_data_url, &route.uri, site_origin_url.as_ref())
+                else {
+                    continue;
+                };
+                let targets_media = resolved_uri.starts_with("/img/")
+                    || disk_url_prefixes
+                        .iter()
+                        .any(|prefix| resolved_uri.starts_with(&format!("{prefix}/")));
+                if targets_media {
+                    public_assets.push(HtmlPublicAssetTag {
+                        tag: "data-*",
+                        url: raw_data_url,
+                    });
+                }
+            }
+
+            for asset_ref in public_assets {
                 let Some(resolved_uri) =
                     resolve_internal_href(&asset_ref.url, &route.uri, site_origin_url.as_ref())
                 else {
@@ -571,6 +599,14 @@ impl LinkChecker {
                         resolved_uri,
                         reason,
                     });
+                } else if let Some(avif_diag) = check_avif_transform_url_limit(
+                    &asset_ref.url,
+                    &graph,
+                    &source_file,
+                    &route.uri,
+                    asset_ref.tag,
+                ) {
+                    diagnostics.push(avif_diag);
                 }
             }
         }
@@ -865,6 +901,7 @@ struct ExtractedHtml {
     links: Vec<String>,
     images: Vec<HtmlImageTag>,
     public_assets: Vec<HtmlPublicAssetTag>,
+    data_assets: Vec<String>,
 }
 
 struct HtmlLinkSink {
@@ -883,6 +920,34 @@ impl TokenSink for HtmlLinkSink {
     type Handle = ();
 
     fn process_token(&self, token: Token, _line_number: u64) -> TokenSinkResult<Self::Handle> {
+        // Check `data-*` attributes on every element for `/assets/*` or `/img/*` references.
+        if let Token::TagToken(ref tag) = token
+            && tag.kind == TagKind::StartTag
+        {
+            let mut out = self.extracted.borrow_mut();
+            for attr in &tag.attrs {
+                let name = &*attr.name.local;
+                if let Some(rest) = name.strip_prefix("data-") {
+                    let val = attr.value.trim();
+                    if val.is_empty() {
+                        continue;
+                    }
+                    if rest.eq_ignore_ascii_case("srcset")
+                        || rest.to_ascii_lowercase().ends_with("-srcset")
+                    {
+                        for candidate in crate::static_export::parse_srcset_urls(val) {
+                            out.data_assets.push(candidate);
+                        }
+                    } else if val.starts_with('/')
+                        || val.starts_with("http://")
+                        || val.starts_with("https://")
+                    {
+                        out.data_assets.push(val.to_owned());
+                    }
+                }
+            }
+        }
+
         if let Token::TagToken(tag) = token
             && tag.kind == TagKind::StartTag
         {
@@ -901,10 +966,16 @@ impl TokenSink for HtmlLinkSink {
                 "img" => {
                     let mut src: Option<String> = None;
                     let mut has_alt = false;
+                    let mut srcset_urls: Vec<String> = Vec::new();
                     for attr in &tag.attrs {
                         match &*attr.name.local {
                             "src" if src.is_none() => {
                                 src = Some(attr.value.to_string());
+                            }
+                            "srcset" => {
+                                srcset_urls.extend(crate::static_export::parse_srcset_urls(
+                                    &attr.value,
+                                ));
                             }
                             "alt" => {
                                 has_alt = true;
@@ -912,10 +983,87 @@ impl TokenSink for HtmlLinkSink {
                             _ => {}
                         }
                     }
-                    self.extracted
-                        .borrow_mut()
-                        .images
-                        .push(HtmlImageTag { src, has_alt });
+                    let mut out = self.extracted.borrow_mut();
+                    out.images.push(HtmlImageTag { src, has_alt });
+                    for candidate in srcset_urls {
+                        out.public_assets.push(HtmlPublicAssetTag {
+                            tag: "img",
+                            url: candidate,
+                        });
+                    }
+                }
+                "source" => {
+                    let mut out = self.extracted.borrow_mut();
+                    for attr in &tag.attrs {
+                        match &*attr.name.local {
+                            "src" => {
+                                let val = attr.value.trim();
+                                if !val.is_empty() {
+                                    out.public_assets.push(HtmlPublicAssetTag {
+                                        tag: "source",
+                                        url: val.to_owned(),
+                                    });
+                                }
+                            }
+                            "srcset" => {
+                                for candidate in crate::static_export::parse_srcset_urls(&attr.value)
+                                {
+                                    out.public_assets.push(HtmlPublicAssetTag {
+                                        tag: "source",
+                                        url: candidate,
+                                    });
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                "audio" | "track" | "embed" => {
+                    let tag_name: &'static str = match &*tag.name {
+                        "audio" => "audio",
+                        "track" => "track",
+                        _ => "embed",
+                    };
+                    let mut out = self.extracted.borrow_mut();
+                    for attr in &tag.attrs {
+                        if &*attr.name.local == "src" {
+                            let val = attr.value.trim();
+                            if !val.is_empty() {
+                                out.public_assets.push(HtmlPublicAssetTag {
+                                    tag: tag_name,
+                                    url: val.to_owned(),
+                                });
+                            }
+                        }
+                    }
+                }
+                "video" => {
+                    let mut out = self.extracted.borrow_mut();
+                    for attr in &tag.attrs {
+                        if matches!(&*attr.name.local, "src" | "poster") {
+                            let val = attr.value.trim();
+                            if !val.is_empty() {
+                                out.public_assets.push(HtmlPublicAssetTag {
+                                    tag: "video",
+                                    url: val.to_owned(),
+                                });
+                            }
+                        }
+                    }
+                }
+                "object" => {
+                    let mut out = self.extracted.borrow_mut();
+                    for attr in &tag.attrs {
+                        if &*attr.name.local == "data" {
+                            let val = attr.value.trim();
+                            if !val.is_empty() {
+                                out.public_assets.push(HtmlPublicAssetTag {
+                                    tag: "object",
+                                    url: val.to_owned(),
+                                });
+                            }
+                        }
+                    }
                 }
                 "link" => {
                     let mut is_static_asset = false;
@@ -979,6 +1127,129 @@ impl TokenSink for HtmlLinkSink {
         }
         TokenSinkResult::Continue
     }
+}
+
+fn check_avif_transform_url_limit(
+    raw_url: &str,
+    graph: &ContentGraph,
+    source_file: &str,
+    route_uri: &str,
+    tag: &str,
+) -> Option<ValidationDiagnostic> {
+    let media = &graph.config.media;
+    let trimmed = raw_url.trim();
+    // Anchor `/img/` at the parsed path start (never matching mid-path `/assets/img/...`).
+    let path_and_query: String = if trimmed.starts_with("http://")
+        || trimmed.starts_with("https://")
+        || trimmed.starts_with("//")
+    {
+        let parsed = if trimmed.starts_with("//") {
+            Url::parse(&format!("https:{trimmed}")).ok()?
+        } else {
+            Url::parse(trimmed).ok()?
+        };
+        match parsed.query() {
+            Some(q) => format!("{}?{q}", parsed.path()),
+            None => parsed.path().to_owned(),
+        }
+    } else {
+        trimmed.to_owned()
+    };
+    if !path_and_query.starts_with("/img/") {
+        return None;
+    }
+    let (raw_path, raw_query) = match path_and_query.split_once('?') {
+        Some((p, q)) => (p, Some(q.split_once('#').map_or(q, |(before, _)| before))),
+        None => (
+            path_and_query
+                .split_once('#')
+                .map_or(path_and_query.as_str(), |(p, _)| p),
+            None,
+        ),
+    };
+    let rest = raw_path.strip_prefix("/img/")?;
+    let (preset_or_custom, raw_asset_rel) = rest.split_once('/')?;
+    let asset_rel = percent_decode_utf8(raw_asset_rel)?;
+    let max_pixels = media
+        .max_avif_pixels
+        .clamp(1, stoke_core::config::HARD_MAX_AVIF_PIXELS);
+
+    let (w_opt, h_opt, fit_opt) = if preset_or_custom == "custom" {
+        let query = raw_query?;
+        let mut fm: Option<&str> = None;
+        let mut w: Option<u32> = None;
+        let mut h: Option<u32> = None;
+        let mut fit: Option<&str> = None;
+        for pair in query.split('&') {
+            if let Some((k, v)) = pair.split_once('=') {
+                match k {
+                    "fm" => fm = Some(v),
+                    "w" => w = v.parse::<u32>().ok().filter(|&v| v > 0),
+                    "h" => h = v.parse::<u32>().ok().filter(|&v| v > 0),
+                    "fit" => fit = Some(v),
+                    _ => {}
+                }
+            }
+        }
+        if !fm.is_some_and(|f| f.eq_ignore_ascii_case("avif")) {
+            return None;
+        }
+        (w, h, fit)
+    } else {
+        let preset = media.presets.get(preset_or_custom)?;
+        if !preset
+            .format
+            .as_deref()
+            .is_some_and(|f| f.eq_ignore_ascii_case("avif"))
+        {
+            return None;
+        }
+        let fit_str = match preset.fit {
+            stoke_core::config::MediaFit::Cover => "cover",
+            stoke_core::config::MediaFit::Contain => "contain",
+            stoke_core::config::MediaFit::Crop => "crop",
+            stoke_core::config::MediaFit::Inside => "inside",
+        };
+        (
+            preset.width.filter(|&v| v > 0),
+            preset.height.filter(|&v| v > 0),
+            Some(fit_str),
+        )
+    };
+
+    let sidecar_dims = {
+        let asset_ref = Augmenter::new(graph)
+            .resolve_asset(&graph.config.storage.default_disk, &asset_rel);
+        match (asset_ref.width, asset_ref.height) {
+            (Some(sw), Some(sh)) if sw > 0 && sh > 0 => Some((sw, sh)),
+            _ => None,
+        }
+    };
+
+    let (w, h) =
+        crate::filters::estimate_avif_output_dims(w_opt, h_opt, fit_opt, sidecar_dims, None)?;
+
+    let area = u64::from(w).saturating_mul(u64::from(h));
+    if area <= max_pixels {
+        return None;
+    }
+
+    Some(ValidationDiagnostic {
+        severity: DiagnosticSeverity::Error,
+        category: DiagnosticCategory::Link,
+        file: source_file.to_owned(),
+        field_path: Some(format!("html.{tag}[{}]", truncate_actual(raw_url))),
+        rule: "avif_dimensions_exceeded".to_owned(),
+        expected: format!("AVIF output area <= {max_pixels} pixels (media.max_avif_pixels)"),
+        actual: format!("{w}x{h} ({area} pixels)"),
+        message: format!(
+            "AVIF image transform '{}' on route '{route_uri}' requests {w}x{h} ({area} pixels), exceeding media.max_avif_pixels ({max_pixels}).",
+            truncate_actual(raw_url),
+        ),
+        fix_hint: format!(
+            "Use WebP for dimensions above {max_pixels} pixels, omit oversized widths from AVIF, or raise `media.max_avif_pixels` in config/stoke.yaml."
+        ),
+    })
 }
 
 fn extract_html_links_and_images(html: &str) -> ExtractedHtml {
@@ -1184,7 +1455,10 @@ fn resolve_internal_img_src(src: &str, site_origin: Option<&Url>) -> Option<Stri
         };
         let site_url = site_origin?;
         if same_origin(&parsed, site_url) {
-            return Some(parsed.path().to_owned());
+            return Some(match parsed.query() {
+                Some(q) => format!("{}?{q}", parsed.path()),
+                None => parsed.path().to_owned(),
+            });
         }
         return None;
     }
