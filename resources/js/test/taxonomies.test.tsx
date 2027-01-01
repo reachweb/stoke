@@ -532,7 +532,11 @@ describe('Taxonomies rail', () => {
         expect(rail.getByRole('link', { name: /^Taxonomies/ })).not.toHaveAttribute('aria-current');
         fireEvent.click(rail.getByRole('button', { name: 'Collapse Taxonomies' }));
         expect(rail.queryByRole('link', { name: /^Tags/ })).toBeNull();
-        expect(rail.getByRole('button', { name: 'Expand Collections' })).toBeInTheDocument();
+        expect(rail.getByRole('button', { name: 'Collapse Collections' })).toBeInTheDocument();
+        expect(rail.getByRole('link', { name: /^Articles/ })).toHaveAttribute(
+            'href',
+            '/cp/collections/articles',
+        );
     });
 
     it('opens a flyout from the collapsed rail', () => {

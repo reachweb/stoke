@@ -15,6 +15,22 @@ import type {
 
 export type PreviewSelectionOrigin = 'preview' | 'editor';
 
+export interface PreviewReferencedEntry {
+    id: string;
+    collection: string;
+    collectionTitle: string;
+    blueprintTitle: string;
+    title: string;
+    site: string;
+    status: string;
+    uri?: string | null;
+    localUri?: string | null;
+    publicUrl?: string | null;
+    editUrl: string;
+    jsonUrl: string;
+    canEdit: boolean;
+}
+
 export type PreviewTarget =
     | {
           kind: 'field';
@@ -31,6 +47,15 @@ export type PreviewTarget =
           blockType?: string | null;
           /** Owning Blueprint field path from `data-stoke-block-field`. */
           blockField?: string | null;
+      }
+    | {
+          kind: 'entry';
+          /** Referenced entry ID (from `data-stoke-entry` or URI match against `referencedEntries`). */
+          entryId: string;
+          /** Owning collection handle (from `data-stoke-entry-collection` or `referencedEntries`). */
+          collection?: string | null;
+          /** Optional display label override from `data-stoke-label`. */
+          labelOverride?: string | null;
       };
 
 export interface ResolvedPreviewField {
@@ -107,7 +132,98 @@ export function previewTargetsEqual(a: PreviewTarget | null, b: PreviewTarget | 
     if (a.kind === 'block' && b.kind === 'block') {
         return a.blockId === b.blockId;
     }
+    if (a.kind === 'entry' && b.kind === 'entry') {
+        return a.entryId === b.entryId;
+    }
     return false;
+}
+
+/**
+ * Normalizes a URL path for click-through entry matching: ensures a leading `/`, strips trailing
+ * slashes (except for `/`), and drops any query/hash suffixes.
+ */
+export function normalizePreviewPathname(rawPath: string): string {
+    const trimmed = rawPath.trim();
+    if (!trimmed) return '';
+    const withoutQuery = trimmed.split(/[?#]/, 1)[0] ?? '';
+    if (!withoutQuery) return '';
+    const withLeading = withoutQuery.startsWith('/') ? withoutQuery : `/${withoutQuery}`;
+    const collapsed = withLeading.replace(/\/{2,}/g, '/');
+    return collapsed.length > 1 ? collapsed.replace(/\/+$/, '') : collapsed;
+}
+
+/**
+ * Matches an anchor `href` inside the Live Preview iframe against the server-verified
+ * `referencedEntries` collected from `collection()`, `entry_by_id()`, and `entries` relations.
+ *
+ * Rejects non-HTTP(S) schemes (`mailto:`, `tel:`, `javascript:`), hash-only links, and external
+ * origins that match neither the preview iframe origin nor the entry's configured `publicUrl`.
+ */
+export function matchHrefToReferencedEntry(
+    rawHref: string | null | undefined,
+    iframeOrigin: string,
+    entries: readonly PreviewReferencedEntry[],
+): PreviewReferencedEntry | null {
+    if (!rawHref || entries.length === 0) return null;
+    const trimmed = rawHref.trim();
+    if (!trimmed || trimmed.startsWith('#')) return null;
+
+    const lower = trimmed.toLowerCase();
+    if (
+        lower.startsWith('mailto:') ||
+        lower.startsWith('tel:') ||
+        lower.startsWith('javascript:') ||
+        lower.startsWith('data:')
+    ) {
+        return null;
+    }
+
+    const fallbackOrigin = iframeOrigin && iframeOrigin !== 'null' ? iframeOrigin : 'http://localhost';
+    const isRootRelative = trimmed.startsWith('/') && !trimmed.startsWith('//');
+
+    let parsedUrl: URL;
+    try {
+        parsedUrl = new URL(trimmed, fallbackOrigin);
+    } catch {
+        return null;
+    }
+
+    if (parsedUrl.protocol !== 'http:' && parsedUrl.protocol !== 'https:') {
+        return null;
+    }
+
+    const targetPath = normalizePreviewPathname(parsedUrl.pathname);
+    if (!targetPath) return null;
+
+    const originMatchesEntry = (entry: PreviewReferencedEntry): boolean => {
+        if (isRootRelative || parsedUrl.origin === fallbackOrigin) {
+            return true;
+        }
+        if (!entry.publicUrl) return false;
+        try {
+            return new URL(entry.publicUrl).origin === parsedUrl.origin;
+        } catch {
+            return false;
+        }
+    };
+
+    // Pass 1: exact public `uri` match (e.g. `/en/games/chess`, `/articles/welcome`).
+    for (const entry of entries) {
+        if (!entry.uri || !originMatchesEntry(entry)) continue;
+        if (normalizePreviewPathname(entry.uri) === targetPath) {
+            return entry;
+        }
+    }
+
+    // Pass 2: fallback to `localUri` only when `uri` is absent.
+    for (const entry of entries) {
+        if (entry.uri || !entry.localUri || !originMatchesEntry(entry)) continue;
+        if (normalizePreviewPathname(entry.localUri) === targetPath) {
+            return entry;
+        }
+    }
+
+    return null;
 }
 
 /**

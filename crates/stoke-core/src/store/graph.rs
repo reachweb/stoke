@@ -71,6 +71,8 @@ pub struct ContentGraph {
     pub entries_by_uri: HashMap<(String, String), String>,
     /// Secondary collection index mapping `collection_handle -> deterministically sorted entry IDs`.
     pub entries_by_collection: HashMap<String, Vec<String>>,
+    /// Secondary translation-cluster index mapping `(collection, lineage_root_id) -> deterministically sorted entry IDs`.
+    entries_by_lineage_root: HashMap<(String, String), Vec<String>>,
     /// All loaded taxonomy terms keyed by unique `term.id`.
     pub terms_by_id: HashMap<String, Arc<Term>>,
     /// Loaded global sets keyed by `(site, handle)`.
@@ -276,6 +278,7 @@ impl ContentGraph {
             entries_by_id,
             entries_by_uri: HashMap::new(),
             entries_by_collection: HashMap::new(),
+            entries_by_lineage_root: HashMap::new(),
             terms_by_id,
             globals,
             navigations,
@@ -331,6 +334,11 @@ impl ContentGraph {
 
         let mut cloned = self.clone();
 
+        let prev_collection = cloned
+            .entries_by_id
+            .get(&overlay_entry.id)
+            .map(|prev| prev.collection.clone());
+
         // Remove stale URI/collection mappings if an existing entry with this ID moved.
         if let Some(prev) = cloned.entries_by_id.get(&overlay_entry.id).cloned() {
             if let Some(prev_uri) = prev.uri.as_deref() {
@@ -383,6 +391,13 @@ impl ContentGraph {
             entry_arc.id.clone(),
         );
 
+        cloned.rebuild_lineage_clusters_for_collection(&entry_arc.collection);
+        if let Some(old_col) = prev_collection
+            && old_col != entry_arc.collection
+        {
+            cloned.rebuild_lineage_clusters_for_collection(&old_col);
+        }
+
         (cloned, effective_uri)
     }
 
@@ -395,6 +410,7 @@ impl ContentGraph {
         self.tree_meta_by_entry_id.clear();
         self.entries_by_uri.clear();
         self.entries_by_collection.clear();
+        self.entries_by_lineage_root.clear();
         self.entries_by_slug.clear();
         self.entries_by_site_slug.clear();
         self.terms_by_slug.clear();
@@ -1346,6 +1362,114 @@ impl ContentGraph {
         chain
     }
 
+    /// Resolves the canonical translation lineage root ID for `entry`, walking `origin_id`
+    /// with cycle protection (`MAX_LINEAGE_HOPS`).
+    ///
+    /// Entries sharing an `origin_id` cluster (including siblings of a deleted origin or
+    /// multi-hop translation chains) compute the same lineage root ID.
+    #[must_use]
+    pub fn lineage_root_id(&self, entry: &Entry) -> String {
+        let mut visited: HashSet<&str> = HashSet::new();
+        let mut current = entry;
+        visited.insert(current.id.as_str());
+
+        for _ in 0..MAX_LINEAGE_HOPS {
+            let Some(oid) = current.origin_id.as_deref() else {
+                break;
+            };
+            if !visited.insert(oid) {
+                return visited
+                    .into_iter()
+                    .min()
+                    .unwrap_or(current.id.as_str())
+                    .to_owned();
+            }
+            let Some(parent) = self.entries_by_id.get(oid) else {
+                return oid.to_owned();
+            };
+            current = parent.as_ref();
+        }
+
+        current.id.clone()
+    }
+
+    /// Resolves `entry` to the best translation in `target_site` (walking
+    /// [`Self::resolve_site_fallback_chain`]), falling back to `entry` itself when no
+    /// translation exists in the chain.
+    #[must_use]
+    pub fn resolve_entry_for_site(&self, entry: &Arc<Entry>, target_site: &str) -> Arc<Entry> {
+        self.resolve_entry_for_site_matching(entry, target_site, |_| true)
+    }
+
+    /// Resolves `entry` to the best translation in `target_site` (walking
+    /// [`Self::resolve_site_fallback_chain`]) that satisfies `accept` (for example, public
+    /// publication visibility), falling back to `entry` itself when no candidate in the chain
+    /// matches `accept`.
+    #[must_use]
+    pub fn resolve_entry_for_site_matching(
+        &self,
+        entry: &Arc<Entry>,
+        target_site: &str,
+        accept: impl Fn(&Entry) -> bool,
+    ) -> Arc<Entry> {
+        if entry.site == target_site {
+            return Arc::clone(entry);
+        }
+
+        let root_id = self.lineage_root_id(entry);
+        let Some(cluster_ids) = self
+            .entries_by_lineage_root
+            .get(&(entry.collection.clone(), root_id))
+        else {
+            return Arc::clone(entry);
+        };
+
+        if cluster_ids.len() <= 1 {
+            return Arc::clone(entry);
+        }
+
+        let site_chain = self.resolve_site_fallback_chain(target_site);
+        for candidate_site in &site_chain {
+            if entry.site == *candidate_site && accept(entry) {
+                return Arc::clone(entry);
+            }
+            for id in cluster_ids {
+                if let Some(candidate) = self.entries_by_id.get(id)
+                    && candidate.site == *candidate_site
+                    && accept(candidate)
+                {
+                    return Arc::clone(candidate);
+                }
+            }
+        }
+
+        Arc::clone(entry)
+    }
+
+    fn rebuild_lineage_clusters_for_collection(&mut self, collection: &str) {
+        self.entries_by_lineage_root
+            .retain(|(col, _), _| col != collection);
+        let Some(ids) = self.entries_by_collection.get(collection) else {
+            return;
+        };
+        let mut sorted_ids = ids.clone();
+        sorted_ids.sort();
+        for id in sorted_ids {
+            if let Some(entry) = self.entries_by_id.get(&id) {
+                let root_id = self.lineage_root_id(entry);
+                self.entries_by_lineage_root
+                    .entry((collection.to_owned(), root_id))
+                    .or_default()
+                    .push(id);
+            }
+        }
+        for ((col, _), cluster_ids) in &mut self.entries_by_lineage_root {
+            if col == collection {
+                cluster_ids.sort();
+            }
+        }
+    }
+
     // =========================================================================
     // Internal Graph Construction, Indexing & Validation Helpers
     // =========================================================================
@@ -1760,6 +1884,25 @@ impl ContentGraph {
 
         for ids in self.entries_by_collection.values_mut() {
             ids.sort();
+        }
+
+        let mut cluster_entries: Vec<(String, String, String)> = self
+            .entries_by_id
+            .values()
+            .map(|entry| {
+                (
+                    entry.collection.clone(),
+                    self.lineage_root_id(entry),
+                    entry.id.clone(),
+                )
+            })
+            .collect();
+        cluster_entries.sort();
+        for (collection, root_id, id) in cluster_entries {
+            self.entries_by_lineage_root
+                .entry((collection, root_id))
+                .or_default()
+                .push(id);
         }
     }
 

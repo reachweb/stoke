@@ -692,3 +692,158 @@ async fn live_preview_preserves_stale_working_html_on_template_error_and_recover
     })
     .await
 }
+
+#[laravel::test]
+async fn live_preview_reports_rbac_filtered_referenced_entries_from_collection_loops()
+-> laravel::Result<()> {
+    let workspace = build_preview_workspace();
+    let root = workspace.path();
+
+    // Add a second collection (`games`) queried from `articles/show.html` via `collection('games')`.
+    const GAME_ID: &str = "01JPREVGAME000000000000001";
+    fs::create_dir_all(root.join("blueprints/collections/games")).unwrap();
+    fs::create_dir_all(root.join("content/collections/games")).unwrap();
+    fs::write(
+        root.join("blueprints/collections/games/game.yaml"),
+        "handle: game\nnamespace: collections/games\ntitle: Game\nsections:\n  main:\n    display: Content\n    placement: main\n    fields:\n      - handle: title\n        display: Title\n        type: text\n        required: true\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("content/collections/games/collection.yaml"),
+        "title: Games\nroute: /games/{slug}\ndefault_blueprint: collections/games/game\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("content/collections/games/chess.md"),
+        format!(
+            "---\nid: {GAME_ID}\nblueprint: collections/games/game\ntitle: Chess Master\nslug: chess\nstatus: published\npublished_at: 2026-12-10T10:00:00Z\nupdated_at: 2026-12-18T10:00:00Z\n---\n"
+        ),
+    )
+    .unwrap();
+
+    // Render `collection('games')` and `collection('articles')` inside the article template.
+    fs::write(
+        root.join("templates/articles/show.html"),
+        r#"{% extends "layouts/base.html" %}
+{% block content %}
+<h1 {{ stoke_field('title') }}>{{ entry.title }}</h1>
+<section class="games">
+  {% for game in collection('games', sort='title:asc') %}
+    <article {{ stoke_entry(game) }}><a href="{{ game.uri }}">{{ game.title }}</a></article>
+  {% endfor %}
+</section>
+<section class="self-check">
+  {% for art in collection('articles') %}
+    <a href="{{ art.uri }}">{{ art.title }}</a>
+  {% endfor %}
+</section>
+{% endblock %}
+"#,
+    )
+    .unwrap();
+
+    let app = preview_app(root);
+    app.scope(async || {
+        // 1. Super-admin sees the game in `referencedEntries` (with `canEdit: true`) and never sees the current article itself.
+        let admin = create!(User {
+            name: "Admin Editor",
+            email: "admin-refs@fieldnotes.dev",
+            password: "AdminRefsPass2026!",
+            is_super_admin: true,
+        })
+        .await?;
+
+        let admin_session = sign_in_session(&app, &admin.email, "AdminRefsPass2026!").await;
+        let admin_csrf = admin_session.cookie("XSRF-TOKEN").expect("csrf");
+
+        let mint_resp = app
+            .post("/cp/preview/session")
+            .with_cookies_from(&admin_session)
+            .header("x-csrf-token", &admin_csrf)
+            .header("accept", "application/json")
+            .json(json!({
+                "collection": "articles",
+                "entryId": ARTICLE_ID,
+                "data": { "title": "Home with Games" }
+            }))
+            .await;
+        mint_resp.assert_ok();
+        let mint_json: Value = mint_resp.json();
+        let token = mint_json["token"].as_str().expect("token").to_owned();
+        let refs = mint_json["referencedEntries"]
+            .as_array()
+            .expect("referencedEntries array");
+        assert_eq!(refs.len(), 1, "self entry must be excluded: {refs:?}");
+        assert_eq!(refs[0]["id"], GAME_ID);
+        assert_eq!(refs[0]["collection"], "games");
+        assert_eq!(refs[0]["collectionTitle"], "Games");
+        assert_eq!(refs[0]["blueprintTitle"], "Game");
+        assert_eq!(refs[0]["title"], "Chess Master");
+        assert_eq!(refs[0]["uri"], "/games/chess");
+        assert_eq!(refs[0]["publicUrl"], "https://fieldnotes.dev/games/chess");
+        assert_eq!(
+            refs[0]["editUrl"],
+            format!("/cp/collections/games/entries/{GAME_ID}")
+        );
+        assert_eq!(refs[0]["canEdit"], true);
+
+        // Preview HTML contains `data-stoke-entry`, while public SSR never leaks it.
+        let preview_html = app
+            .get(format!("/cp/preview/{token}"))
+            .with_cookies_from(&admin_session)
+            .await;
+        preview_html.assert_ok();
+        assert!(
+            preview_html
+                .text()
+                .contains(&format!(r#"data-stoke-entry="{GAME_ID}""#))
+        );
+
+        let public_html = app.get("/articles/field-types-every-day").await;
+        public_html.assert_ok();
+        assert!(!public_html.text().contains("data-stoke-entry"));
+
+        // 2. Scoped editor who can ONLY access `articles` (not `games`) gets an empty `referencedEntries` list (fail-closed RBAC).
+        let scoped_user = create!(User {
+            name: "Articles Only",
+            email: "articles-only@fieldnotes.dev",
+            password: "ArticlesOnlyPass2026!",
+            is_super_admin: false,
+        })
+        .await?;
+        let articles_only_role = create!(Role {
+            handle: "articles_only_preview",
+            title: "Articles Only",
+            permissions: json!(["entries.view:articles"]),
+        })
+        .await?;
+        assign_role(&scoped_user, &articles_only_role).await?;
+
+        let scoped_session =
+            sign_in_session(&app, &scoped_user.email, "ArticlesOnlyPass2026!").await;
+        let scoped_csrf = scoped_session.cookie("XSRF-TOKEN").expect("csrf");
+        let scoped_mint = app
+            .post("/cp/preview/session")
+            .with_cookies_from(&scoped_session)
+            .header("x-csrf-token", &scoped_csrf)
+            .header("accept", "application/json")
+            .json(json!({
+                "collection": "articles",
+                "entryId": ARTICLE_ID,
+                "data": { "title": "Scoped Preview" }
+            }))
+            .await;
+        scoped_mint.assert_ok();
+        let scoped_refs = scoped_mint.json()["referencedEntries"]
+            .as_array()
+            .expect("referencedEntries")
+            .clone();
+        assert!(
+            scoped_refs.is_empty(),
+            "user without games permission must not receive games in referencedEntries: {scoped_refs:?}"
+        );
+
+        Ok(())
+    })
+    .await
+}

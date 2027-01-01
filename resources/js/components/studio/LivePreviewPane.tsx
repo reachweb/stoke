@@ -36,6 +36,7 @@ import {
 } from '@/lib/echo';
 import type {
     BlockQuickAction,
+    PreviewReferencedEntry,
     PreviewSelectionOrigin,
     PreviewTarget,
     ResolvedPreviewBlock,
@@ -80,6 +81,7 @@ export interface PreviewSessionState {
     warnings: PreviewWarningDto[];
     renderError?: PreviewRenderErrorDto | null;
     isUnsavedOverlay: boolean;
+    referencedEntries?: PreviewReferencedEntry[];
     updatedAt: string;
     lastGoodAt?: string | null;
 }
@@ -128,12 +130,16 @@ export interface LivePreviewPaneProps {
     onClickToEditChange?: (enabled: boolean) => void;
     /** Fired when the user clicks an annotated element (or clears selection) in the preview. */
     onSelectTarget?: (target: PreviewTarget | null) => void;
+    /** Fired when the user clicks through to an entry rendered from `collection()` / relations / `stoke_entry()`. */
+    onSelectEntry?: (entry: PreviewReferencedEntry) => void;
     /** Fired when the user invokes a block quick action (`↑`, `↓`, `EyeOff`) on a selected block pill. */
     onBlockAction?: (resolved: ResolvedPreviewBlock, action: BlockQuickAction) => void;
     /** Fired when marker detection changes (`true` when `>= 1` marker exists, `false` otherwise). */
     onMarkersAvailableChange?: (hasMarkers: boolean) => void;
     /** Fired when `Esc` is pressed inside the preview iframe. */
     onRequestCloseOverlayUi?: () => void;
+    /** Monotonic counter triggering an in-place re-render (e.g. after saving a slideout entry). */
+    refreshTrigger?: number;
     /** Disables block quick actions when the editor is read-only or saving. */
     readOnly?: boolean;
     className?: string;
@@ -275,9 +281,11 @@ export function LivePreviewPane({
     clickToEditEnabled,
     onClickToEditChange,
     onSelectTarget,
+    onSelectEntry,
     onBlockAction,
     onMarkersAvailableChange,
     onRequestCloseOverlayUi,
+    refreshTrigger = 0,
     readOnly = false,
     className,
 }: LivePreviewPaneProps) {
@@ -744,6 +752,15 @@ export function LivePreviewPane({
 
         return () => window.clearTimeout(timer);
     }, [debounceMs, draftSignature, pushDraftToSession, sessionState?.token]);
+
+    // Trigger an immediate in-place refresh when external state changes (e.g. saving a slideout entry).
+    const lastRefreshTriggerRef = React.useRef(refreshTrigger);
+    React.useEffect(() => {
+        if (refreshTrigger === lastRefreshTriggerRef.current) return;
+        lastRefreshTriggerRef.current = refreshTrigger;
+        if (!sessionTokenRef.current) return;
+        void pushDraftToSession({ retry: false });
+    }, [pushDraftToSession, refreshTrigger]);
 
     // Subscribe to Reverb `private-cp.preview.{token}` for instant `.preview.updated` events.
     React.useEffect(() => {
@@ -1326,10 +1343,12 @@ export function LivePreviewPane({
                                     morphRevision={morphRevision}
                                     blueprint={blueprintDef}
                                     data={data}
+                                    referencedEntries={sessionState?.referencedEntries ?? []}
                                     selectedTarget={selectedTarget}
                                     selectionOrigin={selectionOrigin}
                                     readOnly={readOnly}
                                     onSelectTarget={onSelectTarget}
+                                    onSelectEntry={onSelectEntry}
                                     onBlockAction={onBlockAction}
                                     onMarkersCountChange={handleMarkersCountChange}
                                     onRequestCloseOverlayUi={onRequestCloseOverlayUi}

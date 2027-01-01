@@ -10,6 +10,7 @@
 //! - `render_blocks(blocks)` — 4-layer hardened block partial dispatcher (`R2.1 §5.2–5.4`)
 //! - `stoke_field(path, label=none)` — preview-only visual click-to-edit field marker helper
 //! - `stoke_block(block, field=none)` — preview-only visual click-to-edit block marker helper
+//! - `stoke_entry(entry, label=none)` — preview-only visual click-to-edit entry marker helper
 //! - `__(text, ...)` — locale-aware translation with `:name` / `:Name` / `:NAME` placeholder substitution
 //! - `trans_choice(count, singular, plural, ...)` — locale-aware pluralization with `:count` and placeholder substitution
 
@@ -33,8 +34,8 @@ use stoke_core::store::ContentGraph;
 
 use crate::cascade::{ResolvedNavNode, resolve_nav_node};
 use crate::engine::{
-    RenderScope, current_render_scope_site_locale, visual_edit_markers_enabled,
-    with_optional_render_scope, with_render_scope,
+    RenderScope, current_render_scope_site_locale, record_referenced_entry_id,
+    visual_edit_markers_enabled, with_optional_render_scope, with_render_scope,
 };
 use crate::filters::{
     ImageTransformRequest, MediaUrlResolver, extract_asset_input, is_safe_raw_asset_url,
@@ -118,6 +119,21 @@ pub fn is_valid_stoke_block_id(id: &str) -> bool {
         && id
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+}
+
+/// Validates a `data-stoke-entry` ID strictly: non-empty, `<= 128` bytes, ASCII alphanumeric +
+/// `_` + `-` (zero quotes, brackets, whitespace, or control chars).
+#[must_use]
+pub fn is_valid_stoke_entry_id(id: &str) -> bool {
+    is_valid_stoke_block_id(id)
+}
+
+fn is_valid_stoke_collection_handle(handle: &str) -> bool {
+    !handle.is_empty()
+        && handle.len() <= MAX_VISUAL_MARKER_TOKEN_LEN
+        && handle
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'_' | b'-'))
 }
 
 /// Context-free translation hook bridging public MiniJinja `__(...)` and `trans_choice(...)`
@@ -260,6 +276,7 @@ pub(crate) fn register_functions(
     env.add_function("translations", fn_translations);
     env.add_function("stoke_field", fn_stoke_field);
     env.add_function("stoke_block", fn_stoke_block);
+    env.add_function("stoke_entry", fn_stoke_entry);
 
     let translate_impl = Arc::clone(&translator);
     env.add_function(
@@ -376,7 +393,10 @@ fn fn_collection(_state: &State<'_, '_>, handle: &str, kwargs: Kwargs) -> Result
             let items: Vec<Value> = paged
                 .items
                 .into_iter()
-                .map(|entry| Value::from_object(LazyEntry::new(Arc::clone(&scope.graph), entry)))
+                .map(|entry| {
+                    record_referenced_entry_id(&entry.id);
+                    Value::from_object(LazyEntry::new(Arc::clone(&scope.graph), entry))
+                })
                 .collect();
             return Ok(Value::from_iter([
                 ("items".to_owned(), Value::from(items)),
@@ -399,7 +419,10 @@ fn fn_collection(_state: &State<'_, '_>, handle: &str, kwargs: Kwargs) -> Result
         let items: Vec<Value> = query
             .get()
             .into_iter()
-            .map(|entry| Value::from_object(LazyEntry::new(Arc::clone(&scope.graph), entry)))
+            .map(|entry| {
+                record_referenced_entry_id(&entry.id);
+                Value::from_object(LazyEntry::new(Arc::clone(&scope.graph), entry))
+            })
             .collect();
 
         Ok(Value::from(items))
@@ -412,6 +435,7 @@ fn fn_entry_by_id(_state: &State<'_, '_>, id: &str) -> Result<Value, Error> {
         let now = scope.effective_now();
         match scope.graph.entry(id) {
             Some(entry) if is_entry_visible(entry, scope.include_drafts, now) => {
+                record_referenced_entry_id(&entry.id);
                 Value::from_object(LazyEntry::new(Arc::clone(&scope.graph), Arc::clone(entry)))
             }
             _ => Value::from(()),
@@ -1915,6 +1939,122 @@ fn fn_stoke_block(
 
     let attrs = build_block_marker_attrs(block_id, block_type, effective_field.as_deref())?;
     Ok(Value::from_safe_string(attrs))
+}
+
+/// Emits preview-only `data-stoke-entry="<id>" data-stoke-entry-collection="<collection>"`
+/// (plus optional HTML-escaped `data-stoke-label="<label>"`) attributes strictly when
+/// `RenderScope.visual_edit_markers` is `true`, allowing Live Preview click-through to entries
+/// rendered from `collection()` loops, `entries` relation fields, or `entry_by_id()`.
+/// Returns an empty safe string on all public SSR, static export, and default renders.
+fn fn_stoke_entry(
+    _state: &State<'_, '_>,
+    entry: Value,
+    positional_label: Option<Value>,
+    kwargs: Kwargs,
+) -> Result<Value, Error> {
+    let kw_label: Option<Value> = kwargs.get("label")?;
+    kwargs.assert_all_used()?;
+
+    if !visual_edit_markers_enabled() {
+        return Ok(Value::from_safe_string(String::new()));
+    }
+
+    if entry.is_undefined() || entry.is_none() {
+        return Err(Error::new(
+            ErrorKind::InvalidOperation,
+            "stoke_entry() expects an entry object with 'id' and 'collection'",
+        ));
+    }
+
+    let id_val = entry
+        .get_attr("id")
+        .ok()
+        .filter(|v| !v.is_undefined() && !v.is_none())
+        .unwrap_or(Value::UNDEFINED);
+    let Some(entry_id) = id_val.as_str() else {
+        return Err(Error::new(
+            ErrorKind::InvalidOperation,
+            "stoke_entry() entry is missing string 'id'",
+        ));
+    };
+    if !is_valid_stoke_entry_id(entry_id) {
+        return Err(Error::new(
+            ErrorKind::InvalidOperation,
+            format!(
+                "unsafe stoke_entry() id {entry_id:?}: expected 1..={MAX_VISUAL_MARKER_TOKEN_LEN} ASCII alphanumeric, '_', or '-' characters"
+            ),
+        ));
+    }
+
+    let col_val = entry
+        .get_attr("collection")
+        .ok()
+        .filter(|v| !v.is_undefined() && !v.is_none())
+        .unwrap_or(Value::UNDEFINED);
+    let Some(collection_handle) = col_val.as_str() else {
+        return Err(Error::new(
+            ErrorKind::InvalidOperation,
+            "stoke_entry() entry is missing string 'collection'",
+        ));
+    };
+    if !is_valid_stoke_collection_handle(collection_handle) {
+        return Err(Error::new(
+            ErrorKind::InvalidOperation,
+            format!(
+                "unsafe stoke_entry() collection handle {collection_handle:?}: must match ^[a-z0-9_-]+$"
+            ),
+        ));
+    }
+
+    let label_val = match (positional_label, kw_label) {
+        (Some(pos), Some(kw))
+            if !pos.is_undefined() && !pos.is_none() && !kw.is_undefined() && !kw.is_none() =>
+        {
+            return Err(Error::new(
+                ErrorKind::InvalidOperation,
+                "stoke_entry() received 'label' both positionally and as a keyword argument",
+            ));
+        }
+        (Some(v), _) if !v.is_undefined() && !v.is_none() => Some(v),
+        (_, Some(v)) if !v.is_undefined() && !v.is_none() => Some(v),
+        _ => None,
+    };
+
+    record_referenced_entry_id(entry_id);
+
+    let mut out = String::with_capacity(entry_id.len() + collection_handle.len() + 56);
+    out.push_str("data-stoke-entry=\"");
+    out.push_str(entry_id);
+    out.push_str("\" data-stoke-entry-collection=\"");
+    out.push_str(collection_handle);
+    out.push('"');
+
+    if let Some(lv) = label_val {
+        let Some(raw_label) = lv.as_str() else {
+            return Err(Error::new(
+                ErrorKind::InvalidOperation,
+                "stoke_entry() 'label' must be a string",
+            ));
+        };
+        if raw_label.chars().any(char::is_control) {
+            return Err(Error::new(
+                ErrorKind::InvalidOperation,
+                "stoke_entry() 'label' must not contain control characters",
+            ));
+        }
+        let cleaned = raw_label.trim();
+        if !cleaned.is_empty() {
+            let bounded: String = cleaned
+                .chars()
+                .take(MAX_VISUAL_MARKER_LABEL_CHARS)
+                .collect();
+            out.push_str(" data-stoke-label=\"");
+            push_escaped_attr(&mut out, &bounded);
+            out.push('"');
+        }
+    }
+
+    Ok(Value::from_safe_string(out))
 }
 
 fn build_block_marker_attrs(
@@ -4091,5 +4231,87 @@ sections:
             .expect("desktop webp source");
         assert!(mobile_avif < desktop_webp, "mobile art direction must precede desktop: {html}");
         assert!(html.contains("hero-mobile.jpg?w=400&amp;fm=avif&amp;q=88 400w"));
+    }
+
+    #[tokio::test]
+    async fn stoke_entry_and_collection_loops_collect_referenced_entries_only_in_preview() {
+        let dir = TempDir::new().unwrap();
+        let tpl_dir = dir.path().join("templates");
+        fs::create_dir_all(&tpl_dir).unwrap();
+        fs::write(
+            tpl_dir.join("home.html"),
+            r#"{% for g in collection('articles', sort='title:asc') %}<article {{ stoke_entry(g) }}><a href="{{ g.uri }}">{{ g.title }}</a></article>{% endfor %}{% set solo = entry_by_id('e1') %}{% if solo %}<div {{ stoke_entry(solo, label='Featured "Alpha" <tag>') }}>{{ solo.title }}</div>{% endif %}"#,
+        )
+        .unwrap();
+        fs::write(
+            tpl_dir.join("bad_entry.html"),
+            r#"<article {{ stoke_entry(bad) }}>X</article>"#,
+        )
+        .unwrap();
+
+        let graph = build_fixture_graph(dir.path()).await;
+        let engine = TemplateEngine::new(&tpl_dir).unwrap();
+
+        // 1. Public render (`visual_edit_markers = false`): emits zero `data-stoke-entry` bytes and records nothing.
+        let public_collector = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let public_scope = RenderScope::new(Arc::clone(&graph), "en", "/")
+            .with_now(Utc.with_ymd_and_hms(2026, 6, 1, 0, 0, 0).unwrap())
+            .with_referenced_entries_collector(Arc::clone(&public_collector));
+        let public_html = engine
+            .render_with_graph("home.html", context! {}, public_scope)
+            .unwrap();
+        assert!(!public_html.contains("data-stoke-entry"), "{public_html}");
+        assert!(public_collector.lock().unwrap().is_empty());
+
+        // 2. Preview render (`visual_edit_markers = true`): emits `data-stoke-entry`, escapes label, and collects unique IDs.
+        let preview_collector = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let preview_scope = RenderScope::new(Arc::clone(&graph), "en", "/")
+            .with_now(Utc.with_ymd_and_hms(2026, 6, 1, 0, 0, 0).unwrap())
+            .with_visual_edit_markers(true)
+            .with_referenced_entries_collector(Arc::clone(&preview_collector));
+        let preview_html = engine
+            .render_with_graph("home.html", context! {}, preview_scope)
+            .unwrap();
+        assert!(
+            preview_html.contains(
+                r#"<article data-stoke-entry="e1" data-stoke-entry-collection="articles">"#
+            ),
+            "{preview_html}"
+        );
+        assert!(
+            preview_html.contains(
+                r#"<div data-stoke-entry="e1" data-stoke-entry-collection="articles" data-stoke-label="Featured &quot;Alpha&quot; &lt;tag&gt;">"#
+            ),
+            "{preview_html}"
+        );
+        let collected = preview_collector.lock().unwrap().clone();
+        assert!(collected.contains(&"e1".to_owned()), "{collected:?}");
+        assert_eq!(
+            collected.iter().filter(|id| *id == "e1").count(),
+            1,
+            "collector must deduplicate entry IDs: {collected:?}"
+        );
+
+        // 3. Rejects malicious `id` and `collection` tokens in preview mode (fail-closed).
+        for bad_entry in [
+            Value::from_iter([
+                ("id", Value::from("bad\" onclick=\"evil()")),
+                ("collection", Value::from("articles")),
+            ]),
+            Value::from_iter([
+                ("id", Value::from("good_id")),
+                ("collection", Value::from("Bad/Collection")),
+            ]),
+            Value::from(()),
+        ] {
+            let err_scope = RenderScope::new(Arc::clone(&graph), "en", "/")
+                .with_visual_edit_markers(true);
+            let res = engine.render_with_graph(
+                "bad_entry.html",
+                context! { bad => bad_entry },
+                err_scope,
+            );
+            assert!(res.is_err(), "expected unsafe stoke_entry() input to fail");
+        }
     }
 }

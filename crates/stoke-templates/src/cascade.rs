@@ -386,12 +386,19 @@ impl DataCascade {
                 include_drafts,
                 now,
             };
+            let effective_augmenter = if include_drafts {
+                augmenter.clone()
+            } else {
+                augmenter.clone().with_published_as_of(now)
+            };
             let ancestor_entries = collect_ancestor_entries(graph, entry, include_drafts, now);
-            let ancestor_augmenter = augmenter.clone().with_max_depth(augmenter.max_depth.min(1));
+            let ancestor_augmenter = effective_augmenter
+                .clone()
+                .with_max_depth(effective_augmenter.max_depth.min(1));
             let mut ancestor_values = Vec::with_capacity(ancestor_entries.len());
 
             for ancestor in &ancestor_entries {
-                let ancestor_aug = ancestor_augmenter.augment(ancestor);
+                let ancestor_aug = ancestor_augmenter.augment_for_site(ancestor, &site.handle);
                 let ancestor_summary = ancestor_augmenter.entry_summary(ancestor, false);
                 ancestor_values.push(build_ancestor_value(
                     ancestor,
@@ -420,7 +427,7 @@ impl DataCascade {
 
             // Layer 6: Augmented `entry` (skipped when caller pairs base cascade with `LazyEntry`).
             if include_entry_layer {
-                let augmented = augmenter.augment(entry);
+                let augmented = effective_augmenter.augment_for_site(entry, &site.handle);
                 let raw_map = build_resolved_raw_entry_map(graph, entry, &augmented);
                 let entry_val = build_augmented_entry_value(
                     entry.uri.as_deref(),
@@ -694,11 +701,18 @@ pub(crate) fn resolve_nav_node(
     now: DateTime<Utc>,
     depth: usize,
 ) -> Option<ResolvedNavNode> {
+    let mut resolved_entry_id = node.entry_id.clone();
     let resolved_url = if let Some(id) = node.entry_id.as_deref() {
-        if let Some(entry) = graph.entry(id) {
-            if !is_entry_visible(entry, include_drafts, now) {
+        if let Some(raw_entry) = graph.entry(id) {
+            let entry = graph.resolve_entry_for_site_matching(
+                raw_entry,
+                &site.handle,
+                |cand| is_entry_visible(cand, include_drafts, now),
+            );
+            if !is_entry_visible(&entry, include_drafts, now) {
                 return None;
             }
+            resolved_entry_id = Some(entry.id.clone());
             entry
                 .uri
                 .as_deref()
@@ -754,7 +768,7 @@ pub(crate) fn resolve_nav_node(
         id: node.id.clone(),
         title: node.title.clone(),
         url: resolved_url,
-        entry_id: node.entry_id.clone(),
+        entry_id: resolved_entry_id,
         target: node.target.clone(),
         data,
         is_current,

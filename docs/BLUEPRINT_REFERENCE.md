@@ -336,21 +336,25 @@ Merged from lowest to highest priority (protected keys `config`, `site`, `global
 | `render_blocks` | `render_blocks(entry.blocks)` | Dispatches enabled Replicator/Aesop blocks to `templates/blocks/<type>.html` (read block fields as `values.<field>`); auto-instruments root tags during CP Live Preview |
 | `stoke_field` | `stoke_field(path, label=none)` | Emits preview-only `data-stoke-field` (and optional `data-stoke-label`) in CP Live Preview; nothing on public SSR, static export, or MCP previews |
 | `stoke_block` | `stoke_block(block, field=none)` | Emits preview-only `data-stoke-block` / `data-stoke-block-type` for custom block loops in CP Live Preview; nothing outside CP Live Preview |
+| `stoke_entry` | `stoke_entry(entry, label=none)` | Emits preview-only `data-stoke-entry` / `data-stoke-entry-collection` for clicking through to entries from `collection()` loops or relations in CP Live Preview; nothing outside CP Live Preview |
 | `seo_head` | `seo_head(title=none, description=none, image=none, canonical=none, noindex=none, json_ld=none)` | Emits `<title>`, meta description, canonical, robots, Open Graph, Twitter Cards, reciprocal `hreflang`, RSS link, and `</script>`-safe JSON-LD `@graph` (pass `json_ld` or set `seo_json_ld` to append custom `@graph` nodes) |
 | `vite` | `vite('resources/css/site.css', 'resources/js/site.js')` or `vite([...])` | Emits local Vite+ HMR tags in `APP_ENV=local` when `public/hot` is active, or hashed `/build/assets/*` tags (with `modulepreload` & SRI) from `public/build/manifest.json` in production, `stoke validate`, and `stoke build --static`. See [docs/FRONTEND.md](FRONTEND.md). |
 | `asset` | `asset('favicon.svg')` | Resolves a file under `public/` to a percent-encoded root-relative URL (`/favicon.svg`) |
 | `form` | `form(handle, entry=none, js=false, action=none, class="")` | Renders a complete WCAG 2.1 AA Zero-JS HTML form (`POST /forms/{handle}`, signed HMAC token, honeypot, PRG error/old-input recovery); set `js=true` to load `/vendor/stoke-forms/forms.js` |
 | `form_open` / `form_fields` / `form_honeypot` / `form_errors` / `form_old` / `form_close` | Low-level composable form tags | Build custom HTML markup around any flat-file form while preserving signed tokens, honeypots, and PRG flash recovery |
 
-### Click-to-Edit markers (`stoke_field` & `stoke_block`)
+### Click-to-Edit markers (`stoke_field`, `stoke_block`, & `stoke_entry`)
 
-Put `{{ stoke_field('...') }}` inside an opening HTML tag to make that field clickable in Split-Screen Live Preview (`Cmd+Shift+P` / `Cmd+Shift+E`):
+Put `{{ stoke_field('...') }}` inside an opening HTML tag to make that field clickable in Split-Screen Live Preview (`Cmd+Shift+P` / `Cmd+Shift+E`), and `{{ stoke_entry(item) }}` on cards rendered from `collection()` loops (or rely on automatic click-through for `<a href="{{ item.uri }}">` links):
 
 ```jinja
 <h1 {{ stoke_field('title') }}>{{ entry.title | widont }}</h1>
 <span {{ stoke_field('author') }}>{{ entry.author.title }}</span>
 <p {{ stoke_field('seo.meta_title', label='SEO Title') }}>{{ entry.seo.meta_title }}</p>
 {{ render_blocks(entry.blocks) }}
+{% for post in collection('articles', limit=3) %}
+  <article {{ stoke_entry(post) }}><a href="{{ post.uri }}">{{ post.title }}</a></article>
+{% endfor %}
 ```
 
-Both helpers emit nothing on public SSR, `stoke build --static`, and MCP `render_route_preview`. `render_blocks()` adds `data-stoke-block` / `data-stoke-block-type` onto each single-root partial's opening tag during Live Preview without extra wrapper `<div>`s; use `{{ stoke_block(block, field='blocks') }}` for custom loops or multi-root partials. See [`docs/LIVE_PREVIEW.md`](LIVE_PREVIEW.md) for path mapping, block quick actions, and security rules.
+These helpers emit nothing on public SSR, `stoke build --static`, and MCP `render_route_preview`. `render_blocks()` adds `data-stoke-block` / `data-stoke-block-type` onto each single-root partial's opening tag during Live Preview without extra wrapper `<div>`s; use `{{ stoke_block(block, field='blocks') }}` for custom loops or multi-root partials. See [`docs/LIVE_PREVIEW.md`](LIVE_PREVIEW.md) for path mapping, block quick actions, entry click-through, and security rules.

@@ -696,9 +696,10 @@ fn render_matched_response(
 
     let augmenter = Augmenter::new(&resolved.graph);
     let lazy_entry = match &resolved.route_match {
-        RouteMatch::Entry { entry, .. } => Some(Arc::new(LazyEntry::new(
+        RouteMatch::Entry { site, entry, .. } => Some(Arc::new(LazyEntry::with_site(
             Arc::clone(&resolved.graph),
             Arc::clone(entry),
+            &site.handle,
         ))),
         _ => None,
     };

@@ -19,8 +19,8 @@ pub mod vite;
 pub use cascade::{CascadeRequest, DataCascade, ResolvedNavNode, augmented_value_to_json};
 pub use engine::{
     ALLOWED_TEMPLATE_EXTENSIONS, DEFAULT_RECURSION_LIMIT, DEFAULT_TEMPLATE_FUEL,
-    DEFAULT_WATCHER_DEBOUNCE, RenderScope, TemplateEngine, TemplateEngineConfig, TemplateError,
-    TemplateWatcher, validate_template_name,
+    DEFAULT_WATCHER_DEBOUNCE, MAX_RECORDED_PREVIEW_ENTRIES, RenderScope, TemplateEngine,
+    TemplateEngineConfig, TemplateError, TemplateWatcher, validate_template_name,
 };
 pub use filters::{
     DefaultMediaUrlResolver, ImageTransformRequest, MediaUrlResolver, ResolvedImageMeta,
@@ -31,7 +31,8 @@ pub use forms::{
 };
 pub use functions::{
     DefaultTemplateTranslator, MAX_BLOCK_RENDER_DEPTH, TemplateTranslator, is_valid_block_handle,
-    is_valid_stoke_block_id, is_valid_stoke_field_path, replace_translation_placeholders,
+    is_valid_stoke_block_id, is_valid_stoke_entry_id, is_valid_stoke_field_path,
+    replace_translation_placeholders,
 };
 pub use lazy_entry::{LazyCascadeContext, LazyEntry, LazyEntrySummary, LazyRawEntry};
 pub use links::{

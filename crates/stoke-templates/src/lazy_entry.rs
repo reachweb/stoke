@@ -35,7 +35,9 @@ use stoke_core::schema::{
 use stoke_core::store::ContentGraph;
 
 use crate::cascade::DataCascade;
-use crate::engine::{visual_edit_markers_enabled, with_optional_render_scope};
+use crate::engine::{
+    record_referenced_entry_id, visual_edit_markers_enabled, with_optional_render_scope,
+};
 use crate::router::{is_entry_visible, normalize_safe_template_path};
 
 /// Average reading speed in words per minute used for `reading_time_minutes`.
@@ -110,6 +112,9 @@ struct ReadingMetrics {
 pub struct LazyEntry {
     graph: Arc<ContentGraph>,
     entry: Arc<Entry>,
+    /// Target site used when resolving related entries, links, terms, and localized asset alt text.
+    /// Defaults to `entry.site`, or the active route site when rendering a fallback-site entry.
+    resolve_site: String,
     depth: usize,
     max_depth: usize,
     /// Active ancestor entry IDs along the current relation path (`<= max_depth + 1` items).
@@ -129,7 +134,19 @@ impl LazyEntry {
     /// Creates a root [`LazyEntry`] (`depth = 0`, `max_depth = DEFAULT_MAX_AUGMENT_DEPTH`).
     #[must_use]
     pub fn new(graph: Arc<ContentGraph>, entry: Arc<Entry>) -> Self {
-        Self::with_max_depth(graph, entry, DEFAULT_MAX_AUGMENT_DEPTH)
+        let resolve_site = entry.site.clone();
+        Self::with_site_and_max_depth(graph, entry, resolve_site, DEFAULT_MAX_AUGMENT_DEPTH)
+    }
+
+    /// Creates a root [`LazyEntry`] scoped to an explicit rendering site (preserving site context
+    /// when a localized route falls back to an entry from another site).
+    #[must_use]
+    pub fn with_site(
+        graph: Arc<ContentGraph>,
+        entry: Arc<Entry>,
+        site: impl Into<String>,
+    ) -> Self {
+        Self::with_site_and_max_depth(graph, entry, site, DEFAULT_MAX_AUGMENT_DEPTH)
     }
 
     /// Creates a root [`LazyEntry`] (`depth = 0`) with an explicit maximum relation depth.
@@ -139,13 +156,26 @@ impl LazyEntry {
         entry: Arc<Entry>,
         max_depth: usize,
     ) -> Self {
+        let resolve_site = entry.site.clone();
+        Self::with_site_and_max_depth(graph, entry, resolve_site, max_depth)
+    }
+
+    /// Creates a root [`LazyEntry`] (`depth = 0`) with an explicit rendering site and relation depth.
+    #[must_use]
+    pub fn with_site_and_max_depth(
+        graph: Arc<ContentGraph>,
+        entry: Arc<Entry>,
+        site: impl Into<String>,
+        max_depth: usize,
+    ) -> Self {
         let ancestors = Arc::new(vec![entry.id.clone()]);
-        Self::child(graph, entry, 0, max_depth, ancestors)
+        Self::child(graph, entry, site.into(), 0, max_depth, ancestors)
     }
 
     fn child(
         graph: Arc<ContentGraph>,
         entry: Arc<Entry>,
+        resolve_site: String,
         depth: usize,
         max_depth: usize,
         ancestors: Arc<Vec<String>>,
@@ -153,6 +183,7 @@ impl LazyEntry {
         Self {
             graph,
             entry,
+            resolve_site,
             depth,
             max_depth,
             ancestors,
@@ -491,8 +522,11 @@ impl LazyEntry {
                     let augmenter = Augmenter::new(&self.graph);
                     return match value {
                         FieldValue::String(path) => {
-                            let asset_ref =
-                                augmenter.resolve_asset_for_site(disk, path, Some(&self.entry.site));
+                            let asset_ref = augmenter.resolve_asset_for_site(
+                                disk,
+                                path,
+                                Some(&self.resolve_site),
+                            );
                             Value::from_serialize(&asset_ref)
                         }
                         FieldValue::List(items) => Value::from(
@@ -503,7 +537,7 @@ impl LazyEntry {
                                         let asset_ref = augmenter.resolve_asset_for_site(
                                             disk,
                                             path,
-                                            Some(&self.entry.site),
+                                            Some(&self.resolve_site),
                                         );
                                         Value::from_serialize(&asset_ref)
                                     }
@@ -735,6 +769,8 @@ impl LazyEntry {
             return None;
         }
 
+        record_referenced_entry_id(&target.id);
+
         if self.ancestors.iter().any(|id| id == &target.id) || self.depth >= self.max_depth {
             return Some(Value::from_object(LazyEntrySummary::from_entry(
                 &self.graph,
@@ -750,6 +786,7 @@ impl LazyEntry {
         Some(Value::from_object(Self::child(
             Arc::clone(&self.graph),
             target,
+            self.resolve_site.clone(),
             self.depth + 1,
             self.max_depth,
             Arc::new(child_ancestors),
@@ -765,19 +802,36 @@ impl LazyEntry {
             return None;
         }
 
+        let scope_vis =
+            with_optional_render_scope(|scope| (scope.include_drafts, scope.effective_now()));
+        let is_acceptable = |cand: &Entry| match scope_vis {
+            Some((include_drafts, now)) => is_entry_visible(cand, include_drafts, now),
+            None => true,
+        };
+
         if let Some(entry) = self.graph.entry(id_or_slug)
             && (allowed_collections.is_empty()
                 || allowed_collections.iter().any(|c| c == &entry.collection))
         {
-            return Some(Arc::clone(entry));
+            return Some(self.graph.resolve_entry_for_site_matching(
+                entry,
+                &self.resolve_site,
+                is_acceptable,
+            ));
         }
 
-        let site_chain = self.graph.resolve_site_fallback_chain(&self.entry.site);
+        let site_chain = self.graph.resolve_site_fallback_chain(&self.resolve_site);
+        let mut first_fallback: Option<Arc<Entry>> = None;
         for candidate_site in &site_chain {
             if !allowed_collections.is_empty() {
                 for col in allowed_collections {
                     if let Some(entry) = self.graph.entry_by_slug(col, candidate_site, id_or_slug) {
-                        return Some(Arc::clone(entry));
+                        if is_acceptable(entry) {
+                            return Some(Arc::clone(entry));
+                        }
+                        if first_fallback.is_none() {
+                            first_fallback = Some(Arc::clone(entry));
+                        }
                     }
                 }
             } else {
@@ -788,13 +842,18 @@ impl LazyEntry {
                     .filter(|e| &e.site == candidate_site && e.slug == id_or_slug)
                     .collect();
                 matches.sort_by(|a, b| a.id.cmp(&b.id));
-                if let Some(found) = matches.into_iter().next() {
-                    return Some(Arc::clone(found));
+                if let Some(visible) = matches.iter().copied().find(|e| is_acceptable(e)) {
+                    return Some(Arc::clone(visible));
+                }
+                if first_fallback.is_none()
+                    && let Some(found) = matches.into_iter().next()
+                {
+                    first_fallback = Some(Arc::clone(found));
                 }
             }
         }
 
-        None
+        first_fallback
     }
 
     fn hydrate_terms_value(&self, value: &FieldValue, allowed_taxonomies: &[String]) -> Value {
@@ -848,7 +907,7 @@ impl LazyEntry {
             return Some(Arc::clone(term));
         }
 
-        let site_chain = self.graph.resolve_site_fallback_chain(&self.entry.site);
+        let site_chain = self.graph.resolve_site_fallback_chain(&self.resolve_site);
         for candidate_site in &site_chain {
             if !allowed_taxonomies.is_empty() {
                 for tax in allowed_taxonomies {
@@ -900,9 +959,10 @@ impl LazyEntry {
             _ => None,
         };
 
+        let mut resolved_entry_id = entry_id;
         let url = match kind.as_str() {
             "entry" => {
-                let resolved_target = entry_id
+                let resolved_target = resolved_entry_id
                     .as_deref()
                     .and_then(|ref_id| self.resolve_related_entry(ref_id, allowed_collections));
                 if let Some(target) = resolved_target {
@@ -914,6 +974,7 @@ impl LazyEntry {
                     if hidden {
                         return None;
                     }
+                    resolved_entry_id = Some(target.id.clone());
                     self.graph.public_entry_uri(&target).or(explicit_url)
                 } else {
                     explicit_url
@@ -931,7 +992,7 @@ impl LazyEntry {
             url,
             label,
             new_tab,
-            entry_id,
+            entry_id: resolved_entry_id,
             email,
         })
     }

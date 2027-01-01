@@ -1129,4 +1129,246 @@ describe('v0.2 Entries/Edit Click-to-Edit Sync, Details Sheet & Block Quick Acti
             }
         }
     });
+
+    it('supports Live Preview click-through to entries from collection() loops and stoke_entry() markers', async () => {
+        const gameChess = {
+            id: '01JGAME0000000000000000001',
+            collection: 'games',
+            collectionTitle: 'Games',
+            blueprintTitle: 'Game',
+            title: 'Chess Master',
+            site: 'en',
+            status: 'published',
+            uri: '/en/games/chess',
+            localUri: '/games/chess',
+            publicUrl: 'https://example.com/en/games/chess',
+            editUrl: '/cp/collections/games/entries/01JGAME0000000000000000001',
+            jsonUrl: '/cp/collections/games/entries/01JGAME0000000000000000001',
+            canEdit: true,
+        };
+        const gameGo = {
+            id: '01JGAME0000000000000000002',
+            collection: 'games',
+            collectionTitle: 'Games',
+            blueprintTitle: 'Game',
+            title: 'Go Classic',
+            site: 'en',
+            status: 'published',
+            uri: null,
+            localUri: null,
+            publicUrl: null,
+            editUrl: '/cp/collections/games/entries/01JGAME0000000000000000002',
+            jsonUrl: '/cp/collections/games/entries/01JGAME0000000000000000002',
+            canEdit: false,
+        };
+
+        let postCount = 0;
+        const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+            const url = typeof input === 'string' ? input : input.toString();
+            if (url.endsWith('/cp/preview/session')) {
+                return new Response(
+                    JSON.stringify({
+                        ...makePreviewSession({ version: 1, lastGoodVersion: 1 }),
+                        referencedEntries: [gameChess, gameGo],
+                    }),
+                    { status: 200, headers: { 'Content-Type': 'application/json' } },
+                );
+            }
+            if (init?.method === 'POST') {
+                postCount += 1;
+                return new Response(
+                    JSON.stringify({
+                        ...makePreviewSession({ version: 1 + postCount, lastGoodVersion: 1 + postCount }),
+                        referencedEntries: [gameChess, gameGo],
+                    }),
+                    { status: 200, headers: { 'Content-Type': 'application/json' } },
+                );
+            }
+            return new Response(
+                '<!doctype html><html><body><section><a href="/en/games/chess">Chess Master Updated</a></section></body></html>',
+                { status: 200, headers: { 'Content-Type': 'text/html' } },
+            );
+        });
+
+        const onSelectTarget = vi.fn();
+        const onSelectEntry = vi.fn();
+        const { rerender } = render(
+            <TooltipProvider>
+                <LivePreviewPane
+                    collection="home"
+                    entryId="01JHOME0000000000000000001"
+                    site="en"
+                    blueprint="collections/home/home"
+                    blueprintDef={SAMPLE_BLUEPRINT}
+                    slug="home"
+                    status="published"
+                    publishedAt="2026-12-15T09:00:00Z"
+                    originId={null}
+                    data={{ title: 'Home' }}
+                    bodyMarkdown=""
+                    isDirty={false}
+                    fallbackUri="/en"
+                    fetchImpl={fetchMock as unknown as typeof fetch}
+                    realtimeStatusOverride="connected"
+                    onSelectTarget={onSelectTarget}
+                    onSelectEntry={onSelectEntry}
+                    refreshTrigger={0}
+                />
+            </TooltipProvider>,
+        );
+
+        const iframe = (await screen.findByTitle('Live preview')) as HTMLIFrameElement;
+        const doc = attachPreviewIframeDocument(
+            iframe,
+            `<!doctype html><html><body>
+                <nav><a id="nav-chess" href="/en/games/chess">Nav Chess</a></nav>
+                <div data-stoke-field="body"><a id="prose-chess" href="/en/games/chess">Prose link</a></div>
+                <section id="collection-loop">
+                    <a id="loop-chess" href="/en/games/chess">Chess Master</a>
+                    <a id="abs-chess" href="https://example.com/en/games/chess/">Absolute Chess</a>
+                    <a id="ext-chess" href="https://evil.test/en/games/chess">External link</a>
+                    <article id="card-go" data-stoke-entry="${gameGo.id}" data-stoke-entry-collection="games">Go Classic</article>
+                    <article id="card-unauth" data-stoke-entry="unauthorized_id" data-stoke-entry-collection="secret">Secret</article>
+                </section>
+            </body></html>`,
+            {
+                '#nav-chess': { left: 10, top: 10, width: 80, height: 20 },
+                'div[data-stoke-field="body"]': { left: 10, top: 40, width: 300, height: 40 },
+                '#prose-chess': { left: 20, top: 48, width: 80, height: 18 },
+                '#loop-chess': { left: 10, top: 110, width: 140, height: 24 },
+                '#abs-chess': { left: 10, top: 150, width: 140, height: 24 },
+                '#ext-chess': { left: 10, top: 190, width: 140, height: 24 },
+                '#card-go': { left: 10, top: 230, width: 220, height: 64 },
+                '#card-unauth': { left: 10, top: 310, width: 220, height: 64 },
+            },
+        );
+
+        // 1. Hovering an uninstrumented `<a href="/en/games/chess">` from `collection('games')` shows the entry pill.
+        act(() => {
+            doc.querySelector('#loop-chess')!.dispatchEvent(
+                new Event('pointermove', { bubbles: true }),
+            );
+        });
+        await waitFor(() => {
+            const pill = document.querySelector('[data-preview-overlay="hover-pill"]');
+            expect(pill?.textContent).toContain('Chess Master');
+            expect(pill?.textContent).toContain('games');
+            expect(pill?.textContent).toContain('Click to edit');
+        });
+
+        // 2. Clicking the `collection()` entry link invokes `onSelectEntry` and prevents navigation.
+        const loopClick = new MouseEvent('click', { bubbles: true, cancelable: true, button: 0 });
+        act(() => {
+            doc.querySelector('#loop-chess')!.dispatchEvent(loopClick);
+        });
+        expect(loopClick.defaultPrevented).toBe(true);
+        expect(onSelectEntry).toHaveBeenCalledWith(gameChess);
+        expect(onSelectTarget).not.toHaveBeenCalled();
+
+        // 3. Absolute URL matching the configured site `publicUrl` works, while an external domain does NOT.
+        onSelectEntry.mockClear();
+        act(() => {
+            doc.querySelector('#abs-chess')!.dispatchEvent(
+                new MouseEvent('click', { bubbles: true, cancelable: true, button: 0 }),
+            );
+        });
+        expect(onSelectEntry).toHaveBeenCalledWith(gameChess);
+
+        onSelectEntry.mockClear();
+        act(() => {
+            doc.querySelector('#ext-chess')!.dispatchEvent(
+                new MouseEvent('click', { bubbles: true, cancelable: true, button: 0 }),
+            );
+        });
+        expect(onSelectEntry).not.toHaveBeenCalled();
+
+        // 4. Explicit `data-stoke-entry` card works for unrouted entries and shows "Click to view" when `canEdit === false`.
+        act(() => {
+            doc.querySelector('#card-go')!.dispatchEvent(
+                new Event('pointermove', { bubbles: true }),
+            );
+        });
+        await waitFor(() => {
+            const pill = document.querySelector('[data-preview-overlay="hover-pill"]');
+            expect(pill?.textContent).toContain('Go Classic');
+            expect(pill?.textContent).toContain('Click to view');
+        });
+        onSelectEntry.mockClear();
+        act(() => {
+            doc.querySelector('#card-go')!.dispatchEvent(
+                new MouseEvent('click', { bubbles: true, cancelable: true, button: 0 }),
+            );
+        });
+        expect(onSelectEntry).toHaveBeenCalledWith(gameGo);
+
+        // 5. Unauthorized `data-stoke-entry` (not in server-verified `referencedEntries`) fails closed.
+        onSelectEntry.mockClear();
+        act(() => {
+            doc.querySelector('#card-unauth')!.dispatchEvent(
+                new MouseEvent('click', { bubbles: true, cancelable: true, button: 0 }),
+            );
+        });
+        expect(onSelectEntry).not.toHaveBeenCalled();
+
+        // 6. Prose link inside `[data-stoke-field="body"]` still selects the `body` field instead of hijacking.
+        onSelectEntry.mockClear();
+        onSelectTarget.mockClear();
+        act(() => {
+            doc.querySelector('#prose-chess')!.dispatchEvent(
+                new MouseEvent('click', { bubbles: true, cancelable: true, button: 0 }),
+            );
+        });
+        expect(onSelectEntry).not.toHaveBeenCalled();
+        expect(onSelectTarget).toHaveBeenCalledWith({
+            kind: 'field',
+            fieldPath: 'body',
+            labelOverride: null,
+        });
+
+        // 7. `<nav>` link matching a referenced entry does not hijack site navigation.
+        onSelectEntry.mockClear();
+        act(() => {
+            doc.querySelector('#nav-chess')!.dispatchEvent(
+                new MouseEvent('click', { bubbles: true, cancelable: true, button: 0 }),
+            );
+        });
+        expect(onSelectEntry).not.toHaveBeenCalled();
+
+        // 8. A page with ONLY `collection()` links and zero `data-stoke-field` markers still activates overlays (no empty-markers banner).
+        attachPreviewIframeDocument(
+            iframe,
+            '<!doctype html><html><body><section><a id="only-loop" href="/en/games/chess">Chess Master</a></section></body></html>',
+            { '#only-loop': { left: 10, top: 40, width: 140, height: 24 } },
+        );
+        expect(screen.queryByTestId('preview-no-markers-notice')).toBeNull();
+
+        // 9. Bumping `refreshTrigger` (after saving a slideout entry) pushes a fresh preview render.
+        rerender(
+            <TooltipProvider>
+                <LivePreviewPane
+                    collection="home"
+                    entryId="01JHOME0000000000000000001"
+                    site="en"
+                    blueprint="collections/home/home"
+                    blueprintDef={SAMPLE_BLUEPRINT}
+                    slug="home"
+                    status="published"
+                    publishedAt="2026-12-15T09:00:00Z"
+                    originId={null}
+                    data={{ title: 'Home' }}
+                    bodyMarkdown=""
+                    isDirty={false}
+                    fallbackUri="/en"
+                    fetchImpl={fetchMock as unknown as typeof fetch}
+                    realtimeStatusOverride="connected"
+                    onSelectTarget={onSelectTarget}
+                    onSelectEntry={onSelectEntry}
+                    refreshTrigger={1}
+                />
+            </TooltipProvider>,
+        );
+        await waitFor(() => {
+            expect(postCount).toBe(1);
+        });
+    });
 });
