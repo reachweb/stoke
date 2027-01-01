@@ -454,26 +454,7 @@ impl FieldValue {
                 }
             }
             Self::Aesop(nodes) => {
-                for node in nodes {
-                    match node {
-                        AesopNode::Prose { node } => {
-                            let mut prose_buf = String::new();
-                            extract_prosemirror_text(node, &mut prose_buf, 0);
-                            if !prose_buf.trim().is_empty() {
-                                parts.push(prose_buf);
-                            }
-                        }
-                        AesopNode::Set {
-                            enabled, values, ..
-                        } => {
-                            if *enabled {
-                                for val in values.values() {
-                                    val.collect_plain_text(parts);
-                                }
-                            }
-                        }
-                    }
-                }
+                collect_aesop_nodes_plain_text(nodes, parts);
             }
             Self::Replicator(blocks) => {
                 for block in blocks {
@@ -1796,6 +1777,41 @@ fn is_prosemirror_block_type(node_type: &str) -> bool {
             | "tableHeader"
             | "horizontalRule"
     )
+}
+
+/// Extracts normalized plain text directly from a borrowed [`AesopNode`] slice without cloning
+/// the underlying ProseMirror JSON trees or block values.
+#[must_use]
+pub fn aesop_nodes_plain_text(nodes: &[AesopNode]) -> String {
+    let mut parts = Vec::new();
+    collect_aesop_nodes_plain_text(nodes, &mut parts);
+    if parts.is_empty() {
+        return String::new();
+    }
+    normalize_plain_text(&parts.join(" "))
+}
+
+fn collect_aesop_nodes_plain_text(nodes: &[AesopNode], parts: &mut Vec<String>) {
+    for node in nodes {
+        match node {
+            AesopNode::Prose { node } => {
+                let mut prose_buf = String::new();
+                extract_prosemirror_text(node, &mut prose_buf, 0);
+                if !prose_buf.trim().is_empty() {
+                    parts.push(prose_buf);
+                }
+            }
+            AesopNode::Set {
+                enabled, values, ..
+            } => {
+                if *enabled {
+                    for val in values.values() {
+                        val.collect_plain_text(parts);
+                    }
+                }
+            }
+        }
+    }
 }
 
 fn extract_prosemirror_text(node: &Value, out: &mut String, depth: usize) {

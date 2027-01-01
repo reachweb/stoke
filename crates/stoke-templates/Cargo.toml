@@ -8,8 +8,10 @@ homepage.workspace = true
 repository.workspace = true
 
 [dependencies]
+arc-swap.workspace = true
 blake3.workspace = true
 chrono.workspace = true
+futures-util.workspace = true
 html5ever.workspace = true
 indexmap.workspace = true
 minijinja.workspace = true

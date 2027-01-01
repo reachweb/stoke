@@ -578,21 +578,22 @@ pub fn extract_searchable_entry_fields_in_graph(
     entry: &Entry,
     graph: &ContentGraph,
 ) -> (String, String) {
-    let title = normalize_ws(&graph.resolve_entry_field(entry, "title").as_plain_text());
+    let title = normalize_ws(&graph.resolve_entry_field_ref(entry, "title").as_plain_text());
 
-    let mut seen_handles: HashSet<String> = HashSet::new();
-    seen_handles.insert("title".to_owned());
-    seen_handles.insert("slug".to_owned());
+    let mut seen_handles: HashSet<&str> = HashSet::new();
+    seen_handles.insert("title");
+    seen_handles.insert("slug");
 
     let mut body_parts = Vec::new();
 
-    if let Some(bp) = graph.blueprint_for_entry(entry)
-        && let Ok(resolved) = bp.resolve_fields(&graph.fieldsets, &graph.blocks)
-    {
-        for rf in resolved {
-            if seen_handles.insert(rf.field.handle.clone()) {
+    let cached_resolved = graph
+        .blueprint_for_entry(entry)
+        .and_then(|bp| graph.resolved_fields_for_blueprint(bp));
+    if let Some(ref resolved) = cached_resolved {
+        for rf in resolved.iter() {
+            if seen_handles.insert(rf.field.handle.as_str()) {
                 let plain = graph
-                    .resolve_entry_field(entry, &rf.field.handle)
+                    .resolve_entry_field_ref(entry, &rf.field.handle)
                     .as_plain_text();
                 if !plain.is_empty() {
                     body_parts.push(plain);
@@ -602,13 +603,15 @@ pub fn extract_searchable_entry_fields_in_graph(
     }
 
     // Preserve any extra keys present on `entry` or its `origin_id` lineage not declared in a blueprint.
-    let mut visited_entries: HashSet<&str> = HashSet::new();
+    let mut visited_entries: [&str; MAX_LINEAGE_HOPS + 1] = [""; MAX_LINEAGE_HOPS + 1];
+    let mut visited_len = 0usize;
     let mut current = entry;
-    visited_entries.insert(current.id.as_str());
+    visited_entries[visited_len] = current.id.as_str();
+    visited_len += 1;
     for hop in 0..=MAX_LINEAGE_HOPS {
         for key in current.data.keys() {
-            if seen_handles.insert(key.clone()) {
-                let plain = graph.resolve_entry_field(entry, key).as_plain_text();
+            if seen_handles.insert(key.as_str()) {
+                let plain = graph.resolve_entry_field_ref(entry, key).as_plain_text();
                 if !plain.is_empty() {
                     body_parts.push(plain);
                 }
@@ -620,9 +623,11 @@ pub fn extract_searchable_entry_fields_in_graph(
         let Some(oid) = current.origin_id.as_deref() else {
             break;
         };
-        if !visited_entries.insert(oid) {
+        if visited_entries[..visited_len].contains(&oid) {
             break;
         }
+        visited_entries[visited_len] = oid;
+        visited_len += 1;
         let Some(parent) = graph.entries_by_id.get(oid) else {
             break;
         };

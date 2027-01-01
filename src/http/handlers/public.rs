@@ -704,30 +704,14 @@ fn render_matched_response(
         _ => None,
     };
 
-    // Skip eager Layer 6 entry augmentation whenever `LazyEntry` handles field hydration on demand.
-    let cascade = if lazy_entry.is_some() {
-        DataCascade::assemble_lazy_base_with_options(
-            &augmenter,
-            &resolved.route_match,
-            cascade_req,
-            resolved.include_drafts,
-            now,
-        )
-    } else {
-        DataCascade::assemble_with_options(
-            &augmenter,
-            &resolved.route_match,
-            cascade_req,
-            resolved.include_drafts,
-            now,
-        )
-    };
-
-    let mut base_vars: IndexMap<String, MiniJinjaValue> = cascade
-        .variables()
-        .iter()
-        .map(|(k, v)| (k.clone(), MiniJinjaValue::from_serialize(v)))
-        .collect();
+    // Reuse generation-cached Layer 1–2 MiniJinja values and skip eager Layer 6 entry augmentation.
+    let mut base_vars = DataCascade::assemble_lazy_minijinja_base_with_options(
+        &augmenter,
+        &resolved.route_match,
+        cascade_req,
+        resolved.include_drafts,
+        now,
+    );
     base_vars.insert(
         "is_preview".to_owned(),
         MiniJinjaValue::from(resolved.is_preview),
@@ -841,6 +825,16 @@ fn render_matched_response(
             CACHE_CONTROL,
             HeaderValue::from_static(PUBLIC_HTML_CACHE_CONTROL),
         );
+        if !is_head {
+            let tags = crate::http::middleware::html_cache::compute_cache_tags(
+                &resolved.route_match,
+                &resolved.graph,
+            );
+            resp.extensions_mut()
+                .insert(crate::http::middleware::html_cache::ResolvedRouteCacheTags(
+                    tags,
+                ));
+        }
     }
     resp
 }

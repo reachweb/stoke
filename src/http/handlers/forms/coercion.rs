@@ -230,6 +230,7 @@ pub(crate) fn coerce_and_validate_form_input(
         referential: None,
         strict: false,
         allow_unknown_fields: false,
+        resolved_blueprints: Some(graph.resolved_blueprints_map()),
     };
     let diags = validate_data(blueprint, &data, &ctx);
     for diag in diags {

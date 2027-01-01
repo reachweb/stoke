@@ -201,6 +201,55 @@ pub fn cosine_similarity_f32(a: &[f32], b: &[f32]) -> Option<f64> {
     Some((dot / denom).clamp(-1.0, 1.0))
 }
 
+/// Zero-allocation cosine similarity between a pre-validated `query` vector (with precomputed
+/// squared L2 norm `query_norm_sq`) and a packed little-endian `f32` byte blob from SQLite.
+///
+/// Avoids allocating a temporary `Vec<f32>` per database row during SQLite vector scans while
+/// enforcing exact dimension match, finiteness, and non-zero norm guards.
+#[must_use]
+pub fn cosine_similarity_f32_le_bytes(
+    query: &[f32],
+    query_norm_sq: f64,
+    doc_le_bytes: &[u8],
+) -> Option<f64> {
+    if query.is_empty()
+        || !query_norm_sq.is_finite()
+        || query_norm_sq <= 0.0
+        || doc_le_bytes.len() != query.len().checked_mul(4)?
+    {
+        return None;
+    }
+
+    let (chunks, remainder) = doc_le_bytes.as_chunks::<4>();
+    if !remainder.is_empty() || chunks.len() != query.len() {
+        return None;
+    }
+
+    let mut dot = 0.0_f64;
+    let mut norm_b = 0.0_f64;
+    for (&x, &chunk) in query.iter().zip(chunks.iter()) {
+        let y = f32::from_le_bytes(chunk);
+        if !x.is_finite() || !y.is_finite() {
+            return None;
+        }
+        let xf = f64::from(x);
+        let yf = f64::from(y);
+        dot += xf * yf;
+        norm_b += yf * yf;
+    }
+
+    if !dot.is_finite() || !norm_b.is_finite() || norm_b <= 0.0 {
+        return None;
+    }
+
+    let denom = query_norm_sq.sqrt() * norm_b.sqrt();
+    if !denom.is_finite() || denom <= 0.0 {
+        return None;
+    }
+
+    Some((dot / denom).clamp(-1.0, 1.0))
+}
+
 /// Canonical snake_case status label persisted in `entry_embeddings.status`.
 #[must_use]
 pub const fn entry_status_slug(status: EntryStatus) -> &'static str {
@@ -1559,9 +1608,21 @@ impl LaravelSemanticSearch {
                             let is_last_chunk =
                                 chunk.len() < usize::try_from(SQLITE_VECTOR_SCAN_CHUNK_SIZE).unwrap_or(256);
 
-                            // Offload vector unpacking + cosine math off the Tokio executor.
+                            // Offload zero-allocation streaming cosine math off the Tokio executor.
                             let qv = Arc::clone(&query_vec_arc);
                             let scored = tokio::task::spawn_blocking(move || {
+                                let mut query_norm_sq = 0.0_f64;
+                                for &x in qv.iter() {
+                                    if !x.is_finite() {
+                                        return Vec::new();
+                                    }
+                                    let xf = f64::from(x);
+                                    query_norm_sq += xf * xf;
+                                }
+                                if !query_norm_sq.is_finite() || query_norm_sq <= 0.0 {
+                                    return Vec::new();
+                                }
+
                                 let mut matches: Vec<(f64, String, String, String)> = Vec::new();
                                 for row in chunk {
                                     if row.dimensions != dims_i32 {
@@ -1570,12 +1631,12 @@ impl LaravelSemanticSearch {
                                     let Some(blob) = row.embedding_blob.as_deref() else {
                                         continue;
                                     };
-                                    let Some(doc_vec) =
-                                        unpack_f32_le_expected_dims(blob, expected_dims)
-                                    else {
+                                    if blob.len() != expected_dims.saturating_mul(4) {
                                         continue;
-                                    };
-                                    let Some(score) = cosine_similarity_f32(&qv, &doc_vec) else {
+                                    }
+                                    let Some(score) =
+                                        cosine_similarity_f32_le_bytes(&qv, query_norm_sq, blob)
+                                    else {
                                         continue;
                                     };
                                     if score >= clamped_min_sim {

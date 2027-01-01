@@ -12,7 +12,7 @@
 
 import * as React from 'react';
 import {
-    getRealtimeEcho,
+    useRealtimeEcho,
     useRealtimeStatus,
     type PresenceMember,
     type RealtimeStatus,
@@ -86,6 +86,7 @@ export function useEntryPresence({
     enabled = true,
 }: EntryPresenceOptions): EntryPresenceState {
     const realtimeStatus = useRealtimeStatus();
+    const realtimeEcho = useRealtimeEcho();
     const [members, setMembers] = React.useState<PresenceMember[]>([]);
     const [joined, setJoined] = React.useState(false);
 
@@ -106,7 +107,7 @@ export function useEntryPresence({
             return undefined;
         }
 
-        const echoInstance = getRealtimeEcho();
+        const echoInstance = realtimeEcho;
         if (!echoInstance) {
             setMembers([]);
             setJoined(false);
@@ -160,7 +161,7 @@ export function useEntryPresence({
                 // Ignore cleanup errors during unmount/disconnect.
             }
         };
-    }, [channelName, realtimeStatus]);
+    }, [channelName, realtimeEcho, realtimeStatus]);
 
     const coEditors = React.useMemo(() => {
         if (typeof currentUserId !== 'number') {

@@ -19,7 +19,7 @@ mod tests;
 use minijinja::Value;
 use serde_json::Value as JsonValue;
 
-use stoke_core::augment::render_markdown;
+use stoke_core::augment::{extract_markdown_plain_text, render_markdown};
 use stoke_core::config::SiteConfig;
 use stoke_core::models::{CollectionConfig, Entry};
 use stoke_core::schema::FieldValue;
@@ -407,9 +407,9 @@ pub(crate) fn markdown_to_meta_description(md: &str, max_chars: usize) -> String
     if md.trim().is_empty() {
         return String::new();
     }
-    let rendered = render_markdown(md);
-    let mut plain = collapse_whitespace(&rendered.plain_text);
+    let mut plain = collapse_whitespace(&extract_markdown_plain_text(md));
     if plain.is_empty() {
+        let rendered = render_markdown(md);
         plain = collapse_whitespace(&strip_html_tags(&rendered.html));
     }
     truncate_at_word_boundary(&plain, max_chars)

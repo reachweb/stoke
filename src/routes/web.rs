@@ -97,34 +97,18 @@ pub fn cp_routes_with_upload_limit(
         route.get("/favicon.svg", cp_shared::serve_favicon);
         route.get("/csrf", cp_auth::csrf_cookie);
 
+        // Authenticated non-Inertia CP endpoints (JSON APIs, asset file streaming, autosave,
+        // Live Preview iframe, SSE chat, and downloads). Mounted outside `HandleInertiaRequests`
+        // so thumbnails, command-palette keystrokes, and autosaves skip 7–9 wasted shared-prop
+        // SQL/Git/asset queries while preserving `JsonErrorEnvelope::cp()`, `CpAuthenticate`,
+        // session/CSRF middleware, and exact RBAC `RequirePermission` guards.
         route
             .middleware(JsonErrorEnvelope::cp())
-            .middleware(inertia::middleware(HandleInertiaRequests))
-            .middleware(CpEncryptHistory)
+            .middleware(CpAuthenticate)
             .group(|route| {
-            // Guest-only auth & first-run setup routes.
-            route.middleware(CpRedirectIfAuthenticated).group(|route| {
-                route.get("/login", cp_auth::show_login);
-                route.post("/login", cp_auth::login);
-                route.get("/setup", cp_auth::show_setup);
-                route
-                    .post("/setup", cp_auth::store_setup)
-                    .middleware(cp_auth::CpSetupGuard)
-                    .precognitive();
-            });
-
-            // Authenticated Control Panel routes.
-            route.middleware(CpAuthenticate).group(|route| {
-                route.get("/", cp_dashboard::index);
-                route.post("/logout", cp_auth::logout);
-                route.post("/site", cp_sites::switch_site);
-                route.post("/sites/switch", cp_sites::switch_site);
                 route.get("/api/search", cp_search::search);
                 route.get("/api/relations/entries", cp_entries::search_relations);
                 route.get("/api/relations/terms", cp_taxonomies::search_relations);
-                route
-                    .post("/api/taxonomies/{handle}/terms", cp_taxonomies::store_term)
-                    .precognitive();
 
                 // Built-in AI Editorial & Multimodal Media Actions (`R8.1` Wave 3, `T10.3`, `T10.4`).
                 route.post(
@@ -185,6 +169,95 @@ pub fn cp_routes_with_upload_limit(
                 route.get("/entries/{id}/revisions", cp_revisions::index);
                 route.put("/entries/{id}/autosave", cp_revisions::upsert_autosave);
                 route.delete("/entries/{id}/autosave", cp_revisions::discard_autosave);
+
+                // Authenticated raw/download/SVG-sandboxed CP asset file streaming.
+                route
+                    .get("/assets/file/{*path}", cp_assets::serve_file)
+                    .middleware(
+                        RequirePermission::new("assets.view")
+                            .or_permissions(&["assets.upload", "assets.edit", "assets.manage"])
+                            .resource("Assets")
+                            .permission_label("view assets")
+                            .locked_section("assets"),
+                    );
+
+                // Git JSON file diff endpoint.
+                route
+                    .get("/git/diff", cp_git::diff)
+                    .middleware(
+                        RequirePermission::new("git.view")
+                            .or_permissions(&[
+                                "git.commit",
+                                "git.push",
+                                "git.manage",
+                                "settings.manage",
+                            ])
+                            .resource("Git")
+                            .permission_label("view Git status and history")
+                            .locked_section("git"),
+                    );
+
+                // Form submission file downloads & CSV/JSON exports.
+                route
+                    .middleware(
+                        RequirePermission::new("submissions.export")
+                            .scope_param("handle")
+                            .resource("Submissions")
+                            .permission_label("export submissions")
+                            .locked_section("forms"),
+                    )
+                    .group(|route| {
+                        route.get(
+                            "/forms/{handle}/submissions/export.csv",
+                            cp_form_submissions::export_csv,
+                        );
+                        route.get(
+                            "/forms/{handle}/submissions/export.json",
+                            cp_form_submissions::export_json,
+                        );
+                    });
+                route
+                    .get(
+                        "/forms/{handle}/submissions/{id}/files/{file_id}",
+                        cp_form_submissions::download_file,
+                    )
+                    .middleware(
+                        RequirePermission::new("submissions.view")
+                            .or_permissions(cp_forms::SUBMISSIONS_VIEW_PERMISSIONS)
+                            .scope_param("handle")
+                            .resource("Submissions")
+                            .permission_label("view submissions")
+                            .locked_section("forms"),
+                    );
+            });
+
+        route
+            .middleware(JsonErrorEnvelope::cp())
+            .middleware(inertia::middleware(HandleInertiaRequests))
+            .middleware(CpEncryptHistory)
+            .group(|route| {
+            // Guest-only auth & first-run setup routes.
+            route.middleware(CpRedirectIfAuthenticated).group(|route| {
+                route.get("/login", cp_auth::show_login);
+                route.post("/login", cp_auth::login);
+                route.get("/setup", cp_auth::show_setup);
+                route
+                    .post("/setup", cp_auth::store_setup)
+                    .middleware(cp_auth::CpSetupGuard)
+                    .precognitive();
+            });
+
+            // Authenticated Control Panel Inertia routes.
+            route.middleware(CpAuthenticate).group(|route| {
+                route.get("/", cp_dashboard::index);
+                route.post("/logout", cp_auth::logout);
+                route.post("/site", cp_sites::switch_site);
+                route.post("/sites/switch", cp_sites::switch_site);
+                route
+                    .post("/api/taxonomies/{handle}/terms", cp_taxonomies::store_term)
+                    .precognitive();
+
+                // Drafts vs. Revisions restore (`T5.5`).
                 route.post(
                     "/entries/{id}/revisions/{rev_id}/restore",
                     cp_revisions::restore,
@@ -262,15 +335,6 @@ pub fn cp_routes_with_upload_limit(
                 // Asset Manager, Media Picker & Focal Point Editor (`T4.10`).
                 route
                     .get("/assets", cp_assets::index)
-                    .middleware(
-                        RequirePermission::new("assets.view")
-                            .or_permissions(&["assets.upload", "assets.edit", "assets.manage"])
-                            .resource("Assets")
-                            .permission_label("view assets")
-                            .locked_section("assets"),
-                    );
-                route
-                    .get("/assets/file/{*path}", cp_assets::serve_file)
                     .middleware(
                         RequirePermission::new("assets.view")
                             .or_permissions(&["assets.upload", "assets.edit", "assets.manage"])
@@ -379,25 +443,7 @@ pub fn cp_routes_with_upload_limit(
                         route.delete("/forms/{handle}", cp_forms::destroy);
                     });
 
-                // Form Submissions Inbox (`.live()`), Spam Rescue, Detail Slideout & Exports (`T11.8`).
-                route
-                    .middleware(
-                        RequirePermission::new("submissions.export")
-                            .scope_param("handle")
-                            .resource("Submissions")
-                            .permission_label("export submissions")
-                            .locked_section("forms"),
-                    )
-                    .group(|route| {
-                        route.get(
-                            "/forms/{handle}/submissions/export.csv",
-                            cp_form_submissions::export_csv,
-                        );
-                        route.get(
-                            "/forms/{handle}/submissions/export.json",
-                            cp_form_submissions::export_json,
-                        );
-                    });
+                // Form Submissions Inbox (`.live()`), Spam Rescue & Detail Slideout (`T11.8`).
                 route
                     .middleware(
                         RequirePermission::new("submissions.delete")
@@ -467,10 +513,6 @@ pub fn cp_routes_with_upload_limit(
                             "/forms/{handle}/submissions/{id}",
                             cp_form_submissions::show,
                         );
-                        route.get(
-                            "/forms/{handle}/submissions/{id}/files/{file_id}",
-                            cp_form_submissions::download_file,
-                        );
                     });
 
                 // Blueprint Visual Builder, Fieldsets & Global Blocks (`T4.11`).
@@ -489,8 +531,9 @@ pub fn cp_routes_with_upload_limit(
                         route.put("/blueprints/{*key}", cp_blueprints::update).precognitive();
                     });
 
-                // Git Status, Diff, Safe Commit, Remote Push & Recovery (`T5.6`, `T9.5`).
+                // Git Status, Safe Commit, Remote Push & Recovery (`T5.6`, `T9.5`).
                 route
+                    .get("/git", cp_git::index)
                     .middleware(
                         RequirePermission::new("git.view")
                             .or_permissions(&[
@@ -502,11 +545,7 @@ pub fn cp_routes_with_upload_limit(
                             .resource("Git")
                             .permission_label("view Git status and history")
                             .locked_section("git"),
-                    )
-                    .group(|route| {
-                        route.get("/git", cp_git::index);
-                        route.get("/git/diff", cp_git::diff);
-                    });
+                    );
                 route
                     .post("/git/commit", cp_git::commit)
                     .middleware(

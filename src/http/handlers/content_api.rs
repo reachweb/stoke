@@ -17,11 +17,12 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use chrono::{DateTime, Utc};
 use indexmap::IndexMap;
 use laravel::container::Inject;
-use laravel::http::header::{CACHE_CONTROL, HeaderValue, X_CONTENT_TYPE_OPTIONS};
+use laravel::http::header::{CACHE_CONTROL, ETAG, HeaderValue, X_CONTENT_TYPE_OPTIONS};
 use laravel::http::{IntoResponse, Json, Request, Response, StatusCode};
 use laravel::rate_limit::{self, Limit};
 use laravel::routing::Params;
@@ -41,6 +42,7 @@ use stoke_core::search::{
 use stoke_core::store::ContentGraph;
 
 use crate::http::errors::api_error_response;
+use crate::http::handlers::http_utils::if_none_match_matches;
 use crate::services::semantic_search::DEFAULT_SEMANTIC_MIN_SIMILARITY;
 use crate::state::AppState;
 
@@ -333,48 +335,93 @@ pub async fn list_collection_entries(
         .unwrap_or(DEFAULT_PER_PAGE)
         .clamp(1, MAX_PER_PAGE);
 
-    let mut query = EntryQuery::new(&graph)
-        .collection(&handle)
-        .site(&site)
-        .with_site_fallback(true)
-        .status(EntryStatus::Published)
-        .as_of(now);
-
-    if let (Some(taxonomy), Some(term)) = (
+    let taxonomy_filter = match (
         query_params.get("taxonomy").filter(|s| !s.trim().is_empty()),
         query_params.get("term").filter(|s| !s.trim().is_empty()),
     ) {
-        query = query.where_taxonomy(taxonomy.trim(), term.trim());
+        (Some(t), Some(v)) => Some((t.trim().to_owned(), v.trim().to_owned())),
+        _ => None,
+    };
+    let sort_spec = query_params
+        .get("sort")
+        .filter(|s| !s.trim().is_empty())
+        .map(|s| {
+            let dir = parse_sort_dir(query_params.get("dir").map(String::as_str))
+                .unwrap_or(SortDirection::Asc);
+            (s.trim().to_owned(), dir)
+        });
+
+    // Generation-keyed conditional ETag short-circuit when no scheduled entry has newly matured
+    // and no asset sidecar metadata has been updated.
+    let etag = compute_content_api_etag(
+        &graph,
+        state.assets_count_epoch(),
+        now,
+        &format!(
+            "list:{handle}:{site}:{page}:{per_page}:{taxonomy_filter:?}:{sort_spec:?}"
+        ),
+    );
+    if if_none_match_matches(&request, &etag) {
+        return api_not_modified_response(&etag);
     }
 
-    if let Some(sort_field) = query_params.get("sort").filter(|s| !s.trim().is_empty()) {
-        let dir = parse_sort_dir(query_params.get("dir").map(String::as_str))
-            .unwrap_or(SortDirection::Asc);
-        query = query.sort_by(sort_field.trim(), dir);
-    }
+    // Offload synchronous Markdown/Ammonia/sidecar augmentation off Tokio worker threads so
+    // concurrent public API list requests scale cleanly across CPU cores.
+    let handle_owned = handle.clone();
+    let site_owned = site.clone();
+    let graph_owned = Arc::clone(&graph);
+    let computed = tokio::task::spawn_blocking(move || {
+        let mut query = EntryQuery::new(&graph_owned)
+            .collection(&handle_owned)
+            .site(&site_owned)
+            .with_site_fallback(true)
+            .status(EntryStatus::Published)
+            .as_of(now);
 
-    let paginated = query.paginate(page, per_page);
-    let augmenter = Augmenter::new(&graph).with_published_as_of(now);
-    let data: Vec<PublicEntry> = paginated
-        .items
-        .iter()
-        .filter(|entry| is_entry_publicly_visible(entry, now))
-        .map(|entry| {
-            let augmented = augmenter.augment_for_site(entry, &site);
-            PublicEntry::from_augmented(&augmented, &graph, now)
-        })
-        .collect();
+        if let Some((ref taxonomy, ref term)) = taxonomy_filter {
+            query = query.where_taxonomy(taxonomy, term);
+        }
+        if let Some((ref sort_field, dir)) = sort_spec {
+            query = query.sort_by(sort_field, dir);
+        }
 
-    let meta = PaginationMeta {
-        total: paginated.total,
-        page: paginated.page,
-        per_page: paginated.per_page,
-        total_pages: paginated.total_pages,
-        has_prev: paginated.has_prev,
-        has_next: paginated.has_next,
+        let paginated = query.paginate(page, per_page);
+        let augmenter = Augmenter::new(&graph_owned).with_published_as_of(now);
+        let data: Vec<PublicEntry> = paginated
+            .items
+            .iter()
+            .filter(|entry| is_entry_publicly_visible(entry, now))
+            .map(|entry| {
+                let augmented = augmenter.augment_for_site(entry, &site_owned);
+                PublicEntry::from_augmented(&augmented, &graph_owned, now)
+            })
+            .collect();
+
+        let meta = PaginationMeta {
+            total: paginated.total,
+            page: paginated.page,
+            per_page: paginated.per_page,
+            total_pages: paginated.total_pages,
+            has_prev: paginated.has_prev,
+            has_next: paginated.has_next,
+        };
+        (data, meta)
+    })
+    .await;
+
+    let (data, meta) = match computed {
+        Ok(res) => res,
+        Err(err) => {
+            tracing::error!(error = %err, "content API collection list worker failed");
+            return api_error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "internal_error",
+                "Failed to build collection response.",
+            );
+        }
     };
 
-    api_json_response(
+    api_json_response_with_etag(
         StatusCode::OK,
         json!({
             "collection": handle,
@@ -382,6 +429,7 @@ pub async fn list_collection_entries(
             "data": data,
             "meta": meta,
         }),
+        &etag,
     )
 }
 
@@ -432,16 +480,44 @@ pub async fn show_collection_entry(
         );
     }
 
-    let augmented = Augmenter::new(&graph)
-        .with_published_as_of(now)
-        .augment_for_site(entry, &site);
-    let public_entry = PublicEntry::from_augmented(&augmented, &graph, now);
+    let etag = compute_content_api_etag(
+        &graph,
+        state.assets_count_epoch(),
+        now,
+        &format!("show:{handle}:{site}:{}:{}", entry.id, entry.content_hash),
+    );
+    if if_none_match_matches(&request, &etag) {
+        return api_not_modified_response(&etag);
+    }
 
-    api_json_response(
+    let entry_owned = Arc::clone(entry);
+    let graph_owned = Arc::clone(&graph);
+    let site_owned = site.clone();
+    let public_entry = match tokio::task::spawn_blocking(move || {
+        let augmented = Augmenter::new(&graph_owned)
+            .with_published_as_of(now)
+            .augment_for_site(&entry_owned, &site_owned);
+        PublicEntry::from_augmented(&augmented, &graph_owned, now)
+    })
+    .await
+    {
+        Ok(pe) => pe,
+        Err(err) => {
+            tracing::error!(error = %err, "content API single-entry worker failed");
+            return api_error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "internal_error",
+                "Failed to build entry response.",
+            );
+        }
+    };
+
+    api_json_response_with_etag(
         StatusCode::OK,
         json!({
             "data": public_entry,
         }),
+        &etag,
     )
 }
 
@@ -651,30 +727,10 @@ pub async fn search_content(state: Inject<AppState>, request: Request) -> Respon
         );
     }
 
-    let mut entry_query = EntryQuery::new(&graph)
-        .status(EntryStatus::Published)
-        .as_of(now);
-    if let Some(col) = collection_opt {
-        entry_query = entry_query.collection(col);
-    }
-    if let Some(ref site) = site_opt {
-        entry_query = entry_query.site(site).with_site_fallback(true);
-    }
-
-    let candidates = entry_query.get();
-    let mut visible_entries = Vec::with_capacity(candidates.len());
-    let mut allowed_public_keys: HashSet<(String, String)> = HashSet::with_capacity(candidates.len());
-
-    for entry in candidates {
-        if !is_entry_publicly_visible(&entry, now) {
-            continue;
-        }
-        allowed_public_keys.insert((entry.id.clone(), entry.site.clone()));
-        visible_entries.push(entry);
-    }
-
-    // Short-circuit empty/unknown collections before rate-limiting or invoking the embedding API.
-    if visible_entries.is_empty() {
+    // O(1) short-circuit for unknown collections before touching FTS5 or rate limiters.
+    if let Some(col) = collection_opt
+        && !graph.collections.contains_key(col)
+    {
         let (mode_label, fallback) = match requested_mode {
             PublicSearchMode::Keyword => ("keyword", false),
             PublicSearchMode::Hybrid => {
@@ -707,12 +763,143 @@ pub async fn search_content(state: Inject<AppState>, request: Request) -> Respon
         );
     }
 
-    // Lazily evaluate keyword scoring + snippet generation so `mode=semantic` avoids scanning
-    // the full content graph unless fallback is needed.
-    let compute_keyword_hits = || -> Vec<SearchHit> {
+    let site_fallback_chain: Option<Vec<String>> = site_opt
+        .as_deref()
+        .map(|site| graph.resolve_site_fallback_chain(site));
+
+    // O(cluster_size) site-fallback visibility filter matching `EntryQuery::with_site_fallback(true)`:
+    // ensures an entry is published, <= now, within `site_fallback_chain`, and not shadowed by a
+    // higher-priority visible translation sibling in the same lineage cluster.
+    let entry_visible_for_site_scope = |entry: &Entry| -> bool {
+        if !is_entry_publicly_visible(entry, now) {
+            return false;
+        }
+        if let Some(col) = collection_opt
+            && entry.collection != col
+        {
+            return false;
+        }
+        let Some(ref chain) = site_fallback_chain else {
+            return true;
+        };
+        let Some(my_rank) = chain.iter().position(|s| s == &entry.site) else {
+            return false;
+        };
+        if my_rank == 0 {
+            return true;
+        }
+        if let Some(cluster_ids) = graph.translation_cluster_ids(entry) {
+            for sibling_id in cluster_ids {
+                if sibling_id == &entry.id {
+                    continue;
+                }
+                if let Some(sibling) = graph.entries_by_id.get(sibling_id)
+                    && is_entry_publicly_visible(sibling, now)
+                    && let Some(sib_rank) = chain.iter().position(|s| s == &sibling.site)
+                    && sib_rank < my_rank
+                {
+                    return false;
+                }
+            }
+        }
+        true
+    };
+
+    // Fast indexed keyword search backed by the shared SQLite FTS5 WAL reader pool (O(log N) BM25),
+    // verified against `synced_generation == graph.generation` (preventing stale redacted text leaks
+    // during async sync windows) and adaptively paged with multi-site SQL pushdown (preventing draft
+    // starvation). Falls back seamlessly to the live published `EntryQuery` scan whenever FTS5 is
+    // behind the current graph generation or saturated by non-published rows.
+    let compute_keyword_hits = || async {
+        if let Ok(fts) = state.search_index().await
+            && fts.synced_generation() == graph.generation
+        {
+            let col_arr = collection_opt.map(|c| [c]);
+            let site_refs: Option<Vec<&str>> = site_fallback_chain
+                .as_ref()
+                .map(|chain| chain.iter().map(String::as_str).collect());
+            let first_page_size = limit.saturating_add(limit / 2).clamp(24, 64);
+            let wider_page_size = limit.saturating_mul(4).clamp(64, 256);
+            let max_pages = 4usize;
+
+            let mut seen_ids: HashSet<String> = HashSet::with_capacity(first_page_size);
+            let mut filtered: Vec<SearchHit> = Vec::with_capacity(limit.min(first_page_size));
+            let mut offset = 0usize;
+            let mut fts_exhausted = false;
+            let mut fts_ok = true;
+
+            for page_idx in 0..max_pages {
+                let page_size = if page_idx == 0 {
+                    first_page_size
+                } else {
+                    wider_page_size
+                };
+                match fts
+                    .search_scoped_sites(
+                        &raw_query,
+                        col_arr.as_ref().map(|a| a.as_slice()),
+                        site_refs.as_deref(),
+                        page_size,
+                        offset,
+                    )
+                    .await
+                {
+                    Ok(raw_hits) => {
+                        let raw_len = raw_hits.len();
+                        for hit in raw_hits {
+                            let Some(entry) = graph.entries_by_id.get(&hit.entry_id) else {
+                                continue;
+                            };
+                            if entry.site != hit.site
+                                || entry.collection != hit.collection
+                                || !entry_visible_for_site_scope(entry)
+                            {
+                                continue;
+                            }
+                            if seen_ids.insert(hit.entry_id.clone()) {
+                                filtered.push(hit);
+                            }
+                        }
+                        if raw_len < page_size {
+                            fts_exhausted = true;
+                            break;
+                        }
+                        if filtered.len() >= limit {
+                            break;
+                        }
+                        offset += raw_len;
+                    }
+                    Err(_) => {
+                        fts_ok = false;
+                        break;
+                    }
+                }
+            }
+
+            // Return indexed results when FTS5 scanned all matching rows or found at least `limit`
+            // published results; if >1,000 non-published rows starved the window, fall through to the
+            // live published scan so published matches are never dropped.
+            if fts_ok && (fts_exhausted || filtered.len() >= limit) {
+                return filtered;
+            }
+        }
+
+        // Linear fallback (only if FTS5 initialization fails).
+        let mut entry_query = EntryQuery::new(&graph)
+            .status(EntryStatus::Published)
+            .as_of(now);
+        if let Some(col) = collection_opt {
+            entry_query = entry_query.collection(col);
+        }
+        if let Some(ref site) = site_opt {
+            entry_query = entry_query.site(site).with_site_fallback(true);
+        }
         let mut hits: Vec<SearchHit> = Vec::new();
-        for entry in &visible_entries {
-            let (title, body_text) = extract_searchable_entry_fields_in_graph(entry, &graph);
+        for entry in entry_query.get() {
+            if !is_entry_publicly_visible(&entry, now) {
+                continue;
+            }
+            let (title, body_text) = extract_searchable_entry_fields_in_graph(&entry, &graph);
             let Some(score) = score_entry_match(&tokens, &title, &entry.slug, &body_text) else {
                 continue;
             };
@@ -748,7 +935,7 @@ pub async fn search_content(state: Inject<AppState>, request: Request) -> Respon
 
     let (effective_mode, fallback, ranked_hits): (&str, bool, Vec<SearchHit>) =
         match requested_mode {
-            PublicSearchMode::Keyword => ("keyword", false, compute_keyword_hits()),
+            PublicSearchMode::Keyword => ("keyword", false, compute_keyword_hits().await),
             PublicSearchMode::Hybrid | PublicSearchMode::Semantic => {
                 // Guard unauthenticated public semantic/hybrid queries per IPv4 / IPv6 `/64`
                 // network so abusive traffic cannot burn workspace AI embedding quotas; fall back
@@ -767,12 +954,9 @@ pub async fn search_content(state: Inject<AppState>, request: Request) -> Respon
                 };
 
                 if !allowed_by_rate_limit {
-                    ("keyword", true, compute_keyword_hits())
+                    ("keyword", true, compute_keyword_hits().await)
                 } else {
-                    let fallback_chain: Option<Vec<String>> = site_opt
-                        .as_deref()
-                        .map(|site| graph.resolve_site_fallback_chain(site));
-                    let site_refs: Option<Vec<&str>> = fallback_chain
+                    let site_refs: Option<Vec<&str>> = site_fallback_chain
                         .as_ref()
                         .map(|chain| chain.iter().map(String::as_str).collect());
                     let col_arr = collection_opt.map(|c| [c]);
@@ -790,27 +974,19 @@ pub async fn search_content(state: Inject<AppState>, request: Request) -> Respon
                         .await
                     {
                         Ok(raw_sem) => {
-                            // Intersect strictly against `allowed_public_keys` produced by
-                            // `EntryQuery::with_site_fallback(true)` so multi-site translations
-                            // never duplicate their origin entry and unpublished/future entries
-                            // can never leak.
                             let visible_sem: Vec<SemanticHit> = raw_sem
                                 .into_iter()
                                 .filter(|hit| {
-                                    allowed_public_keys
-                                        .contains(&(hit.entry_id.clone(), hit.site.clone()))
-                                        && graph.entries_by_id.get(&hit.entry_id).is_some_and(
-                                            |entry| {
-                                                entry.site == hit.site
-                                                    && entry.collection == hit.collection
-                                                    && is_entry_publicly_visible(entry, now)
-                                            },
-                                        )
+                                    graph.entries_by_id.get(&hit.entry_id).is_some_and(|entry| {
+                                        entry.site == hit.site
+                                            && entry.collection == hit.collection
+                                            && entry_visible_for_site_scope(entry)
+                                    })
                                 })
                                 .collect();
 
                             if requested_mode == PublicSearchMode::Hybrid {
-                                let keyword_hits = compute_keyword_hits();
+                                let keyword_hits = compute_keyword_hits().await;
                                 let merged =
                                     hybrid_rrf_merge(&keyword_hits, &visible_sem, usize::MAX);
                                 ("hybrid", false, merged)
@@ -838,7 +1014,7 @@ pub async fn search_content(state: Inject<AppState>, request: Request) -> Respon
                                     "semantic search failed during public Content API query; falling back to keyword search"
                                 );
                             }
-                            ("keyword", true, compute_keyword_hits())
+                            ("keyword", true, compute_keyword_hits().await)
                         }
                     }
                 }
@@ -928,6 +1104,52 @@ fn resolve_requested_site(
         .or_else(|| graph.config.sites.first())
         .map_or_else(|| "default".to_owned(), |s| s.handle.clone());
     Ok(default_site)
+}
+
+fn compute_content_api_etag(
+    graph: &ContentGraph,
+    assets_epoch: u64,
+    now: DateTime<Utc>,
+    discriminator: &str,
+) -> String {
+    // Include the next scheduled publish boundary (`published_at > now`, full sub-second precision)
+    // and `assets_epoch` so ETags automatically roll over when scheduled entries mature OR when
+    // asset sidecar metadata (`alt`, `caption`, `focal_point`) changes.
+    let (next_sched_secs, next_sched_nanos) = graph
+        .next_scheduled_publish_at(now)
+        .map_or((0_i64, 0_u32), |dt| (dt.timestamp(), dt.timestamp_subsec_nanos()));
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(&graph.instance_id().to_le_bytes());
+    hasher.update(&graph.generation.to_le_bytes());
+    hasher.update(&assets_epoch.to_le_bytes());
+    hasher.update(&next_sched_secs.to_le_bytes());
+    hasher.update(&next_sched_nanos.to_le_bytes());
+    hasher.update(discriminator.as_bytes());
+    hasher.finalize().to_hex()[..32].to_owned()
+}
+
+fn api_not_modified_response(etag: &str) -> Response {
+    let mut resp = StatusCode::NOT_MODIFIED.into_response();
+    let headers = resp.headers_mut();
+    headers.insert(
+        CACHE_CONTROL,
+        HeaderValue::from_static(CONTENT_API_CACHE_CONTROL),
+    );
+    let quoted = format!("\"{etag}\"");
+    if let Ok(val) = HeaderValue::from_str(&quoted) {
+        headers.insert(ETAG, val);
+    }
+    headers.insert(X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
+    resp
+}
+
+fn api_json_response_with_etag(status: StatusCode, payload: Value, etag: &str) -> Response {
+    let mut resp = api_json_response(status, payload);
+    let quoted = format!("\"{etag}\"");
+    if let Ok(val) = HeaderValue::from_str(&quoted) {
+        resp.headers_mut().insert(ETAG, val);
+    }
+    resp
 }
 
 fn api_json_response(status: StatusCode, payload: Value) -> Response {

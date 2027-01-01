@@ -1,3 +1,4 @@
+import * as React from 'react';
 import { AesopField } from '@/components/fields/AesopField';
 import { AssetField } from '@/components/fields/AssetField';
 import { CheckboxesField } from '@/components/fields/CheckboxesField';
@@ -47,7 +48,7 @@ export function gridSpanClassForWidth(width?: number): string {
  * Dynamic FieldRenderer (`T4.6`, `T4.7`, `T4.8`, `T4.9`, `T4.10`) dispatching Stoke's Blueprint `FieldType`
  * to its corresponding React control.
  */
-export function FieldRenderer(props: FieldComponentProps<unknown>) {
+function FieldRendererImpl(props: FieldComponentProps<unknown>) {
     const { field } = props;
 
     switch (field.type) {
@@ -135,3 +136,41 @@ export function FieldRenderer(props: FieldComponentProps<unknown>) {
             return <TextField {...(props as FieldComponentProps<string | null | undefined>)} />;
     }
 }
+
+function areFieldRendererPropsEqual(
+    prev: FieldComponentProps<unknown>,
+    next: FieldComponentProps<unknown>,
+): boolean {
+    if (
+        prev.field !== next.field ||
+        prev.name !== next.name ||
+        prev.id !== next.id ||
+        prev.value !== next.value ||
+        prev.error !== next.error ||
+        prev.disabled !== next.disabled ||
+        prev.onChange !== next.onChange ||
+        prev.onBlur !== next.onBlur ||
+        prev.context !== next.context ||
+        prev.getErrorAtPath !== next.getErrorAtPath
+    ) {
+        return false;
+    }
+
+    switch (next.field.type) {
+        case 'group':
+        case 'replicator':
+        case 'aesop':
+            return prev.rootData === next.rootData && prev.localData === next.localData;
+        case 'slug': {
+            const sourceHandle =
+                typeof next.field.config?.from === 'string' && next.field.config.from.trim()
+                    ? next.field.config.from.trim()
+                    : 'title';
+            return prev.rootData?.[sourceHandle] === next.rootData?.[sourceHandle];
+        }
+        default:
+            return true;
+    }
+}
+
+export const FieldRenderer = React.memo(FieldRendererImpl, areFieldRendererPropsEqual);

@@ -19,14 +19,8 @@
 import { useEffect, useRef, useSyncExternalStore } from 'react';
 import type { LiveChannel, LiveEventHandler, LiveOptions, LiveTransport } from '@inertiajs/core';
 import { createEchoTransport, type EchoInstance } from '@inertiajs/core/echo';
-import {
-    configureEcho,
-    echo,
-    echoIsConfigured,
-    type ConnectionStatus,
-} from '@laravel/echo-react';
-import type Echo from 'laravel-echo';
-import Pusher from 'pusher-js';
+import Echo, { type ConnectionStatus } from 'laravel-echo';
+import type Pusher from 'pusher-js';
 import { buildJsonHeaders, cpFetch } from '@/lib/csrf';
 import type { SharedReverbConfig } from '@/types/inertia';
 
@@ -89,13 +83,36 @@ const DEFAULT_AUTH_ENDPOINT = '/broadcasting/auth';
 
 type StatusListener = (status: RealtimeStatus) => void;
 
+interface PendingLiveSubscription {
+    channel: LiveChannel;
+    event: string;
+    handler: LiveEventHandler;
+    attach: (unsubscribe: () => void) => void;
+}
+
 let realtimeEnabled = false;
 let realtimeStatus: RealtimeStatus = 'disabled';
 let activeConfigSignature: string | null = null;
+let pendingConfigSignature: string | null = null;
+let pendingLoadSeq = 0;
+let cachedPusherCtor: typeof Pusher | null = null;
 let activeInstance: Echo<'reverb'> | null = null;
 let stopConnectionWatch: (() => void) | null = null;
 
 const statusListeners = new Set<StatusListener>();
+const instanceListeners = new Set<() => void>();
+const pendingLiveSubscriptions = new Set<PendingLiveSubscription>();
+let activeLiveEchoTransport: LiveTransport | null = null;
+
+function notifyInstanceListeners(): void {
+    for (const listener of instanceListeners) {
+        try {
+            listener();
+        } catch (error) {
+            console.error('[Stoke Realtime] Instance listener error:', error);
+        }
+    }
+}
 
 function emitStatus(next: RealtimeStatus): void {
     if (realtimeStatus === next) {
@@ -235,6 +252,9 @@ export function createBroadcastAuthHandler(
  * the client into `'disabled'` (HTTP polling fallback) mode.
  */
 export function disconnectRealtime(): void {
+    pendingLoadSeq += 1;
+    pendingConfigSignature = null;
+    pendingLiveSubscriptions.clear();
     stopConnectionWatch?.();
     stopConnectionWatch = null;
 
@@ -254,7 +274,78 @@ export function disconnectRealtime(): void {
 
     realtimeEnabled = false;
     activeConfigSignature = null;
+    notifyInstanceListeners();
     emitStatus('disabled');
+}
+
+function flushPendingLiveSubscriptions(): void {
+    if (!isRealtimeEnabled() || !activeLiveEchoTransport || pendingLiveSubscriptions.size === 0) {
+        return;
+    }
+    const transport = activeLiveEchoTransport;
+    const queued = Array.from(pendingLiveSubscriptions);
+    pendingLiveSubscriptions.clear();
+    for (const item of queued) {
+        try {
+            const unsub = transport.subscribe(item.channel, item.event, item.handler);
+            item.attach(unsub);
+        } catch (error) {
+            console.warn(
+                `[Stoke Realtime] Live prop subscription skipped for "${item.channel.name}":`,
+                error,
+            );
+        }
+    }
+}
+
+function initializeEchoWithPusher(
+    config: SharedReverbConfig & { key: string; wsHost: string },
+    nextSig: string,
+    pusherCtor: typeof Pusher,
+    fetchImpl?: typeof fetch,
+): boolean {
+    const authEndpoint = resolveSafeAuthEndpoint(config.authEndpoint);
+    const trimmedPath = config.wsPath.trim();
+    const defaultPort = config.forceTls ? 443 : 8080;
+
+    try {
+        const instance = new Echo<'reverb'>({
+            broadcaster: 'reverb',
+            key: config.key.trim(),
+            wsHost: config.wsHost.trim(),
+            wsPort: config.wsPort ?? defaultPort,
+            wssPort: config.wssPort ?? config.wsPort ?? defaultPort,
+            ...(trimmedPath.length > 0 ? { wsPath: trimmedPath } : {}),
+            forceTLS: config.forceTls,
+            enabledTransports: ['ws', 'wss'],
+            namespace: false,
+            withoutInterceptors: true,
+            Pusher: pusherCtor,
+            authEndpoint,
+            channelAuthorization: {
+                customHandler: createBroadcastAuthHandler(authEndpoint, fetchImpl),
+            },
+        });
+        activeInstance = instance;
+        activeConfigSignature = nextSig;
+        pendingConfigSignature = null;
+        realtimeEnabled = true;
+
+        notifyInstanceListeners();
+        emitStatus(instance.connectionStatus());
+        stopConnectionWatch = instance.connector.onConnectionChange((nextStatus) => {
+            if (realtimeEnabled) {
+                emitStatus(nextStatus);
+            }
+        });
+        flushPendingLiveSubscriptions();
+
+        return true;
+    } catch (error) {
+        console.warn('[Stoke Realtime] Failed to initialize Reverb client; falling back to polling:', error);
+        disconnectRealtime();
+        return false;
+    }
 }
 
 /**
@@ -262,6 +353,8 @@ export function disconnectRealtime(): void {
  * shared Inertia `reverb` prop.
  *
  * - Idempotent across Inertia navigations when the public Reverb config hasn't changed.
+ * - Dynamically imports `pusher-js` ONLY when Reverb is actually enabled so installs with
+ *   `BROADCAST_CONNECTION=discard` never download the WebSocket client bundle.
  * - Cleanly disconnects and degrades to `'disabled'` when `config.enabled` is `false`
  *   (e.g., `BROADCAST_CONNECTION=discard`, guest pages, or after logout).
  */
@@ -278,56 +371,49 @@ export function configureRealtime(
     if (realtimeEnabled && activeConfigSignature === nextSig && activeInstance) {
         return true;
     }
+    if (!deps.PusherCtor && pendingConfigSignature === nextSig) {
+        return true;
+    }
 
     // Tear down any previous connection before reconfiguring (echo-react does not auto-disconnect).
     disconnectRealtime();
 
-    const authEndpoint = resolveSafeAuthEndpoint(config.authEndpoint);
-    const trimmedPath = config.wsPath.trim();
-    const defaultPort = config.forceTls ? 443 : 8080;
-
-    try {
-        configureEcho({
-            broadcaster: 'reverb',
-            key: config.key.trim(),
-            wsHost: config.wsHost.trim(),
-            wsPort: config.wsPort ?? defaultPort,
-            wssPort: config.wssPort ?? config.wsPort ?? defaultPort,
-            ...(trimmedPath.length > 0 ? { wsPath: trimmedPath } : {}),
-            forceTLS: config.forceTls,
-            enabledTransports: ['ws', 'wss'],
-            namespace: false,
-            withoutInterceptors: true,
-            Pusher: deps.PusherCtor ?? Pusher,
-            authEndpoint,
-            channelAuthorization: {
-                customHandler: createBroadcastAuthHandler(authEndpoint, deps.fetchImpl),
-            },
-        });
-
-        const instance = echo<'reverb'>();
-        activeInstance = instance;
-        activeConfigSignature = nextSig;
-        realtimeEnabled = true;
-
-        emitStatus(instance.connectionStatus());
-        stopConnectionWatch = instance.connector.onConnectionChange((nextStatus) => {
-            if (realtimeEnabled) {
-                emitStatus(nextStatus);
-            }
-        });
-
-        return true;
-    } catch (error) {
-        console.warn('[Stoke Realtime] Failed to initialize Reverb client; falling back to polling:', error);
-        disconnectRealtime();
-        return false;
+    const syncPusherCtor = deps.PusherCtor ?? cachedPusherCtor;
+    if (syncPusherCtor) {
+        return initializeEchoWithPusher(config, nextSig, syncPusherCtor, deps.fetchImpl);
     }
+
+    // Reverb is enabled in production and `pusher-js` has not yet been loaded: fetch it lazily
+    // in a separate chunk so default `BROADCAST_CONNECTION=discard` pages pay zero WebSocket JS.
+    const loadSeq = pendingLoadSeq;
+    pendingConfigSignature = nextSig;
+    emitStatus('connecting');
+
+    void import('pusher-js')
+        .then(({ default: LoadedPusher }) => {
+            cachedPusherCtor = LoadedPusher;
+            if (pendingLoadSeq !== loadSeq || pendingConfigSignature !== nextSig) {
+                return;
+            }
+            initializeEchoWithPusher(config, nextSig, LoadedPusher, deps.fetchImpl);
+        })
+        .catch((error: unknown) => {
+            if (pendingLoadSeq !== loadSeq) {
+                return;
+            }
+            console.warn(
+                '[Stoke Realtime] Failed to load pusher-js chunk; falling back to polling:',
+                error,
+            );
+            disconnectRealtime();
+        });
+
+    return true;
 }
 
 /** Returns `true` when Reverb is configured and actively managed by Stoke's realtime layer. */
 export function isRealtimeEnabled(): boolean {
-    return realtimeEnabled && activeInstance !== null && echoIsConfigured();
+    return realtimeEnabled && activeInstance !== null;
 }
 
 /** Returns the active Echo instance if Reverb is enabled, or `null` when disabled. */
@@ -338,6 +424,26 @@ export function getRealtimeEcho(): Echo<'reverb'> | null {
 /** Returns the current realtime connection status (`'disabled'` when Reverb is off). */
 export function getRealtimeStatus(): RealtimeStatus {
     return realtimeStatus;
+}
+
+/** Subscribes to active Echo instance creation/teardown (including async lazy `pusher-js` readiness). */
+export function subscribeRealtimeEcho(listener: () => void): () => void {
+    instanceListeners.add(listener);
+    return () => {
+        instanceListeners.delete(listener);
+    };
+}
+
+/**
+ * React hook returning the active Echo instance (re-rendering automatically when lazy
+ * `pusher-js` finishes loading or when Reverb disconnects).
+ */
+export function useRealtimeEcho(): Echo<'reverb'> | null {
+    return useSyncExternalStore(
+        subscribeRealtimeEcho,
+        getRealtimeEcho,
+        () => null,
+    );
 }
 
 /** Subscribes to realtime status changes; returns an unsubscribe function. */
@@ -439,9 +545,34 @@ export function createStokeLiveOptions(
         echoIsConfigured: isRealtimeEnabled,
     });
 
+    activeLiveEchoTransport = echoTransport;
+
     const guardedTransport: LiveTransport = {
         subscribe(channel: LiveChannel, event: string, handler: LiveEventHandler) {
             if (!isRealtimeEnabled()) {
+                if (pendingConfigSignature !== null) {
+                    let attachedUnsub: (() => void) | null = null;
+                    let cancelled = false;
+                    const entry: PendingLiveSubscription = {
+                        channel,
+                        event,
+                        handler,
+                        attach: (unsub) => {
+                            if (cancelled) {
+                                unsub();
+                            } else {
+                                attachedUnsub = unsub;
+                            }
+                        },
+                    };
+                    pendingLiveSubscriptions.add(entry);
+                    return () => {
+                        cancelled = true;
+                        pendingLiveSubscriptions.delete(entry);
+                        attachedUnsub?.();
+                        attachedUnsub = null;
+                    };
+                }
                 return () => {};
             }
             try {
@@ -500,4 +631,5 @@ export function readInitialReverbConfigFromDom(): SharedReverbConfig | undefined
 export function resetRealtimeForTests(): void {
     disconnectRealtime();
     statusListeners.clear();
+    instanceListeners.clear();
 }

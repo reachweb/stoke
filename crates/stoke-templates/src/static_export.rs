@@ -17,27 +17,31 @@
 //!   followed by a post-export on-disk link & asset integrity verification pass.
 
 use std::cell::{Cell, RefCell};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::Write as _;
 use std::fs;
 use std::future::Future;
 use std::io;
 use std::path::{Component, Path, PathBuf};
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 
 use chrono::{DateTime, Utc};
+use futures_util::stream::{self, StreamExt};
 use html5ever::tendril::StrTendril;
 use html5ever::tokenizer::{
     BufferQueue, TagKind, Token, TokenSink, TokenSinkResult, Tokenizer, TokenizerOpts,
 };
-use indexmap::IndexMap;
 use minijinja::Value as MiniJinjaValue;
 use serde::{Deserialize, Serialize};
 use stoke_core::augment::Augmenter;
 use stoke_core::config::{SiteConfig, StokeConfig};
-use stoke_core::fs::{AtomicWriteError, SafePath, SafePathError, atomic_write_bytes, atomic_write_string};
+use stoke_core::fs::{
+    AtomicWriteError, SafePath, SafePathError, atomic_write_bytes_unsynced,
+    atomic_write_string_unsynced,
+};
 use stoke_core::models::{CollectionConfig, TaxonomyConfig, Term};
+use stoke_core::parallel::map_in_parallel;
 use stoke_core::store::{ContentGraph, normalize_uri};
 use thiserror::Error;
 use url::Url;
@@ -441,10 +445,19 @@ impl StaticExporter {
         let mut assets_written = 0usize;
         let mut bytes_written = 0u64;
 
-        // 3. Discover and render every published public route deterministically.
+        // 3. Discover and render every published public route deterministically (resolved in
+        //    canonical order so duplicate-path warnings & missing-template errors remain exact,
+        //    then rendered in parallel across CPU cores).
         let routes = collect_export_routes(&export_graph, &self.templates, &self.router, now);
-        let mut rendered_pages: Vec<RenderedPage> = Vec::with_capacity(routes.len() + 1);
         let mut claimed_html_paths: BTreeMap<String, String> = BTreeMap::new();
+        struct PlannedRoute {
+            uri: String,
+            host: String,
+            rel_path: String,
+            template: String,
+            route_match: RouteMatch,
+        }
+        let mut planned_routes: Vec<PlannedRoute> = Vec::with_capacity(routes.len());
 
         for route in routes {
             let route_match = self.router.resolve_request_with_engine_at(
@@ -483,24 +496,38 @@ impl StaticExporter {
                 continue;
             };
 
+            claimed_html_paths.insert(rel_html_path.clone(), route.uri.clone());
+            planned_routes.push(PlannedRoute {
+                uri: route.uri,
+                host: route.host,
+                rel_path: rel_html_path,
+                template: template.clone(),
+                route_match,
+            });
+        }
+
+        let base_url_opt = self.options.base_url.as_deref();
+        let render_results = map_in_parallel(&planned_routes, |planned| {
             let html = render_matched_route_html(
                 &export_graph,
                 &self.templates,
-                &route_match,
-                &route.host,
-                &route.uri,
-                template,
+                &planned.route_match,
+                &planned.host,
+                &planned.uri,
+                &planned.template,
                 now,
-                self.options.base_url.as_deref(),
+                base_url_opt,
             )?;
-
-            claimed_html_paths.insert(rel_html_path.clone(), route.uri.clone());
-            rendered_pages.push(RenderedPage {
-                uri: route.uri,
-                rel_path: rel_html_path,
-                site: route_match.site().clone(),
+            Ok::<RenderedPage, StaticExportError>(RenderedPage {
+                uri: planned.uri.clone(),
+                rel_path: planned.rel_path.clone(),
+                site: planned.route_match.site().clone(),
                 html,
-            });
+            })
+        });
+        let mut rendered_pages: Vec<RenderedPage> = Vec::with_capacity(render_results.len() + 1);
+        for res in render_results {
+            rendered_pages.push(res?);
         }
 
         // 4. Optional localized `404.html` error pages (root `404.html` plus `{prefix}/404.html`
@@ -538,17 +565,22 @@ impl StaticExporter {
             }
         }
 
-        // 5. Discover all `/img/*` derivatives and local `/assets/*` references across rendered HTML.
+        // 5. Discover all `/img/*` derivatives and local `/assets/*` references across rendered HTML
+        //    in parallel, recording per-page custom URLs so Step 7 only rewrites URLs present on each page.
         let site_origins = collect_site_origin_urls(&export_config);
         let disk_url_prefixes = collect_local_disk_url_prefixes(&export_config);
 
+        let extracted_per_page: Vec<ExtractedExportHtml> =
+            map_in_parallel(&rendered_pages, |page| extract_export_html_refs(&page.html));
+
         let mut discovered_images: BTreeMap<DiscoveredImageKey, DiscoveredImageRef> = BTreeMap::new();
         let mut discovered_raw_assets: BTreeMap<String, String> = BTreeMap::new(); // (out_rel_path -> asset_rel_path)
+        let mut page_custom_originals: Vec<Vec<String>> = Vec::with_capacity(rendered_pages.len());
 
-        for page in &rendered_pages {
-            let extracted = extract_export_html_refs(&page.html);
+        for (page, extracted) in rendered_pages.iter().zip(extracted_per_page) {
+            let mut page_custom: BTreeSet<String> = BTreeSet::new();
             for raw_url in extracted.media_urls {
-                classify_and_record_media_url(
+                if let Some(custom_orig) = classify_and_record_media_url(
                     &raw_url,
                     &page.uri,
                     &site_origins,
@@ -556,10 +588,12 @@ impl StaticExporter {
                     &mut discovered_images,
                     &mut discovered_raw_assets,
                     true,
-                )?;
+                )? {
+                    page_custom.insert(custom_orig);
+                }
             }
             for raw_url in extracted.links.into_iter().chain(extracted.data_urls) {
-                classify_and_record_media_url(
+                if let Some(custom_orig) = classify_and_record_media_url(
                     &raw_url,
                     &page.uri,
                     &site_origins,
@@ -567,8 +601,11 @@ impl StaticExporter {
                     &mut discovered_images,
                     &mut discovered_raw_assets,
                     false,
-                )?;
+                )? {
+                    page_custom.insert(custom_orig);
+                }
             }
+            page_custom_originals.push(page_custom.into_iter().collect());
         }
 
         if self.options.include_all_assets
@@ -593,12 +630,36 @@ impl StaticExporter {
             }
         }
 
-        // 6. Pre-render discovered `/img/*` derivatives and build custom-URL rewrite table.
-        let mut url_rewrites: Vec<(String, String)> = Vec::new();
+        // 6. Pre-render discovered `/img/*` derivatives concurrently and build custom-URL rewrite map.
+        let io_concurrency = std::thread::available_parallelism()
+            .map(usize::from)
+            .unwrap_or(4)
+            .clamp(1, 8);
+        let mut rewrite_by_original: HashMap<String, String> = HashMap::new();
         if !discovered_images.is_empty() {
             if let Some(renderer) = &self.image_renderer {
-                for discovered in discovered_images.values() {
-                    match renderer.render_image(&discovered.request).await {
+                let image_items: Vec<&DiscoveredImageRef> = discovered_images.values().collect();
+                let image_jobs: Vec<(usize, StaticImageRequest)> = image_items
+                    .iter()
+                    .enumerate()
+                    .map(|(idx, discovered)| (idx, discovered.request.clone()))
+                    .collect();
+                let renderer_arc = Arc::clone(renderer);
+                let mut rendered_images: Vec<(usize, Result<RenderedStaticImage, String>)> =
+                    stream::iter(image_jobs)
+                        .map(move |(idx, req)| {
+                            let renderer_arc = Arc::clone(&renderer_arc);
+                            async move { (idx, renderer_arc.render_image(&req).await) }
+                        })
+                        .buffer_unordered(io_concurrency)
+                        .collect()
+                        .await;
+                rendered_images.sort_by_key(|(idx, _)| *idx);
+
+                let mut pending_image_writes: Vec<(String, Vec<u8>)> = Vec::new();
+                for (idx, result) in rendered_images {
+                    let discovered = image_items[idx];
+                    match result {
                         Ok(rendered) => {
                             let static_rel_path = match &discovered.request {
                                 StaticImageRequest::Preset { preset, asset_path } => {
@@ -615,31 +676,17 @@ impl StaticExporter {
                                 )?,
                             };
 
-                            let safe_dest = resolve_export_safe_path(
-                                &canonical_out_dir,
-                                &static_rel_path,
-                            )?;
-                            let write_res = atomic_write_bytes(safe_dest.as_path(), &rendered.bytes)
-                                .map_err(|source| StaticExportError::AtomicWrite {
-                                    rel_path: static_rel_path.clone(),
-                                    source,
-                                })?;
-
-                            if written_files.insert(static_rel_path.clone()) {
-                                images_written += 1;
-                                bytes_written += write_res.bytes_written as u64;
-                            }
-
                             if matches!(discovered.request, StaticImageRequest::Custom { .. }) {
                                 let clean_url = format!(
                                     "/{}",
                                     percent_encode_path_segments(&static_rel_path)
                                 );
                                 for orig_path_and_query in &discovered.original_paths_and_queries {
-                                    url_rewrites
-                                        .push((orig_path_and_query.clone(), clean_url.clone()));
+                                    rewrite_by_original
+                                        .insert(orig_path_and_query.clone(), clean_url.clone());
                                 }
                             }
+                            pending_image_writes.push((static_rel_path, rendered.bytes));
                         }
                         Err(err) => {
                             warnings.push(format!(
@@ -647,6 +694,23 @@ impl StaticExporter {
                                 discovered.request
                             ));
                         }
+                    }
+                }
+
+                let write_outcomes = map_in_parallel(&pending_image_writes, |(rel_path, bytes)| {
+                    let safe_dest = resolve_export_safe_path(&canonical_out_dir, rel_path)?;
+                    let write_res = atomic_write_bytes_unsynced(safe_dest.as_path(), bytes)
+                        .map_err(|source| StaticExportError::AtomicWrite {
+                            rel_path: rel_path.clone(),
+                            source,
+                        })?;
+                    Ok::<(String, usize), StaticExportError>((rel_path.clone(), write_res.bytes_written))
+                });
+                for outcome in write_outcomes {
+                    let (rel_path, written_len) = outcome?;
+                    if written_files.insert(rel_path) {
+                        images_written += 1;
+                        bytes_written += written_len as u64;
                     }
                 }
             } else {
@@ -657,26 +721,34 @@ impl StaticExporter {
             }
         }
 
-        // Copy directly referenced raw local assets (e.g., `/assets/docs/guide.pdf`, `/assets/logo.svg`).
+        // Copy directly referenced raw local assets concurrently (e.g., `/assets/docs/guide.pdf`).
         if !discovered_raw_assets.is_empty()
             && let Some(renderer) = &self.image_renderer
         {
-            for (out_rel_path, asset_rel_path) in &discovered_raw_assets {
-                match renderer.read_raw_asset(asset_rel_path).await {
+            let asset_items: Vec<(&String, &String)> = discovered_raw_assets.iter().collect();
+            let asset_jobs: Vec<(usize, String)> = asset_items
+                .iter()
+                .enumerate()
+                .map(|(idx, (_, asset_rel))| (idx, (*asset_rel).clone()))
+                .collect();
+            let renderer_arc = Arc::clone(renderer);
+            type FetchedRawAsset = (usize, Result<Option<Vec<u8>>, String>);
+            let mut fetched_assets: Vec<FetchedRawAsset> = stream::iter(asset_jobs)
+                .map(move |(idx, asset_rel)| {
+                    let renderer_arc = Arc::clone(&renderer_arc);
+                    async move { (idx, renderer_arc.read_raw_asset(&asset_rel).await) }
+                })
+                .buffer_unordered(io_concurrency)
+                .collect()
+                .await;
+            fetched_assets.sort_by_key(|(idx, _)| *idx);
+
+            let mut pending_asset_writes: Vec<(String, Vec<u8>)> = Vec::new();
+            for (idx, result) in fetched_assets {
+                let (out_rel_path, asset_rel_path) = asset_items[idx];
+                match result {
                     Ok(Some(bytes)) => {
-                        let safe_dest =
-                            resolve_export_safe_path(&canonical_out_dir, out_rel_path)?;
-                        let write_res =
-                            atomic_write_bytes(safe_dest.as_path(), &bytes).map_err(|source| {
-                                StaticExportError::AtomicWrite {
-                                    rel_path: out_rel_path.clone(),
-                                    source,
-                                }
-                            })?;
-                        if written_files.insert(out_rel_path.clone()) {
-                            assets_written += 1;
-                            bytes_written += write_res.bytes_written as u64;
-                        }
+                        pending_asset_writes.push((out_rel_path.clone(), bytes));
                     }
                     Ok(None) => {
                         warnings.push(format!(
@@ -690,30 +762,76 @@ impl StaticExporter {
                     }
                 }
             }
+
+            let asset_write_outcomes =
+                map_in_parallel(&pending_asset_writes, |(out_rel_path, bytes)| {
+                    let safe_dest = resolve_export_safe_path(&canonical_out_dir, out_rel_path)?;
+                    let write_res = atomic_write_bytes_unsynced(safe_dest.as_path(), bytes)
+                        .map_err(|source| StaticExportError::AtomicWrite {
+                            rel_path: out_rel_path.clone(),
+                            source,
+                        })?;
+                    Ok::<(String, usize), StaticExportError>((
+                        out_rel_path.clone(),
+                        write_res.bytes_written,
+                    ))
+                });
+            for outcome in asset_write_outcomes {
+                let (out_rel_path, written_len) = outcome?;
+                if written_files.insert(out_rel_path) {
+                    assets_written += 1;
+                    bytes_written += written_len as u64;
+                }
+            }
         }
 
-        // Precompute sorted custom-URL rewrite variants once outside the page loop so static
-        // export avoids O(pages * rewrites) sorting and string allocations.
-        url_rewrites.sort_by(|a, b| b.0.len().cmp(&a.0.len()).then_with(|| a.0.cmp(&b.0)));
-        url_rewrites.dedup();
-        let precomputed_rewrites = build_custom_url_rewrite_table(&url_rewrites);
-
-        // 7. Rewrite custom image URLs and write all HTML pages atomically inside `out_dir`.
-        for page in &mut rendered_pages {
-            if !precomputed_rewrites.is_empty() && page.html.contains("custom") {
-                page.html = apply_precomputed_custom_url_rewrites(&page.html, &precomputed_rewrites);
-            }
+        // 7. Rewrite custom image URLs (scoped strictly to custom URLs present on each page)
+        //    and write all HTML pages atomically inside `out_dir` in parallel.
+        let page_indices: Vec<usize> = (0..rendered_pages.len()).collect();
+        let page_write_outcomes = map_in_parallel(&page_indices, |&idx| {
+            let page = &rendered_pages[idx];
+            let page_customs = &page_custom_originals[idx];
+            let rewritten_html = if !rewrite_by_original.is_empty() && !page_customs.is_empty() {
+                let mut page_pairs: Vec<(String, String)> = Vec::with_capacity(page_customs.len());
+                for orig in page_customs {
+                    if let Some(clean) = rewrite_by_original.get(orig) {
+                        page_pairs.push((orig.clone(), clean.clone()));
+                    }
+                }
+                if page_pairs.is_empty() {
+                    None
+                } else {
+                    page_pairs.sort_by(|a, b| b.0.len().cmp(&a.0.len()).then_with(|| a.0.cmp(&b.0)));
+                    let table = build_custom_url_rewrite_table(&page_pairs);
+                    Some(apply_precomputed_custom_url_rewrites(&page.html, &table))
+                }
+            } else {
+                None
+            };
+            let html_ref = rewritten_html.as_deref().unwrap_or(page.html.as_str());
             let safe_dest = resolve_export_safe_path(&canonical_out_dir, &page.rel_path)?;
             let write_res =
-                atomic_write_string(safe_dest.as_path(), &page.html).map_err(|source| {
+                atomic_write_string_unsynced(safe_dest.as_path(), html_ref).map_err(|source| {
                     StaticExportError::AtomicWrite {
                         rel_path: page.rel_path.clone(),
                         source,
                     }
                 })?;
-            if written_files.insert(page.rel_path.clone()) {
+            Ok::<(String, usize, Option<String>), StaticExportError>((
+                page.rel_path.clone(),
+                write_res.bytes_written,
+                rewritten_html,
+            ))
+        });
+
+        for (idx, outcome) in page_write_outcomes.into_iter().enumerate() {
+            let (rel_path, written_len, rewritten_html) = outcome?;
+            if let Some(new_html) = rewritten_html {
+                rendered_pages[idx].html = new_html;
+            }
+            if written_files.insert(rel_path) {
                 pages_written += 1;
-                bytes_written += write_res.bytes_written as u64;
+                bytes_written += written_len as u64;
             }
         }
 
@@ -807,13 +925,12 @@ impl StaticExporter {
             && let Some(bytes) = self.options.forms_js_bytes.as_deref()
         {
             let safe_dest = resolve_export_safe_path(&canonical_out_dir, forms_js_rel)?;
-            let write_res =
-                atomic_write_bytes(safe_dest.as_path(), bytes).map_err(|source| {
-                    StaticExportError::AtomicWrite {
-                        rel_path: forms_js_rel.to_owned(),
-                        source,
-                    }
-                })?;
+            let write_res = atomic_write_bytes_unsynced(safe_dest.as_path(), bytes).map_err(
+                |source| StaticExportError::AtomicWrite {
+                    rel_path: forms_js_rel.to_owned(),
+                    source,
+                },
+            )?;
             if written_files.insert(forms_js_rel.to_owned()) {
                 assets_written += 1;
                 bytes_written += write_res.bytes_written as u64;
@@ -1210,7 +1327,7 @@ fn write_seo_file(
 ) -> Result<(), StaticExportError> {
     let safe_dest = resolve_export_safe_path(canonical_out_dir, rel_path)?;
     let write_res =
-        atomic_write_string(safe_dest.as_path(), contents).map_err(|source| {
+        atomic_write_string_unsynced(safe_dest.as_path(), contents).map_err(|source| {
             StaticExportError::AtomicWrite {
                 rel_path: rel_path.to_owned(),
                 source,
@@ -1336,12 +1453,12 @@ fn copy_public_dir_recursive(
                 path: path.clone(),
                 source,
             })?;
-            let write_res = atomic_write_bytes(safe_dest.as_path(), &bytes).map_err(|source| {
-                StaticExportError::AtomicWrite {
+            let write_res = atomic_write_bytes_unsynced(safe_dest.as_path(), &bytes).map_err(
+                |source| StaticExportError::AtomicWrite {
                     rel_path: rel_posix.clone(),
                     source,
-                }
-            })?;
+                },
+            )?;
             if written_files.insert(rel_posix) {
                 *assets_written += 1;
                 *bytes_written += write_res.bytes_written as u64;
@@ -1615,17 +1732,13 @@ fn render_matched_route_html(
         _ => None,
     };
 
-    let cascade = if lazy_entry.is_some() {
-        DataCascade::assemble_lazy_base_with_options(&augmenter, route_match, &cascade_req, false, now)
-    } else {
-        DataCascade::assemble_with_options(&augmenter, route_match, &cascade_req, false, now)
-    };
-
-    let mut base_vars: IndexMap<String, MiniJinjaValue> = cascade
-        .variables()
-        .iter()
-        .map(|(k, v)| (k.clone(), MiniJinjaValue::from_serialize(v)))
-        .collect();
+    let mut base_vars = DataCascade::assemble_lazy_minijinja_base_with_options(
+        &augmenter,
+        route_match,
+        &cascade_req,
+        false,
+        now,
+    );
     base_vars.insert("is_preview".to_owned(), MiniJinjaValue::from(false));
 
     let ctx = LazyCascadeContext::new(base_vars, lazy_entry);
@@ -1667,13 +1780,13 @@ fn render_404_html(
     };
     let cascade_req = CascadeRequest::from_uri(host, uri_404);
     let augmenter = Augmenter::new(graph);
-    let cascade = DataCascade::assemble_with_options(&augmenter, &route_match, &cascade_req, false, now);
-
-    let mut base_vars: IndexMap<String, MiniJinjaValue> = cascade
-        .variables()
-        .iter()
-        .map(|(k, v)| (k.clone(), MiniJinjaValue::from_serialize(v)))
-        .collect();
+    let mut base_vars = DataCascade::assemble_lazy_minijinja_base_with_options(
+        &augmenter,
+        &route_match,
+        &cascade_req,
+        false,
+        now,
+    );
     base_vars.insert("http_status".to_owned(), MiniJinjaValue::from(404u16));
     base_vars.insert("seo_noindex".to_owned(), MiniJinjaValue::from(true));
     base_vars.insert("is_preview".to_owned(), MiniJinjaValue::from(false));
@@ -2198,11 +2311,11 @@ fn classify_and_record_media_url(
     discovered_images: &mut BTreeMap<DiscoveredImageKey, DiscoveredImageRef>,
     discovered_raw_assets: &mut BTreeMap<String, String>,
     strict: bool,
-) -> Result<(), StaticExportError> {
+) -> Result<Option<String>, StaticExportError> {
     let Some(local_path_and_query) =
         extract_local_path_and_query(raw_url, current_uri, site_origins)
     else {
-        return Ok(());
+        return Ok(None);
     };
 
     let (raw_path, raw_query) = match local_path_and_query.split_once('?') {
@@ -2230,7 +2343,7 @@ fn classify_and_record_media_url(
         }
         let Some((preset_raw, encoded_asset_path)) = rest.split_once('/') else {
             if !strict {
-                return Ok(());
+                return Ok(None);
             }
             return Err(StaticExportError::UnsafePath {
                 path: raw_url.to_owned(),
@@ -2240,7 +2353,7 @@ fn classify_and_record_media_url(
 
         if !is_safe_preset_token(preset_raw) {
             if !strict {
-                return Ok(());
+                return Ok(None);
             }
             return Err(StaticExportError::UnsafePath {
                 path: raw_url.to_owned(),
@@ -2250,7 +2363,7 @@ fn classify_and_record_media_url(
 
         let Some(decoded_asset) = percent_decode_utf8(encoded_asset_path) else {
             if !strict {
-                return Ok(());
+                return Ok(None);
             }
             return Err(StaticExportError::UnsafePath {
                 path: raw_url.to_owned(),
@@ -2267,11 +2380,12 @@ fn classify_and_record_media_url(
                 {
                     return Err(err);
                 }
-                return Ok(());
+                return Ok(None);
             }
         };
 
-        let request = if preset_raw == "custom" {
+        let is_custom = preset_raw == "custom";
+        let request = if is_custom {
             let query_str = raw_query.unwrap_or("").to_owned();
             StaticImageRequest::Custom {
                 asset_path: clean_asset,
@@ -2296,7 +2410,7 @@ fn classify_and_record_media_url(
         entry
             .original_paths_and_queries
             .insert(local_path_and_query.clone());
-        return Ok(());
+        return Ok(is_custom.then_some(local_path_and_query));
     }
 
     // Check configured local disk URL prefixes (e.g. `/assets/{path}`).
@@ -2313,11 +2427,11 @@ fn classify_and_record_media_url(
             }
             // Directory-style links (e.g. `<a href="/assets/downloads/">`) are not raw asset files.
             if !strict && encoded_asset_path.ends_with('/') {
-                return Ok(());
+                return Ok(None);
             }
             let Some(decoded_asset) = percent_decode_utf8(encoded_asset_path) else {
                 if !strict {
-                    return Ok(());
+                    return Ok(None);
                 }
                 return Err(StaticExportError::UnsafePath {
                     path: raw_url.to_owned(),
@@ -2334,16 +2448,16 @@ fn classify_and_record_media_url(
                     {
                         return Err(err);
                     }
-                    return Ok(());
+                    return Ok(None);
                 }
             };
             let out_rel = format!("{}/{clean_asset}", prefix.trim_start_matches('/'));
             discovered_raw_assets.insert(out_rel, clean_asset);
-            return Ok(());
+            return Ok(None);
         }
     }
 
-    Ok(())
+    Ok(None)
 }
 
 /// Extracts the local `/path[?query]` if `raw_url` is root-relative, page-relative, or same-origin
@@ -2665,9 +2779,24 @@ fn verify_exported_links(
     site_origins: &[Url],
     disk_url_prefixes: &[String],
 ) -> Result<Vec<StaticBrokenLink>, StaticExportError> {
-    let mut broken = Vec::new();
+    let target_exists_cache: RwLock<HashMap<(String, bool), bool>> = RwLock::new(HashMap::new());
+    let cached_target_exists = |resolved_uri: &str, allow_clean_url_index: bool| -> bool {
+        let key = (resolved_uri.to_owned(), allow_clean_url_index);
+        if let Ok(guard) = target_exists_cache.read()
+            && let Some(&exists) = guard.get(&key)
+        {
+            return exists;
+        }
+        let exists =
+            exported_target_exists_on_disk(canonical_out_dir, resolved_uri, allow_clean_url_index);
+        if let Ok(mut guard) = target_exists_cache.write() {
+            guard.insert(key, exists);
+        }
+        exists
+    };
 
-    for page in pages {
+    let per_page_results = map_in_parallel(pages, |page| {
+        let mut page_broken = Vec::new();
         let safe_page = resolve_export_safe_path(canonical_out_dir, &page.rel_path)?;
         let on_disk_html = fs::read_to_string(safe_page.as_path()).map_err(|source| {
             StaticExportError::Io {
@@ -2685,8 +2814,8 @@ fn verify_exported_links(
             else {
                 continue;
             };
-            if !exported_target_exists_on_disk(canonical_out_dir, &resolved_uri, true) {
-                broken.push(StaticBrokenLink {
+            if !cached_target_exists(&resolved_uri, true) {
+                page_broken.push(StaticBrokenLink {
                     source_file: page.rel_path.clone(),
                     source_uri: page.uri.clone(),
                     kind: "link".to_owned(),
@@ -2751,7 +2880,7 @@ fn verify_exported_links(
             let clean_path = raw_path.split_once('#').map_or(raw_path, |(p, _)| p);
 
             if clean_path.starts_with("/img/custom/") && raw_query.is_some() {
-                broken.push(StaticBrokenLink {
+                page_broken.push(StaticBrokenLink {
                     source_file: page.rel_path.clone(),
                     source_uri: page.uri.clone(),
                     kind: "image".to_owned(),
@@ -2768,8 +2897,8 @@ fn verify_exported_links(
                 "asset"
             };
 
-            if !exported_target_exists_on_disk(canonical_out_dir, clean_path, false) {
-                broken.push(StaticBrokenLink {
+            if !cached_target_exists(clean_path, false) {
+                page_broken.push(StaticBrokenLink {
                     source_file: page.rel_path.clone(),
                     source_uri: page.uri.clone(),
                     kind: kind.to_owned(),
@@ -2781,6 +2910,12 @@ fn verify_exported_links(
                 });
             }
         }
+        Ok::<Vec<StaticBrokenLink>, StaticExportError>(page_broken)
+    });
+
+    let mut broken = Vec::new();
+    for res in per_page_results {
+        broken.extend(res?);
     }
 
     broken.sort_by(|a, b| {

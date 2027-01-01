@@ -306,7 +306,8 @@ impl PreviewOverlayStore {
     }
 }
 
-/// Generation- and time-bounded cached XML response (used per-host for `/sitemap.xml`).
+/// Generation- and time-bounded cached XML response (used per-host for `/sitemap.xml` and
+/// per-(site, collection) for `/rss/*.xml`).
 #[derive(Debug, Clone)]
 pub struct CachedSitemap {
     /// [`stoke_core::store::ContentGraph::generation`] this XML payload was built from.
@@ -314,10 +315,21 @@ pub struct CachedSitemap {
     /// UTC timestamp after which this cached entry must be rebuilt (capped at TTL and the
     /// earliest scheduled future `published_at` timestamp).
     pub expires_at: DateTime<Utc>,
-    /// Rendered XML body.
-    pub xml: Arc<String>,
+    /// Zero-copy rendered XML body.
+    pub xml: laravel::axum::body::Bytes,
+    /// Lazily pre-compressed gzip payload for `Accept-Encoding: gzip` hits.
+    pub gzip_xml: Arc<OnceLock<Option<laravel::axum::body::Bytes>>>,
     /// Unquoted BLAKE3 ETag digest for `If-None-Match` conditional requests.
     pub etag: Arc<str>,
+}
+
+/// Cached recursive asset listing + directory list shared by `GET /cp/assets` and `GET /cp/api/search`.
+#[derive(Debug, Clone)]
+pub struct CachedAssetCatalog {
+    pub cached_at: Instant,
+    pub epoch: u64,
+    pub items: Arc<Vec<stoke_media::AssetItem>>,
+    pub dirs: Arc<Vec<String>>,
 }
 
 /// Opens a [`ContentStore`] synchronously in a dedicated current-thread Tokio runtime so
@@ -443,6 +455,9 @@ pub fn resolve_media_signing_key() -> Arc<[u8]> {
     }
 }
 
+/// Maximum cached local sidecar entries retained by [`SignedMediaUrlResolver`].
+const MAX_LOCAL_SIDECAR_CACHE_ENTRIES: usize = 4_096;
+
 /// Maximum cached remote sidecar entries retained by [`SignedMediaUrlResolver`].
 const MAX_REMOTE_SIDECAR_CACHE_ENTRIES: usize = 2_048;
 
@@ -452,20 +467,63 @@ const MAX_REMOTE_SIDECAR_CACHE_ENTRIES: usize = 2_048;
 /// [`AppState::invalidate_media_metadata_cache`].
 const REMOTE_SIDECAR_CACHE_TTL: Duration = Duration::from_secs(60);
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct LocalSidecarFileFingerprint {
+    len: u64,
+    modified: Option<std::time::SystemTime>,
+    #[cfg(unix)]
+    ino: u64,
+    #[cfg(unix)]
+    ctime_secs: i64,
+    #[cfg(unix)]
+    ctime_nanos: i64,
+}
+
+#[derive(Debug, Clone)]
+struct CachedLocalResolvedSidecar {
+    path: PathBuf,
+    fingerprint: Option<LocalSidecarFileFingerprint>,
+    meta: Option<ResolvedImageMeta>,
+}
+
+type LocalSidecarCache = Arc<RwLock<HashMap<String, CachedLocalResolvedSidecar>>>;
 type RemoteSidecarCache = Arc<RwLock<HashMap<String, (Instant, Option<ResolvedImageMeta>)>>>;
+
+fn stat_local_sidecar_fingerprint(path: &Path) -> Option<LocalSidecarFileFingerprint> {
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    if !meta.file_type().is_file() {
+        return None;
+    }
+    #[cfg(unix)]
+    let (ino, ctime_secs, ctime_nanos) = {
+        use std::os::unix::fs::MetadataExt;
+        (meta.ino(), meta.ctime(), meta.ctime_nsec())
+    };
+    Some(LocalSidecarFileFingerprint {
+        len: meta.len(),
+        modified: meta.modified().ok(),
+        #[cfg(unix)]
+        ino,
+        #[cfg(unix)]
+        ctime_secs,
+        #[cfg(unix)]
+        ctime_nanos,
+    })
+}
 
 /// Decoupled [`MediaUrlResolver`] implementation bridging `stoke-media` HMAC signing and sidecar
 /// metadata lookups into `stoke-templates` without coupling the two crates directly.
 ///
 /// Uses `MediaDisk::local_path` (backed by `laravel::storage::Disk::path` on local/fake disks) as
-/// a zero-overhead local fast path when `Some(path)`, falling back seamlessly to a bounded,
-/// TTL-cached `MediaDisk::get_bytes` lookup for remote object stores such as S3.
+/// a fingerprint-validated local fast path when `Some(path)`, falling back seamlessly to a
+/// bounded, TTL-cached `MediaDisk::get_bytes` lookup for remote object stores such as S3.
 #[derive(Clone)]
 pub struct SignedMediaUrlResolver {
     disk: Arc<dyn MediaDisk>,
     media_config: Arc<MediaConfig>,
     signing_key: Arc<[u8]>,
     raw_url_prefix: String,
+    local_sidecar_cache: LocalSidecarCache,
     remote_sidecar_cache: RemoteSidecarCache,
 }
 
@@ -506,6 +564,7 @@ impl SignedMediaUrlResolver {
             media_config,
             signing_key,
             raw_url_prefix: "/assets".to_owned(),
+            local_sidecar_cache: Arc::new(RwLock::new(HashMap::new())),
             remote_sidecar_cache: Arc::new(RwLock::new(HashMap::new())),
         }
     }
@@ -521,13 +580,22 @@ impl SignedMediaUrlResolver {
         self
     }
 
-    /// Invalidates cached remote sidecar metadata for a single normalized `asset_path`, or clears
-    /// the entire remote sidecar cache when `asset_path` is `None`.
+    /// Invalidates cached local and remote sidecar metadata for a single normalized `asset_path`,
+    /// or clears both caches when `asset_path` is `None`.
     pub fn invalidate_sidecar_cache(&self, asset_path: Option<&str>) {
-        if let Ok(mut guard) = self.remote_sidecar_cache.write() {
-            match asset_path.and_then(sanitize_asset_rel_path) {
+        let normalized = asset_path.and_then(sanitize_asset_rel_path);
+        if let Ok(mut guard) = self.local_sidecar_cache.write() {
+            match normalized.as_deref() {
                 Some(clean) => {
-                    guard.remove(&clean);
+                    guard.remove(clean);
+                }
+                None => guard.clear(),
+            }
+        }
+        if let Ok(mut guard) = self.remote_sidecar_cache.write() {
+            match normalized.as_deref() {
+                Some(clean) => {
+                    guard.remove(clean);
                 }
                 None => guard.clear(),
             }
@@ -656,11 +724,39 @@ impl MediaUrlResolver for SignedMediaUrlResolver {
         let clean = sanitize_asset_rel_path(stripped)?;
         let sidecar_rel = sidecar_path_for(&clean).ok()?;
 
-        // Prefer `Disk::path()` as an optional local fast path when `Some(path)`, falling back
-        // to cached `MediaDisk::get_bytes` for remote object stores (S3 / Laravel Cloud).
+        // Prefer `Disk::path()` as a fingerprint-validated local fast path when `Some(path)`,
+        // falling back to cached `MediaDisk::get_bytes` for remote object stores (S3 / Laravel Cloud).
         if let Some(local_path) = self.disk.local_path(&sidecar_rel) {
-            let buf = read_bounded_local_file(&local_path, MAX_SIDECAR_BYTES)?;
-            return parse_resolved_sidecar(&buf);
+            let current_fp = stat_local_sidecar_fingerprint(&local_path);
+            if let Ok(guard) = self.local_sidecar_cache.read()
+                && let Some(cached) = guard.get(&clean)
+                && cached.path == local_path
+                && cached.fingerprint == current_fp
+            {
+                return cached.meta.clone();
+            }
+
+            let resolved = if current_fp.is_some() {
+                read_bounded_local_file(&local_path, MAX_SIDECAR_BYTES)
+                    .and_then(|buf| parse_resolved_sidecar(&buf))
+            } else {
+                None
+            };
+
+            if let Ok(mut guard) = self.local_sidecar_cache.write() {
+                if guard.len() >= MAX_LOCAL_SIDECAR_CACHE_ENTRIES {
+                    guard.clear();
+                }
+                guard.insert(
+                    clean,
+                    CachedLocalResolvedSidecar {
+                        path: local_path,
+                        fingerprint: current_fp,
+                        meta: resolved.clone(),
+                    },
+                );
+            }
+            return resolved;
         }
 
         let now = Instant::now();
@@ -1486,14 +1582,20 @@ pub struct AppState {
     pub templates: Arc<TemplateEngine>,
     /// Generation- and host-keyed in-memory cache for `/sitemap.xml` responses.
     pub sitemap_cache: Arc<RwLock<HashMap<String, CachedSitemap>>>,
+    /// Generation- and schedule-aware in-memory cache for `/rss/*.xml` responses.
+    pub rss_cache: Arc<RwLock<HashMap<(String, String), CachedSitemap>>>,
     /// Tag-indexed in-memory static HTML response cache for anonymous public pages.
     pub html_cache: Arc<StaticHtmlCache>,
     /// Pure-Rust `gix` read + hardened `git` CLI write service for flat-file content (`T5.6`).
     pub git_service: Arc<GitService>,
     /// Short-TTL cached Git sidebar summary so every CP navigation stays sub-millisecond.
     git_summary_cache: Arc<RwLock<Option<(Instant, GitSummary)>>>,
+    /// Singleflight lock coalescing concurrent cold `git_summary_cached()` refreshes.
+    git_summary_refresh_lock: Arc<tokio::sync::Mutex<()>>,
     /// Cached recursive asset count for CP sidebar & settings (invalidated on asset mutations).
     assets_count_cache: Arc<RwLock<Option<(Instant, usize)>>>,
+    /// Cached recursive asset catalog + folder list shared across CP Asset Manager & Global Search.
+    asset_catalog_cache: Arc<RwLock<Option<CachedAssetCatalog>>>,
     /// Monotonic invalidation epoch preventing in-flight directory scans from writing stale counts.
     assets_count_epoch: Arc<AtomicU64>,
     /// Bounded on-disk metadata-fingerprinted BLAKE3 ETag cache for local media files so repeat
@@ -1734,10 +1836,13 @@ impl AppState {
         let preview_store = Arc::new(PreviewOverlayStore::new());
         let live_preview_store = Arc::new(PreviewStore::new());
         let sitemap_cache = Arc::new(RwLock::new(HashMap::new()));
+        let rss_cache = Arc::new(RwLock::new(HashMap::new()));
         let html_cache = Arc::new(StaticHtmlCache::from_config(&config.cache));
         let git_service = build_git_service(&root_dir, &config.storage, &content_store);
         let git_summary_cache = Arc::new(RwLock::new(None));
+        let git_summary_refresh_lock = Arc::new(tokio::sync::Mutex::new(()));
         let assets_count_cache = Arc::new(RwLock::new(None));
+        let asset_catalog_cache = Arc::new(RwLock::new(None));
         let assets_count_epoch = Arc::new(AtomicU64::new(0));
         let asset_etag_cache = Arc::new(RwLock::new(HashMap::new()));
         let search_index = Arc::new(OnceCell::new());
@@ -1756,10 +1861,13 @@ impl AppState {
             media_resolver,
             templates,
             sitemap_cache,
+            rss_cache,
             html_cache,
             git_service,
             git_summary_cache,
+            git_summary_refresh_lock,
             assets_count_cache,
+            asset_catalog_cache,
             assets_count_epoch,
             asset_etag_cache,
             storage_fallback_context,
@@ -1826,7 +1934,7 @@ impl AppState {
         let fts = self
             .search_index
             .get_or_try_init(|| async move {
-                let index = Arc::new(SqliteFts5Search::in_memory().await?);
+                let index = Arc::new(SqliteFts5Search::ephemeral_wal().await?);
                 let _sync_task = Arc::clone(&index)
                     .hydrate_and_spawn_sync_listener(Arc::clone(&store))
                     .await?;
@@ -1867,13 +1975,24 @@ impl AppState {
         self.root_dir.as_path()
     }
 
-    /// Returns a short-TTL (3s) cached [`GitSummary`] for fast sidebar & header rendering.
+    /// Returns a short-TTL (3s) cached [`GitSummary`] for fast sidebar & header rendering,
+    /// coalescing concurrent cold refreshes via singleflight lock so parallel CP requests do not
+    /// trigger duplicate `gix` repository scans.
     pub async fn git_summary_cached(&self) -> GitSummary {
         const GIT_SUMMARY_CACHE_TTL: Duration = Duration::from_secs(3);
         let now = Instant::now();
         if let Ok(guard) = self.git_summary_cache.read()
             && let Some((cached_at, ref summary)) = *guard
             && now.saturating_duration_since(cached_at) < GIT_SUMMARY_CACHE_TTL
+        {
+            return summary.clone();
+        }
+
+        let _refresh_guard = self.git_summary_refresh_lock.lock().await;
+        let now_after = Instant::now();
+        if let Ok(guard) = self.git_summary_cache.read()
+            && let Some((cached_at, ref summary)) = *guard
+            && now_after.saturating_duration_since(cached_at) < GIT_SUMMARY_CACHE_TTL
         {
             return summary.clone();
         }
@@ -1952,23 +2071,73 @@ impl AppState {
         }
     }
 
-    /// Invalidates cached remote sidecar metadata for `asset_path` (or all cached sidecars when
-    /// `None`) after metadata edits, uploads, replacements, or deletions.
-    pub fn invalidate_media_metadata_cache(&self, asset_path: Option<&str>) {
-        self.media_resolver.invalidate_sidecar_cache(asset_path);
+    /// Returns a short-TTL (10s) epoch-guarded recursive asset catalog and directory list shared
+    /// across `GET /cp/assets` and `GET /cp/api/search`, eliminating full filesystem/sidecar walks
+    /// on every CP asset manager load or command-palette keystroke.
+    pub async fn cached_asset_catalog(
+        &self,
+    ) -> Result<(Arc<Vec<stoke_media::AssetItem>>, Arc<Vec<String>>), stoke_media::MediaError> {
+        const ASSET_CATALOG_CACHE_TTL: Duration = Duration::from_secs(10);
+        let current_epoch = self.assets_count_epoch();
+        let now = Instant::now();
+        if let Ok(guard) = self.asset_catalog_cache.read()
+            && let Some(ref cached) = *guard
+            && cached.epoch == current_epoch
+            && now.saturating_duration_since(cached.cached_at) < ASSET_CATALOG_CACHE_TTL
+        {
+            return Ok((Arc::clone(&cached.items), Arc::clone(&cached.dirs)));
+        }
+
+        let (items_res, dirs_res) = tokio::join!(
+            self.media_service.list_folder("", true),
+            self.media_service.disk().list_directories("", true),
+        );
+        let items = Arc::new(items_res?);
+        let dirs_ok = dirs_res.is_ok();
+        let dirs = Arc::new(dirs_res.unwrap_or_default());
+
+        self.set_assets_count_cache_if_epoch(items.len(), current_epoch);
+        if dirs_ok
+            && let Ok(mut guard) = self.asset_catalog_cache.write()
+            && self.assets_count_epoch.load(Ordering::Acquire) == current_epoch
+        {
+            *guard = Some(CachedAssetCatalog {
+                cached_at: Instant::now(),
+                epoch: current_epoch,
+                items: Arc::clone(&items),
+                dirs: Arc::clone(&dirs),
+            });
+        }
+        Ok((items, dirs))
     }
 
-    /// Invalidates the cached recursive asset count (and remote sidecar metadata cache) after
+    /// Invalidates cached sidecar metadata (resolver, transformer, and core augmenter) for
+    /// `asset_path` (or all cached sidecars when `None`) after metadata edits, uploads,
+    /// replacements, or deletions.
+    pub fn invalidate_media_metadata_cache(&self, asset_path: Option<&str>) {
+        self.media_resolver.invalidate_sidecar_cache(asset_path);
+        self.image_transformer.invalidate_sidecar_cache(asset_path);
+        stoke_core::augment::invalidate_local_asset_sidecar_cache();
+        if let Ok(mut guard) = self.asset_catalog_cache.write() {
+            self.assets_count_epoch.fetch_add(1, Ordering::AcqRel);
+            *guard = None;
+        }
+    }
+
+    /// Invalidates the cached recursive asset count (and sidecar metadata caches) after
     /// upload, delete, move, or rename.
     pub fn invalidate_assets_count_cache(&self) {
         if let Ok(mut guard) = self.assets_count_cache.write() {
             self.assets_count_epoch.fetch_add(1, Ordering::AcqRel);
             *guard = None;
         }
+        if let Ok(mut guard) = self.asset_catalog_cache.write() {
+            *guard = None;
+        }
         if let Ok(mut guard) = self.asset_etag_cache.write() {
             guard.clear();
         }
-        self.media_resolver.invalidate_sidecar_cache(None);
+        self.invalidate_media_metadata_cache(None);
     }
 
     /// Returns a cached BLAKE3 ETag hex digest for a local media file when its on-disk metadata

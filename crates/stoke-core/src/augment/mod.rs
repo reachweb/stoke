@@ -5,10 +5,11 @@
 
 pub mod markdown;
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::io::Read;
-use std::path::Path;
-use std::sync::Arc;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, LazyLock, RwLock};
+use std::time::UNIX_EPOCH;
 
 use chrono::{DateTime, NaiveDate, Utc};
 use indexmap::IndexMap;
@@ -23,8 +24,8 @@ use crate::schema::{
 use crate::store::ContentGraph;
 
 pub use markdown::{
-    RenderedMarkdown, TocHeading, render_markdown, render_prose_node_to_html, sanitize_html,
-    slugify_heading,
+    RenderedMarkdown, TocHeading, extract_markdown_plain_text, render_markdown,
+    render_prose_node_to_html, sanitize_html, slugify_heading,
 };
 
 /// Default maximum relation traversal depth during [`Augmenter`] expansion.
@@ -288,15 +289,17 @@ impl<'a> Augmenter<'a> {
         let inserted = visited.insert(entry.id.clone());
 
         let mut fields = IndexMap::new();
-        let mut declared_handles: HashSet<String> = HashSet::new();
+        let mut declared_handles: HashSet<&str> = HashSet::new();
 
-        if let Some(bp) = self.graph.blueprint_for_entry(entry)
-            && let Ok(resolved) = bp.resolve_fields(&self.graph.fieldsets, &self.graph.blocks)
-        {
-            for rf in resolved {
-                let handle = rf.field.handle.clone();
-                declared_handles.insert(handle.clone());
-                let raw_val = self.graph.resolve_entry_field(entry, &handle);
+        let cached_resolved = self
+            .graph
+            .blueprint_for_entry(entry)
+            .and_then(|bp| self.graph.resolved_fields_for_blueprint(bp));
+        if let Some(ref resolved) = cached_resolved {
+            for rf in resolved.iter() {
+                let handle = rf.field.handle.as_str();
+                declared_handles.insert(handle);
+                let raw_val = self.graph.resolve_entry_field_ref(entry, handle);
                 let augmented = self.augment_field_value(
                     &raw_val,
                     Some(&rf.field),
@@ -304,14 +307,14 @@ impl<'a> Augmenter<'a> {
                     depth,
                     visited,
                 );
-                fields.insert(handle, augmented);
+                fields.insert(rf.field.handle.clone(), augmented);
             }
         }
 
         // Preserve any extra keys present on `entry.data` that are not declared in a blueprint.
         for key in entry.data.keys() {
-            if !declared_handles.contains(key) {
-                let raw_val = self.graph.resolve_entry_field(entry, key);
+            if !declared_handles.contains(key.as_str()) {
+                let raw_val = self.graph.resolve_entry_field_ref(entry, key);
                 let augmented =
                     self.augment_field_value(&raw_val, None, target_site, depth, visited);
                 fields.insert(key.clone(), augmented);
@@ -327,14 +330,14 @@ impl<'a> Augmenter<'a> {
             None => (None, Vec::new(), String::new()),
         };
 
-        let title = match self.graph.resolve_entry_field(entry, "title") {
-            FieldValue::String(s) if !s.is_empty() => Some(s),
+        let title = match self.graph.resolve_entry_field_ref(entry, "title").as_ref() {
+            FieldValue::String(s) if !s.is_empty() => Some(s.clone()),
             _ => None,
         };
 
-        let explicit_excerpt = match self.graph.resolve_entry_field(entry, "excerpt") {
+        let explicit_excerpt = match self.graph.resolve_entry_field_ref(entry, "excerpt").as_ref() {
             FieldValue::String(s) if !s.trim().is_empty() => {
-                Some(markdown::normalize_whitespace(&s))
+                Some(markdown::normalize_whitespace(s))
             }
             _ => None,
         };
@@ -436,23 +439,17 @@ impl<'a> Augmenter<'a> {
         };
 
         // Validate configured local disk roots through `SafePath` so escaping roots are always
-        // rejected, while allowing valid assets when the disk root directory does not exist yet.
+        // rejected, while caching parsed sidecars by `(root, root_rel, safe_rel_path)` validated
+        // against `symlink_metadata` (1 stat syscall, 0 symlink risk, 0 staleness, 0 YAML re-parse).
         let mut sidecar = AssetSidecarMeta::default();
         if let Some(root_rel) = disk_root_rel {
-            let Ok(disk_safe) = SafePath::resolve(&self.graph.root, root_rel) else {
-                return empty_asset_ref(disk);
-            };
-            match disk_safe.as_path().try_exists() {
-                Ok(true) => match SafePath::resolve(disk_safe.as_path(), &safe_rel_path) {
-                    Ok(asset_safe) => {
-                        if let Some(meta) = read_asset_sidecar_from_safe(&disk_safe, &asset_safe) {
-                            sidecar = meta;
-                        }
+            match resolve_cached_local_asset_sidecar(&self.graph.root, root_rel, &safe_rel_path) {
+                LocalAssetLookup::InvalidPath => return empty_asset_ref(disk),
+                LocalAssetLookup::Ok(meta) => {
+                    if let Some(m) = meta {
+                        sidecar = m;
                     }
-                    Err(_) => return empty_asset_ref(disk),
-                },
-                Ok(false) => {}
-                Err(_) => return empty_asset_ref(disk),
+                }
             }
         }
 
@@ -669,7 +666,7 @@ impl<'a> Augmenter<'a> {
             }
         }
 
-        let plain_text = FieldValue::Aesop(nodes.to_vec()).as_plain_text();
+        let plain_text = crate::schema::aesop_nodes_plain_text(nodes);
         RenderedAesop {
             html,
             blocks,
@@ -689,15 +686,48 @@ impl<'a> Augmenter<'a> {
             if !block.enabled {
                 continue;
             }
-            let block_defs = self.block_field_defs(&block.block_type);
-            let augmented_values =
-                self.augment_map_with_defs(&block.values, &block_defs, site, depth, visited);
+            let block_defs = self.graph.resolved_fields_for_block(&block.block_type);
+            let augmented_values = self.augment_map_with_resolved(
+                &block.values,
+                block_defs.as_deref().map(Vec::as_slice).unwrap_or(&[]),
+                site,
+                depth,
+                visited,
+            );
             out.push(AugmentedBlock {
                 id: block.id.clone(),
                 block_type: block.block_type.clone(),
                 values: augmented_values,
             });
         }
+        out
+    }
+
+    fn augment_map_with_resolved(
+        &self,
+        map: &IndexMap<String, FieldValue>,
+        defs: &[crate::schema::ResolvedField],
+        site: &str,
+        depth: usize,
+        visited: &mut HashSet<String>,
+    ) -> IndexMap<String, AugmentedValue> {
+        let mut out = IndexMap::with_capacity(map.len());
+        let mut handled: HashSet<&str> = HashSet::new();
+
+        for rf in defs {
+            if let Some(raw_val) = map.get(&rf.field.handle) {
+                handled.insert(rf.field.handle.as_str());
+                let aug = self.augment_field_value(raw_val, Some(&rf.field), site, depth, visited);
+                out.insert(rf.field.handle.clone(), aug);
+            }
+        }
+
+        for (k, v) in map {
+            if !handled.contains(k.as_str()) {
+                out.insert(k.clone(), self.augment_untyped_value(v, site, depth, visited));
+            }
+        }
+
         out
     }
 
@@ -730,12 +760,9 @@ impl<'a> Augmenter<'a> {
     }
 
     fn block_field_defs(&self, block_type: &str) -> Vec<FieldDefinition> {
-        let Some(block_bp) = self.graph.blocks.get(block_type) else {
-            return Vec::new();
-        };
-        block_bp
-            .resolve_fields(&self.graph.fieldsets, &self.graph.blocks)
-            .map(|resolved| resolved.into_iter().map(|rf| rf.field).collect())
+        self.graph
+            .resolved_fields_for_block(block_type)
+            .map(|resolved| resolved.iter().map(|rf| rf.field.clone()).collect())
             .unwrap_or_default()
     }
 
@@ -961,7 +988,7 @@ impl<'a> Augmenter<'a> {
 // Sidecar Metadata, Excerpt & Plain-Text Helpers
 // =============================================================================
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 struct AssetSidecarMeta {
     alt: Option<crate::media::LocalizedText>,
     caption: Option<String>,
@@ -1024,12 +1051,189 @@ fn sanitize_asset_relative_path(raw: &str) -> Option<String> {
     Some(segments.join("/"))
 }
 
-fn read_asset_sidecar_from_safe(
+const MAX_LOCAL_SIDECAR_CACHE_ENTRIES: usize = 4_096;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SidecarFileFingerprint {
+    len: u64,
+    mtime_secs: i64,
+    mtime_nanos: u32,
+    #[cfg(unix)]
+    ino: u64,
+    #[cfg(unix)]
+    ctime_secs: i64,
+    #[cfg(unix)]
+    ctime_nanos: i64,
+}
+
+impl SidecarFileFingerprint {
+    fn from_metadata(meta: &std::fs::Metadata) -> Self {
+        let (mtime_secs, mtime_nanos) = meta
+            .modified()
+            .ok()
+            .map(|t| match t.duration_since(UNIX_EPOCH) {
+                Ok(d) => (d.as_secs() as i64, d.subsec_nanos()),
+                Err(err) => {
+                    let d = err.duration();
+                    (-(d.as_secs() as i64), d.subsec_nanos())
+                }
+            })
+            .unwrap_or((0, 0));
+        #[cfg(unix)]
+        let (ino, ctime_secs, ctime_nanos) = {
+            use std::os::unix::fs::MetadataExt;
+            (meta.ino(), meta.ctime(), meta.ctime_nsec())
+        };
+        Self {
+            len: meta.len(),
+            mtime_secs,
+            mtime_nanos,
+            #[cfg(unix)]
+            ino,
+            #[cfg(unix)]
+            ctime_secs,
+            #[cfg(unix)]
+            ctime_nanos,
+        }
+    }
+}
+
+/// Verifies that no directory component strictly between `base` and `leaf` has been swapped for a
+/// symlink since the cache entry was verified via `SafePath::resolve`.
+fn intermediate_dirs_are_real(base: &Path, leaf: &Path) -> bool {
+    let Ok(rel) = leaf.strip_prefix(base) else {
+        return false;
+    };
+    let mut cursor = base.to_path_buf();
+    let mut comps = rel.components().peekable();
+    while let Some(comp) = comps.next() {
+        if comps.peek().is_none() {
+            break;
+        }
+        cursor.push(comp);
+        match std::fs::symlink_metadata(&cursor) {
+            Ok(meta) if meta.file_type().is_dir() && !meta.file_type().is_symlink() => {}
+            _ => return false,
+        }
+    }
+    true
+}
+
+#[derive(Debug, Clone)]
+struct CachedLocalSidecarEntry {
+    disk_root: PathBuf,
+    asset_path: PathBuf,
+    sidecar_path: PathBuf,
+    fingerprint: Option<SidecarFileFingerprint>,
+    meta: Option<AssetSidecarMeta>,
+}
+
+enum LocalAssetLookup {
+    InvalidPath,
+    Ok(Option<AssetSidecarMeta>),
+}
+
+type LocalSidecarCacheKey = (PathBuf, String, String);
+type LocalSidecarCacheMap = HashMap<LocalSidecarCacheKey, CachedLocalSidecarEntry>;
+
+static LOCAL_ASSET_SIDECAR_CACHE: LazyLock<RwLock<LocalSidecarCacheMap>> =
+    LazyLock::new(|| RwLock::new(HashMap::new()));
+
+/// Invalidates all entries in the local augmenter sidecar metadata cache.
+pub fn invalidate_local_asset_sidecar_cache() {
+    if let Ok(mut guard) = LOCAL_ASSET_SIDECAR_CACHE.write() {
+        guard.clear();
+    }
+}
+
+fn resolve_cached_local_asset_sidecar(
+    graph_root: &Path,
+    root_rel: &str,
+    safe_rel_path: &str,
+) -> LocalAssetLookup {
+    let cache_key = (
+        graph_root.to_path_buf(),
+        root_rel.to_owned(),
+        safe_rel_path.to_owned(),
+    );
+
+    if let Ok(guard) = LOCAL_ASSET_SIDECAR_CACHE.read()
+        && let Some(entry) = guard.get(&cache_key)
+    {
+        // Fast verification via `symlink_metadata` (never follows symlinks):
+        // - Verify intermediate parent directories under `disk_root` are still real directories.
+        // - If the cached asset itself became a symlink or disappeared, fall through to full `SafePath::resolve`.
+        // - If the sidecar file matches the exact `(len, mtime, ino, ctime)` and is not a symlink,
+        //   return the cached parsed `AssetSidecarMeta` with zero YAML parsing.
+        let dirs_ok = intermediate_dirs_are_real(&entry.disk_root, &entry.asset_path)
+            && intermediate_dirs_are_real(&entry.disk_root, &entry.sidecar_path);
+        let asset_ok = dirs_ok
+            && match std::fs::symlink_metadata(&entry.asset_path) {
+                Ok(m) => !m.file_type().is_symlink(),
+                Err(_) => false,
+            };
+        if asset_ok {
+            match (std::fs::symlink_metadata(&entry.sidecar_path), entry.fingerprint) {
+                (Ok(sm), Some(fp))
+                    if !sm.file_type().is_symlink()
+                        && SidecarFileFingerprint::from_metadata(&sm) == fp =>
+                {
+                    return LocalAssetLookup::Ok(entry.meta.clone());
+                }
+                (Err(err), None) if err.kind() == std::io::ErrorKind::NotFound => {
+                    return LocalAssetLookup::Ok(None);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    let Ok(disk_safe) = SafePath::resolve(graph_root, root_rel) else {
+        return LocalAssetLookup::InvalidPath;
+    };
+    match disk_safe.as_path().try_exists() {
+        Ok(true) => match SafePath::resolve(disk_safe.as_path(), safe_rel_path) {
+            Ok(asset_safe) => {
+                let (sidecar_path, fingerprint, meta) =
+                    read_asset_sidecar_with_fingerprint(&disk_safe, &asset_safe);
+                if let Some(sc_path) = sidecar_path
+                    && let Ok(mut guard) = LOCAL_ASSET_SIDECAR_CACHE.write()
+                {
+                    if guard.len() >= MAX_LOCAL_SIDECAR_CACHE_ENTRIES {
+                        guard.clear();
+                    }
+                    guard.insert(
+                        cache_key,
+                        CachedLocalSidecarEntry {
+                            disk_root: disk_safe.as_path().to_path_buf(),
+                            asset_path: asset_safe.as_path().to_path_buf(),
+                            sidecar_path: sc_path,
+                            fingerprint,
+                            meta: meta.clone(),
+                        },
+                    );
+                }
+                LocalAssetLookup::Ok(meta)
+            }
+            Err(_) => LocalAssetLookup::InvalidPath,
+        },
+        Ok(false) => LocalAssetLookup::Ok(None),
+        Err(_) => LocalAssetLookup::InvalidPath,
+    }
+}
+
+fn read_asset_sidecar_with_fingerprint(
     disk_safe: &SafePath,
     asset_safe: &SafePath,
-) -> Option<AssetSidecarMeta> {
+) -> (
+    Option<PathBuf>,
+    Option<SidecarFileFingerprint>,
+    Option<AssetSidecarMeta>,
+) {
     let rel = asset_safe.relative();
-    let file_name = rel.file_name()?.to_str()?;
+    let Some(file_name) = rel.file_name().and_then(|n| n.to_str()) else {
+        return (None, None, None);
+    };
 
     let sidecar_rel = match rel.parent() {
         Some(parent) if !parent.as_os_str().is_empty() => {
@@ -1046,8 +1250,23 @@ fn read_asset_sidecar_from_safe(
         _ => format!(".meta/{file_name}.yaml"),
     };
 
-    let sidecar_safe = SafePath::resolve(disk_safe.as_path(), &sidecar_rel).ok()?;
-    let file = std::fs::File::open(sidecar_safe.as_path()).ok()?;
+    let Ok(sidecar_safe) = SafePath::resolve(disk_safe.as_path(), &sidecar_rel) else {
+        return (None, None, None);
+    };
+    let sc_path = sidecar_safe.as_path().to_path_buf();
+    let Ok(sm) = std::fs::symlink_metadata(&sc_path) else {
+        return (Some(sc_path), None, None);
+    };
+    if sm.file_type().is_symlink() {
+        return (None, None, None);
+    }
+    let fp = SidecarFileFingerprint::from_metadata(&sm);
+    let meta = parse_sidecar_file(&sc_path);
+    (Some(sc_path), Some(fp), meta)
+}
+
+fn parse_sidecar_file(sidecar_path: &Path) -> Option<AssetSidecarMeta> {
+    let file = std::fs::File::open(sidecar_path).ok()?;
     let mut buf = Vec::new();
     file.take((MAX_ASSET_SIDECAR_BYTES as u64).saturating_add(1))
         .read_to_end(&mut buf)

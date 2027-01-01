@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use chrono::{DateTime, SecondsFormat, Utc};
-use stoke_core::augment::render_markdown;
+use stoke_core::augment::{extract_markdown_plain_text, render_markdown};
 use stoke_core::config::StokeConfig;
 use stoke_core::models::Entry;
 use stoke_core::schema::{EntryStatus, FieldValue};
@@ -156,6 +156,9 @@ pub fn next_sitemap_scheduled_publish_at(
     graph: &ContentGraph,
     now: DateTime<Utc>,
 ) -> Option<DateTime<Utc>> {
+    // O(log K) fast path: if no published entry in the graph is scheduled in the future,
+    // skip the full entry scan entirely.
+    graph.next_scheduled_publish_at(now)?;
     graph
         .entries_by_id
         .values()
@@ -385,10 +388,11 @@ fn resolve_rss_item_description(graph: &ContentGraph, entry: &Entry) -> String {
         .resolve_entry_body_markdown(entry)
         .or(entry.body_markdown.as_deref())
     {
-        let rendered = render_markdown(md);
-        // `rendered.plain_text` is already stripped plain text; preserve literal `<` comparisons.
-        let mut clean = collapse_whitespace(&rendered.plain_text);
+        // Fast plain-text extraction skips HTML rendering and Ammonia sanitization; fall back
+        // to full rendering + tag stripping only for raw HTML-only bodies.
+        let mut clean = collapse_whitespace(&extract_markdown_plain_text(md));
         if clean.is_empty() {
+            let rendered = render_markdown(md);
             clean = collapse_whitespace(&strip_html_tags(&rendered.html));
         }
         if !clean.is_empty() {

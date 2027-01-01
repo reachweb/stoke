@@ -9,7 +9,7 @@ pub mod lockfile;
 pub mod media;
 pub mod models;
 pub mod net;
-mod parallel;
+pub mod parallel;
 pub mod query;
 pub mod scaffold;
 pub mod schema;

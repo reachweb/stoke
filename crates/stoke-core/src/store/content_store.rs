@@ -987,14 +987,13 @@ impl ContentStore {
         // prevent clobbering across macOS APFS / Windows NTFS).
         let mut slug_collision_recorded = false;
         if slug_valid
-            && let Some(conflict) = current.entries_by_id.values().find(|e| {
-                e.id != entry_id && posix_path(&e.source_path).eq_ignore_ascii_case(&canonical_rel)
-            })
+            && let Some(conflict_id) =
+                current.conflicting_entry_id_by_source_path_ci(&canonical_rel, &entry_id)
         {
             if !collect_all_errors {
                 return Err(StoreError::AlreadyExists {
                     kind: "entry_path",
-                    id: format!("{canonical_rel} (owned by '{}')", conflict.id),
+                    id: format!("{canonical_rel} (owned by '{conflict_id}')"),
                 });
             }
             slug_collision_recorded = true;
@@ -1007,12 +1006,10 @@ impl ContentStore {
                 expected: format!("Unique slug in collection '{}'", collection_cfg.handle),
                 actual: truncate_actual(&input.slug),
                 message: format!(
-                    "Entry path '{canonical_rel}' collides with existing entry '{}'.",
-                    conflict.id
+                    "Entry path '{canonical_rel}' collides with existing entry '{conflict_id}'."
                 ),
                 fix_hint: format!(
-                    "Choose a different slug so it does not collide with '{}'.",
-                    conflict.id
+                    "Choose a different slug so it does not collide with '{conflict_id}'."
                 ),
             });
         }
@@ -1116,7 +1113,8 @@ impl ContentStore {
                 .with_site(&site)
                 .with_collection(&collection_cfg.handle)
                 .with_entry_id(&entry_id)
-                .with_referential(current.as_ref());
+                .with_referential(current.as_ref())
+                .with_resolved_blueprints(current.resolved_blueprints_map());
 
             let bp_diagnostics = if candidate_entry.origin_id.is_some() && !lineage_has_errors {
                 let effective = current.build_effective_data_for_validation(&candidate_entry, bp);
@@ -2063,7 +2061,8 @@ impl ContentStore {
             let ctx = ValidationContext::new(&current.fieldsets, &current.blocks)
                 .with_file(&canonical_rel)
                 .with_site(&global.site)
-                .with_referential(current.as_ref());
+                .with_referential(current.as_ref())
+                .with_resolved_blueprints(current.resolved_blueprints_map());
             let effective_data = current.build_effective_global_data(&global);
             let errors: Vec<ValidationDiagnostic> = current
                 .validate_data_for_blueprint(bp, &effective_data, &ctx)

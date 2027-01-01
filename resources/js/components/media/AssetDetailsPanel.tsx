@@ -532,7 +532,7 @@ export function AssetDetailsPanel({
                 <div className="flex items-center justify-between text-[13px] font-medium text-ink">
                     <span>
                         {variant === 'slideout'
-                            ? `Used in ${asset.backlinks.length} ${asset.backlinks.length === 1 ? 'entry' : 'entries'}`
+                            ? `Used in ${asset.backlinkCount} ${asset.backlinkCount === 1 ? 'entry' : 'entries'}`
                             : 'Used in'}
                     </span>
                     {variant === 'sidebar' && (

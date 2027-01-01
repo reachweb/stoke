@@ -316,81 +316,86 @@ describe('T4.6 blueprintResolver.ts — Draft 2020-12 AJV resolver & error mappi
         });
     });
 
-    it('falls back seamlessly to pure-JS Draft 2020-12 validator when strict CSP blocks Ajv EvalError', async () => {
-        const compileSpy = vi
-            .spyOn(getStokeAjv(), 'compile')
-            .mockImplementation(() => {
-                throw new EvalError(
-                    "Refused to evaluate a string as JavaScript because 'unsafe-eval' is not an allowed source of script",
-                );
-            });
-
-        try {
-            const resolver = createBlueprintAjvResolver(fields, jsonSchema, {
-                validateSlug: true,
-            });
-            const invalid = await resolver(
-                {
-                    slug: 'valid-slug',
-                    data: {
-                        title: '',
-                        tone: 'warning',
-                        warning_heading: '',
-                        contact_email: 'not-an-email',
-                        seo: {
-                            meta_title: 'X'.repeat(65),
-                            override_reason: '',
-                        },
+    it('validates Draft 2020-12 schemas purely in JS without eval or unsafe-eval CSP dependencies', async () => {
+        const resolver = createBlueprintAjvResolver(fields, jsonSchema, {
+            validateSlug: true,
+        });
+        const invalid = await resolver(
+            {
+                slug: 'valid-slug',
+                data: {
+                    title: '',
+                    tone: 'warning',
+                    warning_heading: '',
+                    contact_email: 'not-an-email',
+                    seo: {
+                        meta_title: 'X'.repeat(65),
+                        override_reason: '',
                     },
                 },
-                undefined,
-                { fields: {}, shouldUseNativeValidation: false },
-            );
+            },
+            undefined,
+            { fields: {}, shouldUseNativeValidation: false },
+        );
 
-            const paths = flattenFormErrors(invalid.errors).map((e) => e.path);
-            expect(paths).toContain('data.title');
-            expect(paths).toContain('data.warning_heading');
-            expect(paths).toContain('data.contact_email');
-            expect(paths).toContain('data.seo.meta_title');
-            expect(paths).toContain('data.seo.override_reason');
+        const paths = flattenFormErrors(invalid.errors).map((e) => e.path);
+        expect(paths).toContain('data.title');
+        expect(paths).toContain('data.warning_heading');
+        expect(paths).toContain('data.contact_email');
+        expect(paths).toContain('data.seo.meta_title');
+        expect(paths).toContain('data.seo.override_reason');
 
-            const direct = createCspSafeValidator(jsonSchema);
-            expect(
-                direct({
-                    title: 'Valid',
-                    tone: 'info',
-                    contact_email: 'team@fieldnotes.dev',
-                    publish_on: '2026-12-19',
-                    accent: '#1B1B1F',
-                    rating: 4,
-                    seo: { meta_title: 'Valid SEO title' },
-                }),
-            ).toBe(true);
+        const direct = createCspSafeValidator(jsonSchema);
+        expect(
+            direct({
+                title: 'Valid',
+                tone: 'info',
+                contact_email: 'team@fieldnotes.dev',
+                publish_on: '2026-12-19',
+                accent: '#1B1B1F',
+                rating: 4,
+                seo: { meta_title: 'Valid SEO title' },
+            }),
+        ).toBe(true);
 
-            // Rejects calendar-overflow date that JS Date.parse() silently rolls over (2026-02-31)
-            expect(
-                direct({
-                    title: 'Valid',
-                    tone: 'info',
-                    publish_on: '2026-02-31',
-                }),
-            ).toBe(false);
+        // Rejects calendar-overflow date that JS Date.parse() silently rolls over (2026-02-31)
+        expect(
+            direct({
+                title: 'Valid',
+                tone: 'info',
+                publish_on: '2026-02-31',
+            }),
+        ).toBe(false);
 
-            // Supports Blueprint regex patterns with escaped hyphens even under non-u fallback
-            const hyphenPatternValidator = createCspSafeValidator({
-                type: 'object',
-                properties: {
-                    code: { type: 'string', pattern: '^[a-z\\-]+$' },
-                },
-            });
-            expect(hyphenPatternValidator({ code: 'abc-def' })).toBe(true);
-            expect(hyphenPatternValidator({ code: 'INVALID_123' })).toBe(false);
-        } finally {
-            compileSpy.mockRestore();
-        }
+        // Supports Blueprint regex patterns with escaped hyphens even under non-u fallback
+        const hyphenPatternValidator = createCspSafeValidator({
+            type: 'object',
+            properties: {
+                code: { type: 'string', pattern: '^[a-z\\-]+$' },
+            },
+        });
+        expect(hyphenPatternValidator({ code: 'abc-def' })).toBe(true);
+        expect(hyphenPatternValidator({ code: 'INVALID_123' })).toBe(false);
+
+        // Guards against Object.prototype keys and supports multipleOf / items:false / additionalProperties:false
+        const protoAndKeywordsValidator = createCspSafeValidator({
+            type: 'object',
+            required: ['toString'],
+            additionalProperties: false,
+            properties: {
+                toString: { type: 'string' },
+                stepped: { type: 'number', multipleOf: 0.5 },
+                empty_list: { type: 'array', items: false },
+            },
+        });
+        expect(protoAndKeywordsValidator({})).toBe(false);
+        expect(protoAndKeywordsValidator({ toString: 'ok', stepped: 1.5, empty_list: [] })).toBe(true);
+        expect(protoAndKeywordsValidator({ toString: 'ok', stepped: 1.3 })).toBe(false);
+        expect(protoAndKeywordsValidator({ toString: 'ok', empty_list: ['x'] })).toBe(false);
+        expect(protoAndKeywordsValidator({ toString: 'ok', extra: 1 })).toBe(false);
     });
 
-    it('bypasses Ajv.compile completely without triggering eval when strict CSP meta nonce is present', async () => {
+    it('compiles cleanly via getStokeAjv under strict CSP meta nonce without triggering eval', async () => {
         const meta = document.createElement('meta');
         meta.setAttribute('name', 'csp-nonce');
         meta.setAttribute('content', 'testNonce123456');
@@ -401,7 +406,7 @@ describe('T4.6 blueprintResolver.ts — Draft 2020-12 AJV resolver & error mappi
             const resolver = createBlueprintAjvResolver(fields, jsonSchema, {
                 validateSlug: true,
             });
-            expect(compileSpy).not.toHaveBeenCalled();
+            expect(compileSpy).toHaveBeenCalledTimes(1);
 
             const invalid = await resolver(
                 {

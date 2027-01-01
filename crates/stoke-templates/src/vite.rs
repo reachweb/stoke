@@ -16,7 +16,7 @@
 //!    `<link rel="modulepreload">`, and `<script type="module">` tags (with optional SRI
 //!    `integrity` hashes).
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, RwLock};
@@ -65,12 +65,20 @@ struct SiteViteManifestEntry {
     integrity: Option<String>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 struct CachedManifest {
     path: PathBuf,
+    is_legacy_root: bool,
     modified: Option<SystemTime>,
     len: u64,
+    #[cfg(unix)]
+    ino: u64,
+    #[cfg(unix)]
+    ctime_secs: i64,
+    #[cfg(unix)]
+    ctime_nanos: i64,
     entries: Arc<BTreeMap<String, SiteViteManifestEntry>>,
+    rendered_tags: RwLock<HashMap<Vec<String>, String>>,
 }
 
 /// Pure-Rust Vite / Vite+ manifest and HMR resolver anchored to a workspace's `public/` folder.
@@ -80,7 +88,7 @@ pub struct SiteViteResolver {
     build_dir: String,
     asset_url: Option<String>,
     allow_hmr: bool,
-    cache: RwLock<Option<CachedManifest>>,
+    cache: RwLock<Option<Arc<CachedManifest>>>,
 }
 
 impl SiteViteResolver {
@@ -172,15 +180,54 @@ impl SiteViteResolver {
         }
 
         let manifest = self.load_manifest()?;
-        render_manifest_tags(
-            &manifest,
+        if let Ok(guard) = manifest.rendered_tags.read()
+            && let Some(cached_html) = guard.get(&normalized_entries)
+        {
+            return Ok(cached_html.clone());
+        }
+        let html = render_manifest_tags(
+            &manifest.entries,
             &self.build_dir,
             self.asset_url.as_deref(),
             &normalized_entries,
-        )
+        )?;
+        if let Ok(mut guard) = manifest.rendered_tags.write() {
+            if guard.len() >= 256 {
+                guard.clear();
+            }
+            guard.insert(normalized_entries, html.clone());
+        }
+        Ok(html)
     }
 
-    fn load_manifest(&self) -> Result<Arc<BTreeMap<String, SiteViteManifestEntry>>, String> {
+    fn load_manifest(&self) -> Result<Arc<CachedManifest>, String> {
+        // Fast path: stat the previously discovered manifest path directly (1 syscall for `.vite/manifest.json`),
+        // also checking whether a higher-priority `.vite/manifest.json` appeared if we cached legacy `manifest.json`.
+        let cached_snapshot = self.cache.read().ok().and_then(|g| g.clone());
+        if let Some(cached) = cached_snapshot {
+            let shadowed_by_vite_dir = cached.is_legacy_root
+                && is_regular_file(&self.public_dir.join(&self.build_dir).join(".vite/manifest.json"));
+            if !shadowed_by_vite_dir
+                && let Ok(meta) = fs::symlink_metadata(&cached.path)
+                && meta.file_type().is_file()
+                && meta.len() == cached.len
+                && meta.modified().ok() == cached.modified
+            {
+                #[cfg(unix)]
+                let unix_same = {
+                    use std::os::unix::fs::MetadataExt;
+                    meta.ino() == cached.ino
+                        && meta.ctime() == cached.ctime_secs
+                        && meta.ctime_nsec() == cached.ctime_nanos
+                };
+                #[cfg(not(unix))]
+                let unix_same = true;
+                if unix_same {
+                    return Ok(cached);
+                }
+            }
+        }
+
         let Some(manifest_path) = self.find_manifest_path() else {
             return Err(format!(
                 "{VITE_MANIFEST_MISSING_PREFIX}'public/{}/manifest.json' (or 'public/{}/.vite/manifest.json'). Run 'npm run build' (or 'npm run dev' / 'stoke dev' for local HMR).",
@@ -209,15 +256,15 @@ impl SiteViteResolver {
 
         let modified = meta.modified().ok();
         let len = meta.len();
-
-        if let Ok(guard) = self.cache.read()
-            && let Some(cached) = guard.as_ref()
-            && cached.path == manifest_path
-            && cached.modified == modified
-            && cached.len == len
-        {
-            return Ok(Arc::clone(&cached.entries));
-        }
+        #[cfg(unix)]
+        let (ino, ctime_secs, ctime_nanos) = {
+            use std::os::unix::fs::MetadataExt;
+            (meta.ino(), meta.ctime(), meta.ctime_nsec())
+        };
+        let is_legacy_root = !manifest_path
+            .parent()
+            .and_then(|p| p.file_name())
+            .is_some_and(|n| n == ".vite");
 
         let raw = fs::read_to_string(&manifest_path).map_err(|err| {
             format!(
@@ -232,18 +279,26 @@ impl SiteViteResolver {
                     manifest_path.display()
                 )
             })?;
-        let entries = Arc::new(parsed);
+        let cached = Arc::new(CachedManifest {
+            path: manifest_path,
+            is_legacy_root,
+            modified,
+            len,
+            #[cfg(unix)]
+            ino,
+            #[cfg(unix)]
+            ctime_secs,
+            #[cfg(unix)]
+            ctime_nanos,
+            entries: Arc::new(parsed),
+            rendered_tags: RwLock::new(HashMap::new()),
+        });
 
         if let Ok(mut guard) = self.cache.write() {
-            *guard = Some(CachedManifest {
-                path: manifest_path,
-                modified,
-                len,
-                entries: Arc::clone(&entries),
-            });
+            *guard = Some(Arc::clone(&cached));
         }
 
-        Ok(entries)
+        Ok(cached)
     }
 
     fn find_manifest_path(&self) -> Option<PathBuf> {

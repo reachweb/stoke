@@ -338,17 +338,56 @@ fn open_parsed_connection(parsed: &ParsedSqliteUrl) -> Result<Connection, Search
     };
 
     conn.busy_timeout(Duration::from_millis(parsed.busy_timeout_ms))?;
-    if !parsed.in_memory
-        && !parsed.read_only
-        && let Err(err) = conn.execute_batch("PRAGMA journal_mode = WAL;")
-    {
-        tracing::warn!(
-            error = %err,
-            "failed to enable WAL journal mode on SQLite FTS5 connection"
+    if !parsed.in_memory {
+        if !parsed.read_only
+            && let Err(err) = conn.execute_batch("PRAGMA journal_mode = WAL;")
+        {
+            tracing::warn!(
+                error = %err,
+                "failed to enable WAL journal mode on SQLite FTS5 connection"
+            );
+        }
+        // WAL-safe performance tuning: `synchronous = NORMAL` avoids redundant WAL fsyncs while
+        // preserving crash durability, `temp_store = MEMORY` keeps FTS5 merge sorts in RAM, and
+        // `cache_size` / `mmap_size` eliminate repeated page faults under concurrent searches.
+        let _ = conn.execute_batch(
+            "PRAGMA synchronous = NORMAL; \
+             PRAGMA temp_store = MEMORY; \
+             PRAGMA cache_size = -16000; \
+             PRAGMA mmap_size = 134217728;",
         );
+    } else {
+        let _ = conn.execute_batch("PRAGMA temp_store = MEMORY;");
     }
 
     ensure_schema_on_connection(&conn, parsed.read_only)?;
+    Ok(conn)
+}
+
+/// Opens a dedicated read-only WAL reader connection for concurrent FTS5 queries.
+fn open_wal_reader(parsed: &ParsedSqliteUrl) -> Result<Connection, SearchError> {
+    let mut ro = parsed.clone();
+    ro.read_only = true;
+    ro.create_if_missing = false;
+    let flags = OpenFlags::SQLITE_OPEN_READ_ONLY
+        | OpenFlags::SQLITE_OPEN_NO_MUTEX
+        | if ro.shared_cache {
+            OpenFlags::SQLITE_OPEN_SHARED_CACHE
+        } else {
+            OpenFlags::SQLITE_OPEN_PRIVATE_CACHE
+        };
+    let path = ro
+        .path
+        .as_ref()
+        .ok_or_else(|| SearchError::Backend("missing SQLite path for WAL reader".to_owned()))?;
+    let conn = Connection::open_with_flags(path, flags)?;
+    conn.busy_timeout(Duration::from_millis(ro.busy_timeout_ms))?;
+    let _ = conn.execute_batch(
+        "PRAGMA query_only = ON; \
+         PRAGMA temp_store = MEMORY; \
+         PRAGMA cache_size = -16000; \
+         PRAGMA mmap_size = 134217728;",
+    );
     Ok(conn)
 }
 
@@ -423,11 +462,31 @@ fn upsert_documents_in_tx(
     Ok(())
 }
 
+/// Number of concurrent read-only WAL connections maintained for file-backed FTS5 indexes.
+const WAL_READER_POOL_SIZE: usize = 4;
+
 /// SQLite FTS5 implementation of [`SearchIndex`] backed directly by bundled `rusqlite`
 /// without requiring a booted web framework context.
+#[derive(Debug)]
+struct EphemeralWalDir {
+    dir: PathBuf,
+}
+
+impl Drop for EphemeralWalDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+/// File-backed databases open a dedicated writer connection plus a pool of read-only WAL reader
+/// connections so concurrent searches execute in parallel instead of serializing behind one mutex.
 #[derive(Debug, Clone)]
 pub struct SqliteFts5Search {
     conn: Arc<Mutex<Connection>>,
+    read_conns: Arc<Vec<Arc<Mutex<Connection>>>>,
+    next_reader: Arc<std::sync::atomic::AtomicUsize>,
+    synced_generation: Arc<std::sync::atomic::AtomicU64>,
+    _ephemeral_dir: Option<Arc<EphemeralWalDir>>,
 }
 
 impl SqliteFts5Search {
@@ -435,14 +494,68 @@ impl SqliteFts5Search {
     /// `:memory:`, and filesystem paths) and ensures `content_fts` exists.
     pub async fn connect(database_url: &str) -> Result<Self, SearchError> {
         let parsed = parse_sqlite_url(database_url)?;
-        let conn = tokio::task::spawn_blocking(move || open_parsed_connection(&parsed))
-            .await
-            .map_err(|err| {
-                SearchError::Backend(format!("SQLite FTS5 connect task failed: {err}"))
-            })??;
+        let (conn, readers) = tokio::task::spawn_blocking(move || {
+            let conn = open_parsed_connection(&parsed)?;
+            let mut readers = Vec::new();
+            if !parsed.in_memory && parsed.path.is_some() {
+                for _ in 0..WAL_READER_POOL_SIZE {
+                    if let Ok(r) = open_wal_reader(&parsed) {
+                        readers.push(Arc::new(Mutex::new(r)));
+                    }
+                }
+            }
+            Ok::<_, SearchError>((conn, readers))
+        })
+        .await
+        .map_err(|err| {
+            SearchError::Backend(format!("SQLite FTS5 connect task failed: {err}"))
+        })??;
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
+            read_conns: Arc::new(readers),
+            next_reader: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            synced_generation: Arc::new(std::sync::atomic::AtomicU64::new(u64::MAX)),
+            _ephemeral_dir: None,
         })
+    }
+
+    /// Creates a process-private temporary WAL-backed SQLite FTS5 index with a 4-connection
+    /// concurrent reader pool that cleans up automatically on drop. Falls back to [`Self::in_memory`]
+    /// if the OS temp directory is unavailable.
+    pub async fn ephemeral_wal() -> Result<Self, SearchError> {
+        let temp_setup = tokio::task::spawn_blocking(|| {
+            let base = std::env::temp_dir();
+            let dir_name = format!(
+                "stoke-fts5-{}-{}",
+                std::process::id(),
+                ulid::Ulid::generate()
+            );
+            let dir = base.join(dir_name);
+            std::fs::create_dir(&dir)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
+            }
+            Ok::<_, std::io::Error>(dir)
+        })
+        .await;
+
+        let Ok(Ok(dir)) = temp_setup else {
+            return Self::in_memory().await;
+        };
+        let db_path = dir.join("search_fts.sqlite");
+        let guard = Arc::new(EphemeralWalDir { dir });
+        let Some(url) = db_path.to_str() else {
+            return Self::in_memory().await;
+        };
+        match Self::connect(url).await {
+            Ok(mut index) => {
+                index._ephemeral_dir = Some(guard);
+                Ok(index)
+            }
+            Err(_) => Self::in_memory().await,
+        }
     }
 
     /// Creates an isolated in-memory SQLite FTS5 index backed by a single persistent connection.
@@ -450,6 +563,7 @@ impl SqliteFts5Search {
         let conn = tokio::task::spawn_blocking(|| {
             let conn = Connection::open_in_memory()?;
             conn.busy_timeout(Duration::from_millis(DEFAULT_BUSY_TIMEOUT_MS))?;
+            let _ = conn.execute_batch("PRAGMA temp_store = MEMORY;");
             ensure_schema_on_connection(&conn, false)?;
             Ok::<_, SearchError>(conn)
         })
@@ -459,6 +573,10 @@ impl SqliteFts5Search {
         })??;
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
+            read_conns: Arc::new(Vec::new()),
+            next_reader: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            synced_generation: Arc::new(std::sync::atomic::AtomicU64::new(u64::MAX)),
+            _ephemeral_dir: None,
         })
     }
 
@@ -475,7 +593,116 @@ impl SqliteFts5Search {
         })??;
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
+            read_conns: Arc::new(Vec::new()),
+            next_reader: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            synced_generation: Arc::new(std::sync::atomic::AtomicU64::new(u64::MAX)),
+            _ephemeral_dir: None,
         })
+    }
+
+    /// Returns the last [`ContentGraph::generation`] completely synchronized into this FTS5 index,
+    /// or `u64::MAX` before initial hydration completes.
+    #[must_use]
+    pub fn synced_generation(&self) -> u64 {
+        self.synced_generation
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Executes an FTS5 BM25 query with optional multi-collection `IN (...)`, multi-site
+    /// `IN (...)`, and `LIMIT`/`OFFSET` pagination pushed directly into SQLite on the concurrent
+    /// WAL reader pool.
+    pub async fn search_scoped_sites(
+        &self,
+        query: &str,
+        collections: Option<&[&str]>,
+        sites: Option<&[&str]>,
+        limit: usize,
+        offset: usize,
+    ) -> Result<Vec<SearchHit>, SearchError> {
+        if limit == 0
+            || collections.is_some_and(<[&str]>::is_empty)
+            || sites.is_some_and(<[&str]>::is_empty)
+        {
+            return Ok(Vec::new());
+        }
+        let tokens = sanitize_search_tokens(query);
+        if tokens.is_empty() {
+            return Ok(Vec::new());
+        }
+        let match_expr = build_fts5_match_query(&tokens, true);
+        let limit_i64 = i64::try_from(limit).unwrap_or(i64::MAX);
+        let offset_i64 = i64::try_from(offset).unwrap_or(i64::MAX);
+
+        let unique_cols: Option<Vec<String>> = collections.map(|cols| {
+            let mut out = Vec::with_capacity(cols.len());
+            for &c in cols {
+                if !out.iter().any(|existing| existing == c) {
+                    out.push(c.to_owned());
+                }
+            }
+            out
+        });
+        let unique_sites: Option<Vec<String>> = sites.map(|ss| {
+            let mut out = Vec::with_capacity(ss.len());
+            for &s in ss {
+                if !out.iter().any(|existing| existing == s) {
+                    out.push(s.to_owned());
+                }
+            }
+            out
+        });
+
+        self.run_read_blocking(move |conn| {
+            let mut sql = String::from(
+                "SELECT entry_id, collection, site, title, slug, \
+                        snippet(content_fts, -1, char(2), char(3), '...', 24) AS raw_snippet, \
+                        -bm25(content_fts, 0.0, 0.0, 0.0, 10.0, 5.0, 1.0) AS score \
+                 FROM content_fts \
+                 WHERE content_fts MATCH ?1",
+            );
+            let mut bound = Vec::new();
+            bound.push(SqlValue::Text(match_expr));
+
+            if let Some(cols) = unique_cols {
+                sql.push_str(" AND collection IN (");
+                for (idx, col) in cols.into_iter().enumerate() {
+                    if idx > 0 {
+                        sql.push_str(", ");
+                    }
+                    let param_num = bound.len() + 1;
+                    let _ = write!(&mut sql, "?{param_num}");
+                    bound.push(SqlValue::Text(col));
+                }
+                sql.push(')');
+            }
+
+            if let Some(ss) = unique_sites {
+                sql.push_str(" AND site IN (");
+                for (idx, site) in ss.into_iter().enumerate() {
+                    if idx > 0 {
+                        sql.push_str(", ");
+                    }
+                    let param_num = bound.len() + 1;
+                    let _ = write!(&mut sql, "?{param_num}");
+                    bound.push(SqlValue::Text(site));
+                }
+                sql.push(')');
+            }
+
+            let limit_param = bound.len() + 1;
+            bound.push(SqlValue::Integer(limit_i64));
+            let offset_param = bound.len() + 1;
+            bound.push(SqlValue::Integer(offset_i64));
+            let _ = write!(
+                &mut sql,
+                " ORDER BY bm25(content_fts, 0.0, 0.0, 0.0, 10.0, 5.0, 1.0) ASC, entry_id ASC LIMIT ?{limit_param} OFFSET ?{offset_param}"
+            );
+
+            let mut stmt = conn.prepare_cached(&sql)?;
+            let mut rows = stmt.query(params_from_iter(bound))?;
+            collect_fts_hits(&mut rows)
+        })
+        .await
     }
 
     async fn run_blocking<T, F>(&self, op: F) -> Result<T, SearchError>
@@ -484,11 +711,41 @@ impl SqliteFts5Search {
         F: FnOnce(&mut Connection) -> Result<T, SearchError> + Send + 'static,
     {
         // Acquire the async mutex BEFORE spawning onto Tokio's blocking pool so concurrent
-        // searches suspend asynchronously rather than parking OS blocking threads.
+        // writes suspend asynchronously rather than parking OS blocking threads.
         let mut guard = Arc::clone(&self.conn).lock_owned().await;
         tokio::task::spawn_blocking(move || op(&mut guard))
             .await
             .map_err(|err| SearchError::Backend(format!("SQLite FTS5 worker task failed: {err}")))?
+    }
+
+    async fn run_read_blocking<T, F>(&self, op: F) -> Result<T, SearchError>
+    where
+        T: Send + 'static,
+        F: FnOnce(&mut Connection) -> Result<T, SearchError> + Send + 'static,
+    {
+        if self.read_conns.is_empty() {
+            return self.run_blocking(op).await;
+        }
+        let len = self.read_conns.len();
+        let start = self
+            .next_reader
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            % len;
+        // Prefer an uncontended reader connection if one is immediately free.
+        for offset in 0..len {
+            let idx = (start + offset) % len;
+            if let Ok(mut guard) = Arc::clone(&self.read_conns[idx]).try_lock_owned() {
+                return tokio::task::spawn_blocking(move || op(&mut guard))
+                    .await
+                    .map_err(|err| {
+                        SearchError::Backend(format!("SQLite FTS5 reader task failed: {err}"))
+                    })?;
+            }
+        }
+        let mut guard = Arc::clone(&self.read_conns[start]).lock_owned().await;
+        tokio::task::spawn_blocking(move || op(&mut guard))
+            .await
+            .map_err(|err| SearchError::Backend(format!("SQLite FTS5 reader task failed: {err}")))?
     }
 
     async fn upsert_documents(&self, docs: Vec<IndexedDocument>) -> Result<(), SearchError> {
@@ -515,16 +772,33 @@ impl SqliteFts5Search {
         graph: &ContentGraph,
         ancestor_id: &str,
     ) -> Vec<IndexedDocument> {
-        // Collect any localized entries whose `origin_id` lineage includes `ancestor_id`.
-        let mut descendant_ids: Vec<&String> = graph
-            .entries_by_id
-            .iter()
-            .filter(|(id, candidate)| {
-                id.as_str() != ancestor_id && entry_inherits_from(graph, candidate, ancestor_id)
-            })
-            .map(|(id, _)| id)
-            .collect();
-        descendant_ids.sort();
+        // Fast O(cluster_size) lookup via the precomputed lineage cluster index when `ancestor_id`
+        // is present in `graph` (zero work on single-site entries); fall back to full scan only
+        // when `ancestor_id` was already deleted from `graph`.
+        let mut descendant_ids: Vec<&str> = if let Some(ancestor) = graph.entry(ancestor_id) {
+            graph
+                .translation_cluster_ids(ancestor)
+                .unwrap_or(&[])
+                .iter()
+                .map(String::as_str)
+                .filter(|&id| {
+                    id != ancestor_id
+                        && graph
+                            .entry(id)
+                            .is_some_and(|c| entry_inherits_from(graph, c, ancestor_id))
+                })
+                .collect()
+        } else {
+            graph
+                .entries_by_id
+                .iter()
+                .filter(|(id, candidate)| {
+                    id.as_str() != ancestor_id && entry_inherits_from(graph, candidate, ancestor_id)
+                })
+                .map(|(id, _)| id.as_str())
+                .collect()
+        };
+        descendant_ids.sort_unstable();
 
         let mut docs = Vec::with_capacity(descendant_ids.len());
         for desc_id in descendant_ids {
@@ -557,7 +831,7 @@ impl SqliteFts5Search {
         match event {
             StoreEvent::EntryUpserted { entry_id, site, .. } => {
                 let graph = store.load();
-                if let Some(entry) = graph.entry(entry_id) {
+                let res = if let Some(entry) = graph.entry(entry_id) {
                     let (title, body_text) =
                         extract_searchable_entry_fields_in_graph(entry, &graph);
                     let mut docs = vec![IndexedDocument::from_entry_parts(
@@ -568,12 +842,22 @@ impl SqliteFts5Search {
                 } else {
                     self.remove_entry(entry_id, Some(site)).await?;
                     self.reindex_descendants(&graph, entry_id).await
+                };
+                if res.is_ok() {
+                    self.synced_generation
+                        .store(graph.generation, std::sync::atomic::Ordering::Release);
                 }
+                res
             }
             StoreEvent::EntryDeleted { entry_id, site, .. } => {
                 let graph = store.load();
                 self.remove_entry(entry_id, Some(site)).await?;
-                self.reindex_descendants(&graph, entry_id).await
+                let res = self.reindex_descendants(&graph, entry_id).await;
+                if res.is_ok() {
+                    self.synced_generation
+                        .store(graph.generation, std::sync::atomic::Ordering::Release);
+                }
+                res
             }
             StoreEvent::GraphReloaded { .. } | StoreEvent::BlueprintSaved { .. } => {
                 let graph = store.load();
@@ -588,7 +872,12 @@ impl SqliteFts5Search {
             | StoreEvent::TermSaved { .. }
             | StoreEvent::TermsDeleted { .. }
             | StoreEvent::FormSaved { .. }
-            | StoreEvent::FormDeleted { .. } => Ok(()),
+            | StoreEvent::FormDeleted { .. } => {
+                let graph = store.load();
+                self.synced_generation
+                    .store(graph.generation, std::sync::atomic::Ordering::Release);
+                Ok(())
+            }
         }
     }
 
@@ -709,15 +998,18 @@ impl SearchIndex for SqliteFts5Search {
             let mut entry_ids: Vec<&String> = graph.entries_by_id.keys().collect();
             entry_ids.sort();
 
-            let mut docs = Vec::with_capacity(entry_ids.len());
-            for id in entry_ids {
-                if let Some(entry) = graph.entries_by_id.get(id) {
+            let docs: Vec<IndexedDocument> = crate::parallel::map_in_parallel(&entry_ids, |id| {
+                graph.entries_by_id.get(*id).map(|entry| {
                     let (title, body_text) =
                         extract_searchable_entry_fields_in_graph(entry, graph);
-                    docs.push(IndexedDocument::from_entry_parts(entry, title, body_text));
-                }
-            }
+                    IndexedDocument::from_entry_parts(entry, title, body_text)
+                })
+            })
+            .into_iter()
+            .flatten()
+            .collect();
 
+            let target_gen = graph.generation;
             self.run_blocking(move |conn| {
                 let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
                 {
@@ -737,7 +1029,10 @@ impl SearchIndex for SqliteFts5Search {
                 tx.commit()?;
                 Ok(())
             })
-            .await
+            .await?;
+            self.synced_generation
+                .store(target_gen, std::sync::atomic::Ordering::Release);
+            Ok(())
         })
     }
 
@@ -764,7 +1059,7 @@ impl SearchIndex for SqliteFts5Search {
             let match_expr = build_fts5_match_query(&tokens, true);
             let limit_i64 = i64::try_from(limit).unwrap_or(i64::MAX);
 
-            self.run_blocking(move |conn| {
+            self.run_read_blocking(move |conn| {
                 let mut stmt = conn.prepare_cached(SEARCH_FTS_SQL)?;
                 let mut rows = stmt.query(params![&match_expr, &collection, &site, limit_i64])?;
                 collect_fts_hits(&mut rows)
@@ -815,7 +1110,7 @@ impl SearchIndex for SqliteFts5Search {
                     let match_expr = build_fts5_match_query(&tokens, true);
                     let limit_i64 = i64::try_from(limit).unwrap_or(i64::MAX);
 
-                    self.run_blocking(move |conn| {
+                    self.run_read_blocking(move |conn| {
                         let mut sql = String::from(
                             "SELECT entry_id, collection, site, title, slug, \
                                     snippet(content_fts, -1, char(2), char(3), '...', 24) AS raw_snippet, \
@@ -845,7 +1140,7 @@ impl SearchIndex for SqliteFts5Search {
                         );
                         bound.push(SqlValue::Integer(limit_i64));
 
-                        let mut stmt = conn.prepare(&sql)?;
+                        let mut stmt = conn.prepare_cached(&sql)?;
                         let mut rows = stmt.query(params_from_iter(bound))?;
                         collect_fts_hits(&mut rows)
                     })

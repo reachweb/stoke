@@ -19,8 +19,8 @@ use std::collections::HashMap;
 use std::fs;
 use std::io::{self, Cursor};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex as StdMutex, OnceLock};
-use std::time::Duration;
+use std::sync::{Arc, Mutex as StdMutex, OnceLock, RwLock};
+use std::time::{Duration, Instant, SystemTime};
 
 use fast_image_resize::images::Image as FirImage;
 use fast_image_resize::{
@@ -32,13 +32,15 @@ use image::codecs::png::{CompressionType as PngCompression, FilterType as PngFil
 use image::metadata::Orientation;
 use image::{DynamicImage, ExtendedColorType, ImageDecoder, ImageEncoder, ImageError, ImageFormat, ImageReader, Limits};
 use stoke_core::config::{MediaConfig, MediaFit};
-use stoke_core::fs::{SafePath, atomic_write_bytes};
+use stoke_core::fs::{SafePath, atomic_write_bytes_unsynced};
 use thiserror::Error;
 use tokio::sync::{Semaphore, watch};
 use tracing::warn;
 
 use crate::disk::{MediaError, MediaService};
-use crate::metadata::{DEFAULT_FOCAL_POINT, normalize_asset_rel_path};
+use crate::metadata::{
+    AssetMeta, DEFAULT_FOCAL_POINT, normalize_asset_rel_path, sidecar_path_for,
+};
 use crate::signer::{OutputFormat, TransformParams};
 use crate::sniff::sniff_mime_type;
 
@@ -418,21 +420,19 @@ pub fn resize_color_correct(
                 });
             }
 
+            let (eff_w, eff_h, eff_raw, eff_crop) =
+                pre_crop_u8_pixels(rgba_raw, src_w, src_h, 4, geom.crop_box);
+
             let mapper = srgb_mapper();
             let alg = resize_algorithm(geom.is_upscale);
             let options = ResizeOptions::new()
                 .resize_alg(alg)
-                .crop(
-                    geom.crop_box.left,
-                    geom.crop_box.top,
-                    geom.crop_box.width,
-                    geom.crop_box.height,
-                )
+                .crop(eff_crop.left, eff_crop.top, eff_crop.width, eff_crop.height)
                 .use_alpha(false);
 
-            let src_srgb = FirImage::from_vec_u8(src_w, src_h, rgba_raw, PixelType::U8x4)
+            let src_srgb = FirImage::from_vec_u8(eff_w, eff_h, eff_raw, PixelType::U8x4)
                 .map_err(|err| TransformError::EncodeFailed(format!("resize buffer error: {err}")))?;
-            let mut linear_src = FirImage::new(src_w, src_h, PixelType::U16x4);
+            let mut linear_src = FirImage::new(eff_w, eff_h, PixelType::U16x4);
             mapper
                 .forward_map(&src_srgb, &mut linear_src)
                 .map_err(|err| TransformError::EncodeFailed(format!("sRGB forward map error: {err}")))?;
@@ -484,21 +484,19 @@ fn resize_rgb8_or_noop(
         });
     }
 
+    let (eff_w, eff_h, eff_raw, eff_crop) =
+        pre_crop_u8_pixels(rgb_data, src_w, src_h, 3, geom.crop_box);
+
     let mapper = srgb_mapper();
     let alg = resize_algorithm(geom.is_upscale);
     let options = ResizeOptions::new()
         .resize_alg(alg)
-        .crop(
-            geom.crop_box.left,
-            geom.crop_box.top,
-            geom.crop_box.width,
-            geom.crop_box.height,
-        )
+        .crop(eff_crop.left, eff_crop.top, eff_crop.width, eff_crop.height)
         .use_alpha(false);
 
-    let src_srgb = FirImage::from_vec_u8(src_w, src_h, rgb_data, PixelType::U8x3)
+    let src_srgb = FirImage::from_vec_u8(eff_w, eff_h, eff_raw, PixelType::U8x3)
         .map_err(|err| TransformError::EncodeFailed(format!("resize buffer error: {err}")))?;
-    let mut linear_src = FirImage::new(src_w, src_h, PixelType::U16x3);
+    let mut linear_src = FirImage::new(eff_w, eff_h, PixelType::U16x3);
     mapper
         .forward_map(&src_srgb, &mut linear_src)
         .map_err(|err| TransformError::EncodeFailed(format!("sRGB forward map error: {err}")))?;
@@ -521,6 +519,50 @@ fn resize_rgb8_or_noop(
         height: geom.dst_height,
         data: dst_srgb.into_vec(),
     })
+}
+
+fn pre_crop_u8_pixels(
+    raw: Vec<u8>,
+    src_w: u32,
+    src_h: u32,
+    channels: usize,
+    crop_box: CropBox,
+) -> (u32, u32, Vec<u8>, CropBox) {
+    // When the requested crop covers significantly less than the full frame (< 80% area),
+    // slice out the bounded u8 sub-rectangle (with a 4px margin for sub-pixel boundary safety)
+    // BEFORE running sRGB->linear U16 forward LUT mapping and alpha premultiplication.
+    let margin = 4.0;
+    let x0 = (crop_box.left - margin).floor().max(0.0) as u32;
+    let y0 = (crop_box.top - margin).floor().max(0.0) as u32;
+    let x1 = ((crop_box.left + crop_box.width + margin).ceil() as u32).min(src_w);
+    let y1 = ((crop_box.top + crop_box.height + margin).ceil() as u32).min(src_h);
+
+    let sub_w = x1.saturating_sub(x0);
+    let sub_h = y1.saturating_sub(y0);
+    let src_area = u64::from(src_w).saturating_mul(u64::from(src_h));
+    let sub_area = u64::from(sub_w).saturating_mul(u64::from(sub_h));
+    if sub_w == 0 || sub_h == 0 || sub_area.saturating_mul(5) >= src_area.saturating_mul(4) {
+        return (src_w, src_h, raw, crop_box);
+    }
+
+    let row_stride = src_w as usize * channels;
+    let sub_row_bytes = sub_w as usize * channels;
+    let x_offset = x0 as usize * channels;
+    let mut cropped = Vec::with_capacity(sub_row_bytes * sub_h as usize);
+    for y in y0..y1 {
+        let start = y as usize * row_stride + x_offset;
+        cropped.extend_from_slice(&raw[start..start + sub_row_bytes]);
+    }
+
+    let adj_left = (crop_box.left - f64::from(x0)).max(0.0);
+    let adj_top = (crop_box.top - f64::from(y0)).max(0.0);
+    let adjusted_crop = CropBox {
+        left: adj_left,
+        top: adj_top,
+        width: crop_box.width.min((f64::from(sub_w) - adj_left).max(0.0)),
+        height: crop_box.height.min((f64::from(sub_h) - adj_top).max(0.0)),
+    };
+    (sub_w, sub_h, cropped, adjusted_crop)
 }
 
 fn strip_alpha_to_rgb8(rgba: &image::RgbaImage) -> Vec<u8> {
@@ -940,6 +982,71 @@ pub struct TransformedImage {
     pub cache_hit: bool,
 }
 
+/// Outcome returned by conditional transform methods that support zero-body-read HTTP `304`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TransformOutcome {
+    /// Full transformed image bytes and metadata.
+    Full(TransformedImage),
+    /// Client `If-None-Match` already matches the verified on-disk cached derivative.
+    NotModified {
+        /// Unquoted strong ETag token (BLAKE3 cache key).
+        etag: String,
+        /// Always `true` when short-circuited from a verified disk cache entry.
+        cache_hit: bool,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct LocalSidecarFingerprint {
+    len: u64,
+    modified: Option<SystemTime>,
+    #[cfg(unix)]
+    ino: u64,
+    #[cfg(unix)]
+    ctime_secs: i64,
+    #[cfg(unix)]
+    ctime_nanos: i64,
+}
+
+#[derive(Debug, Clone)]
+enum CachedSidecarEntry {
+    Local {
+        path: PathBuf,
+        fingerprint: Option<LocalSidecarFingerprint>,
+        meta: Option<Arc<AssetMeta>>,
+    },
+    Remote {
+        cached_at: Instant,
+        meta: Option<Arc<AssetMeta>>,
+    },
+}
+
+const MAX_TRANSFORMER_SIDECAR_CACHE_ENTRIES: usize = 2_048;
+const MAX_TRANSFORMER_DIMS_CACHE_ENTRIES: usize = 4_096;
+const REMOTE_TRANSFORMER_SIDECAR_TTL: Duration = Duration::from_secs(60);
+
+fn local_sidecar_fingerprint(path: &Path) -> Option<LocalSidecarFingerprint> {
+    let meta = fs::symlink_metadata(path).ok()?;
+    if !meta.file_type().is_file() {
+        return None;
+    }
+    #[cfg(unix)]
+    let (ino, ctime_secs, ctime_nanos) = {
+        use std::os::unix::fs::MetadataExt;
+        (meta.ino(), meta.ctime(), meta.ctime_nsec())
+    };
+    Some(LocalSidecarFingerprint {
+        len: meta.len(),
+        modified: meta.modified().ok(),
+        #[cfg(unix)]
+        ino,
+        #[cfg(unix)]
+        ctime_secs,
+        #[cfg(unix)]
+        ctime_nanos,
+    })
+}
+
 /// Default high-quality setting used when saving cropped JPEG and WebP assets.
 pub const CROP_ENCODE_QUALITY: u8 = 92;
 
@@ -1080,12 +1187,15 @@ impl Drop for InFlightGuard {
 pub struct ImageTransformer {
     media_service: Arc<MediaService>,
     cache_dir: PathBuf,
+    canonical_cache_dir: Arc<OnceLock<PathBuf>>,
     config: MediaConfig,
     max_decode_pixels: u64,
     acquire_timeout: Duration,
     general_semaphore: Arc<Semaphore>,
     avif_semaphore: Arc<Semaphore>,
     in_flight: Arc<InFlightMap>,
+    sidecar_cache: Arc<RwLock<HashMap<String, CachedSidecarEntry>>>,
+    disk_cache_dims: Arc<RwLock<HashMap<String, (u32, u32)>>>,
 }
 
 impl std::fmt::Debug for ImageTransformer {
@@ -1121,12 +1231,15 @@ impl ImageTransformer {
         Self {
             media_service,
             cache_dir: cache_dir.into(),
+            canonical_cache_dir: Arc::new(OnceLock::new()),
             config,
             max_decode_pixels,
             acquire_timeout: SEMAPHORE_ACQUIRE_TIMEOUT,
             general_semaphore: Arc::new(Semaphore::new(general_permits)),
             avif_semaphore: Arc::new(Semaphore::new(avif_permits)),
             in_flight: Arc::new(StdMutex::new(HashMap::new())),
+            sidecar_cache: Arc::new(RwLock::new(HashMap::new())),
+            disk_cache_dims: Arc::new(RwLock::new(HashMap::new())),
         }
     }
 
@@ -1170,6 +1283,18 @@ impl ImageTransformer {
         &self.media_service
     }
 
+    /// Invalidates cached sidecar metadata for `asset_path` (or all entries when `None`).
+    pub fn invalidate_sidecar_cache(&self, asset_path: Option<&str>) {
+        if let Ok(mut guard) = self.sidecar_cache.write() {
+            match asset_path.and_then(|p| normalize_asset_rel_path(p).ok()) {
+                Some(clean) => {
+                    guard.remove(&clean);
+                }
+                None => guard.clear(),
+            }
+        }
+    }
+
     /// Transforms `asset_path` using a named preset from [`MediaConfig::presets`].
     ///
     /// Automatically enforces the `580 KiB` JPEG size cap for the `"og"` preset.
@@ -1178,6 +1303,27 @@ impl ImageTransformer {
         preset_name: &str,
         asset_path: &str,
     ) -> Result<TransformedImage, TransformError> {
+        match self
+            .transform_preset_conditional(preset_name, asset_path, |_| false)
+            .await?
+        {
+            TransformOutcome::Full(img) => Ok(img),
+            TransformOutcome::NotModified { .. } => unreachable!("predicate always returned false"),
+        }
+    }
+
+    /// Like [`Self::transform_preset`], but short-circuits to [`TransformOutcome::NotModified`]
+    /// without reading cached derivative bytes from disk when `matches_if_none_match(&etag)` is
+    /// `true` and the verified derivative exists on disk.
+    pub async fn transform_preset_conditional<F>(
+        &self,
+        preset_name: &str,
+        asset_path: &str,
+        matches_if_none_match: F,
+    ) -> Result<TransformOutcome, TransformError>
+    where
+        F: Fn(&str) -> bool,
+    {
         let Some(preset) = self.config.presets.get(preset_name) else {
             return Err(TransformError::UnknownPreset(preset_name.to_owned()));
         };
@@ -1187,8 +1333,13 @@ impl ImageTransformer {
         } else {
             None
         };
-        self.execute_transform(asset_path, params, max_output_bytes)
-            .await
+        self.execute_transform_conditional(
+            asset_path,
+            params,
+            max_output_bytes,
+            matches_if_none_match,
+        )
+        .await
     }
 
     /// Transforms `asset_path` using validated custom [`TransformParams`].
@@ -1197,8 +1348,30 @@ impl ImageTransformer {
         asset_path: &str,
         params: TransformParams,
     ) -> Result<TransformedImage, TransformError> {
+        match self
+            .transform_custom_conditional(asset_path, params, |_| false)
+            .await?
+        {
+            TransformOutcome::Full(img) => Ok(img),
+            TransformOutcome::NotModified { .. } => unreachable!("predicate always returned false"),
+        }
+    }
+
+    /// Like [`Self::transform_custom`], but short-circuits to [`TransformOutcome::NotModified`]
+    /// without reading cached derivative bytes from disk when `matches_if_none_match(&etag)` is
+    /// `true` and the verified derivative exists on disk.
+    pub async fn transform_custom_conditional<F>(
+        &self,
+        asset_path: &str,
+        params: TransformParams,
+        matches_if_none_match: F,
+    ) -> Result<TransformOutcome, TransformError>
+    where
+        F: Fn(&str) -> bool,
+    {
         params.validate(self.config.max_width, self.config.max_height)?;
-        self.execute_transform(asset_path, params, None).await
+        self.execute_transform_conditional(asset_path, params, None, matches_if_none_match)
+            .await
     }
 
     /// Crops the original stored asset at `asset_path` using normalized `0.0..=1.0` coordinates
@@ -1342,12 +1515,99 @@ impl ImageTransformer {
         .map_err(|err| TransformError::Storage(format!("image crop worker panicked: {err}")))?
     }
 
-    async fn execute_transform(
+    async fn load_cached_sidecar(&self, normalized_path: &str) -> Option<Arc<AssetMeta>> {
+        let local_sidecar_path = sidecar_path_for(normalized_path)
+            .ok()
+            .and_then(|rel| self.media_service.disk().local_path(&rel));
+
+        if let Some(ref local_path) = local_sidecar_path {
+            let current_fp = local_sidecar_fingerprint(local_path);
+            if let Ok(guard) = self.sidecar_cache.read()
+                && let Some(CachedSidecarEntry::Local {
+                    path,
+                    fingerprint,
+                    meta,
+                }) = guard.get(normalized_path)
+                && path == local_path
+                && *fingerprint == current_fp
+            {
+                return meta.clone();
+            }
+
+            let loaded = match self.media_service.get_meta(normalized_path).await {
+                Ok(meta) => meta.map(Arc::new),
+                Err(err) => {
+                    warn!(
+                        path = %normalized_path,
+                        error = %err,
+                        "ignoring unreadable sidecar metadata during image transform"
+                    );
+                    return None;
+                }
+            };
+
+            if let Ok(mut guard) = self.sidecar_cache.write() {
+                if guard.len() >= MAX_TRANSFORMER_SIDECAR_CACHE_ENTRIES {
+                    guard.clear();
+                }
+                guard.insert(
+                    normalized_path.to_owned(),
+                    CachedSidecarEntry::Local {
+                        path: local_path.clone(),
+                        fingerprint: current_fp,
+                        meta: loaded.clone(),
+                    },
+                );
+            }
+            return loaded;
+        }
+
+        let now = Instant::now();
+        if let Ok(guard) = self.sidecar_cache.read()
+            && let Some(CachedSidecarEntry::Remote { cached_at, meta }) =
+                guard.get(normalized_path)
+            && now.saturating_duration_since(*cached_at) < REMOTE_TRANSFORMER_SIDECAR_TTL
+        {
+            return meta.clone();
+        }
+
+        let loaded = match self.media_service.get_meta(normalized_path).await {
+            Ok(meta) => meta.map(Arc::new),
+            Err(err) => {
+                warn!(
+                    path = %normalized_path,
+                    error = %err,
+                    "ignoring unreadable sidecar metadata during image transform"
+                );
+                return None;
+            }
+        };
+
+        if let Ok(mut guard) = self.sidecar_cache.write() {
+            if guard.len() >= MAX_TRANSFORMER_SIDECAR_CACHE_ENTRIES {
+                guard.clear();
+            }
+            guard.insert(
+                normalized_path.to_owned(),
+                CachedSidecarEntry::Remote {
+                    cached_at: now,
+                    meta: loaded.clone(),
+                },
+            );
+        }
+        loaded
+    }
+
+    async fn execute_transform_conditional<F>(
         &self,
         asset_path: &str,
         mut params: TransformParams,
         max_output_bytes: Option<usize>,
-    ) -> Result<TransformedImage, TransformError> {
+        matches_if_none_match: F,
+    ) -> Result<TransformOutcome, TransformError>
+    where
+        F: Fn(&str) -> bool,
+    {
         let normalized_path = normalize_asset_rel_path(asset_path)?;
         params.validate(self.config.max_width, self.config.max_height)?;
 
@@ -1368,18 +1628,8 @@ impl ImageTransformer {
             });
         }
 
-        // Resolve sidecar metadata (focal point + content hash) without touching source bytes yet.
-        let sidecar = match self.media_service.get_meta(&normalized_path).await {
-            Ok(meta) => meta,
-            Err(err) => {
-                warn!(
-                    path = %normalized_path,
-                    error = %err,
-                    "ignoring unreadable sidecar metadata during image transform"
-                );
-                None
-            }
-        };
+        // Resolve sidecar metadata (focal point + content hash) via fingerprint-validated cache.
+        let sidecar = self.load_cached_sidecar(&normalized_path).await;
 
         if params.focal.is_none() {
             let resolved_focal = sidecar
@@ -1402,12 +1652,22 @@ impl ImageTransformer {
         let cache_key = compute_cache_key(&source_hash, &params, max_output_bytes);
         let rel_cache_path = cache_relative_path(&cache_key, params.fm);
 
+        // 0. Fast-path HTTP 304 Not Modified: when the client already holds `cache_key` and the
+        //    content-addressed file exists on disk (non-empty regular file), return 304 without
+        //    reading the derivative bytes into memory.
+        if matches_if_none_match(&cache_key) && self.disk_cache_exists(&rel_cache_path).await? {
+            return Ok(TransformOutcome::NotModified {
+                etag: cache_key,
+                cache_hit: true,
+            });
+        }
+
         // 1. Check content-addressed disk cache FIRST before acquiring semaphores.
         if let Some(hit) = self
             .read_disk_cache(&rel_cache_path, &cache_key, params.fm)
             .await?
         {
-            return Ok(hit);
+            return Ok(TransformOutcome::Full(hit));
         }
 
         // 2. Singleflight coalescing for concurrent identical cache misses.
@@ -1437,7 +1697,7 @@ impl ImageTransformer {
                         return match result {
                             Ok(mut img) => {
                                 img.cache_hit = true;
-                                Ok(img)
+                                Ok(TransformOutcome::Full(img))
                             }
                             Err(shared_err) => Err(shared_err.into_error()),
                         };
@@ -1447,7 +1707,7 @@ impl ImageTransformer {
                         .read_disk_cache(&rel_cache_path, &cache_key, params.fm)
                         .await?
                     {
-                        return Ok(hit);
+                        return Ok(TransformOutcome::Full(hit));
                     }
                 }
                 SingleflightRole::Leader(tx) => {
@@ -1462,7 +1722,7 @@ impl ImageTransformer {
                         .await?
                     {
                         let _ = tx.send(Some(Ok(hit.clone())));
-                        return Ok(hit);
+                        return Ok(TransformOutcome::Full(hit));
                     }
 
                     let computed = self
@@ -1485,7 +1745,7 @@ impl ImageTransformer {
                         }
                     }
 
-                    return computed;
+                    return computed.map(TransformOutcome::Full);
                 }
             }
         }
@@ -1503,33 +1763,90 @@ impl ImageTransformer {
         Ok(bytes)
     }
 
+    fn resolve_cached_file_path(&self, rel_cache_path: &str) -> Result<Option<PathBuf>, TransformError> {
+        if let Some(canon_root) = self.canonical_cache_dir.get() {
+            // `rel_cache_path` is strictly `{hex2}/{hex64}.{ext}` generated by `cache_relative_path`;
+            // verify both the shard parent directory and target file via `symlink_metadata` so
+            // neither intermediate shard symlinks nor leaf symlinks are ever followed.
+            let candidate = canon_root.join(rel_cache_path);
+            let parent_ok = candidate.parent().is_some_and(|parent| {
+                parent == canon_root
+                    || matches!(
+                        fs::symlink_metadata(parent),
+                        Ok(m) if m.file_type().is_dir() && !m.file_type().is_symlink()
+                    )
+            });
+            if !parent_ok {
+                return Ok(None);
+            }
+            return match fs::symlink_metadata(&candidate) {
+                Ok(meta) if meta.file_type().is_file() => Ok(Some(candidate)),
+                Ok(_) => Ok(None),
+                Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
+                Err(err) => Err(TransformError::Io(err)),
+            };
+        }
+
+        match SafePath::resolve(&self.cache_dir, rel_cache_path) {
+            Ok(safe) => {
+                if let Ok(canon) = fs::canonicalize(&self.cache_dir) {
+                    let _ = self.canonical_cache_dir.set(canon);
+                }
+                Ok(Some(safe.into_path_buf()))
+            }
+            Err(stoke_core::fs::SafePathError::InvalidRoot { source, .. })
+                if source.kind() == io::ErrorKind::NotFound =>
+            {
+                Ok(None)
+            }
+            Err(err) => Err(TransformError::Storage(err.to_string())),
+        }
+    }
+
+    async fn disk_cache_exists(&self, rel_cache_path: &str) -> Result<bool, TransformError> {
+        let this = self.clone();
+        let rel = rel_cache_path.to_owned();
+        tokio::task::spawn_blocking(move || {
+            let Some(path) = this.resolve_cached_file_path(&rel)? else {
+                return Ok(false);
+            };
+            let meta = match fs::symlink_metadata(&path) {
+                Ok(m) => m,
+                Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(false),
+                Err(err) => return Err(TransformError::Io(err)),
+            };
+            Ok(meta.file_type().is_file()
+                && meta.len() > 0
+                && meta.len() <= MAX_DECODER_ALLOC_BYTES)
+        })
+        .await
+        .map_err(|err| TransformError::Storage(format!("cache stat task failed: {err}")))?
+    }
+
     async fn read_disk_cache(
         &self,
         rel_cache_path: &str,
         cache_key: &str,
         format: OutputFormat,
     ) -> Result<Option<TransformedImage>, TransformError> {
-        let cache_dir = self.cache_dir.clone();
+        let this = self.clone();
         let rel = rel_cache_path.to_owned();
         let key = cache_key.to_owned();
 
         tokio::task::spawn_blocking(move || {
-            let safe = match SafePath::resolve(&cache_dir, &rel) {
-                Ok(safe) => safe,
-                Err(stoke_core::fs::SafePathError::InvalidRoot { source, .. })
-                    if source.kind() == io::ErrorKind::NotFound =>
-                {
-                    return Ok(None);
-                }
-                Err(err) => return Err(TransformError::Storage(err.to_string())),
+            let Some(path) = this.resolve_cached_file_path(&rel)? else {
+                return Ok(None);
             };
 
-            let meta = match fs::metadata(safe.as_path()) {
+            let meta = match fs::symlink_metadata(&path) {
                 Ok(m) => m,
                 Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
                 Err(err) => return Err(TransformError::Io(err)),
             };
-            if !meta.is_file() || meta.len() == 0 || meta.len() > MAX_DECODER_ALLOC_BYTES {
+            if !meta.file_type().is_file()
+                || meta.len() == 0
+                || meta.len() > MAX_DECODER_ALLOC_BYTES
+            {
                 tracing::warn!(
                     cache_key = %key,
                     size = meta.len(),
@@ -1538,22 +1855,41 @@ impl ImageTransformer {
                 return Ok(None);
             }
 
-            let bytes = match fs::read(safe.as_path()) {
+            let bytes = match fs::read(&path) {
                 Ok(bytes) => bytes,
                 Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
                 Err(err) => return Err(TransformError::Io(err)),
             };
 
-            let Some((width, height)) = imagesize::blob_size(&bytes).ok().and_then(|d| {
-                let w = u32::try_from(d.width).ok()?;
-                let h = u32::try_from(d.height).ok()?;
-                (w > 0 && h > 0).then_some((w, h))
-            }) else {
-                tracing::warn!(
-                    cache_key = %key,
-                    "ignoring corrupt image cache entry; recomputing derivative"
-                );
-                return Ok(None);
+            // Reuse verified dimensions for immutable content-addressed BLAKE3 keys to skip
+            // header parsing on repeat disk-cache hits.
+            let cached_dims = this
+                .disk_cache_dims
+                .read()
+                .ok()
+                .and_then(|g| g.get(&key).copied());
+
+            let (width, height) = if let Some(dims) = cached_dims {
+                dims
+            } else {
+                let Some(dims) = imagesize::blob_size(&bytes).ok().and_then(|d| {
+                    let w = u32::try_from(d.width).ok()?;
+                    let h = u32::try_from(d.height).ok()?;
+                    (w > 0 && h > 0).then_some((w, h))
+                }) else {
+                    tracing::warn!(
+                        cache_key = %key,
+                        "ignoring corrupt image cache entry; recomputing derivative"
+                    );
+                    return Ok(None);
+                };
+                if let Ok(mut guard) = this.disk_cache_dims.write() {
+                    if guard.len() >= MAX_TRANSFORMER_DIMS_CACHE_ENTRIES {
+                        guard.clear();
+                    }
+                    guard.insert(key.clone(), dims);
+                }
+                dims
             };
 
             Ok(Some(TransformedImage {
@@ -1619,6 +1955,8 @@ impl ImageTransformer {
         let max_decode_pixels = self.max_decode_pixels;
         let params_owned = params.clone();
         let cache_dir = self.cache_dir.clone();
+        let canonical_cache_dir = Arc::clone(&self.canonical_cache_dir);
+        let disk_cache_dims = Arc::clone(&self.disk_cache_dims);
         let rel_cache = rel_cache_path.to_owned();
         let key_owned = cache_key.to_owned();
 
@@ -1686,11 +2024,23 @@ impl ImageTransformer {
             )?;
 
             // Persist atomically to `{cache_dir}/{hash[0..2]}/{hash}.{ext}` via SafePath.
+            // Regenerable derivative cache skips per-file `fsync` to avoid NVMe flush stalls.
             fs::create_dir_all(&cache_dir)?;
             let safe = SafePath::resolve(&cache_dir, &rel_cache)
                 .map_err(|err| TransformError::Storage(err.to_string()))?;
-            atomic_write_bytes(safe.as_path(), &encoded)
+            atomic_write_bytes_unsynced(safe.as_path(), &encoded)
                 .map_err(|err| TransformError::Storage(err.to_string()))?;
+            if canonical_cache_dir.get().is_none()
+                && let Ok(canon) = fs::canonicalize(&cache_dir)
+            {
+                let _ = canonical_cache_dir.set(canon);
+            }
+            if let Ok(mut guard) = disk_cache_dims.write() {
+                if guard.len() >= MAX_TRANSFORMER_DIMS_CACHE_ENTRIES {
+                    guard.clear();
+                }
+                guard.insert(key_owned.clone(), (out_w, out_h));
+            }
 
             Ok(TransformedImage {
                 bytes: encoded,

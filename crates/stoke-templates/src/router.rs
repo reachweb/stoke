@@ -926,18 +926,13 @@ fn match_taxonomy_term(
             continue;
         }
 
-        let candidates = taxonomy_term_template_candidates(taxonomy);
-        let Some(selected) = pick_optional_route_template(&candidates, template_exists) else {
-            continue;
-        };
-
         let expanded_pattern = match taxonomy.route.as_deref() {
             Some(pattern) => pattern.replace("{taxonomy}", &taxonomy.handle),
             None => format!("/{}/{{slug}}", taxonomy.handle),
         };
 
         // Fast O(1) path: when the route pattern includes `{slug}`, match the pattern first and
-        // look up directly via `ContentGraph::term_by_slug` (zero full-graph scans on 404s).
+        // look up directly via `ContentGraph::term_by_slug` (zero template checks or scans on 404s).
         if expanded_pattern.contains("{slug}") {
             let Some(params) = match_route_pattern(&expanded_pattern, local_path) else {
                 continue;
@@ -949,6 +944,11 @@ fn match_taxonomy_term(
                 if let Some(term) = graph.term_by_slug(&taxonomy.handle, candidate_site, slug)
                     && term_resolved_uri(taxonomy, term) == local_path
                 {
+                    let candidates = taxonomy_term_template_candidates(taxonomy);
+                    let Some(selected) = pick_optional_route_template(&candidates, template_exists)
+                    else {
+                        break;
+                    };
                     let fallback_from_site = if idx > 0 {
                         Some(candidate_site.clone())
                     } else {
@@ -967,6 +967,10 @@ fn match_taxonomy_term(
         }
 
         // Slow fallback for exotic custom route patterns without `{slug}` (e.g. `/{taxonomy}/{id}`).
+        let candidates = taxonomy_term_template_candidates(taxonomy);
+        let Some(selected) = pick_optional_route_template(&candidates, template_exists) else {
+            continue;
+        };
         for (idx, candidate_site) in site_chain.iter().enumerate() {
             let mut matching_terms: Vec<&Arc<Term>> = graph
                 .terms_by_id

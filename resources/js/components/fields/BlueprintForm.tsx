@@ -326,7 +326,7 @@ export function BlueprintForm({
                         name={`data.${field.handle}`}
                         id={fieldId}
                         value={rhfField.value}
-                        onChange={(nextVal) => rhfField.onChange(nextVal)}
+                        onChange={rhfField.onChange}
                         onBlur={rhfField.onBlur}
                         error={getErrorAtPath(`data.${field.handle}`)}
                         disabled={disabled || isInheritedFromOrigin}
