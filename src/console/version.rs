@@ -176,36 +176,55 @@ pub fn inspect_workspace_version(
 
     match StokeLockfile::load_from_workspace(root) {
         Ok(Some(lockfile)) => {
+            let invalid_report = |err: stoke_core::lockfile::LockfileError| VersionReport {
+                ok: false,
+                binary_version: binary_version.to_owned(),
+                workspace_detected: true,
+                workspace_path: workspace_path.clone(),
+                lockfile_present: true,
+                lockfile_version: Some(lockfile.lockfile_version),
+                site_version: Some(lockfile.stoke.version.clone()),
+                stoke_constraint: lockfile.stoke.constraint.clone(),
+                constraint_satisfied: None,
+                status: VersionSyncStatus::InvalidLockfile,
+                addons: Vec::new(),
+                incompatible_addons: Vec::new(),
+                error: Some(err.to_string()),
+            };
+
             let status = match lockfile.compare_stoke_version(binary_version) {
                 Ok(LockfileVersionComparison::Matches) => VersionSyncStatus::Matches,
                 Ok(LockfileVersionComparison::SiteOlder { .. }) => VersionSyncStatus::SiteOlder,
                 Ok(LockfileVersionComparison::SiteNewer { .. }) => VersionSyncStatus::SiteNewer,
-                Err(_) => VersionSyncStatus::InvalidLockfile,
+                Err(err) => return invalid_report(err),
             };
-            let constraint_satisfied = lockfile
-                .stoke
-                .constraint
-                .as_ref()
-                .map(|_| lockfile.satisfies_stoke_constraint(binary_version).unwrap_or(false));
-            let incompatible_addons = lockfile
-                .incompatible_addons_for(binary_version)
-                .unwrap_or_default();
+            let constraint_satisfied = match lockfile.stoke.constraint {
+                Some(_) => match lockfile.satisfies_stoke_constraint(binary_version) {
+                    Ok(ok) => Some(ok),
+                    Err(err) => return invalid_report(err),
+                },
+                None => None,
+            };
+            let incompatible_addons = match lockfile.incompatible_addons_for(binary_version) {
+                Ok(issues) => issues,
+                Err(err) => return invalid_report(err),
+            };
 
-            let addons = lockfile
-                .addons
-                .iter()
-                .map(|(handle, addon)| {
-                    let compatible = !incompatible_addons.iter().any(|i| i.addon == *handle);
-                    VersionAddonSummary {
-                        handle: handle.clone(),
-                        version: addon.version.clone(),
-                        source_type: addon.source.kind.clone(),
-                        stoke: addon.stoke.clone(),
-                        enabled: addon.enabled,
-                        compatible,
-                    }
-                })
-                .collect();
+            let mut addons = Vec::with_capacity(lockfile.addons.len());
+            for (handle, addon) in &lockfile.addons {
+                let compatible = match addon.is_compatible_with_stoke(handle, binary_version) {
+                    Ok(ok) => ok,
+                    Err(err) => return invalid_report(err),
+                };
+                addons.push(VersionAddonSummary {
+                    handle: handle.clone(),
+                    version: addon.version.clone(),
+                    source_type: addon.source.kind.clone(),
+                    stoke: addon.stoke.clone(),
+                    enabled: addon.enabled,
+                    compatible,
+                });
+            }
 
             let synced = status == VersionSyncStatus::Matches
                 && constraint_satisfied.unwrap_or(true)
@@ -358,7 +377,7 @@ fn render_human_report(console: &mut Console, report: &VersionReport, strict_che
                     addon.version,
                     notes.join(", ")
                 );
-                if addon.compatible {
+                if addon.compatible || !addon.enabled {
                     console.line(line);
                 } else {
                     console.warn(line);
@@ -369,5 +388,58 @@ fn render_human_report(console: &mut Console, report: &VersionReport, strict_che
 
     if strict_check && !report.ok {
         console.error("Version check failed.");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use tempfile::TempDir;
+
+    #[test]
+    fn disabled_incompatible_addon_reports_compatible_false_without_failing_check() {
+        let dir = TempDir::new().expect("temp dir");
+        fs::write(
+            dir.path().join(LOCKFILE_FILENAME),
+            r#"lockfile_version: 1
+stoke:
+  version: 0.4.3
+addons:
+  reachweb/disabled-future:
+    version: 1.0.0
+    stoke: ">=9.0.0"
+    enabled: false
+    source:
+      type: path
+      path: addons/disabled
+"#,
+        )
+        .unwrap();
+
+        let report = inspect_workspace_version(dir.path(), "0.4.3", true);
+        assert!(report.ok, "disabled addon must not fail --check: {report:?}");
+        assert_eq!(report.status, VersionSyncStatus::Matches);
+        assert!(report.incompatible_addons.is_empty());
+        assert_eq!(report.addons.len(), 1);
+        assert!(!report.addons[0].enabled);
+        assert!(
+            !report.addons[0].compatible,
+            "disabled incompatible addon must report compatible=false"
+        );
+    }
+
+    #[test]
+    fn invalid_binary_version_fails_closed_even_without_strict_check() {
+        let dir = TempDir::new().expect("temp dir");
+        StokeLockfile::for_version("0.4.3")
+            .unwrap()
+            .write_to_workspace(dir.path())
+            .unwrap();
+
+        let report = inspect_workspace_version(dir.path(), "not-a-semver", false);
+        assert!(!report.ok);
+        assert_eq!(report.status, VersionSyncStatus::InvalidLockfile);
+        assert!(report.error.is_some());
     }
 }

@@ -293,18 +293,22 @@ fn check_gitignore_hygiene(root: &Path, is_git_repo: bool, out: &mut Vec<Upgrade
         });
     }
 
-    let ignores_lockfile = contents.lines().any(|line| {
+    let mut lockfile_ignored = false;
+    for line in contents.lines() {
         let trimmed = line.trim();
-        matches!(
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if matches!(
             trimmed,
             "stoke.lock" | "/stoke.lock" | "**/stoke.lock" | "*.lock" | "/*.lock" | "**/*.lock"
-        )
-    });
-    let unignores_lockfile = contents.lines().any(|line| {
-        let trimmed = line.trim();
-        matches!(trimmed, "!stoke.lock" | "!/stoke.lock")
-    });
-    if ignores_lockfile && !unignores_lockfile {
+        ) {
+            lockfile_ignored = true;
+        } else if matches!(trimmed, "!stoke.lock" | "!/stoke.lock" | "!**/stoke.lock") {
+            lockfile_ignored = false;
+        }
+    }
+    if lockfile_ignored {
         out.push(UpgradeAdvisory {
             severity: AdvisorySeverity::Warning,
             code: "lockfile_gitignored".to_owned(),
@@ -500,6 +504,57 @@ mod tests {
         assert!(
             !clean_codes.iter().any(|c| c == "backups_not_gitignored"),
             "clean_codes: {clean_codes:?}"
+        );
+    }
+
+    #[test]
+    fn gitignore_lockfile_check_respects_rule_order() {
+        let dir = TempDir::new().expect("temp dir");
+        let config = StokeConfig::default();
+
+        // `!stoke.lock` BEFORE `*.lock`: Git still ignores stoke.lock -> warning expected.
+        fs::write(
+            dir.path().join(".gitignore"),
+            ".env\n/storage/backups/\n!stoke.lock\n*.lock\n",
+        )
+        .unwrap();
+        let codes: Vec<String> = run_compatibility_checks(dir.path(), &config, true)
+            .into_iter()
+            .map(|a| a.code)
+            .collect();
+        assert!(
+            codes.iter().any(|c| c == "lockfile_gitignored"),
+            "expected lockfile_gitignored when *.lock appears after !stoke.lock: {codes:?}"
+        );
+
+        // `*.lock` BEFORE `!stoke.lock`: Git tracks stoke.lock -> no warning.
+        fs::write(
+            dir.path().join(".gitignore"),
+            ".env\n/storage/backups/\n*.lock\n!stoke.lock\n",
+        )
+        .unwrap();
+        let codes: Vec<String> = run_compatibility_checks(dir.path(), &config, true)
+            .into_iter()
+            .map(|a| a.code)
+            .collect();
+        assert!(
+            !codes.iter().any(|c| c == "lockfile_gitignored"),
+            "did not expect lockfile_gitignored when !stoke.lock overrides *.lock: {codes:?}"
+        );
+
+        // `**/*.lock` overridden by `!**/stoke.lock`: no warning.
+        fs::write(
+            dir.path().join(".gitignore"),
+            ".env\n/storage/backups/\n**/*.lock\n!**/stoke.lock\n",
+        )
+        .unwrap();
+        let codes: Vec<String> = run_compatibility_checks(dir.path(), &config, true)
+            .into_iter()
+            .map(|a| a.code)
+            .collect();
+        assert!(
+            !codes.iter().any(|c| c == "lockfile_gitignored"),
+            "did not expect lockfile_gitignored when !**/stoke.lock overrides **/*.lock: {codes:?}"
         );
     }
 }

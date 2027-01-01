@@ -717,27 +717,54 @@ async fn execute_site_upgrade(
             );
         }
     };
-    let effective_lock_target: String = if dry_run
+    let (effective_lock_target, lock_target_is_planned_binary): (String, bool) = if dry_run
         && binary_report.status == BinaryUpgradeStatus::UpdateAvailable
         && let Some(ref planned_binary) = binary_report.target_version
     {
-        planned_binary.clone()
+        (planned_binary.clone(), true)
     } else {
-        target_version.to_owned()
+        (target_version.to_owned(), false)
     };
-    if let Some(ref lock) = existing_lockfile
-        && let Ok(LockfileVersionComparison::SiteNewer { site, binary }) =
-            lock.compare_stoke_version(&effective_lock_target)
-    {
-        return emit_error_report(
-            console,
-            &cmd,
-            started,
-            Some(binary_report),
-            &format!(
-                "{LOCKFILE_FILENAME} pins Stoke v{site}, which is newer than the installed binary v{binary}. Run `stoke upgrade` (without `--site-only`) or `stoke upgrade --binary-only --version v{site}` first."
-            ),
-        );
+    if let Some(ref lock) = existing_lockfile {
+        match lock.compare_stoke_version(&effective_lock_target) {
+            Ok(
+                LockfileVersionComparison::Matches | LockfileVersionComparison::SiteOlder { .. },
+            ) => {}
+            Ok(LockfileVersionComparison::SiteNewer { site, binary }) => {
+                let target_desc = if lock_target_is_planned_binary {
+                    format!("the planned target release v{binary}")
+                } else {
+                    format!("the installed binary v{binary}")
+                };
+                let hint = if cmd.site_only {
+                    format!(
+                        "Run `stoke upgrade` (without `--site-only`) or `stoke upgrade --binary-only --version v{site}` first."
+                    )
+                } else {
+                    format!(
+                        "Run `stoke upgrade --binary-only --version v{site}` (or install Stoke v{site}+) first."
+                    )
+                };
+                return emit_error_report(
+                    console,
+                    &cmd,
+                    started,
+                    Some(binary_report),
+                    &format!(
+                        "{LOCKFILE_FILENAME} pins Stoke v{site}, which is newer than {target_desc}. {hint}"
+                    ),
+                );
+            }
+            Err(err) => {
+                return emit_error_report(
+                    console,
+                    &cmd,
+                    started,
+                    Some(binary_report),
+                    &format!("failed to compare {LOCKFILE_FILENAME} version: {err}"),
+                );
+            }
+        }
     }
 
     // 3. Pre-migration SQLite backup + operational DB migrations.
@@ -830,7 +857,17 @@ async fn execute_site_upgrade(
     let validation_report = if cmd.skip_validate {
         None
     } else {
-        Some(run_workspace_validation(&target_root, cmd.strict, cmd.skip_links).await)
+        let raw = run_workspace_validation(&target_root, cmd.strict, cmd.skip_links).await;
+        let reconciled = if dry_run {
+            reconcile_dry_run_lockfile_validation(
+                raw,
+                &lockfile_report,
+                lock_target_is_planned_binary,
+            )
+        } else {
+            raw
+        };
+        Some(reconciled)
     };
 
     let lockfile_pending = matches!(
@@ -872,6 +909,39 @@ async fn execute_site_upgrade(
     };
 
     emit_final_report(console, &report, cmd.json)
+}
+
+fn reconcile_dry_run_lockfile_validation(
+    mut report: ValidateCommandReport,
+    lockfile: &LockfileUpgradeReport,
+    planned_binary_upgrade: bool,
+) -> ValidateCommandReport {
+    let drop_site_older = lockfile.status == LockfileUpgradeStatus::WouldUpdate;
+    let drop_binary_older = planned_binary_upgrade;
+    if !drop_site_older && !drop_binary_older {
+        return report;
+    }
+
+    let before = report.diagnostics.len();
+    report.diagnostics.retain(|d| {
+        !(d.file == LOCKFILE_FILENAME
+            && ((drop_site_older && d.rule == "lockfile_site_older")
+                || (drop_binary_older && d.rule == "lockfile_binary_older")))
+    });
+    if report.diagnostics.len() != before {
+        report.error_count = report
+            .diagnostics
+            .iter()
+            .filter(|d| d.severity == stoke_core::validation::DiagnosticSeverity::Error)
+            .count();
+        report.warning_count = report
+            .diagnostics
+            .iter()
+            .filter(|d| d.severity == stoke_core::validation::DiagnosticSeverity::Warning)
+            .count();
+        report.valid = report.error_count == 0 && (!report.strict || report.warning_count == 0);
+    }
+    report
 }
 
 fn sync_workspace_lockfile(

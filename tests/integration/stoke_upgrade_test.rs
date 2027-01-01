@@ -1939,8 +1939,10 @@ future_section:
         .unwrap();
     assert_eq!(still_newer.stoke.version, "9.9.9");
 
-    // 5. Unsupported future `lockfile_version: 2`: fails closed in both `version`, `validate`, and `upgrade`.
-    fs::write(&lock_path, "lockfile_version: 2\nstoke:\n  version: 2.0.0\n").unwrap();
+    // 5. Unsupported future `lockfile_version: 2`: fails closed in `version`, `validate`, `upgrade`,
+    //    and `init --force` (never clobbering the v2 lockfile).
+    let v2_lock_yaml = "lockfile_version: 2\nstoke:\n  version: 2.0.0\n";
+    fs::write(&lock_path, v2_lock_yaml).unwrap();
     let v2_ver = app
         .command(&format!(
             "version --json --path {}",
@@ -1966,6 +1968,19 @@ future_section:
         .await;
     v2_upg.assert_exit_code(1);
 
+    let v2_init_force = app
+        .command(&format!(
+            "init --name \"Lockfile Site\" --preset minimal --force --path {}",
+            workspace.path().display()
+        ))
+        .await;
+    v2_init_force.assert_exit_code(1);
+    assert_eq!(
+        fs::read_to_string(&lock_path).unwrap(),
+        v2_lock_yaml,
+        "init --force must not overwrite future lockfile_version"
+    );
+
     let v2_val = app
         .command(&format!(
             "validate --skip-links --json --path {}",
@@ -1975,6 +1990,42 @@ future_section:
     v2_val.assert_exit_code(1);
     let v2_val_json: serde_json::Value = serde_json::from_str(v2_val.output()).unwrap();
     assert_eq!(v2_val_json["valid"], serde_json::Value::Bool(false));
+
+    // 5b. Clean site with an older `stoke.lock`: `--site-only --dry-run --strict` succeeds
+    //     (reconciling the pending `lockfile_site_older` warning), while `--check --strict`
+    //     still exits 1 because `updates_available` is true.
+    StokeLockfile::for_version("0.4.0")
+        .unwrap()
+        .write_to_workspace(workspace.path())
+        .unwrap();
+    let dry_strict = app
+        .command(&format!(
+            "upgrade --site-only --dry-run --strict --skip-migrations --skip-reindex --json --path {}",
+            workspace.path().display()
+        ))
+        .await;
+    dry_strict.assert_successful();
+    let dry_strict_report: UpgradeReport =
+        serde_json::from_str(dry_strict.output()).expect("dry-run strict JSON");
+    assert!(dry_strict_report.ok);
+    assert!(dry_strict_report.updates_available);
+    assert_eq!(
+        dry_strict_report.lockfile.as_ref().unwrap().status,
+        LockfileUpgradeStatus::WouldUpdate
+    );
+    assert!(dry_strict_report.validation.as_ref().unwrap().valid);
+
+    let check_strict = app
+        .command(&format!(
+            "upgrade --site-only --check --strict --skip-migrations --skip-reindex --json --path {}",
+            workspace.path().display()
+        ))
+        .await;
+    check_strict.assert_exit_code(1);
+    let check_strict_report: UpgradeReport =
+        serde_json::from_str(check_strict.output()).expect("check strict JSON");
+    assert!(!check_strict_report.ok);
+    assert!(check_strict_report.updates_available);
 
     // 6. `.gitignore` accidentally ignoring `stoke.lock` triggers `lockfile_gitignored` advisory.
     StokeLockfile::for_current_version()

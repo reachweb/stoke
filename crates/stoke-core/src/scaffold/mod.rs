@@ -19,7 +19,7 @@ use thiserror::Error;
 use crate::fs::{
     AtomicWriteError, SafePath, SafePathError, atomic_write_string, atomic_write_string_private,
 };
-use crate::lockfile::{LOCKFILE_FILENAME, StokeLockfile};
+use crate::lockfile::{LOCKFILE_FILENAME, LockfileVersionComparison, StokeLockfile};
 use crate::scaffold::skills::sync_skills;
 use crate::scaffold::templates::{build_starter_files, render_local_env};
 
@@ -315,40 +315,71 @@ pub fn init_workspace(
 
     // Create or refresh `stoke.lock` pinning the workspace's Stoke version while preserving
     // any locked addons, version constraints, and forward-compatible extension fields.
+    // Always routes through `StokeLockfile` safe I/O so symlinks, oversized files, corrupt YAML,
+    // newer `lockfile_version` manifests, and newer pinned Stoke versions fail closed.
     let lock_safe = resolve_non_symlink_scaffold_path(root, LOCKFILE_FILENAME)?;
     let lock_path = lock_safe.as_path();
-    let default_lock_yaml = StokeLockfile::for_current_version()
-        .to_yaml()
-        .map_err(|err| ScaffoldError::Io {
-            path: lock_path.to_path_buf(),
-            source: std::io::Error::other(format!("failed to render stoke.lock: {err}")),
-        })?;
-    if lock_path.exists() {
-        if options.force {
-            let existing =
-                std::fs::read_to_string(lock_path).map_err(|source| ScaffoldError::Io {
+    let map_lock_err = |err: crate::lockfile::LockfileError| ScaffoldError::Io {
+        path: lock_path.to_path_buf(),
+        source: std::io::Error::other(err.to_string()),
+    };
+    match std::fs::symlink_metadata(lock_path) {
+        Ok(meta) => {
+            if !meta.is_file() {
+                return Err(ScaffoldError::Io {
                     path: lock_path.to_path_buf(),
-                    source,
-                })?;
-            let target_yaml = match StokeLockfile::parse_yaml(&existing)
-                .and_then(|parsed| parsed.with_stoke_version(crate::VERSION))
-                .and_then(|updated| updated.to_yaml())
-            {
-                Ok(merged) => merged,
-                Err(_) => default_lock_yaml,
-            };
-            if existing == target_yaml {
-                report.unchanged.push(LOCKFILE_FILENAME.to_owned());
-            } else {
-                atomic_write_string(lock_path, &target_yaml)?;
-                report.overwritten.push(LOCKFILE_FILENAME.to_owned());
+                    source: std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        "stoke.lock must be a regular file",
+                    ),
+                });
             }
-        } else {
-            report.skipped.push(LOCKFILE_FILENAME.to_owned());
+            if options.force {
+                match StokeLockfile::load_from_workspace(root).map_err(map_lock_err)? {
+                    Some(parsed) => {
+                        if let LockfileVersionComparison::SiteNewer { site, binary } = parsed
+                            .compare_stoke_version(crate::VERSION)
+                            .map_err(map_lock_err)?
+                        {
+                            return Err(ScaffoldError::Io {
+                                path: lock_path.to_path_buf(),
+                                source: std::io::Error::other(format!(
+                                    "{LOCKFILE_FILENAME} pins Stoke v{site}, which is newer than the installed binary v{binary}. Run `stoke upgrade --binary-only --version v{site}` (or `stoke upgrade --binary-only`) first."
+                                )),
+                            });
+                        }
+                        let updated = parsed
+                            .with_stoke_version(crate::VERSION)
+                            .map_err(map_lock_err)?;
+                        if updated.write_to_workspace(root).map_err(map_lock_err)? {
+                            report.overwritten.push(LOCKFILE_FILENAME.to_owned());
+                        } else {
+                            report.unchanged.push(LOCKFILE_FILENAME.to_owned());
+                        }
+                    }
+                    None => {
+                        StokeLockfile::for_current_version()
+                            .write_to_workspace(root)
+                            .map_err(map_lock_err)?;
+                        report.created.push(LOCKFILE_FILENAME.to_owned());
+                    }
+                }
+            } else {
+                report.skipped.push(LOCKFILE_FILENAME.to_owned());
+            }
         }
-    } else {
-        atomic_write_string(lock_path, &default_lock_yaml)?;
-        report.created.push(LOCKFILE_FILENAME.to_owned());
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            StokeLockfile::for_current_version()
+                .write_to_workspace(root)
+                .map_err(map_lock_err)?;
+            report.created.push(LOCKFILE_FILENAME.to_owned());
+        }
+        Err(source) => {
+            return Err(ScaffoldError::Io {
+                path: lock_path.to_path_buf(),
+                source,
+            });
+        }
     }
 
     // Create a local `.env` with a fresh CSPRNG `APP_KEY` and SQLite defaults so
@@ -518,5 +549,56 @@ mod tests {
             EMBEDDED_SKILLS[0].content
         );
         assert!(custom_skill.is_file());
+    }
+
+    #[test]
+    fn init_workspace_force_fails_closed_on_future_malformed_or_newer_lockfile() {
+        let opts = ScaffoldOptions {
+            name: "Protected Lockfile Site".to_owned(),
+            preset: ScaffoldPreset::Minimal,
+            frontend: ScaffoldFrontend::None,
+            force: true,
+        };
+
+        // 1. Future lockfile_version: 2 must fail closed without overwriting stoke.lock.
+        let dir_v2 = TempDir::new().expect("temp dir v2");
+        let v2_yaml = "lockfile_version: 2\nstoke:\n  version: 2.0.0\naddons: {}\n";
+        std::fs::write(dir_v2.path().join(LOCKFILE_FILENAME), v2_yaml).unwrap();
+        let err = init_workspace(dir_v2.path(), &opts).expect_err("must reject v2 lockfile");
+        assert!(
+            err.to_string().contains("stoke upgrade --binary-only"),
+            "unexpected v2 error: {err}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir_v2.path().join(LOCKFILE_FILENAME)).unwrap(),
+            v2_yaml
+        );
+
+        // 2. Malformed stoke.lock must fail closed without wiping locked addons.
+        let dir_bad = TempDir::new().expect("temp dir bad");
+        let bad_yaml = "lockfile_version: 1\nstoke: [broken\n";
+        std::fs::write(dir_bad.path().join(LOCKFILE_FILENAME), bad_yaml).unwrap();
+        assert!(init_workspace(dir_bad.path(), &opts).is_err());
+        assert_eq!(
+            std::fs::read_to_string(dir_bad.path().join(LOCKFILE_FILENAME)).unwrap(),
+            bad_yaml
+        );
+
+        // 3. Newer pinned Stoke version must fail closed without downgrading stoke.lock.
+        let dir_newer = TempDir::new().expect("temp dir newer");
+        let newer_yaml = StokeLockfile::for_version("9.9.9")
+            .unwrap()
+            .to_yaml()
+            .unwrap();
+        std::fs::write(dir_newer.path().join(LOCKFILE_FILENAME), &newer_yaml).unwrap();
+        let err = init_workspace(dir_newer.path(), &opts).expect_err("must reject newer site");
+        assert!(
+            err.to_string().contains("newer than the installed binary"),
+            "unexpected newer error: {err}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir_newer.path().join(LOCKFILE_FILENAME)).unwrap(),
+            newer_yaml
+        );
     }
 }

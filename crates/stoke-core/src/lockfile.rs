@@ -20,7 +20,7 @@
 use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::Read as _;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 
 use semver::{Version, VersionReq};
 use serde::{Deserialize, Serialize};
@@ -497,24 +497,11 @@ impl StokeLockfile {
     ///
     /// Rejects symlinks and files exceeding [`MAX_LOCKFILE_BYTES`] before allocating memory.
     pub fn load_from_workspace(root: &Path) -> Result<Option<Self>, LockfileError> {
-        let safe = resolve_non_symlink_lockfile_path(root)?;
+        let (safe, Some(meta)) = resolve_lockfile_path_and_metadata(root)? else {
+            return Ok(None);
+        };
         let path = safe.as_path();
 
-        let meta = match fs::symlink_metadata(path) {
-            Ok(meta) => meta,
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(source) => {
-                return Err(LockfileError::Io {
-                    path: path.to_path_buf(),
-                    source,
-                });
-            }
-        };
-        if meta.file_type().is_symlink() {
-            return Err(LockfileError::SymlinkRejected {
-                path: path.to_path_buf(),
-            });
-        }
         if !meta.is_file() {
             return Err(LockfileError::Io {
                 path: path.to_path_buf(),
@@ -532,23 +519,24 @@ impl StokeLockfile {
             });
         }
 
-        let file = File::open(path).map_err(|source| LockfileError::Io {
-            path: path.to_path_buf(),
-            source,
-        })?;
-        let mut raw = String::with_capacity(len.min(64 * 1024));
+        let file = open_verified_regular_lockfile(path, &meta)?;
+        let mut raw_bytes = Vec::with_capacity(len.min(64 * 1024));
         file.take((MAX_LOCKFILE_BYTES as u64) + 1)
-            .read_to_string(&mut raw)
+            .read_to_end(&mut raw_bytes)
             .map_err(|source| LockfileError::Io {
                 path: path.to_path_buf(),
                 source,
             })?;
-        if raw.len() > MAX_LOCKFILE_BYTES {
+        if raw_bytes.len() > MAX_LOCKFILE_BYTES {
             return Err(LockfileError::FileTooLarge {
-                size: raw.len(),
+                size: raw_bytes.len(),
                 max_bytes: MAX_LOCKFILE_BYTES,
             });
         }
+        let raw = String::from_utf8(raw_bytes).map_err(|err| LockfileError::Io {
+            path: path.to_path_buf(),
+            source: std::io::Error::new(std::io::ErrorKind::InvalidData, err),
+        })?;
 
         Self::parse_yaml(&raw).map(Some)
     }
@@ -559,37 +547,35 @@ impl StokeLockfile {
     /// file on disk already matched byte-for-byte (zero-byte Git diff guarantee).
     pub fn write_to_workspace(&self, root: &Path) -> Result<bool, LockfileError> {
         let rendered = self.to_yaml()?;
-        let safe = resolve_non_symlink_lockfile_path(root)?;
+        let (safe, meta) = resolve_lockfile_path_and_metadata(root)?;
         let path = safe.as_path();
 
-        match fs::symlink_metadata(path) {
-            Ok(meta) => {
-                if meta.file_type().is_symlink() {
-                    return Err(LockfileError::SymlinkRejected {
-                        path: path.to_path_buf(),
-                    });
-                }
-                if !meta.is_file() {
-                    return Err(LockfileError::Io {
-                        path: path.to_path_buf(),
-                        source: std::io::Error::new(
-                            std::io::ErrorKind::InvalidInput,
-                            "stoke.lock must be a regular file",
-                        ),
-                    });
-                }
-                if let Ok(existing) = fs::read_to_string(path)
-                    && existing == rendered
-                {
-                    return Ok(false);
-                }
-            }
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-            Err(source) => {
+        if let Some(meta) = meta {
+            if !meta.is_file() {
                 return Err(LockfileError::Io {
                     path: path.to_path_buf(),
-                    source,
+                    source: std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        "stoke.lock must be a regular file",
+                    ),
                 });
+            }
+            if meta.len() == rendered.len() as u64 {
+                match open_verified_regular_lockfile(path, &meta) {
+                    Ok(file) => {
+                        let mut existing = Vec::with_capacity(rendered.len());
+                        if file
+                            .take((rendered.len() as u64) + 1)
+                            .read_to_end(&mut existing)
+                            .is_ok()
+                            && existing.as_slice() == rendered.as_bytes()
+                        {
+                            return Ok(false);
+                        }
+                    }
+                    Err(err @ LockfileError::SymlinkRejected { .. }) => return Err(err),
+                    Err(_) => {}
+                }
             }
         }
 
@@ -647,20 +633,41 @@ impl StokeLockfile {
             if !addon.enabled {
                 continue;
             }
-            let Some(ref raw_req) = addon.stoke else {
-                continue;
-            };
-            let req = parse_strict_version_req(raw_req, &format!("addons.{handle}.stoke"))?;
-            if !req.matches(&target) {
+            if !addon.satisfies_stoke_version(handle, &target)? {
                 issues.push(AddonCompatibilityIssue {
                     addon: handle.clone(),
                     addon_version: addon.version.clone(),
-                    required_stoke: raw_req.clone(),
+                    required_stoke: addon.stoke.clone().unwrap_or_default(),
                     target_stoke: target.to_string(),
                 });
             }
         }
         Ok(issues)
+    }
+}
+
+impl LockedAddon {
+    /// Returns `true` if this addon declares no `stoke` requirement or its `stoke` semver
+    /// requirement is satisfied by `target_stoke_version` (regardless of `self.enabled`).
+    pub fn is_compatible_with_stoke(
+        &self,
+        handle: &str,
+        target_stoke_version: &str,
+    ) -> Result<bool, LockfileError> {
+        let target = parse_strict_semver(target_stoke_version, "target_stoke_version")?;
+        self.satisfies_stoke_version(handle, &target)
+    }
+
+    fn satisfies_stoke_version(
+        &self,
+        handle: &str,
+        target: &Version,
+    ) -> Result<bool, LockfileError> {
+        let Some(ref raw_req) = self.stoke else {
+            return Ok(true);
+        };
+        let req = parse_strict_version_req(raw_req, &format!("addons.{handle}.stoke"))?;
+        Ok(req.matches(target))
     }
 }
 
@@ -710,10 +717,11 @@ pub fn validate_workspace_lockfile(
                 _ => (
                     "lockfile_invalid",
                     "Valid stoke.lock YAML 1.2 manifest".to_owned(),
-                    "Fix the syntax/fields in stoke.lock, or regenerate it via `stoke upgrade --site-only`."
+                    "Fix the syntax/fields in stoke.lock, or remove stoke.lock and regenerate it via `stoke upgrade --site-only`."
                         .to_owned(),
                 ),
             };
+            let summary = err.safe_summary();
             diagnostics.push(ValidationDiagnostic {
                 severity: DiagnosticSeverity::Error,
                 category: DiagnosticCategory::Schema,
@@ -721,8 +729,8 @@ pub fn validate_workspace_lockfile(
                 field_path: None,
                 rule: rule.to_owned(),
                 expected,
-                actual: truncate_actual(&err.to_string()),
-                message: err.to_string(),
+                actual: truncate_actual(&summary),
+                message: summary,
                 fix_hint,
             });
             return diagnostics;
@@ -814,25 +822,71 @@ pub fn validate_workspace_lockfile(
     diagnostics
 }
 
-fn resolve_non_symlink_lockfile_path(root: &Path) -> Result<SafePath, LockfileError> {
+fn resolve_lockfile_path_and_metadata(
+    root: &Path,
+) -> Result<(SafePath, Option<fs::Metadata>), LockfileError> {
     let safe = SafePath::resolve(root, LOCKFILE_FILENAME)?;
-    if let Ok(canonical_root) = fs::canonicalize(root) {
-        let candidate = canonical_root.join(LOCKFILE_FILENAME);
-        match fs::symlink_metadata(&candidate) {
-            Ok(meta) if meta.file_type().is_symlink() => {
-                return Err(LockfileError::SymlinkRejected { path: candidate });
-            }
-            Ok(_) => {}
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-            Err(source) => {
-                return Err(LockfileError::Io {
-                    path: candidate,
-                    source,
-                });
-            }
+    let candidate = if safe.relative() == Path::new(LOCKFILE_FILENAME) {
+        safe.as_path().to_path_buf()
+    } else {
+        fs::canonicalize(root)
+            .map_err(|source| LockfileError::Io {
+                path: root.to_path_buf(),
+                source,
+            })?
+            .join(LOCKFILE_FILENAME)
+    };
+
+    let meta = match fs::symlink_metadata(&candidate) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            return Err(LockfileError::SymlinkRejected { path: candidate });
+        }
+        Ok(meta) => Some(meta),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+        Err(source) => {
+            return Err(LockfileError::Io {
+                path: candidate,
+                source,
+            });
+        }
+    };
+
+    Ok((safe, meta))
+}
+
+fn open_verified_regular_lockfile(
+    path: &Path,
+    expected_meta: &fs::Metadata,
+) -> Result<File, LockfileError> {
+    let file = File::open(path).map_err(|source| LockfileError::Io {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    let fd_meta = file.metadata().map_err(|source| LockfileError::Io {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    if !fd_meta.is_file() {
+        return Err(LockfileError::Io {
+            path: path.to_path_buf(),
+            source: std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "stoke.lock must be a regular file",
+            ),
+        });
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        if fd_meta.ino() != expected_meta.ino() || fd_meta.dev() != expected_meta.dev() {
+            return Err(LockfileError::SymlinkRejected {
+                path: path.to_path_buf(),
+            });
         }
     }
-    Ok(safe)
+    #[cfg(not(unix))]
+    let _ = expected_meta;
+    Ok(file)
 }
 
 fn parse_strict_semver(raw: &str, field: &str) -> Result<Version, LockfileError> {
@@ -959,12 +1013,13 @@ fn validate_addon_source(addon: &str, source: &LockedAddonSource) -> Result<(), 
     Ok(())
 }
 
-/// Validates that an addon-managed file entry is a safe workspace-relative POSIX path.
+/// Validates that an addon-managed file entry is a safe, canonical workspace-relative POSIX path.
 #[must_use]
 pub fn is_safe_lockfile_rel_path(path: &str) -> bool {
     if path.is_empty()
         || path.len() > 512
         || path.starts_with('/')
+        || path.ends_with('/')
         || path.contains('\\')
         || path.contains('\0')
         || path.chars().any(char::is_control)
@@ -972,22 +1027,14 @@ pub fn is_safe_lockfile_rel_path(path: &str) -> bool {
         return false;
     }
 
-    let mut has_normal = false;
-    for comp in Path::new(path).components() {
-        match comp {
-            Component::Normal(seg) => {
-                if seg.is_empty() {
-                    return false;
-                }
-                has_normal = true;
-            }
-            Component::CurDir
-            | Component::ParentDir
-            | Component::RootDir
-            | Component::Prefix(_) => return false,
+    let mut has_segment = false;
+    for seg in path.split('/') {
+        if seg.is_empty() || matches!(seg, "." | "..") || seg.contains(':') {
+            return false;
         }
+        has_segment = true;
     }
-    has_normal
+    has_segment
 }
 
 #[cfg(test)]
@@ -1317,11 +1364,121 @@ addons:
         assert_eq!(newer[0].severity, DiagnosticSeverity::Warning);
         assert_eq!(newer[0].rule, "lockfile_binary_older");
 
-        // Invalid lockfile -> error
+        // Invalid lockfile -> error with accurate fix_hint
         fs::write(dir.path().join(LOCKFILE_FILENAME), "not: [valid").unwrap();
         let invalid = validate_workspace_lockfile(dir.path(), "0.4.3");
         assert_eq!(invalid.len(), 1);
         assert_eq!(invalid[0].severity, DiagnosticSeverity::Error);
         assert_eq!(invalid[0].rule, "lockfile_invalid");
+        assert!(
+            invalid[0]
+                .fix_hint
+                .contains("remove stoke.lock and regenerate"),
+            "unexpected fix_hint: {}",
+            invalid[0].fix_hint
+        );
+
+        // Symlinked stoke.lock diagnostics must never leak absolute host paths or targets.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let sym_dir = TempDir::new().expect("sym dir");
+            let outside = TempDir::new().expect("outside dir");
+            let secret_target = outside.path().join("host-secret-target.yaml");
+            fs::write(&secret_target, "lockfile_version: 1\nstoke:\n  version: 0.4.3\n").unwrap();
+            symlink(&secret_target, sym_dir.path().join(LOCKFILE_FILENAME)).unwrap();
+
+            let diags = validate_workspace_lockfile(sym_dir.path(), "0.4.3");
+            assert_eq!(diags.len(), 1);
+            assert_eq!(diags[0].severity, DiagnosticSeverity::Error);
+            assert_eq!(diags[0].rule, "lockfile_invalid");
+            let root_str = sym_dir.path().display().to_string();
+            let outside_str = outside.path().display().to_string();
+            assert!(
+                !diags[0].message.contains(&root_str)
+                    && !diags[0].message.contains(&outside_str)
+                    && !diags[0].message.contains("host-secret-target.yaml"),
+                "leaked host path in diagnostic message: {}",
+                diags[0].message
+            );
+            assert!(
+                !diags[0].actual.contains(&root_str)
+                    && !diags[0].actual.contains(&outside_str)
+                    && !diags[0].actual.contains("host-secret-target.yaml"),
+                "leaked host path in diagnostic actual: {}",
+                diags[0].actual
+            );
+        }
+    }
+
+    #[test]
+    fn is_safe_lockfile_rel_path_rejects_drive_prefixes_ads_and_non_canonical_segments() {
+        for bad in [
+            "",
+            "/",
+            "/etc/passwd",
+            "templates/foo/",
+            "templates//foo.html",
+            "./foo.html",
+            "templates/./foo.html",
+            "../escape.html",
+            "templates/../escape.html",
+            "C:/Windows/win.ini",
+            "c:/foo.html",
+            "templates/foo.html:ads",
+            "templates\\foo.html",
+            "templates/foo\0bar.html",
+            "templates/foo\nbar.html",
+        ] {
+            assert!(
+                !is_safe_lockfile_rel_path(bad),
+                "expected unsafe rel path to be rejected: {bad:?}"
+            );
+        }
+
+        for good in [
+            "stoke.lock",
+            "templates/vendor/easy-forms/form.html",
+            ".agents/skills/easy-forms/SKILL.md",
+        ] {
+            assert!(
+                is_safe_lockfile_rel_path(good),
+                "expected safe rel path to be accepted: {good:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn disabled_addon_compatibility_helper_evaluates_stoke_constraint_directly() {
+        let raw = r#"
+lockfile_version: 1
+stoke:
+  version: 0.4.3
+addons:
+  reachweb/disabled-future:
+    version: 1.0.0
+    stoke: ">=9.0.0"
+    enabled: false
+    source:
+      type: path
+      path: addons/disabled
+"#;
+        let lock = StokeLockfile::parse_yaml(raw).expect("parse lockfile");
+        let addon = &lock.addons["reachweb/disabled-future"];
+        assert!(
+            !addon
+                .is_compatible_with_stoke("reachweb/disabled-future", "0.4.3")
+                .expect("check disabled addon compatibility")
+        );
+        assert!(
+            addon
+                .is_compatible_with_stoke("reachweb/disabled-future", "9.1.0")
+                .expect("check disabled addon compatibility")
+        );
+        assert!(
+            lock.incompatible_addons_for("0.4.3")
+                .expect("enabled-only check")
+                .is_empty()
+        );
     }
 }
