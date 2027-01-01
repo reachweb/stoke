@@ -8,6 +8,7 @@ import {
     createBroadcastAuthHandler,
     createStokeLiveOptions,
     disconnectRealtime,
+    getRealtimeEcho,
     getRealtimeSocketId,
     getRealtimeStatus,
     isRealtimeEnabled,
@@ -15,6 +16,7 @@ import {
     resetRealtimeForTests,
     resolveSafeAuthEndpoint,
     shouldUsePollingFallback,
+    subscribeRealtimeEcho,
     usePollingFallback,
     useRealtimeStatus,
     type BroadcastAuthPayload,
@@ -469,5 +471,84 @@ describe('Stoke Reverb Echo client & graceful degradation (T5.1)', () => {
 
         script.textContent = '{invalid-json';
         expect(readInitialReverbConfigFromDom()).toBeUndefined();
+    });
+
+    it('queues and flushes live subscriptions across async pusher-js chunk loading, honors pre-flush cancellation, and recovers on chunk error', async () => {
+        let resolveChunk!: (ctor: typeof Pusher) => void;
+        const chunkPromise = new Promise<typeof Pusher>((resolve) => {
+            resolveChunk = resolve;
+        });
+
+        const instanceEvents: Array<boolean> = [];
+        const stopInstanceListen = subscribeRealtimeEcho(() => {
+            instanceEvents.push(getRealtimeEcho() !== null);
+        });
+
+        expect(
+            configureRealtime(ENABLED_REVERB, {
+                loadPusher: () => chunkPromise,
+            }),
+        ).toBe(true);
+        expect(getRealtimeStatus()).toBe('connecting');
+        expect(getRealtimeEcho()).toBeNull();
+
+        // Subscriptions registered while the lazy chunk is in flight are queued per transport.
+        const liveOptions = createStokeLiveOptions();
+        const transport = liveOptions.transport;
+        expect('subscribe' in transport).toBe(true);
+        const onActiveEvent = vi.fn();
+        const onCancelledEvent = vi.fn();
+        let unsubActive: (() => void) | undefined;
+        if ('subscribe' in transport) {
+            unsubActive = transport.subscribe(
+                { name: 'cp.ai.inbox', type: 'private' },
+                '.mcp.action.logged',
+                onActiveEvent,
+            );
+            const unsubCancelled = transport.subscribe(
+                { name: 'cp.cancelled', type: 'private' },
+                '.entry.saved',
+                onCancelledEvent,
+            );
+            // Cancel before chunk resolves: must never subscribe on flush.
+            unsubCancelled();
+        }
+
+        // Resolve the lazy chunk and verify flush + instance listener notification.
+        resolveChunk(MockPusher as unknown as typeof Pusher);
+        await Promise.resolve();
+        await Promise.resolve();
+
+        expect(isRealtimeEnabled()).toBe(true);
+        expect(getRealtimeEcho()).not.toBeNull();
+        expect(instanceEvents).toEqual([true]);
+
+        const pusher = MockPusher.instances[0]!;
+        expect(pusher.subscribedChannels.has('private-cp.ai.inbox')).toBe(true);
+        expect(pusher.subscribedChannels.has('private-cp.cancelled')).toBe(false);
+        pusher.subscribedChannels.get('private-cp.ai.inbox')?.emit('mcp.action.logged', { ok: true });
+        expect(onActiveEvent).toHaveBeenCalledWith({ ok: true });
+        expect(onCancelledEvent).not.toHaveBeenCalled();
+
+        unsubActive?.();
+        expect(pusher.unsubscribe).toHaveBeenCalledWith('private-cp.ai.inbox');
+        stopInstanceListen();
+
+        // Reset clears cachedPusherCtor so a subsequent chunk import failure degrades cleanly.
+        resetRealtimeForTests();
+        const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+        try {
+            expect(
+                configureRealtime(ENABLED_REVERB, {
+                    loadPusher: () => Promise.reject(new Error('network offline')),
+                }),
+            ).toBe(true);
+            await Promise.resolve();
+            await Promise.resolve();
+            expect(isRealtimeEnabled()).toBe(false);
+            expect(getRealtimeStatus()).toBe('disabled');
+        } finally {
+            warnSpy.mockRestore();
+        }
     });
 });

@@ -881,7 +881,9 @@ describe('v0.2 Entries/Edit Click-to-Edit Sync, Details Sheet & Block Quick Acti
         );
 
         // 1. Verify both Replicator and Aesop cards carry `data-block-id`
-        expect(document.querySelector('[data-block-id="set_callout_1"]')).toBeInTheDocument();
+        await waitFor(() => {
+            expect(document.querySelector('[data-block-id="set_callout_1"]')).toBeInTheDocument();
+        });
         expect(document.querySelector('[data-block-id="rep_hero_1"]')).toBeInTheDocument();
         expect(document.querySelector('[data-block-id="rep_callout_2"]')).toBeInTheDocument();
 

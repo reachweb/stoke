@@ -11,7 +11,8 @@ use serde_json::Value;
 
 use crate::schema::blueprint::{
     Blueprint, BlueprintError, BlueprintFieldEntry, FieldDefinition, FieldType, MAX_IMPORT_DEPTH,
-    MAX_NESTING_DEPTH, ValidationRule, is_valid_phone_number, is_valid_wall_clock_time,
+    MAX_NESTING_DEPTH, ResolvedField, ValidationRule, is_valid_phone_number,
+    is_valid_wall_clock_time,
 };
 use crate::schema::condition::ConditionContext;
 use crate::schema::field_value::{AesopNode, FieldValue, RESERVED_REPLICATOR_KEYS};
@@ -115,6 +116,8 @@ pub struct ValidationContext<'a> {
     pub strict: bool,
     /// When `false` (default), undeclared keys in root/group/block objects emit `unknown_field` errors.
     pub allow_unknown_fields: bool,
+    /// Optional pre-resolved blueprint & block field cache from [`crate::store::ContentGraph`].
+    pub resolved_blueprints: Option<&'a HashMap<String, Arc<Vec<ResolvedField>>>>,
 }
 
 impl<'a> ValidationContext<'a> {
@@ -135,7 +138,18 @@ impl<'a> ValidationContext<'a> {
             referential: None,
             strict: false,
             allow_unknown_fields: false,
+            resolved_blueprints: None,
         }
+    }
+
+    /// Supplies a pre-resolved blueprint/block cache to avoid re-resolving block schemas per item.
+    #[must_use]
+    pub const fn with_resolved_blueprints(
+        mut self,
+        resolved_blueprints: &'a HashMap<String, Arc<Vec<ResolvedField>>>,
+    ) -> Self {
+        self.resolved_blueprints = Some(resolved_blueprints);
+        self
     }
 
     /// Sets the workspace-relative POSIX file path recorded on diagnostics.
@@ -1646,17 +1660,28 @@ fn validate_replicator_field(
             continue;
         };
 
-        let resolved = match block_bp.resolve_fields(ctx.fieldsets, ctx.blocks) {
-            Ok(fields) => fields,
-            Err(err) => {
-                diagnostics.push(schema_error(
-                    &ctx.file,
-                    Some(item_path),
-                    &err.to_string(),
-                    format!("Block '{}' schema resolution failed: {err}", block.block_type),
-                    "Fix the block schema definition and retry.".to_owned(),
-                ));
-                continue;
+        let cached_resolved = ctx
+            .resolved_blueprints
+            .and_then(|map| map.get(&block_bp.key()));
+        let owned_resolved;
+        let resolved: &[ResolvedField] = if let Some(cached) = cached_resolved {
+            cached.as_slice()
+        } else {
+            match block_bp.resolve_fields(ctx.fieldsets, ctx.blocks) {
+                Ok(fields) => {
+                    owned_resolved = fields;
+                    owned_resolved.as_slice()
+                }
+                Err(err) => {
+                    diagnostics.push(schema_error(
+                        &ctx.file,
+                        Some(item_path),
+                        &err.to_string(),
+                        format!("Block '{}' schema resolution failed: {err}", block.block_type),
+                        "Fix the block schema definition and retry.".to_owned(),
+                    ));
+                    continue;
+                }
             }
         };
 
@@ -1666,7 +1691,7 @@ fn validate_replicator_field(
         };
 
         let mut declared = HashSet::with_capacity(resolved.len());
-        for rf in &resolved {
+        for rf in resolved {
             declared.insert(rf.field.handle.as_str());
             let child_path = join_field_path(&item_path, &rf.field.handle);
             validate_value_at_depth(
@@ -1809,17 +1834,28 @@ fn validate_aesop_field(
                     continue;
                 };
 
-                let resolved = match block_bp.resolve_fields(ctx.fieldsets, ctx.blocks) {
-                    Ok(fields) => fields,
-                    Err(err) => {
-                        diagnostics.push(schema_error(
-                            &ctx.file,
-                            Some(item_path),
-                            &err.to_string(),
-                            format!("Aesop set '{block_type}' schema resolution failed: {err}"),
-                            "Fix the block schema definition and retry.".to_owned(),
-                        ));
-                        continue;
+                let cached_resolved = ctx
+                    .resolved_blueprints
+                    .and_then(|map| map.get(&block_bp.key()));
+                let owned_resolved;
+                let resolved: &[ResolvedField] = if let Some(cached) = cached_resolved {
+                    cached.as_slice()
+                } else {
+                    match block_bp.resolve_fields(ctx.fieldsets, ctx.blocks) {
+                        Ok(fields) => {
+                            owned_resolved = fields;
+                            owned_resolved.as_slice()
+                        }
+                        Err(err) => {
+                            diagnostics.push(schema_error(
+                                &ctx.file,
+                                Some(item_path),
+                                &err.to_string(),
+                                format!("Aesop set '{block_type}' schema resolution failed: {err}"),
+                                "Fix the block schema definition and retry.".to_owned(),
+                            ));
+                            continue;
+                        }
                     }
                 };
 
@@ -1830,7 +1866,7 @@ fn validate_aesop_field(
                 };
 
                 let mut declared = HashSet::with_capacity(resolved.len());
-                for rf in &resolved {
+                for rf in resolved {
                     declared.insert(rf.field.handle.as_str());
                     let child_path = join_field_path(&values_path, &rf.field.handle);
                     validate_value_at_depth(

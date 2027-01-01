@@ -522,9 +522,9 @@ pub async fn search(
     let mut assets = Vec::new();
     if !query_lower.is_empty()
         && can_assets
-        && let Ok(all_assets) = state.media_service.list_folder("", true).await
+        && let Ok((all_assets, _)) = state.cached_asset_catalog().await
     {
-        for item in all_assets {
+        for item in all_assets.iter() {
             if assets.len() >= MAX_ASSET_HITS {
                 break;
             }
@@ -569,7 +569,7 @@ pub async fn search(
                         url::form_urlencoded::byte_serialize(item.path.as_bytes())
                             .collect::<String>()
                     ),
-                    path: item.path,
+                    path: item.path.clone(),
                     filename,
                     dimensions,
                     size_label,

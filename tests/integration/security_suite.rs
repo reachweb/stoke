@@ -4469,6 +4469,19 @@ async fn sec08_sec09_cp_no_store_origin_guard_and_dashboard_nav_search_ai_rbac()
             .await;
         ok_orig.assert_ok();
 
+        // Non-Inertia CP mutation group (`/cp/preview/session`) MUST also enforce `CpOriginGuard`.
+        let non_inertia_xorig = app
+            .post("/cp/preview/session")
+            .with_cookies_from(&login_resp)
+            .header("x-csrf-token", &csrf_token)
+            .header("host", "localhost:8000")
+            .header("origin", "https://evil.attacker.test")
+            .header("accept", "application/json")
+            .json(json!({ "collection": "articles", "site": "default" }))
+            .await;
+        non_inertia_xorig.assert_forbidden();
+        assert_eq!(non_inertia_xorig.json()["error"], "cross_origin_forbidden");
+
         // 3. SEC-09: `GET /cp` for `pages_user` MUST NOT leak `articles` entries/drafts/reviews,
         //    git repo info, or asset counts; and a `blueprints.manage`-only user MUST NOT see any
         //    entry titles or reviews on `GET /cp`.

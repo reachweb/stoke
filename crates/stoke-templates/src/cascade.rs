@@ -25,8 +25,8 @@
 //!    query parameters scoped exclusively under `request.query` (never able to clobber top-level
 //!    CMS keys, while preventing an entry field named `request` from shadowing `request`).
 
-use std::collections::{BTreeSet, HashSet};
-use std::sync::Arc;
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::sync::{Arc, LazyLock, OnceLock, RwLock};
 
 use chrono::{DateTime, Utc};
 use indexmap::IndexMap;
@@ -181,6 +181,359 @@ pub struct ResolvedNavNode {
     pub children: Vec<ResolvedNavNode>,
 }
 
+/// Maximum cached `(graph_instance, generation, site)` base-cascade entries kept in memory.
+const MAX_BASE_CASCADE_CACHE_ENTRIES: usize = 256;
+
+struct CachedBaseCascade {
+    json_vars: IndexMap<String, Value>,
+    minijinja_vars: OnceLock<IndexMap<String, minijinja::Value>>,
+}
+
+type BaseCascadeCacheKey = (u64, u64, String);
+
+static BASE_CASCADE_CACHE: LazyLock<RwLock<HashMap<BaseCascadeCacheKey, Arc<CachedBaseCascade>>>> =
+    LazyLock::new(|| RwLock::new(HashMap::new()));
+
+fn build_site_base_cascade(graph: &ContentGraph, site: &SiteConfig) -> CachedBaseCascade {
+    let mut variables: IndexMap<String, Value> = IndexMap::new();
+    let config_val = build_config_value(graph);
+    let mut site_obj = build_site_object(site);
+    variables.insert("config".to_owned(), config_val);
+    variables.insert("site".to_owned(), Value::Object(site_obj.clone()));
+
+    let global_chain = graph.global_fallback_chain(&site.handle);
+    let globals_by_handle = collect_merged_globals(graph, &global_chain);
+    let mut globals_obj = Map::new();
+    for (handle, fields) in &globals_by_handle {
+        globals_obj.insert(handle.clone(), Value::Object(fields.clone()));
+    }
+    variables.insert("globals".to_owned(), Value::Object(globals_obj));
+
+    for (handle, fields) in &globals_by_handle {
+        if handle == "site" {
+            continue;
+        }
+        promote_json_map(&mut variables, fields);
+    }
+    if let Some(site_global) = globals_by_handle.get("site") {
+        promote_json_map(&mut variables, site_global);
+        for (k, v) in site_global {
+            if PROTECTED_SITE_CONFIG_KEYS.contains(&k.as_str()) {
+                continue;
+            }
+            site_obj.insert(k.clone(), v.clone());
+        }
+        variables.insert("site".to_owned(), Value::Object(site_obj));
+    }
+
+    CachedBaseCascade {
+        json_vars: variables,
+        minijinja_vars: OnceLock::new(),
+    }
+}
+
+fn cached_site_base_cascade(graph: &ContentGraph, site: &SiteConfig) -> Arc<CachedBaseCascade> {
+    // Only reuse/populate the process-global cache when `site` matches `graph.config`'s
+    // authoritative `SiteConfig` for `site.handle`; custom/overridden `SiteConfig` instances are
+    // assembled uncached so callers never receive stale `site` fields.
+    if graph.config.site(&site.handle) != Some(site) {
+        return Arc::new(build_site_base_cascade(graph, site));
+    }
+
+    let key = (graph.instance_id(), graph.generation, site.handle.clone());
+    if let Ok(guard) = BASE_CASCADE_CACHE.read()
+        && let Some(hit) = guard.get(&key)
+    {
+        return Arc::clone(hit);
+    }
+
+    let entry = Arc::new(build_site_base_cascade(graph, site));
+    if let Ok(mut guard) = BASE_CASCADE_CACHE.write() {
+        if guard.len() >= MAX_BASE_CASCADE_CACHE_ENTRIES {
+            guard.clear();
+        }
+        guard.insert(key, Arc::clone(&entry));
+    }
+    entry
+}
+
+trait CascadeVariableSink {
+    fn insert_json(&mut self, key: String, val: Value);
+    fn insert_str(&mut self, key: String, val: &str);
+    fn insert_string(&mut self, key: String, val: String);
+    fn insert_nav_obj(&mut self, nav_obj: Map<String, Value>);
+    fn insert_empty_ancestors(&mut self);
+    fn insert_string_map(&mut self, key: String, map: &IndexMap<String, String>);
+    fn insert_request(
+        &mut self,
+        host: String,
+        path: String,
+        matched_path: &str,
+        query: IndexMap<String, String>,
+    );
+}
+
+impl CascadeVariableSink for IndexMap<String, Value> {
+    fn insert_json(&mut self, key: String, val: Value) {
+        self.insert(key, val);
+    }
+
+    fn insert_str(&mut self, key: String, val: &str) {
+        self.insert(key, Value::String(val.to_owned()));
+    }
+
+    fn insert_string(&mut self, key: String, val: String) {
+        self.insert(key, Value::String(val));
+    }
+
+    fn insert_nav_obj(&mut self, nav_obj: Map<String, Value>) {
+        self.insert("nav".to_owned(), Value::Object(nav_obj.clone()));
+        self.insert("navs".to_owned(), Value::Object(nav_obj));
+    }
+
+    fn insert_empty_ancestors(&mut self) {
+        self.insert("ancestors".to_owned(), Value::Array(Vec::new()));
+    }
+
+    fn insert_string_map(&mut self, key: String, map: &IndexMap<String, String>) {
+        let obj: Map<String, Value> = map
+            .iter()
+            .map(|(k, v)| (k.clone(), Value::String(v.clone())))
+            .collect();
+        self.insert(key, Value::Object(obj));
+    }
+
+    fn insert_request(
+        &mut self,
+        host: String,
+        path: String,
+        matched_path: &str,
+        query: IndexMap<String, String>,
+    ) {
+        let query_obj: Map<String, Value> = query
+            .into_iter()
+            .map(|(k, v)| (k, Value::String(v)))
+            .collect();
+        let mut request_obj = Map::new();
+        request_obj.insert("host".to_owned(), Value::String(host));
+        request_obj.insert("path".to_owned(), Value::String(path));
+        request_obj.insert(
+            "matched_path".to_owned(),
+            Value::String(matched_path.to_owned()),
+        );
+        request_obj.insert("query".to_owned(), Value::Object(query_obj));
+        self.insert("request".to_owned(), Value::Object(request_obj));
+    }
+}
+
+impl CascadeVariableSink for IndexMap<String, minijinja::Value> {
+    fn insert_json(&mut self, key: String, val: Value) {
+        self.insert(key, minijinja::Value::from_serialize(&val));
+    }
+
+    fn insert_str(&mut self, key: String, val: &str) {
+        self.insert(key, minijinja::Value::from(val));
+    }
+
+    fn insert_string(&mut self, key: String, val: String) {
+        self.insert(key, minijinja::Value::from(val));
+    }
+
+    fn insert_nav_obj(&mut self, nav_obj: Map<String, Value>) {
+        let nav_val = minijinja::Value::from_serialize(&nav_obj);
+        self.insert("nav".to_owned(), nav_val.clone());
+        self.insert("navs".to_owned(), nav_val);
+    }
+
+    fn insert_empty_ancestors(&mut self) {
+        self.insert(
+            "ancestors".to_owned(),
+            minijinja::Value::from(Vec::<minijinja::Value>::new()),
+        );
+    }
+
+    fn insert_string_map(&mut self, key: String, map: &IndexMap<String, String>) {
+        let val = minijinja::Value::from_iter(
+            map.iter()
+                .map(|(k, v)| (k.clone(), minijinja::Value::from(v.as_str()))),
+        );
+        self.insert(key, val);
+    }
+
+    fn insert_request(
+        &mut self,
+        host: String,
+        path: String,
+        matched_path: &str,
+        query: IndexMap<String, String>,
+    ) {
+        let query_val = minijinja::Value::from_iter(
+            query
+                .into_iter()
+                .map(|(k, v)| (k, minijinja::Value::from(v))),
+        );
+        let request_val = minijinja::Value::from_iter([
+            ("host".to_owned(), minijinja::Value::from(host)),
+            ("path".to_owned(), minijinja::Value::from(path)),
+            ("matched_path".to_owned(), minijinja::Value::from(matched_path)),
+            ("query".to_owned(), query_val),
+        ]);
+        self.insert("request".to_owned(), request_val);
+    }
+}
+
+/// Shared assembly of Layers 3 (`nav`/`navs`), 4 (`collection`/`taxonomy`/`term`/`Custom`),
+/// 5 (`ancestors` + promoted ancestor fields), and 7 (`request`) so JSON and direct-MiniJinja
+/// cascade paths stay strictly identical in precedence and security rules.
+fn populate_layers_3_4_5_and_7<S: CascadeVariableSink>(
+    sink: &mut S,
+    augmenter: &Augmenter<'_>,
+    resolved: &RouteMatch,
+    request: &CascadeRequest,
+    include_drafts: bool,
+    now: DateTime<Utc>,
+) {
+    let graph = augmenter.graph;
+    let site = resolved.site();
+    let site_chain = graph.resolve_site_fallback_chain(&site.handle);
+
+    // Layer 3: `nav` handles (with site fallback inheritance and active-trail flags).
+    let nav_obj = collect_resolved_navs(
+        graph,
+        &site_chain,
+        site,
+        resolved.matched_path(),
+        include_drafts,
+        now,
+    );
+    sink.insert_nav_obj(nav_obj);
+
+    // Layer 4: Collection / Taxonomy / Custom route defaults.
+    sink.insert_str("template".to_owned(), resolved.template());
+
+    match resolved {
+        RouteMatch::Entry {
+            collection: Some(col),
+            ..
+        }
+        | RouteMatch::CollectionArchive {
+            collection: col, ..
+        } => {
+            sink.insert_json("collection".to_owned(), build_collection_value(col));
+            if let Some(layout) = col
+                .layout
+                .as_deref()
+                .and_then(normalize_safe_template_path)
+            {
+                sink.insert_string("layout".to_owned(), layout);
+            }
+        }
+        RouteMatch::TaxonomyIndex { taxonomy, .. } => {
+            sink.insert_json("taxonomy".to_owned(), build_taxonomy_value(taxonomy));
+            if let Some(layout) = taxonomy
+                .layout
+                .as_deref()
+                .and_then(normalize_safe_template_path)
+            {
+                sink.insert_string("layout".to_owned(), layout);
+            }
+        }
+        RouteMatch::TaxonomyTerm { taxonomy, term, .. } => {
+            sink.insert_json("taxonomy".to_owned(), build_taxonomy_value(taxonomy));
+            if let Some(layout) = taxonomy
+                .layout
+                .as_deref()
+                .and_then(normalize_safe_template_path)
+            {
+                sink.insert_string("layout".to_owned(), layout);
+            }
+            let term_val = build_term_value(Some(graph), Some(&site.handle), term);
+            sink.insert_json("term".to_owned(), term_val);
+            let mut promoted_term: IndexMap<String, Value> = IndexMap::new();
+            promote_term_fields(&mut promoted_term, graph, &site.handle, term);
+            for (k, v) in promoted_term {
+                sink.insert_json(k, v);
+            }
+        }
+        RouteMatch::Custom { route, params, .. } => {
+            let mut promoted: IndexMap<String, Value> = IndexMap::new();
+            let route_data: Map<String, Value> = route
+                .data
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect();
+            promote_json_map(&mut promoted, &route_data);
+            for (k, v) in promoted {
+                sink.insert_json(k, v);
+            }
+            sink.insert_string_map("route_params".to_owned(), params);
+        }
+        RouteMatch::Entry {
+            collection: None, ..
+        }
+        | RouteMatch::NotFound { .. } => {}
+    }
+
+    // Layer 5: Ancestor tree entries (fast path when non-structured / root page).
+    if let RouteMatch::Entry { entry, .. } = resolved {
+        let ancestor_entries = collect_ancestor_entries(graph, entry, include_drafts, now);
+        if ancestor_entries.is_empty() {
+            sink.insert_empty_ancestors();
+        } else {
+            let visibility = CascadeVisibility {
+                graph,
+                include_drafts,
+                now,
+            };
+            let effective_augmenter = if include_drafts {
+                augmenter.clone()
+            } else {
+                augmenter.clone().with_published_as_of(now)
+            };
+            let ancestor_augmenter =
+                effective_augmenter.with_max_depth(augmenter.max_depth.min(1));
+            let mut ancestor_values = Vec::with_capacity(ancestor_entries.len());
+            let mut promoted_ancestors: IndexMap<String, Value> = IndexMap::new();
+
+            for ancestor in &ancestor_entries {
+                let ancestor_aug = ancestor_augmenter.augment_for_site(ancestor, &site.handle);
+                let ancestor_summary = ancestor_augmenter.entry_summary(ancestor, false);
+                ancestor_values.push(build_ancestor_value(
+                    ancestor,
+                    &ancestor_summary,
+                    &ancestor_aug,
+                    Some(&visibility),
+                ));
+                for (k, v) in &ancestor_aug.fields {
+                    if is_protected_namespace_key(k)
+                        || is_ancestor_non_inherited_key(k)
+                        || matches!(v, AugmentedValue::Null)
+                    {
+                        continue;
+                    }
+                    let json_val = augmented_value_to_json_filtered(v, Some(&visibility));
+                    if json_val.is_null() {
+                        continue;
+                    }
+                    promote_safe_field(&mut promoted_ancestors, k, json_val);
+                }
+            }
+            for (k, v) in promoted_ancestors {
+                sink.insert_json(k, v);
+            }
+            sink.insert_json("ancestors".to_owned(), Value::Array(ancestor_values));
+        }
+    }
+
+    // Layer 7: `request` query params (sanitized, scoped under `request`).
+    sink.insert_request(
+        normalize_host(&request.host),
+        normalize_request_path(&request.path),
+        resolved.matched_path(),
+        request.sanitized_query_params(),
+    );
+}
+
 /// Assembled template rendering context produced by [`DataCascade::assemble`].
 #[derive(Debug, Clone)]
 pub struct DataCascade {
@@ -248,6 +601,35 @@ impl DataCascade {
         Self::assemble_internal(augmenter, resolved, request, include_drafts, now, false)
     }
 
+    /// Assembles Layers 1–5 and Layer 7 directly into a MiniJinja variable map, reusing the
+    /// generation-cached Layer 1–2 (`config`, `site`, `globals`) `minijinja::Value` map so hot
+    /// SSR renders, static exports, and link checks skip repeated JSON serialization and
+    /// `serde_json::Value -> minijinja::Value` conversion of immutable site globals.
+    #[must_use]
+    pub fn assemble_lazy_minijinja_base_with_options(
+        augmenter: &Augmenter<'_>,
+        resolved: &RouteMatch,
+        request: &CascadeRequest,
+        include_drafts: bool,
+        now: DateTime<Utc>,
+    ) -> IndexMap<String, minijinja::Value> {
+        // Layers 1–2: clone cached MiniJinja values (O(K) cheap ref-count bumps).
+        let cached_base = cached_site_base_cascade(augmenter.graph, resolved.site());
+        let mut variables: IndexMap<String, minijinja::Value> = cached_base
+            .minijinja_vars
+            .get_or_init(|| {
+                cached_base
+                    .json_vars
+                    .iter()
+                    .map(|(k, v)| (k.clone(), minijinja::Value::from_serialize(v)))
+                    .collect()
+            })
+            .clone();
+
+        populate_layers_3_4_5_and_7(&mut variables, augmenter, resolved, request, include_drafts, now);
+        variables
+    }
+
     fn assemble_internal(
         augmenter: &Augmenter<'_>,
         resolved: &RouteMatch,
@@ -258,129 +640,19 @@ impl DataCascade {
     ) -> Self {
         let graph = augmenter.graph;
         let site = resolved.site();
-        let site_chain = graph.resolve_site_fallback_chain(&site.handle);
-        let mut variables: IndexMap<String, Value> = IndexMap::new();
 
-        // ---------------------------------------------------------------------
-        // Layer 1: `config` / `site`
-        // ---------------------------------------------------------------------
-        let config_val = build_config_value(graph);
-        let mut site_obj = build_site_object(site);
-        variables.insert("config".to_owned(), config_val);
-        variables.insert("site".to_owned(), Value::Object(site_obj.clone()));
+        // Layers 1–2: reuse generation-cached `config`, `site`, `globals`, and promoted globals.
+        let cached_base = cached_site_base_cascade(graph, site);
+        let mut variables: IndexMap<String, Value> = cached_base.json_vars.clone();
 
-        // ---------------------------------------------------------------------
-        // Layer 2: `globals` (with site fallback + default-site inheritance)
-        // ---------------------------------------------------------------------
-        let global_chain = graph.global_fallback_chain(&site.handle);
-        let globals_by_handle = collect_merged_globals(graph, &global_chain);
-        let mut globals_obj = Map::new();
-        for (handle, fields) in &globals_by_handle {
-            globals_obj.insert(handle.clone(), Value::Object(fields.clone()));
-        }
-        variables.insert("globals".to_owned(), Value::Object(globals_obj));
+        // Layers 3, 4, 5, and 7 (shared with `assemble_lazy_minijinja_base_with_options`).
+        populate_layers_3_4_5_and_7(&mut variables, augmenter, resolved, request, include_drafts, now);
 
-        // Promote global fields to top-level (non-"site" globals in sorted order, then "site"
-        // global last so `site.yaml` wins among globals if keys overlap).
-        for (handle, fields) in &globals_by_handle {
-            if handle == "site" {
-                continue;
-            }
-            promote_json_map(&mut variables, fields);
-        }
-        if let Some(site_global) = globals_by_handle.get("site") {
-            promote_json_map(&mut variables, site_global);
-            for (k, v) in site_global {
-                if PROTECTED_SITE_CONFIG_KEYS.contains(&k.as_str()) {
-                    continue;
-                }
-                site_obj.insert(k.clone(), v.clone());
-            }
-            variables.insert("site".to_owned(), Value::Object(site_obj));
-        }
-
-        // ---------------------------------------------------------------------
-        // Layer 3: `nav` handles (with site fallback inheritance)
-        // ---------------------------------------------------------------------
-        let nav_obj = collect_resolved_navs(
-            graph,
-            &site_chain,
-            site,
-            resolved.matched_path(),
-            include_drafts,
-            now,
-        );
-        variables.insert("nav".to_owned(), Value::Object(nav_obj.clone()));
-        variables.insert("navs".to_owned(), Value::Object(nav_obj));
-
-        // ---------------------------------------------------------------------
-        // Layer 4: Collection / Taxonomy / Custom route defaults
-        // ---------------------------------------------------------------------
-        variables.insert(
-            "template".to_owned(),
-            Value::String(resolved.template().to_owned()),
-        );
-
-        match resolved {
-            RouteMatch::Entry {
-                collection: Some(col),
-                ..
-            }
-            | RouteMatch::CollectionArchive {
-                collection: col, ..
-            } => {
-                variables.insert("collection".to_owned(), build_collection_value(col));
-                if let Some(layout) = col
-                    .layout
-                    .as_deref()
-                    .and_then(normalize_safe_template_path)
-                {
-                    variables.insert("layout".to_owned(), Value::String(layout));
-                }
-            }
-            RouteMatch::TaxonomyIndex { taxonomy, .. } => {
-                variables.insert("taxonomy".to_owned(), build_taxonomy_value(taxonomy));
-                if let Some(layout) = taxonomy
-                    .layout
-                    .as_deref()
-                    .and_then(normalize_safe_template_path)
-                {
-                    variables.insert("layout".to_owned(), Value::String(layout));
-                }
-            }
-            RouteMatch::TaxonomyTerm { taxonomy, term, .. } => {
-                variables.insert("taxonomy".to_owned(), build_taxonomy_value(taxonomy));
-                if let Some(layout) = taxonomy
-                    .layout
-                    .as_deref()
-                    .and_then(normalize_safe_template_path)
-                {
-                    variables.insert("layout".to_owned(), Value::String(layout));
-                }
-                let term_val = build_term_value(Some(graph), Some(&site.handle), term);
-                variables.insert("term".to_owned(), term_val);
-                promote_term_fields(&mut variables, graph, &site.handle, term);
-            }
-            RouteMatch::Custom { route, params, .. } => {
-                promote_json_map(&mut variables, &route.data.iter().map(|(k, v)| (k.clone(), v.clone())).collect());
-                let params_map: Map<String, Value> = params
-                    .iter()
-                    .map(|(k, v)| (k.clone(), Value::String(v.clone())))
-                    .collect();
-                variables.insert("route_params".to_owned(), Value::Object(params_map));
-            }
-            RouteMatch::Entry {
-                collection: None, ..
-            }
-            | RouteMatch::NotFound { .. } => {}
-        }
-
-        // ---------------------------------------------------------------------
-        // Layer 5 & Layer 6: Ancestor tree entries + Augmented `entry`
-        // ---------------------------------------------------------------------
-        if let RouteMatch::Entry { entry, .. } = resolved {
-            // Layer 5: Ancestor tree entries (root -> direct parent) using shallow depth
-            // to avoid exponential transitive relation hydration on deep page trees.
+        // Layer 6: Augmented `entry` (skipped when caller pairs base cascade with `LazyEntry`).
+        // Notice Layer 7 (`request`) is a protected namespace key so Layer 6 never overwrites it.
+        if include_entry_layer
+            && let RouteMatch::Entry { entry, .. } = resolved
+        {
             let visibility = CascadeVisibility {
                 graph,
                 include_drafts,
@@ -391,96 +663,32 @@ impl DataCascade {
             } else {
                 augmenter.clone().with_published_as_of(now)
             };
-            let ancestor_entries = collect_ancestor_entries(graph, entry, include_drafts, now);
-            let ancestor_augmenter = effective_augmenter
-                .clone()
-                .with_max_depth(effective_augmenter.max_depth.min(1));
-            let mut ancestor_values = Vec::with_capacity(ancestor_entries.len());
+            let augmented = effective_augmenter.augment_for_site(entry, &site.handle);
+            let raw_map = build_resolved_raw_entry_map(graph, entry, &augmented);
+            let entry_val = build_augmented_entry_value(
+                entry.uri.as_deref(),
+                &augmented,
+                Some(raw_map),
+                Some(&visibility),
+            );
+            variables.insert("entry".to_owned(), entry_val);
 
-            for ancestor in &ancestor_entries {
-                let ancestor_aug = ancestor_augmenter.augment_for_site(ancestor, &site.handle);
-                let ancestor_summary = ancestor_augmenter.entry_summary(ancestor, false);
-                ancestor_values.push(build_ancestor_value(
-                    ancestor,
-                    &ancestor_summary,
-                    &ancestor_aug,
-                    Some(&visibility),
-                ));
-
-                // Promote non-null ancestor fields in root -> direct-parent order so closer
-                // ancestors override further ancestors and global/collection defaults.
-                for (k, v) in &ancestor_aug.fields {
-                    if is_protected_namespace_key(k)
-                        || is_ancestor_non_inherited_key(k)
-                        || matches!(v, AugmentedValue::Null)
-                    {
-                        continue;
-                    }
-                    let json_val = augmented_value_to_json_filtered(v, Some(&visibility));
-                    if json_val.is_null() {
-                        continue;
-                    }
-                    promote_safe_field(&mut variables, k, json_val);
+            for (k, aug_val) in &augmented.fields {
+                if is_protected_namespace_key(k) {
+                    continue;
                 }
-            }
-            variables.insert("ancestors".to_owned(), Value::Array(ancestor_values));
-
-            // Layer 6: Augmented `entry` (skipped when caller pairs base cascade with `LazyEntry`).
-            if include_entry_layer {
-                let augmented = effective_augmenter.augment_for_site(entry, &site.handle);
-                let raw_map = build_resolved_raw_entry_map(graph, entry, &augmented);
-                let entry_val = build_augmented_entry_value(
-                    entry.uri.as_deref(),
-                    &augmented,
-                    Some(raw_map),
-                    Some(&visibility),
+                if matches!(aug_val, AugmentedValue::Null) && !entry.data.contains_key(k) {
+                    continue;
+                }
+                promote_safe_field(
+                    &mut variables,
+                    k,
+                    augmented_value_to_json_filtered(aug_val, Some(&visibility)),
                 );
-                variables.insert("entry".to_owned(), entry_val);
-
-                // Promote augmented entry fields to top-level (overriding globals, collection
-                // defaults, and ancestor values). Skip `AugmentedValue::Null` unless explicitly
-                // present in `entry.data` so unset optional blueprint fields preserve inherited
-                // cascade defaults.
-                for (k, aug_val) in &augmented.fields {
-                    if is_protected_namespace_key(k) {
-                        continue;
-                    }
-                    if matches!(aug_val, AugmentedValue::Null) && !entry.data.contains_key(k) {
-                        continue;
-                    }
-                    promote_safe_field(
-                        &mut variables,
-                        k,
-                        augmented_value_to_json_filtered(aug_val, Some(&visibility)),
-                    );
-                }
-
-                // Promote core entry metadata to top-level.
-                promote_core_entry_metadata(&mut variables, entry, &augmented);
             }
+
+            promote_core_entry_metadata(&mut variables, entry, &augmented);
         }
-
-        // ---------------------------------------------------------------------
-        // Layer 7: `request` query params (sanitized, scoped under `request`)
-        // ---------------------------------------------------------------------
-        let sanitized_query = request.sanitized_query_params();
-        let query_obj: Map<String, Value> = sanitized_query
-            .into_iter()
-            .map(|(k, v)| (k, Value::String(v)))
-            .collect();
-
-        let mut request_obj = Map::new();
-        request_obj.insert("host".to_owned(), Value::String(normalize_host(&request.host)));
-        request_obj.insert(
-            "path".to_owned(),
-            Value::String(normalize_request_path(&request.path)),
-        );
-        request_obj.insert(
-            "matched_path".to_owned(),
-            Value::String(resolved.matched_path().to_owned()),
-        );
-        request_obj.insert("query".to_owned(), Value::Object(query_obj));
-        variables.insert("request".to_owned(), Value::Object(request_obj));
 
         Self {
             variables,
@@ -2384,5 +2592,56 @@ tree:
         let fr_nav = fr_cascade.get("nav").unwrap()["main"].as_array().unwrap();
         assert_eq!(fr_nav[1]["entry_id"], "g_tavli_el");
         assert_eq!(fr_nav[1]["url"], "/fr/games/tavli");
+    }
+
+    #[tokio::test]
+    async fn lazy_minijinja_base_matches_json_base_and_custom_site_bypasses_cache() {
+        let dir = TempDir::new().unwrap();
+        let config = StokeConfig::default();
+        write_file(
+            dir.path(),
+            "content/collections/pages/collection.yaml",
+            "title: Pages\nroute: /{slug}\nlayout: layouts/main.html\n",
+        );
+        write_file(
+            dir.path(),
+            "content/collections/pages/about.md",
+            "---\nid: p_about\ntitle: About\nslug: about\nstatus: published\n---\nHello\n",
+        );
+        write_file(
+            dir.path(),
+            "content/globals/default/site.yaml",
+            "tagline: Fieldnotes Journal\n",
+        );
+
+        let graph = ContentGraph::build(dir.path(), config).await.unwrap();
+        let now = Utc.with_ymd_and_hms(2026, 12, 1, 0, 0, 0).unwrap();
+        let resolved = SiteRouter::resolve_at(&graph, "example.com", "/about", false, now);
+        let req = CascadeRequest::from_uri("example.com", "/about?ref=nav");
+        let aug = Augmenter::new(&graph);
+
+        let json_base =
+            DataCascade::assemble_lazy_base_with_options(&aug, &resolved, &req, false, now);
+        let mj_base = DataCascade::assemble_lazy_minijinja_base_with_options(
+            &aug, &resolved, &req, false, now,
+        );
+
+        let json_keys: Vec<&String> = json_base.variables().keys().collect();
+        let mj_keys: Vec<&String> = mj_base.keys().collect();
+        assert_eq!(json_keys, mj_keys);
+        for (k, json_v) in json_base.variables() {
+            let mj_as_json = serde_json::to_value(&mj_base[k]).unwrap();
+            assert_eq!(&mj_as_json, json_v, "cascade mismatch on key '{k}'");
+        }
+
+        // Passing a custom SiteConfig sharing an existing handle must bypass `BASE_CASCADE_CACHE`.
+        let mut custom_site = graph.config.default_site().unwrap().clone();
+        custom_site.name = "Overridden Site Name".to_owned();
+        let entry = graph.entry("p_about").unwrap();
+        let custom_cascade = DataCascade::assemble_for_entry(&graph, &custom_site, entry, &req);
+        assert_eq!(
+            custom_cascade.get("site").unwrap()["name"],
+            "Overridden Site Name"
+        );
     }
 }

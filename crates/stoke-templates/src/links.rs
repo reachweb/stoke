@@ -11,21 +11,21 @@
 //!   is accepted for decorative images)
 
 use std::cell::RefCell;
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 
 use chrono::{DateTime, Utc};
 use html5ever::tendril::StrTendril;
 use html5ever::tokenizer::{
     BufferQueue, TagKind, Token, TokenSink, TokenSinkResult, Tokenizer, TokenizerOpts,
 };
-use indexmap::IndexMap;
 use minijinja::Value as MiniJinjaValue;
 use serde::{Deserialize, Serialize};
 use stoke_core::augment::Augmenter;
 use stoke_core::config::SiteConfig;
 use stoke_core::models::{CollectionConfig, TaxonomyConfig, Term};
+use stoke_core::parallel::map_in_parallel;
 use stoke_core::store::{ContentGraph, ContentStore, normalize_uri};
 use stoke_core::validation::{
     DiagnosticCategory, DiagnosticSeverity, ValidationDiagnostic, truncate_actual,
@@ -35,7 +35,7 @@ use url::Url;
 use crate::cascade::{CascadeRequest, DataCascade};
 use crate::engine::{RenderScope, TemplateEngine};
 use crate::lazy_entry::{LazyCascadeContext, LazyEntry};
-use crate::lint::{AssetChecker, FilesystemAssetChecker, path_to_posix};
+use crate::lint::{AssetChecker, FilesystemAssetChecker, MemoizedAssetChecker, path_to_posix};
 use crate::router::{RouteMatch, SiteRouter, is_entry_visible, normalize_host};
 use crate::vite::public_static_file_exists;
 
@@ -205,21 +205,51 @@ impl LinkChecker {
             .active_local_asset_root()
             .unwrap_or(&graph.config.storage.asset_root);
         let default_checker = FilesystemAssetChecker::new(root.join(local_asset_root));
-        let asset_checker: &dyn AssetChecker = media.unwrap_or(&default_checker);
+        let raw_checker: &dyn AssetChecker = media.unwrap_or(&default_checker);
+        let memoized_checker = MemoizedAssetChecker::new(raw_checker);
+        let asset_checker: &dyn AssetChecker = &memoized_checker;
         let public_dir = root.join("public");
         let now = options.effective_now();
 
         let disk_url_prefixes = collect_local_disk_url_prefixes(&graph);
         let routes = collect_target_routes(&graph, templates, active_router, options, now);
 
-        let mut checked_routes = 0usize;
-        let mut links_checked = 0usize;
-        let mut broken_links = Vec::new();
-        let mut broken_images = Vec::new();
-        let mut missing_alt_images = Vec::new();
-        let mut diagnostics = Vec::new();
+        let public_file_cache: RwLock<HashMap<String, bool>> = RwLock::new(HashMap::new());
+        let valid_target_cache: RwLock<HashMap<(String, String, String), bool>> =
+            RwLock::new(HashMap::new());
 
-        for route in routes {
+        let cached_public_exists = |uri: &str| -> bool {
+            if let Ok(guard) = public_file_cache.read()
+                && let Some(&exists) = guard.get(uri)
+            {
+                return exists;
+            }
+            let exists = public_static_file_exists(&public_dir, uri);
+            if let Ok(mut guard) = public_file_cache.write() {
+                guard.insert(uri.to_owned(), exists);
+            }
+            exists
+        };
+
+        struct RouteCheckOutcome {
+            checked: usize,
+            links_checked: usize,
+            broken_links: Vec<BrokenLink>,
+            broken_images: Vec<BrokenImage>,
+            missing_alt_images: Vec<MissingAltImage>,
+            diagnostics: Vec<ValidationDiagnostic>,
+        }
+
+        let per_route = map_in_parallel(&routes, |route| {
+            let mut outcome = RouteCheckOutcome {
+                checked: 0,
+                links_checked: 0,
+                broken_links: Vec::new(),
+                broken_images: Vec::new(),
+                missing_alt_images: Vec::new(),
+                diagnostics: Vec::new(),
+            };
+
             let route_match = active_router.resolve_request_with_engine_at(
                 &graph,
                 &route.host,
@@ -230,7 +260,7 @@ impl LinkChecker {
             );
 
             if route_match.is_not_found() {
-                continue;
+                return outcome;
             }
 
             let source_file = source_file_for_route_match(&route_match, &route.uri);
@@ -240,7 +270,7 @@ impl LinkChecker {
                 .find(|candidate| templates.has_template(candidate))
             else {
                 if matches!(route_match, RouteMatch::Entry { .. }) {
-                    diagnostics.push(ValidationDiagnostic {
+                    outcome.diagnostics.push(ValidationDiagnostic {
                         severity: DiagnosticSeverity::Error,
                         category: DiagnosticCategory::Template,
                         file: source_file,
@@ -263,7 +293,7 @@ impl LinkChecker {
                         ),
                     });
                 }
-                continue;
+                return outcome;
             };
 
             let cascade_req = CascadeRequest::from_uri(&route.host, &route.uri);
@@ -277,29 +307,13 @@ impl LinkChecker {
                 _ => None,
             };
 
-            let cascade = if lazy_entry.is_some() {
-                DataCascade::assemble_lazy_base_with_options(
-                    &augmenter,
-                    &route_match,
-                    &cascade_req,
-                    options.include_drafts,
-                    now,
-                )
-            } else {
-                DataCascade::assemble_with_options(
-                    &augmenter,
-                    &route_match,
-                    &cascade_req,
-                    options.include_drafts,
-                    now,
-                )
-            };
-
-            let base_vars: IndexMap<String, MiniJinjaValue> = cascade
-                .variables()
-                .iter()
-                .map(|(k, v)| (k.clone(), MiniJinjaValue::from_serialize(v)))
-                .collect();
+            let base_vars = DataCascade::assemble_lazy_minijinja_base_with_options(
+                &augmenter,
+                &route_match,
+                &cascade_req,
+                options.include_drafts,
+                now,
+            );
             let ctx = LazyCascadeContext::new(base_vars, lazy_entry);
             let scope = RenderScope::new(
                 Arc::clone(&graph),
@@ -310,7 +324,7 @@ impl LinkChecker {
             .with_now(now)
             .with_allow_vite_hmr(false);
 
-            checked_routes += 1;
+            outcome.checked = 1;
 
             let html = match templates.render_with_graph(
                 template,
@@ -330,8 +344,8 @@ impl LinkChecker {
                         }
                         diag.file = source_file.clone();
                     }
-                    diagnostics.push(diag);
-                    continue;
+                    outcome.diagnostics.push(diag);
+                    return outcome;
                 }
             };
 
@@ -346,25 +360,42 @@ impl LinkChecker {
                 else {
                     continue;
                 };
-                links_checked += 1;
+                outcome.links_checked += 1;
 
-                if !is_valid_internal_target(
-                    &graph,
-                    templates,
-                    active_router,
-                    asset_checker,
-                    &public_dir,
-                    site_cfg,
-                    &route.host,
-                    &resolved_uri,
-                    &disk_url_prefixes,
-                    options.include_drafts,
-                    now,
-                ) {
+                let cache_key = (
+                    site_cfg.handle.clone(),
+                    route.host.clone(),
+                    resolved_uri.clone(),
+                );
+                let target_valid = if let Ok(guard) = valid_target_cache.read()
+                    && let Some(&cached) = guard.get(&cache_key)
+                {
+                    cached
+                } else {
+                    let valid = is_valid_internal_target(
+                        &graph,
+                        templates,
+                        active_router,
+                        asset_checker,
+                        &public_dir,
+                        site_cfg,
+                        &route.host,
+                        &resolved_uri,
+                        &disk_url_prefixes,
+                        options.include_drafts,
+                        now,
+                    );
+                    if let Ok(mut guard) = valid_target_cache.write() {
+                        guard.insert(cache_key, valid);
+                    }
+                    valid
+                };
+
+                if !target_valid {
                     let reason = format!(
                         "Resolved path '{resolved_uri}' does not match any published route, built-in feed, or local asset."
                     );
-                    diagnostics.push(ValidationDiagnostic {
+                    outcome.diagnostics.push(ValidationDiagnostic {
                         severity: DiagnosticSeverity::Error,
                         category: DiagnosticCategory::Link,
                         file: source_file.clone(),
@@ -383,7 +414,7 @@ impl LinkChecker {
                             "Update the link target '{raw_href}' in '{source_file}' (or its template) to a valid published URI."
                         ),
                     });
-                    broken_links.push(BrokenLink {
+                    outcome.broken_links.push(BrokenLink {
                         source_uri: route.uri.clone(),
                         source_file: source_file.clone(),
                         site: site_cfg.handle.clone(),
@@ -396,141 +427,147 @@ impl LinkChecker {
 
             // Check every `<img ...>` for `alt` presence and local `src` existence.
             if options.check_images {
-            for img in extracted.images {
-                links_checked += 1;
-                let raw_src = img.src.as_deref().unwrap_or("").trim().to_owned();
+                for img in extracted.images {
+                    outcome.links_checked += 1;
+                    let raw_src = img.src.as_deref().unwrap_or("").trim().to_owned();
 
-                if !img.has_alt {
-                    let src_label = if raw_src.is_empty() {
-                        "<missing src>".to_owned()
-                    } else {
-                        raw_src.clone()
+                    if !img.has_alt {
+                        let src_label = if raw_src.is_empty() {
+                            "<missing src>".to_owned()
+                        } else {
+                            raw_src.clone()
+                        };
+                        outcome.diagnostics.push(ValidationDiagnostic {
+                            severity: DiagnosticSeverity::Warning,
+                            category: DiagnosticCategory::Link,
+                            file: source_file.clone(),
+                            field_path: Some(format!(
+                                "html.img[src=\"{}\"].alt",
+                                truncate_actual(&src_label)
+                            )),
+                            rule: "missing_image_alt".to_owned(),
+                            expected:
+                                "alt attribute on <img> element (use alt=\"\" for decorative images)"
+                                    .to_owned(),
+                            actual: truncate_actual(&format!("<img src=\"{src_label}\">")),
+                            message: format!(
+                                "Image '{}' on route '{}' is missing an 'alt' attribute.",
+                                truncate_actual(&src_label),
+                                route.uri
+                            ),
+                            fix_hint:
+                                "Add a descriptive alt=\"...\" attribute (or alt=\"\" if purely decorative) for accessibility."
+                                    .to_owned(),
+                        });
+                        outcome.missing_alt_images.push(MissingAltImage {
+                            source_uri: route.uri.clone(),
+                            source_file: source_file.clone(),
+                            site: site_cfg.handle.clone(),
+                            src: raw_src.clone(),
+                        });
+                    }
+
+                    if raw_src.is_empty() {
+                        let reason =
+                            "Image element has an empty or missing 'src' attribute.".to_owned();
+                        outcome.diagnostics.push(ValidationDiagnostic {
+                            severity: DiagnosticSeverity::Error,
+                            category: DiagnosticCategory::Link,
+                            file: source_file.clone(),
+                            field_path: Some("html.img.src".to_owned()),
+                            rule: "missing_local_image".to_owned(),
+                            expected:
+                                "Non-empty image src pointing to an existing asset or external URL"
+                                    .to_owned(),
+                            actual: "<empty>".to_owned(),
+                            message: format!(
+                                "Image element on route '{}' has an empty or missing 'src' attribute.",
+                                route.uri
+                            ),
+                            fix_hint: format!(
+                                "Set a valid 'src' attribute on the <img> element rendered for '{source_file}'."
+                            ),
+                        });
+                        outcome.broken_images.push(BrokenImage {
+                            source_uri: route.uri.clone(),
+                            source_file: source_file.clone(),
+                            site: site_cfg.handle.clone(),
+                            src: raw_src,
+                            resolved_asset: None,
+                            reason,
+                        });
+                        continue;
+                    }
+
+                    let local_img_src =
+                        resolve_internal_img_src(&raw_src, site_origin_url.as_ref());
+                    let Some(local_src) = local_img_src else {
+                        continue;
                     };
-                    diagnostics.push(ValidationDiagnostic {
-                        severity: DiagnosticSeverity::Warning,
-                        category: DiagnosticCategory::Link,
-                        file: source_file.clone(),
-                        field_path: Some(format!(
-                            "html.img[src=\"{}\"].alt",
-                            truncate_actual(&src_label)
-                        )),
-                        rule: "missing_image_alt".to_owned(),
-                        expected:
-                            "alt attribute on <img> element (use alt=\"\" for decorative images)"
-                                .to_owned(),
-                        actual: truncate_actual(&format!("<img src=\"{src_label}\">")),
-                        message: format!(
-                            "Image '{}' on route '{}' is missing an 'alt' attribute.",
-                            truncate_actual(&src_label),
-                            route.uri
-                        ),
-                        fix_hint:
-                            "Add a descriptive alt=\"...\" attribute (or alt=\"\" if purely decorative) for accessibility."
-                                .to_owned(),
-                    });
-                    missing_alt_images.push(MissingAltImage {
-                        source_uri: route.uri.clone(),
-                        source_file: source_file.clone(),
-                        site: site_cfg.handle.clone(),
-                        src: raw_src.clone(),
-                    });
-                }
 
-                if raw_src.is_empty() {
-                    let reason = "Image element has an empty or missing 'src' attribute.".to_owned();
-                    diagnostics.push(ValidationDiagnostic {
-                        severity: DiagnosticSeverity::Error,
-                        category: DiagnosticCategory::Link,
-                        file: source_file.clone(),
-                        field_path: Some("html.img.src".to_owned()),
-                        rule: "missing_local_image".to_owned(),
-                        expected: "Non-empty image src pointing to an existing asset or external URL"
-                            .to_owned(),
-                        actual: "<empty>".to_owned(),
-                        message: format!(
-                            "Image element on route '{}' has an empty or missing 'src' attribute.",
-                            route.uri
-                        ),
-                        fix_hint: format!(
-                            "Set a valid 'src' attribute on the <img> element rendered for '{source_file}'."
-                        ),
-                    });
-                    broken_images.push(BrokenImage {
-                        source_uri: route.uri.clone(),
-                        source_file: source_file.clone(),
-                        site: site_cfg.handle.clone(),
-                        src: raw_src,
-                        resolved_asset: None,
-                        reason,
-                    });
-                    continue;
-                }
+                    let resolved_asset = extract_local_asset_path_from_src(
+                        &local_src,
+                        &route.uri,
+                        &disk_url_prefixes,
+                    );
 
-                let local_img_src =
-                    resolve_internal_img_src(&raw_src, site_origin_url.as_ref());
-                let Some(local_src) = local_img_src else {
-                    continue;
-                };
-
-                let resolved_asset = extract_local_asset_path_from_src(
-                    &local_src,
-                    &route.uri,
-                    &disk_url_prefixes,
-                );
-
-                let resolved_public_uri =
-                    resolve_internal_href(&local_src, &route.uri, site_origin_url.as_ref());
-                let exists = resolved_asset
-                    .as_deref()
-                    .is_some_and(|rel| asset_checker.asset_exists(rel))
-                    || resolved_public_uri
+                    let resolved_public_uri =
+                        resolve_internal_href(&local_src, &route.uri, site_origin_url.as_ref());
+                    let exists = resolved_asset
                         .as_deref()
-                        .is_some_and(|uri| public_static_file_exists(&public_dir, uri));
+                        .is_some_and(|rel| asset_checker.asset_exists(rel))
+                        || resolved_public_uri
+                            .as_deref()
+                            .is_some_and(cached_public_exists);
 
-                if !exists {
-                    let reason = match resolved_asset.as_deref() {
-                        Some(rel) => format!("Local image asset '{rel}' does not exist."),
-                        None => format!("Local image src '{raw_src}' is not a valid asset path."),
-                    };
-                    diagnostics.push(ValidationDiagnostic {
-                        severity: DiagnosticSeverity::Error,
-                        category: DiagnosticCategory::Link,
-                        file: source_file.clone(),
-                        field_path: Some(format!(
-                            "html.img[src=\"{}\"]",
-                            truncate_actual(&raw_src)
-                        )),
-                        rule: "missing_local_image".to_owned(),
-                        expected: "Existing local asset file".to_owned(),
-                        actual: truncate_actual(resolved_asset.as_deref().unwrap_or(&raw_src)),
-                        message: format!(
-                            "Missing local image '{}' on route '{}': {reason}",
-                            truncate_actual(&raw_src),
-                            route.uri
-                        ),
-                        fix_hint: format!(
-                            "Upload or place the missing image asset for '{}' in the configured asset root, or fix the <img> src.",
-                            truncate_actual(&raw_src)
-                        ),
-                    });
-                    broken_images.push(BrokenImage {
-                        source_uri: route.uri.clone(),
-                        source_file: source_file.clone(),
-                        site: site_cfg.handle.clone(),
-                        src: raw_src,
-                        resolved_asset,
-                        reason,
-                    });
-                } else if let Some(avif_diag) = check_avif_transform_url_limit(
-                    &local_src,
-                    &graph,
-                    &source_file,
-                    &route.uri,
-                    "img",
-                ) {
-                    diagnostics.push(avif_diag);
+                    if !exists {
+                        let reason = match resolved_asset.as_deref() {
+                            Some(rel) => format!("Local image asset '{rel}' does not exist."),
+                            None => {
+                                format!("Local image src '{raw_src}' is not a valid asset path.")
+                            }
+                        };
+                        outcome.diagnostics.push(ValidationDiagnostic {
+                            severity: DiagnosticSeverity::Error,
+                            category: DiagnosticCategory::Link,
+                            file: source_file.clone(),
+                            field_path: Some(format!(
+                                "html.img[src=\"{}\"]",
+                                truncate_actual(&raw_src)
+                            )),
+                            rule: "missing_local_image".to_owned(),
+                            expected: "Existing local asset file".to_owned(),
+                            actual: truncate_actual(
+                                resolved_asset.as_deref().unwrap_or(&raw_src),
+                            ),
+                            message: format!(
+                                "Missing local image '{}' on route '{}': {reason}",
+                                truncate_actual(&raw_src),
+                                route.uri
+                            ),
+                            fix_hint: format!(
+                                "Upload or place the missing image asset for '{}' in the configured asset root, or fix the <img> src.",
+                                truncate_actual(&raw_src)
+                            ),
+                        });
+                        outcome.broken_images.push(BrokenImage {
+                            source_uri: route.uri.clone(),
+                            source_file: source_file.clone(),
+                            site: site_cfg.handle.clone(),
+                            src: raw_src,
+                            resolved_asset,
+                            reason,
+                        });
+                    } else if let Some(avif_diag) = check_avif_transform_url_limit(
+                        &local_src,
+                        &graph,
+                        &source_file,
+                        &route.uri,
+                        "img",
+                    ) {
+                        outcome.diagnostics.push(avif_diag);
+                    }
                 }
-            }
             }
 
             // Check local `<link ...>`, `<script src>`, `<audio src>`, `<video src|poster>`,
@@ -560,9 +597,9 @@ impl LinkChecker {
                 else {
                     continue;
                 };
-                links_checked += 1;
+                outcome.links_checked += 1;
 
-                let exists = public_static_file_exists(&public_dir, &resolved_uri)
+                let exists = cached_public_exists(&resolved_uri)
                     || extract_asset_path_from_uri(&resolved_uri, &disk_url_prefixes)
                         .is_some_and(|rel| asset_checker.asset_exists(&rel));
 
@@ -571,7 +608,7 @@ impl LinkChecker {
                         "Static asset '{resolved_uri}' referenced by <{}> does not exist in public/ or configured asset storage.",
                         asset_ref.tag
                     );
-                    diagnostics.push(ValidationDiagnostic {
+                    outcome.diagnostics.push(ValidationDiagnostic {
                         severity: DiagnosticSeverity::Error,
                         category: DiagnosticCategory::Link,
                         file: source_file.clone(),
@@ -593,7 +630,7 @@ impl LinkChecker {
                             "Run 'npm run build' to compile public/build/ assets or place the file under public/ for '{source_file}'."
                         ),
                     });
-                    broken_links.push(BrokenLink {
+                    outcome.broken_links.push(BrokenLink {
                         source_uri: route.uri.clone(),
                         source_file: source_file.clone(),
                         site: site_cfg.handle.clone(),
@@ -608,9 +645,27 @@ impl LinkChecker {
                     &route.uri,
                     asset_ref.tag,
                 ) {
-                    diagnostics.push(avif_diag);
+                    outcome.diagnostics.push(avif_diag);
                 }
             }
+
+            outcome
+        });
+
+        let mut checked_routes = 0usize;
+        let mut links_checked = 0usize;
+        let mut broken_links = Vec::new();
+        let mut broken_images = Vec::new();
+        let mut missing_alt_images = Vec::new();
+        let mut diagnostics = Vec::new();
+
+        for outcome in per_route {
+            checked_routes += outcome.checked;
+            links_checked += outcome.links_checked;
+            broken_links.extend(outcome.broken_links);
+            broken_images.extend(outcome.broken_images);
+            missing_alt_images.extend(outcome.missing_alt_images);
+            diagnostics.extend(outcome.diagnostics);
         }
 
         broken_links.sort_by(|a, b| {

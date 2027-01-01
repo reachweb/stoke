@@ -10,7 +10,7 @@ const MAX_WORKERS: usize = 8;
 ///
 /// Splits the work across a few threads once there are enough items to pay for starting them;
 /// short lists and single-core machines stay on the calling thread.
-pub(crate) fn map_in_parallel<T, R, F>(items: &[T], f: F) -> Vec<R>
+pub fn map_in_parallel<T, R, F>(items: &[T], f: F) -> Vec<R>
 where
     T: Sync,
     R: Send,

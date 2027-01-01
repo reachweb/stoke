@@ -8,8 +8,10 @@ pub use taxonomy_refs::{GlobalTermRef, TaxonomyDeleteBlockers, TaxonomyFieldRef,
 use std::collections::{HashMap, HashSet};
 use std::io::ErrorKind;
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
+use chrono::{DateTime, Utc};
 use indexmap::IndexMap;
 use serde_json::Value;
 
@@ -23,8 +25,8 @@ use crate::models::{
 use crate::parallel::map_in_parallel;
 use crate::schema::{
     AesopNode, Blueprint, BlueprintError, BlueprintFieldEntry, BlueprintRegistry, CoercionError,
-    CoercionOptions, ConditionContext, FieldCoercionSpec, FieldDefinition, FieldType, FieldValue,
-    Fieldset, MAX_NESTING_DEPTH, ResolvedField, ValidationRule, coerce_map_with_specs,
+    CoercionOptions, ConditionContext, EntryStatus, FieldCoercionSpec, FieldDefinition, FieldType,
+    FieldValue, Fieldset, MAX_NESTING_DEPTH, ResolvedField, ValidationRule, coerce_map_with_specs,
 };
 use crate::store::StoreError;
 use crate::validation::diagnostic::unknown_field_error;
@@ -40,6 +42,26 @@ pub const MAX_LINEAGE_HOPS: usize = 16;
 /// Maximum raw byte size read from an asset `.meta/<file>.yaml` sidecar.
 const MAX_ASSET_SIDECAR_BYTES: usize = 64 * 1024;
 
+static NEXT_GRAPH_INSTANCE_ID: AtomicU64 = AtomicU64::new(1);
+
+/// Unique per-instance identifier for [`ContentGraph`]. Cloning a graph assigns a fresh ID so
+/// derived snapshots (for example `--base-url` clones in `StaticExporter`) never collide in
+/// generation-keyed caches.
+#[derive(Debug, PartialEq, Eq, Hash)]
+struct GraphInstanceId(u64);
+
+impl GraphInstanceId {
+    fn next() -> Self {
+        Self(NEXT_GRAPH_INSTANCE_ID.fetch_add(1, Ordering::Relaxed))
+    }
+}
+
+impl Clone for GraphInstanceId {
+    fn clone(&self) -> Self {
+        Self::next()
+    }
+}
+
 /// Immutable in-memory snapshot of the entire flat-file CMS repository.
 ///
 /// Readers grab an `Arc<ContentGraph>` with zero locks via `ArcSwap` in [`crate::store::ContentStore`].
@@ -47,6 +69,8 @@ const MAX_ASSET_SIDECAR_BYTES: usize = 64 * 1024;
 pub struct ContentGraph {
     /// Monotonically increasing snapshot generation counter.
     pub generation: u64,
+    /// Unique identifier for this `ContentGraph` instance (distinct across clones & test graphs).
+    instance_id: GraphInstanceId,
     /// Workspace root directory on disk.
     pub root: PathBuf,
     /// Active CMS configuration snapshot.
@@ -89,6 +113,12 @@ pub struct ContentGraph {
     pub validation_issues: Vec<ValidationDiagnostic>,
     /// Pre-resolved blueprint and block fields keyed by canonical `blueprint.key()`.
     pub(crate) resolved_blueprints: HashMap<String, Arc<Vec<ResolvedField>>>,
+    /// O(1) field-handle -> index lookup table per resolved blueprint/block key.
+    resolved_field_indexes: HashMap<String, HashMap<String, usize>>,
+    /// Pre-sorted `published_at` timestamps for `Published` entries (for O(log K) next-expiry checks).
+    scheduled_publish_timestamps: Vec<DateTime<Utc>>,
+    /// Case-insensitive POSIX `source_path` -> owning entry IDs for O(1) collision checks on saves.
+    entries_by_source_path_lower: HashMap<String, Vec<String>>,
     /// Secondary slug index mapping `(site, collection, slug) -> deterministically smallest entry ID`.
     entries_by_slug: HashMap<(String, String, String), String>,
     /// Secondary slug index mapping `(site, slug) -> deterministically smallest entry ID`.
@@ -266,6 +296,7 @@ impl ContentGraph {
 
         let mut graph = Self {
             generation: 1,
+            instance_id: GraphInstanceId::next(),
             root: root_path,
             config: Arc::new(config),
             blueprints: registry.blueprints,
@@ -287,6 +318,9 @@ impl ContentGraph {
             backlinks: HashMap::new(),
             validation_issues: Vec::new(),
             resolved_blueprints: HashMap::new(),
+            resolved_field_indexes: HashMap::new(),
+            scheduled_publish_timestamps: Vec::new(),
+            entries_by_source_path_lower: HashMap::new(),
             entries_by_slug: HashMap::new(),
             entries_by_site_slug: HashMap::new(),
             terms_by_slug: HashMap::new(),
@@ -406,7 +440,11 @@ impl ContentGraph {
     ///
     /// Used by both [`Self::build_with_loader`] and incremental [`crate::store::ContentStore`] mutations.
     pub fn rebuild_indexes_and_validation(&mut self) {
+        self.instance_id = GraphInstanceId::next();
         self.resolved_blueprints.clear();
+        self.resolved_field_indexes.clear();
+        self.scheduled_publish_timestamps.clear();
+        self.entries_by_source_path_lower.clear();
         self.tree_meta_by_entry_id.clear();
         self.entries_by_uri.clear();
         self.entries_by_collection.clear();
@@ -633,44 +671,78 @@ impl ContentGraph {
     /// - Guards against `origin_id` cycles using a `visited` set and caps depth at [`MAX_LINEAGE_HOPS`].
     #[must_use]
     pub fn resolve_entry_field(&self, entry: &Entry, field_handle: &str) -> FieldValue {
+        self.resolve_entry_field_ref(entry, field_handle)
+            .into_owned()
+    }
+
+    /// Borrowed zero-clone variant of [`Self::resolve_entry_field`] for hot query, search, and
+    /// template loops.
+    ///
+    /// Fast-paths root / single-site entries (`entry.origin_id.is_none()`) with an O(1) map lookup
+    /// (zero blueprint lookup, zero `FieldDefinition` clone, zero `HashSet` allocation).
+    #[must_use]
+    pub fn resolve_entry_field_ref<'a>(
+        &'a self,
+        entry: &'a Entry,
+        field_handle: &str,
+    ) -> std::borrow::Cow<'a, FieldValue> {
         // Per R1.1 §1.3, `slug` is always per-site/localizable and never inherited from root.
         if field_handle == "slug" {
-            return entry
-                .data
-                .get("slug")
-                .cloned()
-                .unwrap_or_else(|| FieldValue::String(entry.slug.clone()));
+            return match entry.data.get("slug") {
+                Some(val) => std::borrow::Cow::Borrowed(val),
+                None => std::borrow::Cow::Owned(FieldValue::String(entry.slug.clone())),
+            };
         }
 
-        let field_def = self.resolved_field_for_entry(entry, field_handle);
-        let (localizable, default_val) = match &field_def {
-            Some(f) => (f.localizable, f.default.clone()),
+        // Fast path: root/single-site entries (`origin_id.is_none()`) are their own root origin,
+        // so whether the field is localizable or not, an explicit value on `entry.data` wins
+        // immediately without touching Blueprint metadata or allocating a lineage visited set!
+        if entry.origin_id.is_none() {
+            if let Some(val) = entry.data.get(field_handle) {
+                return std::borrow::Cow::Borrowed(val);
+            }
+            return match self
+                .resolved_field_ref_for_entry(entry, field_handle)
+                .and_then(|f| f.default.as_ref())
+            {
+                Some(def) => std::borrow::Cow::Borrowed(def),
+                None => std::borrow::Cow::Owned(FieldValue::Null),
+            };
+        }
+
+        let field_def = self.resolved_field_ref_for_entry(entry, field_handle);
+        let (localizable, default_val) = match field_def {
+            Some(f) => (f.localizable, f.default.as_ref()),
             None => (field_handle == "title", None),
         };
 
         if !localizable {
-            if let Some(ref f) = field_def
-                && entry.origin_id.is_some()
+            if let Some(f) = field_def
                 && self.field_has_nested_localizable(f)
             {
-                return self.resolve_partially_localizable_field(entry, f);
+                return std::borrow::Cow::Owned(self.resolve_partially_localizable_field(entry, f));
             }
             // Walk origin_id chain to root origin (cycle-safe, max 16 hops).
             let root = self.walk_to_root_origin(entry);
             if let Some(val) = root.data.get(field_handle) {
-                return val.clone();
+                return std::borrow::Cow::Borrowed(val);
             }
-            return default_val.unwrap_or(FieldValue::Null);
+            return match default_val {
+                Some(def) => std::borrow::Cow::Borrowed(def),
+                None => std::borrow::Cow::Owned(FieldValue::Null),
+            };
         }
 
         // Localizable field: first entry along `entry -> O1 -> O2 -> ...` that explicitly contains the key.
-        let mut visited: HashSet<&str> = HashSet::new();
+        let mut visited: [&str; MAX_LINEAGE_HOPS + 1] = [""; MAX_LINEAGE_HOPS + 1];
+        let mut visited_len = 0usize;
         let mut current = entry;
-        visited.insert(current.id.as_str());
+        visited[visited_len] = current.id.as_str();
+        visited_len += 1;
 
         for hop in 0..=MAX_LINEAGE_HOPS {
             if let Some(val) = current.data.get(field_handle) {
-                return val.clone();
+                return std::borrow::Cow::Borrowed(val);
             }
             if hop == MAX_LINEAGE_HOPS {
                 break;
@@ -678,16 +750,21 @@ impl ContentGraph {
             let Some(oid) = current.origin_id.as_deref() else {
                 break;
             };
-            if !visited.insert(oid) {
+            if visited[..visited_len].contains(&oid) {
                 break;
             }
+            visited[visited_len] = oid;
+            visited_len += 1;
             let Some(parent) = self.entries_by_id.get(oid) else {
                 break;
             };
             current = parent.as_ref();
         }
 
-        default_val.unwrap_or(FieldValue::Null)
+        match default_val {
+            Some(def) => std::borrow::Cow::Borrowed(def),
+            None => std::borrow::Cow::Owned(FieldValue::Null),
+        }
     }
 
     /// Resolves `body_markdown` on `entry` along its `origin_id` chain.
@@ -1577,7 +1654,55 @@ impl ContentGraph {
         current
     }
 
-    pub(crate) fn resolved_fields_for_blueprint(
+    /// Returns the unique per-instance ID for this `ContentGraph` snapshot.
+    #[must_use]
+    pub const fn instance_id(&self) -> u64 {
+        self.instance_id.0
+    }
+
+    /// Returns the earliest `published_at > now` among `Published` entries in O(log K) using
+    /// the pre-sorted schedule index (instead of scanning every entry in the graph).
+    #[must_use]
+    pub fn next_scheduled_publish_at(&self, now: DateTime<Utc>) -> Option<DateTime<Utc>> {
+        let idx = self
+            .scheduled_publish_timestamps
+            .partition_point(|ts| *ts <= now);
+        self.scheduled_publish_timestamps.get(idx).copied()
+    }
+
+    /// O(1) case-insensitive POSIX `source_path` lookup returning the first owning entry ID (if any).
+    #[must_use]
+    pub fn entry_id_by_source_path_ci(&self, rel_posix: &str) -> Option<&str> {
+        self.entries_by_source_path_lower
+            .get(&rel_posix.to_ascii_lowercase())
+            .and_then(|ids| ids.first())
+            .map(String::as_str)
+    }
+
+    /// O(1) case-insensitive POSIX `source_path` collision check returning the first owning entry
+    /// ID other than `exclude_id` (if any).
+    #[must_use]
+    pub fn conflicting_entry_id_by_source_path_ci(
+        &self,
+        rel_posix: &str,
+        exclude_id: &str,
+    ) -> Option<&str> {
+        self.entries_by_source_path_lower
+            .get(&rel_posix.to_ascii_lowercase())
+            .and_then(|ids| ids.iter().find(|id| id.as_str() != exclude_id))
+            .map(String::as_str)
+    }
+
+    /// Returns the full pre-resolved blueprint & block cache map for [`ValidationContext`].
+    #[must_use]
+    pub fn resolved_blueprints_map(&self) -> &HashMap<String, Arc<Vec<ResolvedField>>> {
+        &self.resolved_blueprints
+    }
+
+    /// Returns pre-resolved [`ResolvedField`]s for `blueprint` from the graph cache (falling back
+    /// to on-the-fly resolution only when `blueprint` is not registered in this graph).
+    #[must_use]
+    pub fn resolved_fields_for_blueprint(
         &self,
         blueprint: &Blueprint,
     ) -> Option<Arc<Vec<ResolvedField>>> {
@@ -1591,6 +1716,13 @@ impl ContentGraph {
             .map(Arc::new)
     }
 
+    /// Returns pre-resolved [`ResolvedField`]s for a global block handle (e.g. `"hero"`).
+    #[must_use]
+    pub fn resolved_fields_for_block(&self, block_type: &str) -> Option<Arc<Vec<ResolvedField>>> {
+        let block_bp = self.blocks.get(block_type)?;
+        self.resolved_fields_for_blueprint(block_bp)
+    }
+
     fn precompute_resolved_blueprints_and_coercion_plans(
         &mut self,
     ) -> HashMap<String, CachedCoercionPlan> {
@@ -1602,7 +1734,9 @@ impl ContentGraph {
                 Ok(resolved) => {
                     let mut specs = IndexMap::with_capacity(resolved.len());
                     let mut schema_errors = Vec::new();
-                    for rf in &resolved {
+                    let mut field_index = HashMap::with_capacity(resolved.len());
+                    for (idx, rf) in resolved.iter().enumerate() {
+                        field_index.insert(rf.field.handle.clone(), idx);
                         let field_path = format!("data.{}", rf.field.handle);
                         match rf.field.to_coercion_spec(&self.fieldsets, &self.blocks) {
                             Ok(spec) => {
@@ -1615,6 +1749,8 @@ impl ContentGraph {
                     }
                     self.resolved_blueprints
                         .insert(bp_key.clone(), Arc::new(resolved));
+                    self.resolved_field_indexes
+                        .insert(bp_key.clone(), field_index);
                     plans.insert(
                         bp_key,
                         CachedCoercionPlan {
@@ -1638,21 +1774,38 @@ impl ContentGraph {
         for block_bp in self.blocks.values() {
             let block_key = block_bp.key();
             if let Ok(resolved) = block_bp.resolve_fields(&self.fieldsets, &self.blocks) {
+                let field_index: HashMap<String, usize> = resolved
+                    .iter()
+                    .enumerate()
+                    .map(|(idx, rf)| (rf.field.handle.clone(), idx))
+                    .collect();
                 self.resolved_blueprints
-                    .insert(block_key, Arc::new(resolved));
+                    .insert(block_key.clone(), Arc::new(resolved));
+                self.resolved_field_indexes.insert(block_key, field_index);
             }
         }
 
         plans
     }
 
-    fn resolved_field_for_entry(&self, entry: &Entry, field_handle: &str) -> Option<FieldDefinition> {
+    fn resolved_field_ref_for_entry<'a>(
+        &'a self,
+        entry: &Entry,
+        field_handle: &str,
+    ) -> Option<&'a FieldDefinition> {
         let bp = self.blueprint_for_entry(entry)?;
-        let resolved = self.resolved_fields_for_blueprint(bp)?;
+        let key = bp.key();
+        let resolved = self.resolved_blueprints.get(&key)?;
+        if let Some(map) = self.resolved_field_indexes.get(&key) {
+            return map
+                .get(field_handle)
+                .and_then(|&idx| resolved.get(idx))
+                .map(|rf| &rf.field);
+        }
         resolved
             .iter()
             .find(|rf| rf.field.handle == field_handle)
-            .map(|rf| rf.field.clone())
+            .map(|rf| &rf.field)
     }
 
     fn coerce_all_entries(
@@ -1663,26 +1816,28 @@ impl ContentGraph {
         let mut entry_ids: Vec<String> = self.entries_by_id.keys().cloned().collect();
         entry_ids.sort();
 
-        for id in entry_ids {
-            let (bp_key_opt, file, raw_json_result) = {
-                let entry = &self.entries_by_id[&id];
-                let bp_key_opt = self.blueprint_for_entry(entry).map(|bp| bp.key());
-                let file = posix_path(&entry.source_path);
-                let raw_json_result = bp_key_opt.as_ref().map(|_| field_map_to_json_map(&entry.data));
-                (bp_key_opt, file, raw_json_result)
-            };
+        type CoercedEntryOutcome = (
+            String,
+            Option<IndexMap<String, FieldValue>>,
+            Vec<ValidationDiagnostic>,
+        );
 
-            let (Some(bp_key), Some(raw_res)) = (bp_key_opt, raw_json_result) else {
-                continue;
+        // Run coercion in parallel across CPU cores while preserving deterministic diagnostic order.
+        let results: Vec<CoercedEntryOutcome> = map_in_parallel(&entry_ids, |id| {
+            let entry = &self.entries_by_id[id];
+            let Some(bp) = self.blueprint_for_entry(entry) else {
+                return (id.clone(), None, Vec::new());
             };
+            let bp_key = bp.key();
             let Some(plan) = coercion_plans.get(&bp_key) else {
-                continue;
+                return (id.clone(), None, Vec::new());
             };
-
-            match raw_res {
+            let file = posix_path(&entry.source_path);
+            let mut local_issues = Vec::new();
+            match field_map_to_json_map(&entry.data) {
                 Ok(raw_map) => {
                     for err in &plan.schema_errors {
-                        issues.push(ValidationDiagnostic::from_coercion_error(&file, err));
+                        local_issues.push(ValidationDiagnostic::from_coercion_error(&file, err));
                     }
                     let (coerced, errs) = coerce_map_with_specs(
                         raw_map,
@@ -1691,16 +1846,13 @@ impl ContentGraph {
                         CoercionOptions::default(),
                     );
                     for err in &errs {
-                        issues.push(ValidationDiagnostic::from_coercion_error(&file, err));
+                        local_issues.push(ValidationDiagnostic::from_coercion_error(&file, err));
                     }
-                    if let Some(entry_arc) = self.entries_by_id.get_mut(&id)
-                        && entry_arc.data != coerced
-                    {
-                        Arc::make_mut(entry_arc).data = coerced;
-                    }
+                    let updated = (entry.data != coerced).then_some(coerced);
+                    (id.clone(), updated, local_issues)
                 }
                 Err(msg) => {
-                    issues.push(ValidationDiagnostic {
+                    local_issues.push(ValidationDiagnostic {
                         severity: DiagnosticSeverity::Error,
                         category: DiagnosticCategory::Validation,
                         file,
@@ -1711,7 +1863,17 @@ impl ContentGraph {
                         message: format!("Failed to prepare entry '{id}' data for coercion: {msg}"),
                         fix_hint: "Ensure all numeric field values are finite numbers.".to_owned(),
                     });
+                    (id.clone(), None, local_issues)
                 }
+            }
+        });
+
+        for (id, updated_data, local_issues) in results {
+            issues.extend(local_issues);
+            if let Some(coerced) = updated_data
+                && let Some(entry_arc) = self.entries_by_id.get_mut(&id)
+            {
+                Arc::make_mut(entry_arc).data = coerced;
             }
         }
     }
@@ -1912,7 +2074,7 @@ impl ContentGraph {
                 self.compute_uri_for_entry(entry)
             };
 
-            let (site, collection, slug, source_file) = {
+            let (site, collection, slug, source_file, published_future) = {
                 let entry_arc = self
                     .entries_by_id
                     .get_mut(&id)
@@ -1920,13 +2082,25 @@ impl ContentGraph {
                 if entry_arc.uri != computed_uri {
                     Arc::make_mut(entry_arc).uri = computed_uri.clone();
                 }
+                let published_future = (entry_arc.status == EntryStatus::Published)
+                    .then_some(entry_arc.published_at)
+                    .flatten();
                 (
                     entry_arc.site.clone(),
                     entry_arc.collection.clone(),
                     entry_arc.slug.clone(),
                     posix_path(&entry_arc.source_path),
+                    published_future,
                 )
             };
+
+            if let Some(pub_at) = published_future {
+                self.scheduled_publish_timestamps.push(pub_at);
+            }
+            self.entries_by_source_path_lower
+                .entry(source_file.to_ascii_lowercase())
+                .or_default()
+                .push(id.clone());
 
             self.entries_by_collection
                 .entry(collection.clone())
@@ -1967,6 +2141,8 @@ impl ContentGraph {
         for ids in self.entries_by_collection.values_mut() {
             ids.sort();
         }
+        self.scheduled_publish_timestamps.sort_unstable();
+        self.scheduled_publish_timestamps.dedup();
 
         let mut cluster_entries: Vec<(String, String, String)> = self
             .entries_by_id
@@ -2430,7 +2606,8 @@ impl ContentGraph {
                 let ctx = ValidationContext::new(&self.fieldsets, &self.blocks)
                     .with_file(file)
                     .with_site(&term.site)
-                    .with_referential(&lookup);
+                    .with_referential(&lookup)
+                    .with_resolved_blueprints(&self.resolved_blueprints);
                 issues.extend(self.validate_data_for_blueprint(bp, &term.data, &ctx));
             }
         }
@@ -2446,7 +2623,8 @@ impl ContentGraph {
                 let ctx = ValidationContext::new(&self.fieldsets, &self.blocks)
                     .with_file(file)
                     .with_site(&global.site)
-                    .with_referential(&lookup);
+                    .with_referential(&lookup)
+                    .with_resolved_blueprints(&self.resolved_blueprints);
                 let effective = self.build_effective_global_data(global);
                 issues.extend(self.validate_data_for_blueprint(bp, &effective, &ctx));
             }
@@ -2531,7 +2709,8 @@ impl ContentGraph {
                 .with_site(&entry.site)
                 .with_collection(&entry.collection)
                 .with_entry_id(&entry.id)
-                .with_referential(lookup);
+                .with_referential(lookup)
+                .with_resolved_blueprints(&self.resolved_blueprints);
 
             if entry.origin_id.is_some() && !lineage_has_errors {
                 let effective = self.build_effective_data_for_validation(entry, bp);

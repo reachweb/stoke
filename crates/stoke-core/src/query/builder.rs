@@ -318,11 +318,13 @@ impl<'a> EntryQuery<'a> {
     /// Executes the query, returning matching entries sorted and sliced by `offset` and `limit`.
     #[must_use]
     pub fn get(&self) -> Vec<Arc<Entry>> {
-        let mut entries = self.collect_and_sort();
-        if let Some(offset) = self.offset {
-            if offset >= entries.len() {
-                return Vec::new();
-            }
+        let offset = self.offset.unwrap_or(0);
+        let top_k = self.limit.map(|l| offset.saturating_add(l));
+        let mut entries = self.collect_and_sort_top_k(top_k);
+        if offset >= entries.len() {
+            return Vec::new();
+        }
+        if offset > 0 {
             entries = entries.split_off(offset);
         }
         if let Some(limit) = self.limit {
@@ -334,15 +336,69 @@ impl<'a> EntryQuery<'a> {
     /// Executes the query and returns the first matching entry (respecting `offset`).
     #[must_use]
     pub fn first(&self) -> Option<Arc<Entry>> {
-        let entries = self.collect_and_sort();
         let start = self.offset.unwrap_or(0);
-        entries.into_iter().nth(start)
+        let mut entries = self.collect_and_sort_top_k(Some(start.saturating_add(1)));
+        if start >= entries.len() {
+            return None;
+        }
+        Some(entries.swap_remove(start))
     }
 
     /// Returns the total count of entries matching all filters (ignoring `limit` and `offset`).
     #[must_use]
     pub fn count(&self) -> usize {
-        self.collect_matching_unsorted().len()
+        if self.site.is_some() && self.site_fallback {
+            return self.collect_matching_unsorted().len();
+        }
+        let now = self.as_of.unwrap_or_else(Utc::now);
+        let site_filter = self.site.as_deref();
+        match &self.collections {
+            Some(cols) if cols.len() == 1 => {
+                let Some(ids) = self.graph.entries_by_collection.get(&cols[0]) else {
+                    return 0;
+                };
+                ids.iter()
+                    .filter_map(|id| self.graph.entries_by_id.get(id))
+                    .filter(|e| {
+                        site_filter.is_none_or(|s| e.site == s)
+                            && self.matches_visibility(e, now)
+                            && self.matches_field_filters(e)
+                            && self.matches_taxonomy_filters(e)
+                    })
+                    .count()
+            }
+            Some(cols) => {
+                let mut seen_ids: HashSet<&str> = HashSet::new();
+                let mut total = 0usize;
+                for col in cols {
+                    if let Some(ids) = self.graph.entries_by_collection.get(col) {
+                        for id in ids {
+                            if seen_ids.insert(id.as_str())
+                                && let Some(e) = self.graph.entries_by_id.get(id)
+                                && site_filter.is_none_or(|s| e.site == s)
+                                && self.matches_visibility(e, now)
+                                && self.matches_field_filters(e)
+                                && self.matches_taxonomy_filters(e)
+                            {
+                                total += 1;
+                            }
+                        }
+                    }
+                }
+                total
+            }
+            None => self
+                .graph
+                .entries_by_id
+                .values()
+                .filter(|e| {
+                    site_filter.is_none_or(|s| e.site == s)
+                        && self.matches_visibility(e, now)
+                        && self.matches_field_filters(e)
+                        && self.matches_taxonomy_filters(e)
+                })
+                .count(),
+        }
     }
 
     /// Executes the query and returns a 1-based [`PaginatedResult`].
@@ -352,20 +408,28 @@ impl<'a> EntryQuery<'a> {
     pub fn paginate(&self, page: usize, per_page: usize) -> PaginatedResult<Arc<Entry>> {
         let page = page.max(1);
         let per_page = per_page.max(1);
+        let start = page.saturating_sub(1).saturating_mul(per_page);
+        let needed = start.saturating_add(per_page);
 
-        let all = self.collect_and_sort();
-        let total = all.len();
+        let entries = self.collect_matching_unsorted();
+        let total = entries.len();
         let total_pages = if total == 0 {
             0
         } else {
             total.div_ceil(per_page)
         };
 
-        let start = page.saturating_sub(1).saturating_mul(per_page);
         let items = if start >= total {
             Vec::new()
         } else {
-            all.into_iter().skip(start).take(per_page).collect()
+            let mut sorted = self.sort_entries_top_k(entries, Some(needed));
+            let mut sliced = if start > 0 {
+                sorted.split_off(start)
+            } else {
+                sorted
+            };
+            sliced.truncate(per_page);
+            sliced
         };
 
         PaginatedResult {
@@ -383,23 +447,46 @@ impl<'a> EntryQuery<'a> {
     // Internal Execution Pipeline
     // =========================================================================
 
-    fn collect_and_sort(&self) -> Vec<Arc<Entry>> {
+    fn collect_and_sort_top_k(&self, top_k: Option<usize>) -> Vec<Arc<Entry>> {
         let entries = self.collect_matching_unsorted();
-        let sort_spec = self.effective_sort();
+        self.sort_entries_top_k(entries, top_k)
+    }
 
+    fn sort_entries_top_k(
+        &self,
+        entries: Vec<Arc<Entry>>,
+        top_k: Option<usize>,
+    ) -> Vec<Arc<Entry>> {
+        let sort_spec = self.effective_sort();
         match sort_spec {
             Some((field, dir)) => {
                 let mut keyed: Vec<(FieldValue, Arc<Entry>)> = entries
                     .into_iter()
                     .map(|e| (resolve_query_field(self.graph, &e, &field), e))
                     .collect();
-                keyed.sort_by(|(va, ea), (vb, eb)| {
+                let cmp = |(va, ea): &(FieldValue, Arc<Entry>),
+                           (vb, eb): &(FieldValue, Arc<Entry>)| {
                     compare_values_for_sort(va, vb, dir).then_with(|| ea.id.cmp(&eb.id))
-                });
+                };
+                if let Some(k) = top_k
+                    && k > 0
+                    && k < keyed.len() / 2
+                {
+                    keyed.select_nth_unstable_by(k - 1, cmp);
+                    keyed.truncate(k);
+                }
+                keyed.sort_by(cmp);
                 keyed.into_iter().map(|(_, e)| e).collect()
             }
             None => {
                 let mut sorted = entries;
+                if let Some(k) = top_k
+                    && k > 0
+                    && k < sorted.len() / 2
+                {
+                    sorted.select_nth_unstable_by(k - 1, |a, b| a.id.cmp(&b.id));
+                    sorted.truncate(k);
+                }
                 sorted.sort_by(|a, b| a.id.cmp(&b.id));
                 sorted
             }
@@ -423,8 +510,64 @@ impl<'a> EntryQuery<'a> {
     fn collect_matching_unsorted(&self) -> Vec<Arc<Entry>> {
         let now = self.as_of.unwrap_or_else(Utc::now);
 
-        // 1. Gather initial candidate pool from requested collections (or all entries).
-        let raw_candidates: Vec<Arc<Entry>> = match &self.collections {
+        // Fast single-pass path when `site_fallback` is false (covers ~99% of queries):
+        // fuse collection, site, visibility, field predicates, and taxonomy filters before
+        // cloning `Arc<Entry>` (zero intermediate `Vec` allocations).
+        if !self.site_fallback || self.site.is_none() {
+            let site_filter = self.site.as_deref();
+            return match &self.collections {
+                Some(cols) if cols.len() == 1 => {
+                    let Some(ids) = self.graph.entries_by_collection.get(&cols[0]) else {
+                        return Vec::new();
+                    };
+                    ids.iter()
+                        .filter_map(|id| self.graph.entries_by_id.get(id))
+                        .filter(|e| {
+                            site_filter.is_none_or(|s| e.site == s)
+                                && self.matches_visibility(e, now)
+                                && self.matches_field_filters(e)
+                                && self.matches_taxonomy_filters(e)
+                        })
+                        .cloned()
+                        .collect()
+                }
+                Some(cols) => {
+                    let mut seen_ids: HashSet<&str> = HashSet::new();
+                    let mut out = Vec::new();
+                    for col in cols {
+                        if let Some(ids) = self.graph.entries_by_collection.get(col) {
+                            for id in ids {
+                                if seen_ids.insert(id.as_str())
+                                    && let Some(e) = self.graph.entries_by_id.get(id)
+                                    && site_filter.is_none_or(|s| e.site == s)
+                                    && self.matches_visibility(e, now)
+                                    && self.matches_field_filters(e)
+                                    && self.matches_taxonomy_filters(e)
+                                {
+                                    out.push(Arc::clone(e));
+                                }
+                            }
+                        }
+                    }
+                    out
+                }
+                None => self
+                    .graph
+                    .entries_by_id
+                    .values()
+                    .filter(|e| {
+                        site_filter.is_none_or(|s| e.site == s)
+                            && self.matches_visibility(e, now)
+                            && self.matches_field_filters(e)
+                            && self.matches_taxonomy_filters(e)
+                    })
+                    .cloned()
+                    .collect(),
+            };
+        }
+
+        // Multi-site fallback deduplication by lineage root ID.
+        let visible: Vec<&Arc<Entry>> = match &self.collections {
             Some(cols) => {
                 let mut seen_ids: HashSet<&str> = HashSet::new();
                 let mut out = Vec::new();
@@ -433,64 +576,47 @@ impl<'a> EntryQuery<'a> {
                         for id in ids {
                             if seen_ids.insert(id.as_str())
                                 && let Some(entry) = self.graph.entries_by_id.get(id)
+                                && self.matches_visibility(entry, now)
                             {
-                                out.push(Arc::clone(entry));
+                                out.push(entry);
                             }
                         }
                     }
                 }
                 out
             }
-            None => {
-                let mut out: Vec<Arc<Entry>> =
-                    self.graph.entries_by_id.values().cloned().collect();
-                out.sort_by(|a, b| a.id.cmp(&b.id));
-                out
-            }
+            None => self
+                .graph
+                .entries_by_id
+                .values()
+                .filter(|entry| self.matches_visibility(entry, now))
+                .collect(),
         };
 
-        // 2. Apply status + future visibility filtering.
-        let visible: Vec<Arc<Entry>> = raw_candidates
-            .into_iter()
-            .filter(|entry| self.matches_visibility(entry, now))
-            .collect();
+        let site = self.site.as_deref().unwrap();
+        let chain = self.graph.resolve_site_fallback_chain(site);
+        let mut seen_roots: HashSet<String> = HashSet::new();
+        let mut resolved = Vec::new();
 
-        // 3. Apply site scoping and optional multi-site fallback deduplication by lineage root ID.
-        let site_scoped: Vec<Arc<Entry>> = match self.site.as_deref() {
-            None => visible,
-            Some(site) if !self.site_fallback => {
-                visible.into_iter().filter(|e| e.site == site).collect()
-            }
-            Some(site) => {
-                let chain = self.graph.resolve_site_fallback_chain(site);
-                let mut seen_roots: HashSet<String> = HashSet::new();
-                let mut resolved = Vec::new();
+        for chain_site in &chain {
+            let mut in_site: Vec<&Arc<Entry>> = visible
+                .iter()
+                .copied()
+                .filter(|e| &e.site == chain_site)
+                .collect();
+            in_site.sort_by(|a, b| a.id.cmp(&b.id));
 
-                for chain_site in &chain {
-                    let mut in_site: Vec<&Arc<Entry>> = visible
-                        .iter()
-                        .filter(|e| &e.site == chain_site)
-                        .collect();
-                    in_site.sort_by(|a, b| a.id.cmp(&b.id));
-
-                    for entry in in_site {
-                        let root_id = lineage_root_id(self.graph, entry);
-                        if seen_roots.insert(root_id) {
-                            resolved.push(Arc::clone(entry));
-                        }
-                    }
+            for entry in in_site {
+                let root_id = lineage_root_id(self.graph, entry);
+                if seen_roots.insert(root_id)
+                    && self.matches_field_filters(entry)
+                    && self.matches_taxonomy_filters(entry)
+                {
+                    resolved.push(Arc::clone(entry));
                 }
-                resolved
             }
-        };
-
-        // 4. Apply field predicates and taxonomy AND intersections.
-        site_scoped
-            .into_iter()
-            .filter(|entry| {
-                self.matches_field_filters(entry) && self.matches_taxonomy_filters(entry)
-            })
-            .collect()
+        }
+        resolved
     }
 
     fn matches_visibility(&self, entry: &Entry, now: DateTime<Utc>) -> bool {
@@ -696,9 +822,9 @@ fn taxonomy_field_handles_for_entry(
     let mut handles = Vec::new();
 
     if let Some(bp) = graph.blueprint_for_entry(entry)
-        && let Ok(resolved) = bp.resolve_fields(&graph.fieldsets, &graph.blocks)
+        && let Some(resolved) = graph.resolved_fields_for_blueprint(bp)
     {
-        for rf in resolved {
+        for rf in resolved.iter() {
             if rf.field.field_type != FieldType::Terms {
                 continue;
             }
@@ -717,7 +843,7 @@ fn taxonomy_field_handles_for_entry(
             };
 
             if targets_taxonomy && !handles.contains(&rf.field.handle) {
-                handles.push(rf.field.handle);
+                handles.push(rf.field.handle.clone());
             }
         }
     }

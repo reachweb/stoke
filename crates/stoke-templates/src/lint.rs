@@ -15,7 +15,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::File;
 use std::io::Read as _;
 use std::path::{Component, Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock, RwLock};
 
 use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
@@ -23,7 +23,8 @@ use stoke_core::codec::parse_frontmatter;
 use stoke_core::config::{MAX_CONFIG_BYTES, config_yaml_options};
 use stoke_core::fs::SafePath;
 use stoke_core::models::{Entry, NavNode};
-use stoke_core::schema::{Blueprint, FieldValue, ResolvedField};
+use stoke_core::parallel::map_in_parallel;
+use stoke_core::schema::{Blueprint, FieldValue};
 use stoke_core::store::{ContentGraph, ContentStore, MAX_LINEAGE_HOPS};
 use stoke_core::validation::{
     AssetInfo, DiagnosticCategory, DiagnosticSeverity, ReferentialLookup, ValidationContext,
@@ -87,6 +88,38 @@ impl AssetChecker for FilesystemAssetChecker {
             return false;
         };
         safe.as_path().is_file()
+    }
+}
+
+/// Thread-safe memoizing wrapper around any [`AssetChecker`] so batch validation and link
+/// checking avoid repeating `SafePath::resolve` and `stat()` syscalls for frequently referenced
+/// assets (such as logos, favicons, and hero images shared across thousands of entries).
+pub(crate) struct MemoizedAssetChecker<'a> {
+    inner: &'a dyn AssetChecker,
+    cache: RwLock<HashMap<String, bool>>,
+}
+
+impl<'a> MemoizedAssetChecker<'a> {
+    pub(crate) fn new(inner: &'a dyn AssetChecker) -> Self {
+        Self {
+            inner,
+            cache: RwLock::new(HashMap::new()),
+        }
+    }
+}
+
+impl AssetChecker for MemoizedAssetChecker<'_> {
+    fn asset_exists(&self, rel_path: &str) -> bool {
+        if let Ok(guard) = self.cache.read()
+            && let Some(&exists) = guard.get(rel_path)
+        {
+            return exists;
+        }
+        let exists = self.inner.asset_exists(rel_path);
+        if let Ok(mut guard) = self.cache.write() {
+            guard.insert(rel_path.to_owned(), exists);
+        }
+        exists
     }
 }
 
@@ -265,7 +298,9 @@ impl ProjectValidator {
             .active_local_asset_root()
             .unwrap_or(&graph.config.storage.asset_root);
         let default_checker = FilesystemAssetChecker::new(root.join(local_asset_root));
-        let asset_checker: &dyn AssetChecker = media.unwrap_or(&default_checker);
+        let raw_checker: &dyn AssetChecker = media.unwrap_or(&default_checker);
+        let memoized_checker = MemoizedAssetChecker::new(raw_checker);
+        let asset_checker: &dyn AssetChecker = &memoized_checker;
 
         let mut diagnostics = Vec::new();
 
@@ -339,12 +374,17 @@ impl ProjectValidator {
             );
             files.sort_by(|a, b| a.0.cmp(&b.0));
 
-            for (rel_posix, abs_path, is_markdown) in files {
-                if is_markdown {
-                    check_markdown_frontmatter_file(&abs_path, &rel_posix, &mut diagnostics);
+            let per_file_diags = map_in_parallel(&files, |(rel_posix, abs_path, is_markdown)| {
+                let mut local = Vec::new();
+                if *is_markdown {
+                    check_markdown_frontmatter_file(abs_path, rel_posix, &mut local);
                 } else {
-                    check_yaml_file(&abs_path, &rel_posix, &mut diagnostics);
+                    check_yaml_file(abs_path, rel_posix, &mut local);
                 }
+                local
+            });
+            for batch in per_file_diags {
+                diagnostics.extend(batch);
             }
         }
 
@@ -401,6 +441,27 @@ fn walk_workspace_dir(
             continue;
         };
         let rel_posix = path_to_posix(rel);
+
+        // Fast path: `dir` is already canonical and confined under `canonical_root`. When
+        // `symlink_metadata` confirms a regular non-symlink file, skip per-file `SafePath::resolve`
+        // canonicalization (eliminating thousands of redundant `lstat` syscalls on large corpora).
+        // Directories and symlinks still pass through `SafePath::resolve` to enforce confinement.
+        let Ok(sym_meta) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if sym_meta.file_type().is_file() {
+            let ext = path
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(str::to_ascii_lowercase)
+                .unwrap_or_default();
+            match ext.as_str() {
+                "yaml" | "yml" => out.push((rel_posix, path, false)),
+                "md" if include_markdown => out.push((rel_posix, path, true)),
+                _ => {}
+            }
+            continue;
+        }
 
         let Ok(safe) = SafePath::resolve(canonical_root, &rel_posix) else {
             continue;
@@ -566,6 +627,17 @@ fn is_effectively_empty_yaml(raw: &str) -> bool {
 struct LintReferentialLookup<'a> {
     graph: &'a ContentGraph,
     asset_checker: &'a dyn AssetChecker,
+    asset_info_cache: RwLock<HashMap<(String, String), Option<AssetInfo>>>,
+}
+
+impl<'a> LintReferentialLookup<'a> {
+    fn new(graph: &'a ContentGraph, asset_checker: &'a dyn AssetChecker) -> Self {
+        Self {
+            graph,
+            asset_checker,
+            asset_info_cache: RwLock::new(HashMap::new()),
+        }
+    }
 }
 
 impl ReferentialLookup for LintReferentialLookup<'_> {
@@ -580,18 +652,28 @@ impl ReferentialLookup for LintReferentialLookup<'_> {
     }
 
     fn asset_info(&self, disk: &str, path: &str) -> Option<AssetInfo> {
-        if !self.asset_checker.asset_exists(path) {
-            return None;
+        let key = (disk.to_owned(), path.to_owned());
+        if let Ok(guard) = self.asset_info_cache.read()
+            && let Some(cached) = guard.get(&key)
+        {
+            return cached.clone();
         }
-        if let Some(info) = self.graph.asset_info(disk, path) {
-            return Some(info);
+        let result = if !self.asset_checker.asset_exists(path) {
+            None
+        } else if let Some(info) = self.graph.asset_info(disk, path) {
+            Some(info)
+        } else {
+            let clean = sanitize_asset_rel_path(path).unwrap_or_else(|| path.to_owned());
+            let mime_type = infer_mime_from_extension(Path::new(&clean));
+            Some(AssetInfo {
+                path: clean,
+                mime_type,
+            })
+        };
+        if let Ok(mut guard) = self.asset_info_cache.write() {
+            guard.insert(key, result.clone());
         }
-        let clean = sanitize_asset_rel_path(path).unwrap_or_else(|| path.to_owned());
-        let mime_type = infer_mime_from_extension(Path::new(&clean));
-        Some(AssetInfo {
-            path: clean,
-            mime_type,
-        })
+        result
     }
 
     fn find_unique_conflict(
@@ -621,10 +703,7 @@ fn validate_content_graph(
         diagnostics.push(issue.clone());
     }
 
-    let lookup = LintReferentialLookup {
-        graph,
-        asset_checker,
-    };
+    let lookup = LintReferentialLookup::new(graph, asset_checker);
 
     // Track entries grouped by `(collection, blueprint_key)` for unused-field analysis.
     let mut entries_by_col_bp: BTreeMap<(String, String), Vec<&Arc<Entry>>> = BTreeMap::new();
@@ -633,16 +712,21 @@ fn validate_content_graph(
     let mut entry_ids: Vec<&String> = graph.entries_by_id.keys().collect();
     entry_ids.sort();
 
-    for id in entry_ids {
-        let entry = &graph.entries_by_id[id];
-        let Some(bp) = graph.blueprint_for_entry(entry) else {
-            continue;
-        };
+    for id in &entry_ids {
+        let entry = &graph.entries_by_id[*id];
+        if let Some(bp) = graph.blueprint_for_entry(entry) {
+            entries_by_col_bp
+                .entry((entry.collection.clone(), bp.key()))
+                .or_default()
+                .push(entry);
+        }
+    }
 
-        entries_by_col_bp
-            .entry((entry.collection.clone(), bp.key()))
-            .or_default()
-            .push(entry);
+    let entry_diag_batches = map_in_parallel(&entry_ids, |id| {
+        let entry = &graph.entries_by_id[*id];
+        let Some(bp) = graph.blueprint_for_entry(entry) else {
+            return Vec::new();
+        };
 
         let file = path_to_posix(&entry.source_path);
         let ctx = ValidationContext::new(&graph.fieldsets, &graph.blocks)
@@ -651,20 +735,17 @@ fn validate_content_graph(
             .with_collection(&entry.collection)
             .with_entry_id(&entry.id)
             .with_referential(&lookup)
+            .with_resolved_blueprints(graph.resolved_blueprints_map())
             .with_strict(true);
 
         let effective_data = build_effective_entry_data_for_lint(graph, entry, bp);
-        let entry_diags = validate_entry_data_stripping_undeclared_slug(
-            bp,
-            &effective_data,
-            &ctx,
-            &graph.fieldsets,
-            &graph.blocks,
-        );
-
-        for diag in entry_diags {
-            diagnostics.push(normalize_asset_diagnostic(diag));
-        }
+        validate_entry_data_stripping_undeclared_slug(graph, bp, &effective_data, &ctx)
+            .into_iter()
+            .map(normalize_asset_diagnostic)
+            .collect::<Vec<_>>()
+    });
+    for batch in entry_diag_batches {
+        diagnostics.extend(batch);
     }
 
     // 2. Validate every taxonomy term that has a matching Blueprint.
@@ -680,6 +761,7 @@ fn validate_content_graph(
             .with_file(file)
             .with_site(&term.site)
             .with_referential(&lookup)
+            .with_resolved_blueprints(graph.resolved_blueprints_map())
             .with_strict(true);
         for diag in validate_data(bp, &term.data, &ctx) {
             diagnostics.push(normalize_asset_diagnostic(diag));
@@ -699,6 +781,7 @@ fn validate_content_graph(
             .with_file(file)
             .with_site(&global.site)
             .with_referential(&lookup)
+            .with_resolved_blueprints(graph.resolved_blueprints_map())
             .with_strict(true);
         let effective = graph.build_effective_global_data(global);
         for diag in validate_data(bp, &effective, &ctx) {
@@ -749,14 +832,13 @@ fn normalize_asset_diagnostic(mut diag: ValidationDiagnostic) -> ValidationDiagn
 }
 
 fn validate_entry_data_stripping_undeclared_slug(
+    graph: &ContentGraph,
     bp: &Blueprint,
     data: &IndexMap<String, FieldValue>,
     ctx: &ValidationContext<'_>,
-    fieldsets: &HashMap<String, Arc<stoke_core::schema::Fieldset>>,
-    blocks: &HashMap<String, Arc<Blueprint>>,
 ) -> Vec<ValidationDiagnostic> {
     if data.contains_key("slug")
-        && let Ok(resolved) = bp.resolve_fields(fieldsets, blocks)
+        && let Some(resolved) = graph.resolved_fields_for_blueprint(bp)
         && !resolved.iter().any(|rf| rf.field.handle == "slug")
     {
         let mut filtered = data.clone();
@@ -775,14 +857,14 @@ fn build_effective_entry_data_for_lint(
         return entry.data.clone();
     }
 
-    let Ok(resolved) = blueprint.resolve_fields(&graph.fieldsets, &graph.blocks) else {
+    let Some(resolved) = graph.resolved_fields_for_blueprint(blueprint) else {
         return entry.data.clone();
     };
 
     let mut merged = IndexMap::new();
     let mut declared = HashSet::with_capacity(resolved.len());
 
-    for rf in &resolved {
+    for rf in resolved.iter() {
         declared.insert(rf.field.handle.as_str());
         if rf.field.handle == "slug" {
             if let Some(val) = entry.data.get("slug") {
@@ -905,9 +987,7 @@ fn check_unused_blueprint_fields(
         let Some(bp) = graph.blueprints.get(bp_key) else {
             continue;
         };
-        let Ok(resolved): Result<Vec<ResolvedField>, _> =
-            bp.resolve_fields(&graph.fieldsets, &graph.blocks)
-        else {
+        let Some(resolved) = graph.resolved_fields_for_blueprint(bp) else {
             continue;
         };
 
@@ -918,7 +998,7 @@ fn check_unused_blueprint_fields(
         });
         let bp_file = format!("blueprints/{bp_key}.yaml");
 
-        for rf in &resolved {
+        for rf in resolved.iter() {
             let handle = rf.field.handle.as_str();
             // Envelope-backed `slug` is always populated; conditional `show_when` fields may
             // legitimately be unpopulated until an entry matches their condition.
@@ -1278,11 +1358,13 @@ fn validate_forms_and_template_refs(
     walk_templates_for_lint(&canonical_root, &canonical_root, 0, &mut visited, &mut tpl_files);
     tpl_files.sort_by(|a, b| a.0.cmp(&b.0));
 
-    let Ok(re) = regex::Regex::new(
-        r#"(?:^|[^A-Za-z0-9_.])(?:form|form_open|form_fields|form_honeypot|form_errors|form_old|form_close)\s*\(\s*(?:"([^"\r\n]+)"|'([^'\r\n]+)')"#,
-    ) else {
-        return;
-    };
+    static FORM_HELPER_REGEX: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(
+            r#"(?:^|[^A-Za-z0-9_.])(?:form|form_open|form_fields|form_honeypot|form_errors|form_old|form_close)\s*\(\s*(?:"([^"\r\n]+)"|'([^'\r\n]+)')"#,
+        )
+        .expect("static form helper regex is valid")
+    });
+    let re = &*FORM_HELPER_REGEX;
 
     for (rel_name, abs_path) in tpl_files {
         let Ok(raw) = read_capped_utf8(&abs_path, MAX_TEMPLATE_SCAN_BYTES) else {

@@ -119,6 +119,31 @@ impl Drop for TempFileGuard {
     }
 }
 
+/// Atomically writes UTF-8 text to `path` via sibling temp file + atomic rename, skipping
+/// per-file `fsync` calls.
+///
+/// **Only** intended for regenerable build outputs (such as `stoke build --static` export trees)
+/// where a failed run can simply be re-executed; CMS content, blueprints, and configuration must
+/// always use [`atomic_write_string`].
+pub fn atomic_write_string_unsynced(
+    path: &Path,
+    contents: &str,
+) -> Result<AtomicWriteResult, AtomicWriteError> {
+    atomic_write_bytes_unsynced(path, contents.as_bytes())
+}
+
+/// Atomically writes raw bytes to `path` via a unique sibling `.tmp.<ulid>` file and atomic
+/// rename without per-file or parent-directory `fsync` barriers.
+///
+/// **Only** intended for regenerable build outputs (such as `stoke build --static`). CMS content,
+/// blueprints, and configuration must always use [`atomic_write_bytes`].
+pub fn atomic_write_bytes_unsynced(
+    path: &Path,
+    bytes: &[u8],
+) -> Result<AtomicWriteResult, AtomicWriteError> {
+    atomic_write_inner(path, bytes, false, false, |file, data| file.write_all(data))
+}
+
 /// Atomically writes UTF-8 text to `path`, creating parent directories as needed.
 pub fn atomic_write_string(path: &Path, contents: &str) -> Result<AtomicWriteResult, AtomicWriteError> {
     atomic_write_bytes(path, contents.as_bytes())
@@ -130,7 +155,7 @@ pub fn atomic_write_string_private(
     path: &Path,
     contents: &str,
 ) -> Result<AtomicWriteResult, AtomicWriteError> {
-    atomic_write_inner(path, contents.as_bytes(), true, |file, data| {
+    atomic_write_inner(path, contents.as_bytes(), true, true, |file, data| {
         file.write_all(data)
     })
 }
@@ -138,7 +163,7 @@ pub fn atomic_write_string_private(
 /// Atomically writes raw bytes to `path` via a unique sibling `.tmp.<ulid>` file,
 /// `fsync`, atomic rename, and best-effort parent directory `fsync` on Unix.
 pub fn atomic_write_bytes(path: &Path, bytes: &[u8]) -> Result<AtomicWriteResult, AtomicWriteError> {
-    atomic_write_inner(path, bytes, false, |file, data| file.write_all(data))
+    atomic_write_inner(path, bytes, false, true, |file, data| file.write_all(data))
 }
 
 /// Atomically writes raw bytes to `path` with owner-only (`0o600`) permissions on Unix,
@@ -147,7 +172,7 @@ pub fn atomic_write_bytes_private(
     path: &Path,
     bytes: &[u8],
 ) -> Result<AtomicWriteResult, AtomicWriteError> {
-    atomic_write_inner(path, bytes, true, |file, data| file.write_all(data))
+    atomic_write_inner(path, bytes, true, true, |file, data| file.write_all(data))
 }
 
 #[cfg(unix)]
@@ -188,6 +213,7 @@ fn atomic_write_inner<F>(
     path: &Path,
     bytes: &[u8],
     private_mode: bool,
+    durable_sync: bool,
     write_fn: F,
 ) -> Result<AtomicWriteResult, AtomicWriteError>
 where
@@ -246,10 +272,12 @@ where
         #[cfg(unix)]
         apply_target_permissions(&file, path, &tmp_path, private_mode)?;
 
-        file.sync_all().map_err(|source| AtomicWriteError::Sync {
-            path: tmp_path.clone(),
-            source,
-        })?;
+        if durable_sync {
+            file.sync_all().map_err(|source| AtomicWriteError::Sync {
+                path: tmp_path.clone(),
+                source,
+            })?;
+        }
     }
 
     std::fs::rename(&tmp_path, path).map_err(|source| AtomicWriteError::Rename {
@@ -262,7 +290,7 @@ where
 
     // Best-effort parent directory fsync for crash durability on Unix filesystems.
     #[cfg(unix)]
-    {
+    if durable_sync {
         let _ = File::open(parent).and_then(|dir| dir.sync_all());
     }
 
@@ -332,7 +360,12 @@ mod tests {
         let target = dir.path().join("entry.md");
         atomic_write_string(&target, "stable previous content").unwrap();
 
-        let err = atomic_write_inner(&target, b"partial corrupted bytes", false, |file, data| {
+        let err = atomic_write_inner(
+            &target,
+            b"partial corrupted bytes",
+            false,
+            true,
+            |file, data| {
             // Write a partial prefix, then simulate an I/O failure before sync/rename.
             file.write_all(&data[..7])?;
             Err(std::io::Error::other("simulated disk full"))
@@ -371,7 +404,7 @@ mod tests {
 
         // Brand-new file gets 0o644 after rename, while temp file was created as 0o600.
         let mut observed_tmp_mode = None;
-        atomic_write_inner(&target, b"initial", false, |file, data| {
+        atomic_write_inner(&target, b"initial", false, true, |file, data| {
             observed_tmp_mode = Some(file.metadata()?.permissions().mode() & 0o777);
             file.write_all(data)
         })

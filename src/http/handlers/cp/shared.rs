@@ -738,12 +738,28 @@ pub async fn build_shared_props(request: &Request) -> laravel::Result<Props> {
             is_default: true,
         });
 
-    // Build live navigation metadata and full site roster strictly for authenticated CP users.
-    // Unauthenticated `/cp/login` and `/cp/setup` visits receive empty nav metadata and only
-    // the active public site branding so internal collection names, counts, and Git branches
-    // are never disclosed to guests.
-    let (nav, exposed_sites) = if let Some(user) = auth.user.as_ref() {
-        (build_shared_nav(&active_site.handle, user).await, sites)
+    // Build live navigation metadata, pending AI/MCP counts, and daily token usage concurrently
+    // via `tokio::join!` so independent DB/disk/Git lookups run in parallel instead of serially.
+    let app_config = laravel::config();
+    let (nav, exposed_sites, ai_pending_count, ai) = if let Some(user) = auth.user.as_ref() {
+        let base_ai = app_config.section::<Ai>();
+        let effective_ai =
+            build_ai_config_for_workspace(base_ai, &config).unwrap_or_else(|_| base_ai.clone());
+        let can_view_ai_inbox = shared_user_allows_any(user, AI_INBOX_VIEW_PERMISSIONS, None);
+
+        let nav_fut = build_shared_nav(&active_site.handle, user);
+        let pending_fut = async {
+            if can_view_ai_inbox {
+                count_visible_ai_pending(user).await
+            } else {
+                0
+            }
+        };
+        let tokens_fut = read_daily_token_usage_readonly();
+
+        let (nav, pending_count, used_tokens) = tokio::join!(nav_fut, pending_fut, tokens_fut);
+        let ai_cfg = SharedAiConfig::from_live_configs(&config, &effective_ai, used_tokens, true);
+        (nav, sites, pending_count, ai_cfg)
     } else {
         (
             SharedNav {
@@ -757,6 +773,8 @@ pub async fn build_shared_props(request: &Request) -> laravel::Result<Props> {
                 git: SharedGitSummary::from_live_git(None),
             },
             vec![active_site.clone()],
+            0,
+            SharedAiConfig::disabled(),
         )
     };
 
@@ -773,16 +791,6 @@ pub async fn build_shared_props(request: &Request) -> laravel::Result<Props> {
         })
         .unwrap_or_default();
 
-    // Count pending AI/MCP reviews and staged AI proposals strictly scoped to the signed-in
-    // user's collection and asset RBAC (mirroring `ai_inbox.rs` and `ai_proposals.rs`).
-    let ai_pending_count: u64 = match auth.user.as_ref() {
-        Some(user) if shared_user_allows_any(user, AI_INBOX_VIEW_PERMISSIONS, None) => {
-            count_visible_ai_pending(user).await
-        }
-        _ => 0,
-    };
-
-    let app_config = laravel::config();
     let reverb_public_url = match laravel::resolve::<ReverbPublicUrl>().await {
         Ok(configured) => configured.0.clone(),
         Err(_) => std::env::var("STOKE_REVERB_PUBLIC_URL")
@@ -796,16 +804,6 @@ pub async fn build_shared_props(request: &Request) -> laravel::Result<Props> {
         reverb_public_url.as_deref(),
         auth.user.is_some(),
     );
-
-    let ai = if auth.user.is_some() {
-        let base_ai = app_config.section::<Ai>();
-        let effective_ai = build_ai_config_for_workspace(base_ai, &config)
-            .unwrap_or_else(|_| base_ai.clone());
-        let used_tokens = read_daily_token_usage_readonly().await;
-        SharedAiConfig::from_live_configs(&config, &effective_ai, used_tokens, true)
-    } else {
-        SharedAiConfig::disabled()
-    };
 
     let (media_presets, media_limits) = if auth.user.is_some() {
         (
@@ -913,52 +911,61 @@ async fn count_visible_ai_pending(user: &SharedUser) -> u64 {
         set.into_iter().collect()
     };
 
-    let pending_reviews = if has_global_reviews || has_all_entry_collections {
-        EditorialReview::query()
-            .filter(EditorialReview::status.eq("in_review"))
-            .count()
-            .await
-            .unwrap_or(0)
-    } else if visible_collections.is_empty() {
-        0
-    } else {
-        EditorialReview::query()
-            .filter(EditorialReview::status.eq("in_review"))
-            .filter(EditorialReview::collection.is_in(visible_collections.clone()))
-            .count()
-            .await
-            .unwrap_or(0)
+    let pending_reviews_fut = async {
+        if has_global_reviews || has_all_entry_collections {
+            EditorialReview::query()
+                .filter(EditorialReview::status.eq("in_review"))
+                .count()
+                .await
+                .unwrap_or(0)
+        } else if visible_collections.is_empty() {
+            0
+        } else {
+            EditorialReview::query()
+                .filter(EditorialReview::status.eq("in_review"))
+                .filter(EditorialReview::collection.is_in(visible_collections.clone()))
+                .count()
+                .await
+                .unwrap_or(0)
+        }
     };
 
-    let pending_alt_proposals = if can_view_assets {
-        AiProposal::query()
-            .filter(AiProposal::kind.eq("alt_text"))
-            .filter(AiProposal::status.eq("pending"))
-            .count()
-            .await
-            .unwrap_or(0)
-    } else {
-        0
+    let pending_alt_fut = async {
+        if can_view_assets {
+            AiProposal::query()
+                .filter(AiProposal::kind.eq("alt_text"))
+                .filter(AiProposal::status.eq("pending"))
+                .count()
+                .await
+                .unwrap_or(0)
+        } else {
+            0
+        }
     };
 
-    let pending_seo_proposals = if has_all_entry_collections {
-        AiProposal::query()
-            .filter(AiProposal::kind.eq("seo_metadata"))
-            .filter(AiProposal::status.eq("pending"))
-            .count()
-            .await
-            .unwrap_or(0)
-    } else if visible_collections.is_empty() {
-        0
-    } else {
-        AiProposal::query()
-            .filter(AiProposal::kind.eq("seo_metadata"))
-            .filter(AiProposal::status.eq("pending"))
-            .filter(AiProposal::collection.is_in(visible_collections))
-            .count()
-            .await
-            .unwrap_or(0)
+    let pending_seo_fut = async {
+        if has_all_entry_collections {
+            AiProposal::query()
+                .filter(AiProposal::kind.eq("seo_metadata"))
+                .filter(AiProposal::status.eq("pending"))
+                .count()
+                .await
+                .unwrap_or(0)
+        } else if visible_collections.is_empty() {
+            0
+        } else {
+            AiProposal::query()
+                .filter(AiProposal::kind.eq("seo_metadata"))
+                .filter(AiProposal::status.eq("pending"))
+                .filter(AiProposal::collection.is_in(visible_collections.clone()))
+                .count()
+                .await
+                .unwrap_or(0)
+        }
     };
+
+    let (pending_reviews, pending_alt_proposals, pending_seo_proposals) =
+        tokio::join!(pending_reviews_fut, pending_alt_fut, pending_seo_fut);
 
     pending_reviews
         .saturating_add(pending_alt_proposals)
@@ -998,21 +1005,61 @@ async fn build_shared_nav(active_site: &str, user: &SharedUser) -> SharedNav {
         };
     };
 
+    let graph = state.content_store.load();
+
+    let visible_forms: Vec<String> = graph
+        .forms
+        .keys()
+        .filter(|handle| shared_user_allows_any(user, FORMS_VIEW_PERMISSIONS, Some(handle)))
+        .cloned()
+        .collect();
+    let forms_count = visible_forms.len();
+    let unread_visible_forms: Vec<String> = graph
+        .forms
+        .keys()
+        .filter(|handle| shared_user_allows_any(user, SUBMISSIONS_VIEW_PERMISSIONS, Some(handle)))
+        .cloned()
+        .collect();
+
     let can_view_git = shared_user_allows_any(user, GIT_VIEW_PERMISSIONS, None);
-    let git = if can_view_git {
-        let live_git = state.git_summary_cached().await;
-        let base_git = SharedGitSummary::from_live_git(Some(&live_git));
-        if base_git.is_repo {
-            let snap = load_latest_git_sync_snapshot().await;
-            base_git.with_sync_snapshot(snap)
+    let can_view_assets = shared_user_allows_any(
+        user,
+        &["assets.view", "assets.edit", "assets.upload", "assets.manage"],
+        None,
+    );
+    let git_fut = async {
+        if can_view_git {
+            let live_git = state.git_summary_cached().await;
+            let base_git = SharedGitSummary::from_live_git(Some(&live_git));
+            if base_git.is_repo {
+                let snap = load_latest_git_sync_snapshot().await;
+                base_git.with_sync_snapshot(snap)
+            } else {
+                base_git
+            }
         } else {
-            base_git
+            fallback_git
         }
-    } else {
-        fallback_git
+    };
+    let forms_unread_fut = async {
+        if unread_visible_forms.is_empty() {
+            0
+        } else {
+            FormSubmissionService::unread_count_for_forms(&unread_visible_forms)
+                .await
+                .unwrap_or(0)
+        }
+    };
+    let assets_count_fut = async {
+        if can_view_assets {
+            state.assets_count_cached().await
+        } else {
+            0
+        }
     };
 
-    let graph = state.content_store.load();
+    let (git, forms_unread_count, assets_count) =
+        tokio::join!(git_fut, forms_unread_fut, assets_count_fut);
 
     let mut collections: Vec<SharedNavCollection> = graph
         .collections
@@ -1087,27 +1134,6 @@ async fn build_shared_nav(active_site: &str, user: &SharedUser) -> SharedNav {
         .collect();
     globals.sort_by(|a, b| a.title.cmp(&b.title).then_with(|| a.handle.cmp(&b.handle)));
 
-    let visible_forms: Vec<String> = graph
-        .forms
-        .keys()
-        .filter(|handle| shared_user_allows_any(user, FORMS_VIEW_PERMISSIONS, Some(handle)))
-        .cloned()
-        .collect();
-    let forms_count = visible_forms.len();
-    let unread_visible_forms: Vec<String> = graph
-        .forms
-        .keys()
-        .filter(|handle| shared_user_allows_any(user, SUBMISSIONS_VIEW_PERMISSIONS, Some(handle)))
-        .cloned()
-        .collect();
-    let forms_unread_count = if unread_visible_forms.is_empty() {
-        0
-    } else {
-        FormSubmissionService::unread_count_for_forms(&unread_visible_forms)
-            .await
-            .unwrap_or(0)
-    };
-
     let navigations_count = graph
         .navigations
         .keys()
@@ -1120,17 +1146,6 @@ async fn build_shared_nav(active_site: &str, user: &SharedUser) -> SharedNav {
                 )
         })
         .count();
-
-    let can_view_assets = shared_user_allows_any(
-        user,
-        &["assets.view", "assets.edit", "assets.upload", "assets.manage"],
-        None,
-    );
-    let assets_count = if can_view_assets {
-        state.assets_count_cached().await
-    } else {
-        0
-    };
 
     SharedNav {
         collections,

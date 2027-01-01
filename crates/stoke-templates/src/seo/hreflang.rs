@@ -133,12 +133,9 @@ pub(crate) fn collect_eligible_cluster_members(
         .collect();
 
     let mut members = Vec::new();
-    for entry in graph.entries_by_id.values() {
-        if cluster_root_key(graph, entry) != target_cluster_key {
-            continue;
-        }
+    let mut push_if_eligible = |entry: &Arc<Entry>| {
         let Some((site, url)) = is_entry_indexable_for_cluster(graph, entry, now) else {
-            continue;
+            return;
         };
         let bcp47 = normalize_bcp47_locale(&site.locale);
         let site_order = site_order_map
@@ -152,6 +149,25 @@ pub(crate) fn collect_eligible_cluster_members(
             bcp47,
             site_order,
         });
+    };
+
+    // O(cluster_size) lookup via the precomputed translation-cluster index when the cluster root
+    // entry exists in `graph`; fall back to a full scan only for orphan cluster keys.
+    if let Some(root_entry) = graph.entry(target_cluster_key)
+        && let Some(cluster_ids) = graph.translation_cluster_ids(root_entry)
+    {
+        for id in cluster_ids {
+            if let Some(entry) = graph.entry(id) {
+                push_if_eligible(entry);
+            }
+        }
+    } else {
+        for entry in graph.entries_by_id.values() {
+            if cluster_root_key(graph, entry) != target_cluster_key {
+                continue;
+            }
+            push_if_eligible(entry);
+        }
     }
 
     members.sort_by(|a, b| {

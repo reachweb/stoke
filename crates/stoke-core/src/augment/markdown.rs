@@ -3,10 +3,42 @@
 
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
+use std::sync::LazyLock;
 
 use pulldown_cmark::{CowStr, Event, HeadingLevel, Options, Parser, Tag, TagEnd};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+
+/// Pre-built `ammonia::Builder` initialized once and reused across all HTML sanitizations
+/// (eliminating per-call `HashSet`/`HashMap` allowlist construction).
+static MARKDOWN_SANITIZER: LazyLock<ammonia::Builder<'static>> = LazyLock::new(|| {
+    let mut builder = ammonia::Builder::default();
+    for heading_tag in ["h1", "h2", "h3", "h4", "h5", "h6"] {
+        builder.add_tag_attributes(heading_tag, &["id"]);
+    }
+    builder.add_tag_attributes("code", &["class"]);
+    builder.add_tag_attributes("pre", &["class"]);
+    builder.add_tag_attributes("a", &["target"]);
+    builder.add_tags(&["input"]);
+    builder.add_tag_attributes("input", &["checked"]);
+    builder.set_tag_attribute_value("input", "type", "checkbox");
+    builder.set_tag_attribute_value("input", "disabled", "");
+    builder.attribute_filter(|element, attribute, value| {
+        if element == "a" && attribute == "target" {
+            return (value == "_blank").then_some(Cow::Borrowed("_blank"));
+        }
+        Some(Cow::Borrowed(value))
+    });
+    builder
+});
+
+fn markdown_parser_options() -> Options {
+    Options::ENABLE_TABLES
+        | Options::ENABLE_STRIKETHROUGH
+        | Options::ENABLE_TASKLISTS
+        | Options::ENABLE_FOOTNOTES
+        | Options::ENABLE_HEADING_ATTRIBUTES
+}
 
 /// Maximum recursion depth when rendering ProseMirror/TipTap JSON trees to HTML.
 const MAX_PROSEMIRROR_RENDER_DEPTH: usize = 64;
@@ -36,15 +68,22 @@ pub struct RenderedMarkdown {
     pub plain_text: String,
 }
 
+/// Extracts normalized plain text from Markdown without generating TOC heading IDs,
+/// rendering HTML, or running `ammonia` DOM sanitization.
+#[must_use]
+pub fn extract_markdown_plain_text(markdown: &str) -> String {
+    if markdown.trim().is_empty() {
+        return String::new();
+    }
+    let events: Vec<Event<'_>> = Parser::new_ext(markdown, markdown_parser_options()).collect();
+    extract_plain_text_from_events(&events)
+}
+
 /// Renders Markdown to XSS-sanitized HTML with deterministic heading IDs, TOC extraction,
 /// and normalized plain text.
 #[must_use]
 pub fn render_markdown(markdown: &str) -> RenderedMarkdown {
-    let options = Options::ENABLE_TABLES
-        | Options::ENABLE_STRIKETHROUGH
-        | Options::ENABLE_TASKLISTS
-        | Options::ENABLE_FOOTNOTES
-        | Options::ENABLE_HEADING_ATTRIBUTES;
+    let options = markdown_parser_options();
 
     let mut events: Vec<Event<'_>> = Parser::new_ext(markdown, options).collect();
     let mut toc = Vec::new();
@@ -129,24 +168,7 @@ pub fn render_prose_node_to_html(node: &Value) -> String {
 /// `javascript:`, `vbscript:`, `data:text/html`, and all `on*` event handler attributes.
 #[must_use]
 pub fn sanitize_html(raw_html: &str) -> String {
-    let mut builder = ammonia::Builder::default();
-    for heading_tag in ["h1", "h2", "h3", "h4", "h5", "h6"] {
-        builder.add_tag_attributes(heading_tag, &["id"]);
-    }
-    builder.add_tag_attributes("code", &["class"]);
-    builder.add_tag_attributes("pre", &["class"]);
-    builder.add_tag_attributes("a", &["target"]);
-    builder.add_tags(&["input"]);
-    builder.add_tag_attributes("input", &["checked"]);
-    builder.set_tag_attribute_value("input", "type", "checkbox");
-    builder.set_tag_attribute_value("input", "disabled", "");
-    builder.attribute_filter(|element, attribute, value| {
-        if element == "a" && attribute == "target" {
-            return (value == "_blank").then_some(Cow::Borrowed("_blank"));
-        }
-        Some(Cow::Borrowed(value))
-    });
-    builder.clean(raw_html).to_string()
+    MARKDOWN_SANITIZER.clean(raw_html).to_string()
 }
 
 /// Generates a deterministic, URL-safe ASCII slug from heading text (`"section"` if empty).
@@ -702,5 +724,20 @@ Third duplicate heading.
         );
         assert_eq!(strong_count, MAX_PROSEMIRROR_MARKS);
         assert!(html.contains("Bounded"));
+    }
+
+    #[test]
+    fn preserves_explicit_heading_attributes_in_html_toc_and_plain_text() {
+        let md = "## Intro {#custom-id}\n\nBody copy.";
+        let rendered = render_markdown(md);
+        assert!(
+            rendered.html.contains(r#"id="custom-id""#),
+            "expected explicit heading id in HTML, got: {}",
+            rendered.html
+        );
+        assert_eq!(rendered.toc.len(), 1);
+        assert_eq!(rendered.toc[0].id, "custom-id");
+        assert_eq!(rendered.toc[0].text, "Intro");
+        assert_eq!(extract_markdown_plain_text(md), "Intro Body copy.");
     }
 }

@@ -14,6 +14,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::fmt::Write as _;
 use std::io::{self, Read as _, SeekFrom};
 use std::path::{Component, Path, PathBuf};
+use std::sync::{Arc, LazyLock, RwLock};
 
 use chrono::{DateTime, Utc};
 use futures_util::stream;
@@ -1256,12 +1257,244 @@ pub(crate) fn compute_asset_backlink_counts_for_paths(
     counts
 }
 
+/// Maximum number of inline backlink DTOs serialized per asset in list views (`GET /cp/assets`
+/// and editor asset hydration). `backlink_count` always reflects the exact total reference count,
+/// and `DELETE /cp/assets` always computes the complete uncapped backlink list.
+const MAX_INLINE_ASSET_BACKLINKS: usize = 25;
+
+type AssetBacklinkBatchResult = HashMap<String, (usize, Vec<AssetBacklinkDto>)>;
+type AssetBacklinkBatchCacheKey = (u64, u64, String, [u8; 32]);
+
+static ASSET_BACKLINK_BATCH_CACHE: LazyLock<
+    RwLock<HashMap<AssetBacklinkBatchCacheKey, Arc<AssetBacklinkBatchResult>>>,
+> = LazyLock::new(|| RwLock::new(HashMap::new()));
+
+/// Computes exact backlink counts and up to `max_inline_per_asset` sorted [`AssetBacklinkDto`]s
+/// for a batch of asset paths in a SINGLE pass over `graph` (fixing O(N_assets × N_entries)),
+/// caching the result per `(graph.instance_id(), graph.generation, cp_prefix, target_set_hash)`.
+pub(crate) fn compute_asset_backlinks_batch(
+    graph: &ContentGraph,
+    target_paths: &[String],
+    cp_prefix: &str,
+    max_inline_per_asset: usize,
+) -> Arc<AssetBacklinkBatchResult> {
+    if target_paths.is_empty() {
+        return Arc::new(HashMap::new());
+    }
+
+    let mut unique_targets: Vec<&str> = Vec::with_capacity(target_paths.len());
+    let mut seen_targets: std::collections::HashSet<&str> =
+        std::collections::HashSet::with_capacity(target_paths.len());
+    for p in target_paths {
+        let trimmed = p.trim().trim_start_matches('/');
+        if !trimmed.is_empty() && seen_targets.insert(trimmed) {
+            unique_targets.push(trimmed);
+        }
+    }
+    if unique_targets.is_empty() {
+        return Arc::new(HashMap::new());
+    }
+
+    let mut sorted_for_hash = unique_targets.clone();
+    sorted_for_hash.sort_unstable();
+    let mut hasher = blake3::Hasher::new();
+    for t in &sorted_for_hash {
+        hasher.update(t.as_bytes());
+        hasher.update(&[0]);
+    }
+    hasher.update(&max_inline_per_asset.to_le_bytes());
+    let target_hash: [u8; 32] = *hasher.finalize().as_bytes();
+    let cache_key = (
+        graph.instance_id(),
+        graph.generation,
+        cp_prefix.to_owned(),
+        target_hash,
+    );
+
+    if let Ok(guard) = ASSET_BACKLINK_BATCH_CACHE.read()
+        && let Some(hit) = guard.get(&cache_key)
+    {
+        return Arc::clone(hit);
+    }
+
+    let matcher = BatchAssetRefMatcher::new(&unique_targets);
+    let mut per_target_counts: Vec<usize> = vec![0; unique_targets.len()];
+    let mut per_target_dtos: Vec<Vec<AssetBacklinkDto>> =
+        (0..unique_targets.len()).map(|_| Vec::new()).collect();
+    let mut matched: std::collections::HashSet<usize> =
+        std::collections::HashSet::with_capacity(unique_targets.len().min(16));
+
+    // Scan entries in deterministic title/id order so capped lists are deterministic without
+    // allocating DTOs for thousands of entries beyond the inline cap.
+    let mut entry_list: Vec<&Arc<Entry>> = graph.entries_by_id.values().collect();
+    entry_list.sort_by(|a, b| a.id.cmp(&b.id));
+    for entry in entry_list {
+        matched.clear();
+        if let Some(md) = entry.body_markdown.as_deref() {
+            matcher.scan_str(md, &mut matched);
+        }
+        for v in entry.data.values() {
+            matcher.scan_field_value(v, &mut matched);
+            if matched.len() == matcher.target_count {
+                break;
+            }
+        }
+        if matched.is_empty() {
+            continue;
+        }
+        let mut dto_opt: Option<AssetBacklinkDto> = None;
+        for &idx in &matched {
+            per_target_counts[idx] += 1;
+            if per_target_dtos[idx].len() < max_inline_per_asset {
+                let dto = dto_opt.get_or_insert_with(|| {
+                    let col_title = graph
+                        .collections
+                        .get(&entry.collection)
+                        .map_or_else(|| entry.collection.clone(), |c| c.title.clone());
+                    AssetBacklinkDto {
+                        id: entry.id.clone(),
+                        kind: "entry".to_owned(),
+                        title: entry_title(entry),
+                        context_label: col_title,
+                        status: Some(status_slug(entry.status).to_owned()),
+                        url: Some(format!(
+                            "{cp_prefix}/collections/{}/entries/{}",
+                            entry.collection, entry.id
+                        )),
+                    }
+                });
+                per_target_dtos[idx].push(dto.clone());
+            }
+        }
+    }
+
+    for term in graph.terms_by_id.values() {
+        matched.clear();
+        for v in term.data.values() {
+            matcher.scan_field_value(v, &mut matched);
+            if matched.len() == matcher.target_count {
+                break;
+            }
+        }
+        if matched.is_empty() {
+            continue;
+        }
+        let mut dto_opt: Option<AssetBacklinkDto> = None;
+        for &idx in &matched {
+            per_target_counts[idx] += 1;
+            if per_target_dtos[idx].len() < max_inline_per_asset {
+                let dto = dto_opt.get_or_insert_with(|| {
+                    let tax_title = graph
+                        .taxonomies
+                        .get(&term.taxonomy)
+                        .map_or_else(|| term.taxonomy.clone(), |t| t.title.clone());
+                    AssetBacklinkDto {
+                        id: term.id.clone(),
+                        kind: "term".to_owned(),
+                        title: term.title.clone(),
+                        context_label: tax_title,
+                        status: None,
+                        url: Some(format!("{cp_prefix}/taxonomies/{}", term.taxonomy)),
+                    }
+                });
+                per_target_dtos[idx].push(dto.clone());
+            }
+        }
+    }
+
+    for ((site, handle), global) in &graph.globals {
+        matched.clear();
+        for v in global.data.values() {
+            matcher.scan_field_value(v, &mut matched);
+            if matched.len() == matcher.target_count {
+                break;
+            }
+        }
+        if matched.is_empty() {
+            continue;
+        }
+        let mut dto_opt: Option<AssetBacklinkDto> = None;
+        for &idx in &matched {
+            per_target_counts[idx] += 1;
+            if per_target_dtos[idx].len() < max_inline_per_asset {
+                let dto = dto_opt.get_or_insert_with(|| {
+                    let key = format!("global:{site}:{handle}");
+                    AssetBacklinkDto {
+                        id: key,
+                        kind: "global".to_owned(),
+                        title: global.title.clone().unwrap_or_else(|| handle.clone()),
+                        context_label: format!("Globals · {site}"),
+                        status: None,
+                        url: Some(format!("{cp_prefix}/globals/{handle}")),
+                    }
+                });
+                per_target_dtos[idx].push(dto.clone());
+            }
+        }
+    }
+
+    for ((site, handle), nav) in &graph.navigations {
+        matched.clear();
+        matcher.scan_nav_nodes(&nav.tree, &mut matched);
+        if matched.is_empty() {
+            continue;
+        }
+        let mut dto_opt: Option<AssetBacklinkDto> = None;
+        for &idx in &matched {
+            per_target_counts[idx] += 1;
+            if per_target_dtos[idx].len() < max_inline_per_asset {
+                let dto = dto_opt.get_or_insert_with(|| {
+                    let key = format!("nav:{site}:{handle}");
+                    AssetBacklinkDto {
+                        id: key,
+                        kind: "navigation".to_owned(),
+                        title: nav.title.clone().unwrap_or_else(|| handle.clone()),
+                        context_label: format!("Navigations · {site}"),
+                        status: None,
+                        url: Some(format!("{cp_prefix}/navigations/{handle}")),
+                    }
+                });
+                per_target_dtos[idx].push(dto.clone());
+            }
+        }
+    }
+
+    let mut out: AssetBacklinkBatchResult = HashMap::with_capacity(unique_targets.len());
+    for (idx, path) in unique_targets.into_iter().enumerate() {
+        let mut dtos = std::mem::take(&mut per_target_dtos[idx]);
+        dtos.sort_by(|a, b| a.title.cmp(&b.title).then_with(|| a.id.cmp(&b.id)));
+        out.insert(path.to_owned(), (per_target_counts[idx], dtos));
+    }
+
+    let result = Arc::new(out);
+    if let Ok(mut guard) = ASSET_BACKLINK_BATCH_CACHE.write() {
+        if guard.len() >= 32 {
+            guard.clear();
+        }
+        guard.insert(cache_key, Arc::clone(&result));
+    }
+    result
+}
+
 /// Converts a `stoke_media::AssetItem` into a Control Panel [`AssetItemDto`].
 pub(crate) fn build_asset_dto(
     state: &AppState,
     graph: &ContentGraph,
     item: &AssetItem,
     cp_prefix: &str,
+) -> AssetItemDto {
+    let backlinks = compute_asset_backlinks(graph, &item.disk, &item.path, cp_prefix);
+    let count = backlinks.len();
+    build_asset_dto_with_backlinks(state, graph, item, cp_prefix, count, backlinks)
+}
+
+fn build_asset_dto_with_backlinks(
+    state: &AppState,
+    graph: &ContentGraph,
+    item: &AssetItem,
+    cp_prefix: &str,
+    backlink_count: usize,
+    backlinks: Vec<AssetBacklinkDto>,
 ) -> AssetItemDto {
     let filename = item
         .path
@@ -1385,7 +1618,6 @@ pub(crate) fn build_asset_dto(
         })
     });
     let updated_at = item.meta.as_ref().and_then(|m| m.updated_at);
-    let backlinks = compute_asset_backlinks(graph, &item.disk, &item.path, cp_prefix);
 
     AssetItemDto {
         path: item.path.clone(),
@@ -1417,7 +1649,7 @@ pub(crate) fn build_asset_dto(
         transcript_segments,
         updated_at: updated_at.map(|dt| dt.to_rfc3339()),
         updated_label: format_asset_timestamp(updated_at),
-        backlink_count: backlinks.len(),
+        backlink_count,
         backlinks,
     }
 }
@@ -1721,10 +1953,11 @@ pub(crate) async fn hydrate_assets_map(
     paths: &[String],
     cp_prefix: &str,
 ) -> HashMap<String, AssetItemDto> {
-    let mut out = HashMap::new();
+    let mut items: Vec<AssetItem> = Vec::new();
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
     for raw in paths {
         let clean = raw.trim().trim_start_matches('/');
-        if clean.is_empty() || out.contains_key(clean) {
+        if clean.is_empty() || !seen.insert(clean.to_owned()) {
             continue;
         }
         let exists = state
@@ -1743,14 +1976,26 @@ pub(crate) async fn hydrate_assets_map(
             .public_url(clean)
             .await
             .unwrap_or_else(|_| format!("/assets/{clean}"));
-        let item = AssetItem {
+        items.push(AssetItem {
             path: clean.to_owned(),
             disk: state.media_service.disk_name().to_owned(),
             url,
             meta,
-        };
-        let dto = build_asset_dto(state, graph, &item, cp_prefix);
-        out.insert(clean.to_owned(), dto);
+        });
+    }
+    let clean_paths: Vec<String> = items.iter().map(|i| i.path.clone()).collect();
+    let batch_backlinks =
+        compute_asset_backlinks_batch(graph, &clean_paths, cp_prefix, MAX_INLINE_ASSET_BACKLINKS);
+
+    let mut out = HashMap::with_capacity(items.len());
+    for item in items {
+        let (count, backlinks) = batch_backlinks
+            .get(&item.path)
+            .cloned()
+            .unwrap_or_default();
+        let dto =
+            build_asset_dto_with_backlinks(state, graph, &item, cp_prefix, count, backlinks);
+        out.insert(item.path, dto);
     }
     out
 }
@@ -1816,25 +2061,26 @@ pub async fn index(
     };
 
     let graph = state.content_store.load();
-    let count_epoch = state.assets_count_epoch();
-    let raw_items = state
-        .media_service
-        .list_folder("", true)
+    let (raw_items, disk_dirs) = state
+        .cached_asset_catalog()
         .await
         .map_err(|err| io::Error::other(format!("failed to list assets: {err}")))?;
-    state.set_assets_count_cache_if_epoch(raw_items.len(), count_epoch);
+
+    let all_paths: Vec<String> = raw_items.iter().map(|i| i.path.clone()).collect();
+    let batch_backlinks =
+        compute_asset_backlinks_batch(&graph, &all_paths, cp_prefix, MAX_INLINE_ASSET_BACKLINKS);
 
     let all_assets: Vec<AssetItemDto> = raw_items
         .iter()
-        .map(|item| build_asset_dto(&state, &graph, item, cp_prefix))
+        .map(|item| {
+            let (count, backlinks) = batch_backlinks
+                .get(&item.path)
+                .cloned()
+                .unwrap_or_default();
+            build_asset_dto_with_backlinks(&state, &graph, item, cp_prefix, count, backlinks)
+        })
         .collect();
 
-    let disk_dirs = state
-        .media_service
-        .disk()
-        .list_directories("", true)
-        .await
-        .unwrap_or_default();
     let folders = build_folder_tree(&disk_dirs, &all_assets);
 
     let total_files = all_assets.len();
@@ -3115,6 +3361,8 @@ pub async fn create_folder(
         }
         Err(err) => return Err(err.into()),
     }
+
+    state.invalidate_assets_count_cache();
 
     record_cp_audit(
         &user,

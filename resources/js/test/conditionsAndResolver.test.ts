@@ -316,81 +316,312 @@ describe('T4.6 blueprintResolver.ts — Draft 2020-12 AJV resolver & error mappi
         });
     });
 
-    it('falls back seamlessly to pure-JS Draft 2020-12 validator when strict CSP blocks Ajv EvalError', async () => {
-        const compileSpy = vi
-            .spyOn(getStokeAjv(), 'compile')
-            .mockImplementation(() => {
-                throw new EvalError(
-                    "Refused to evaluate a string as JavaScript because 'unsafe-eval' is not an allowed source of script",
-                );
-            });
-
-        try {
-            const resolver = createBlueprintAjvResolver(fields, jsonSchema, {
-                validateSlug: true,
-            });
-            const invalid = await resolver(
-                {
-                    slug: 'valid-slug',
-                    data: {
-                        title: '',
-                        tone: 'warning',
-                        warning_heading: '',
-                        contact_email: 'not-an-email',
-                        seo: {
-                            meta_title: 'X'.repeat(65),
-                            override_reason: '',
-                        },
+    it('validates Draft 2020-12 schemas purely in JS without eval or unsafe-eval CSP dependencies', async () => {
+        const resolver = createBlueprintAjvResolver(fields, jsonSchema, {
+            validateSlug: true,
+        });
+        const invalid = await resolver(
+            {
+                slug: 'valid-slug',
+                data: {
+                    title: '',
+                    tone: 'warning',
+                    warning_heading: '',
+                    contact_email: 'not-an-email',
+                    seo: {
+                        meta_title: 'X'.repeat(65),
+                        override_reason: '',
                     },
                 },
-                undefined,
-                { fields: {}, shouldUseNativeValidation: false },
-            );
+            },
+            undefined,
+            { fields: {}, shouldUseNativeValidation: false },
+        );
 
-            const paths = flattenFormErrors(invalid.errors).map((e) => e.path);
-            expect(paths).toContain('data.title');
-            expect(paths).toContain('data.warning_heading');
-            expect(paths).toContain('data.contact_email');
-            expect(paths).toContain('data.seo.meta_title');
-            expect(paths).toContain('data.seo.override_reason');
+        const paths = flattenFormErrors(invalid.errors).map((e) => e.path);
+        expect(paths).toContain('data.title');
+        expect(paths).toContain('data.warning_heading');
+        expect(paths).toContain('data.contact_email');
+        expect(paths).toContain('data.seo.meta_title');
+        expect(paths).toContain('data.seo.override_reason');
 
-            const direct = createCspSafeValidator(jsonSchema);
-            expect(
-                direct({
-                    title: 'Valid',
-                    tone: 'info',
-                    contact_email: 'team@fieldnotes.dev',
-                    publish_on: '2026-12-19',
-                    accent: '#1B1B1F',
-                    rating: 4,
-                    seo: { meta_title: 'Valid SEO title' },
-                }),
-            ).toBe(true);
+        const direct = createCspSafeValidator(jsonSchema);
+        expect(
+            direct({
+                title: 'Valid',
+                tone: 'info',
+                contact_email: 'team@fieldnotes.dev',
+                publish_on: '2026-12-19',
+                accent: '#1B1B1F',
+                rating: 4,
+                seo: { meta_title: 'Valid SEO title' },
+            }),
+        ).toBe(true);
 
-            // Rejects calendar-overflow date that JS Date.parse() silently rolls over (2026-02-31)
-            expect(
-                direct({
-                    title: 'Valid',
-                    tone: 'info',
-                    publish_on: '2026-02-31',
-                }),
-            ).toBe(false);
+        // Rejects calendar-overflow date that JS Date.parse() silently rolls over (2026-02-31)
+        expect(
+            direct({
+                title: 'Valid',
+                tone: 'info',
+                publish_on: '2026-02-31',
+            }),
+        ).toBe(false);
 
-            // Supports Blueprint regex patterns with escaped hyphens even under non-u fallback
-            const hyphenPatternValidator = createCspSafeValidator({
-                type: 'object',
-                properties: {
-                    code: { type: 'string', pattern: '^[a-z\\-]+$' },
-                },
-            });
-            expect(hyphenPatternValidator({ code: 'abc-def' })).toBe(true);
-            expect(hyphenPatternValidator({ code: 'INVALID_123' })).toBe(false);
-        } finally {
-            compileSpy.mockRestore();
-        }
+        // Supports Blueprint regex patterns with escaped hyphens even under non-u fallback
+        const hyphenPatternValidator = createCspSafeValidator({
+            type: 'object',
+            properties: {
+                code: { type: 'string', pattern: '^[a-z\\-]+$' },
+            },
+        });
+        expect(hyphenPatternValidator({ code: 'abc-def' })).toBe(true);
+        expect(hyphenPatternValidator({ code: 'INVALID_123' })).toBe(false);
+
+        // Guards against Object.prototype keys and supports multipleOf / items:false / additionalProperties:false
+        const protoAndKeywordsValidator = createCspSafeValidator({
+            type: 'object',
+            required: ['toString'],
+            additionalProperties: false,
+            properties: {
+                toString: { type: 'string' },
+                stepped: { type: 'number', multipleOf: 0.5 },
+                empty_list: { type: 'array', items: false },
+            },
+        });
+        expect(protoAndKeywordsValidator({})).toBe(false);
+        expect(protoAndKeywordsValidator({ toString: 'ok', stepped: 1.5, empty_list: [] })).toBe(true);
+        expect(protoAndKeywordsValidator({ toString: 'ok', stepped: 1.3 })).toBe(false);
+        expect(protoAndKeywordsValidator({ toString: 'ok', empty_list: ['x'] })).toBe(false);
+        expect(protoAndKeywordsValidator({ toString: 'ok', extra: 1 })).toBe(false);
+
+        // Overflowing multipleOf quotient must fail closed (never silently pass via NaN)
+        const overflowMultipleValidator = createCspSafeValidator({
+            type: 'object',
+            properties: {
+                huge: { type: 'number', multipleOf: 1e-300 },
+            },
+        });
+        expect(overflowMultipleValidator({ huge: 1e308 })).toBe(false);
     });
 
-    it('bypasses Ajv.compile completely without triggering eval when strict CSP meta nonce is present', async () => {
+    it('ranks oneOf branches by type and kind/type discriminator for Aesop, Replicator, and optional Link fields', async () => {
+        const unionFields: ResolvedFieldDef[] = [
+            {
+                handle: 'body',
+                display: 'Body',
+                type: 'aesop',
+                required: false,
+                blocks: [
+                    {
+                        handle: 'callout',
+                        title: 'Callout',
+                        fields: [
+                            { handle: 'heading', display: 'Heading', type: 'text', required: true },
+                            { handle: 'copy', display: 'Copy', type: 'text', required: true },
+                        ],
+                    },
+                    {
+                        handle: 'divider',
+                        title: 'Divider',
+                        fields: [],
+                    },
+                ],
+            },
+            {
+                handle: 'cta',
+                display: 'CTA Link',
+                type: 'link',
+                required: false,
+            },
+            {
+                handle: 'blocks',
+                display: 'Blocks',
+                type: 'replicator',
+                required: false,
+                blocks: [
+                    {
+                        handle: 'hero',
+                        title: 'Hero',
+                        fields: [
+                            { handle: 'title', display: 'Hero Title', type: 'text', required: true },
+                            { handle: 'subtitle', display: 'Hero Subtitle', type: 'text', required: true },
+                        ],
+                    },
+                    {
+                        handle: 'spacer',
+                        title: 'Spacer',
+                        fields: [],
+                    },
+                ],
+            },
+            {
+                handle: 'toString',
+                display: 'Proto Key',
+                type: 'text',
+                required: true,
+                show_when: { equals: { field: 'cta', value: 'never_hidden' } },
+            },
+        ];
+
+        const unionSchema: Record<string, unknown> = {
+            type: 'object',
+            properties: {
+                body: {
+                    oneOf: [
+                        {
+                            type: 'array',
+                            items: {
+                                oneOf: [
+                                    {
+                                        type: 'object',
+                                        required: ['kind', 'node'],
+                                        properties: {
+                                            kind: { const: 'prose' },
+                                            node: { type: 'object' },
+                                        },
+                                    },
+                                    {
+                                        type: 'object',
+                                        required: ['kind', 'id', 'type', 'values'],
+                                        properties: {
+                                            kind: { const: 'set' },
+                                            id: { type: 'string', minLength: 1 },
+                                            type: { const: 'callout' },
+                                            values: {
+                                                type: 'object',
+                                                required: ['heading', 'copy'],
+                                                properties: {
+                                                    heading: { type: 'string', minLength: 1 },
+                                                    copy: { type: 'string', minLength: 1 },
+                                                },
+                                            },
+                                        },
+                                    },
+                                    {
+                                        type: 'object',
+                                        required: ['kind', 'id', 'type', 'values'],
+                                        properties: {
+                                            kind: { const: 'set' },
+                                            id: { type: 'string', minLength: 1 },
+                                            type: { const: 'divider' },
+                                            values: { type: 'object' },
+                                        },
+                                    },
+                                ],
+                            },
+                        },
+                        { type: 'string' },
+                        { type: 'null' },
+                    ],
+                },
+                cta: {
+                    oneOf: [
+                        {
+                            type: 'object',
+                            required: ['kind', 'url'],
+                            properties: {
+                                kind: { const: 'url' },
+                                url: { type: 'string', format: 'uri' },
+                                label: { type: 'string', minLength: 1 },
+                            },
+                        },
+                        { type: 'null' },
+                    ],
+                },
+                blocks: {
+                    type: 'array',
+                    items: {
+                        oneOf: [
+                            {
+                                type: 'object',
+                                required: ['id', 'type', 'title', 'subtitle'],
+                                properties: {
+                                    id: { type: 'string', minLength: 1 },
+                                    type: { const: 'hero' },
+                                    title: { type: 'string', minLength: 1 },
+                                    subtitle: { type: 'string', minLength: 1 },
+                                },
+                            },
+                            {
+                                type: 'object',
+                                required: ['id', 'type'],
+                                properties: {
+                                    id: { type: 'string', minLength: 1 },
+                                    type: { const: 'spacer' },
+                                },
+                            },
+                        ],
+                    },
+                },
+            },
+        };
+
+        const resolver = createBlueprintAjvResolver(unionFields, unionSchema);
+        const result = await resolver(
+            {
+                data: {
+                    body: [
+                        {
+                            kind: 'set',
+                            id: 'set_1',
+                            type: 'callout',
+                            values: { heading: '', copy: '' },
+                        },
+                    ],
+                    cta: { kind: 'url', url: 'not-a-valid-uri', label: '' },
+                    blocks: [{ id: 'blk_1', type: 'hero' }],
+                },
+            },
+            undefined,
+            { fields: {}, shouldUseNativeValidation: false },
+        );
+
+        const flat = flattenFormErrors(result.errors);
+        const paths = flat.map((e) => e.path);
+        const messages = flat.map((e) => e.message);
+
+        // Must surface nested Aesop set errors (not "Body must be a valid string.")
+        expect(paths).toContain('data.body.0.values.heading');
+        expect(paths).toContain('data.body.0.values.copy');
+        expect(messages.some((m) => m.includes('valid string'))).toBe(false);
+
+        // Must surface nested Link object errors (not "CTA Link must be a valid null.")
+        expect(paths).toContain('data.cta.url');
+        expect(messages.some((m) => m.includes('valid null'))).toBe(false);
+
+        // Must surface matching Replicator hero block errors (not spacer discriminator error)
+        expect(paths).toContain('data.blocks.0.title');
+        expect(paths).toContain('data.blocks.0.subtitle');
+
+        // Absent conditional required field whose handle collides with Object.prototype must fail
+        const protoFields: ResolvedFieldDef[] = [
+            {
+                handle: 'trigger',
+                display: 'Trigger',
+                type: 'text',
+                required: false,
+            },
+            {
+                handle: 'toString',
+                display: 'Proto Key',
+                type: 'text',
+                required: true,
+                show_when: { equals: { field: 'trigger', value: 'yes' } },
+            },
+        ];
+        const protoResolver = createBlueprintAjvResolver(protoFields, {
+            type: 'object',
+            properties: { trigger: { type: 'string' }, toString: { type: 'string' } },
+        });
+        const protoRes = await protoResolver(
+            { data: { trigger: 'yes' } },
+            undefined,
+            { fields: {}, shouldUseNativeValidation: false },
+        );
+        expect(flattenFormErrors(protoRes.errors).map((e) => e.path)).toContain('data.toString');
+    });
+
+    it('compiles cleanly via getStokeAjv under strict CSP meta nonce without triggering eval', async () => {
         const meta = document.createElement('meta');
         meta.setAttribute('name', 'csp-nonce');
         meta.setAttribute('content', 'testNonce123456');
@@ -401,7 +632,7 @@ describe('T4.6 blueprintResolver.ts — Draft 2020-12 AJV resolver & error mappi
             const resolver = createBlueprintAjvResolver(fields, jsonSchema, {
                 validateSlug: true,
             });
-            expect(compileSpy).not.toHaveBeenCalled();
+            expect(compileSpy).toHaveBeenCalledTimes(1);
 
             const invalid = await resolver(
                 {

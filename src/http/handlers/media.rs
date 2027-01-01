@@ -13,7 +13,9 @@ use laravel::http::header::{
     X_CONTENT_TYPE_OPTIONS,
 };
 use laravel::http::{IntoResponse, Request, Response, StatusCode};
-use stoke_media::{ImageTransformer, TransformError, TransformParams, verify_transform};
+use stoke_media::{
+    ImageTransformer, TransformError, TransformOutcome, TransformParams, verify_transform,
+};
 
 use crate::http::handlers::http_utils::if_none_match_matches;
 
@@ -81,12 +83,13 @@ pub async fn serve_image(
     request: Request,
 ) -> Response {
     // Fail closed when the active media disk has `visibility: private` so unauthenticated callers
-    // cannot retrieve transformed derivatives of private assets or poison shared CDN caches.
+    // cannot retrieve transformed derivatives of private assets, probe via `If-None-Match`, or
+    // poison shared CDN caches.
     if !state.is_public_disk() {
         return error_response(StatusCode::NOT_FOUND, "asset not found");
     }
 
-    let transformed = if preset == "custom" {
+    let outcome = if preset == "custom" {
         let raw_query = request.uri().query().unwrap_or("");
         let decoded_pairs = match decode_query_pairs(raw_query) {
             Ok(pairs) => pairs,
@@ -123,15 +126,48 @@ pub async fn serve_image(
             return error_response(StatusCode::FORBIDDEN, "invalid transform signature");
         }
 
-        match state.transformer.transform_custom(&path, params).await {
-            Ok(img) => img,
+        match state
+            .transformer
+            .transform_custom_conditional(&path, params, |etag| {
+                if_none_match_matches(&request, etag)
+            })
+            .await
+        {
+            Ok(out) => out,
             Err(err) => return map_transform_error(err),
         }
     } else {
-        match state.transformer.transform_preset(&preset, &path).await {
-            Ok(img) => img,
+        match state
+            .transformer
+            .transform_preset_conditional(&preset, &path, |etag| {
+                if_none_match_matches(&request, etag)
+            })
+            .await
+        {
+            Ok(out) => out,
             Err(err) => return map_transform_error(err),
         }
+    };
+
+    let transformed = match outcome {
+        TransformOutcome::NotModified { etag, cache_hit } => {
+            let clean_etag = etag.trim_matches('"');
+            let quoted_etag = format!("\"{clean_etag}\"");
+            let cache_status = if cache_hit { "HIT" } else { "MISS" };
+            let mut resp = StatusCode::NOT_MODIFIED.into_response();
+            let headers = resp.headers_mut();
+            if let Ok(etag_hdr) = HeaderValue::from_str(&quoted_etag) {
+                headers.insert(ETAG, etag_hdr);
+            }
+            headers.insert(
+                CACHE_CONTROL,
+                HeaderValue::from_static(IMMUTABLE_CACHE_CONTROL),
+            );
+            headers.insert(X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
+            headers.insert(HEADER_IMAGE_CACHE, HeaderValue::from_static(cache_status));
+            return resp;
+        }
+        TransformOutcome::Full(img) => img,
     };
 
     let clean_etag = transformed.etag.trim_matches('"');

@@ -239,7 +239,7 @@ fn form_has_file_field(graph: &ContentGraph, blueprint: Option<&Blueprint>) -> b
     let Some(bp) = blueprint else {
         return false;
     };
-    let Ok(fields) = bp.resolve_fields(&graph.fieldsets, &graph.blocks) else {
+    let Some(fields) = graph.resolved_fields_for_blueprint(bp) else {
         return false;
     };
     fields.iter().any(|rf| field_contains_file(&rf.field))

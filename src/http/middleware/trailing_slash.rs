@@ -205,6 +205,29 @@ async fn redirect_non_canonical_trailing_slash(
     }
 
     let state = &layer_state.app_state;
+    let graph = state.content_store.load();
+    let mode = graph.config.trailing_slash;
+
+    // Zero-allocation fast path (>99.5% of requests): if `raw_path` already conforms to the
+    // active trailing-slash mode without duplicate slashes, pass through immediately before
+    // running prefix normalizations or allocations.
+    let already_canonical = !raw_path.contains("//")
+        && match mode {
+            stoke_core::config::TrailingSlashMode::Never => !raw_path.ends_with('/'),
+            stoke_core::config::TrailingSlashMode::Always => {
+                raw_path.ends_with('/')
+                    && !raw_path
+                        .trim_end_matches('/')
+                        .rsplit('/')
+                        .next()
+                        .unwrap_or("")
+                        .contains('.')
+            }
+        };
+    if already_canonical {
+        return next.run(request).await;
+    }
+
     // Use boot-time `state.config` for mounted system prefixes (matching Axum's actual mounts).
     let cp_prefix = state.config.brand.cp_prefix.as_str();
     let mcp_path = state.config.mcp.http_path.as_str();
@@ -214,8 +237,6 @@ async fn redirect_non_canonical_trailing_slash(
         return next.run(request).await;
     }
 
-    let graph = state.content_store.load();
-    let mode = graph.config.trailing_slash;
     let canonical_path = apply_trailing_slash(raw_path, mode);
     if canonical_path == raw_path {
         return next.run(request).await;
@@ -314,14 +335,13 @@ fn extract_effective_host(request: &AxumRequest, layer_state: &TrailingSlashLaye
         .to_owned()
 }
 
-fn matches_prefix(path: &str, prefix: &str) -> bool {
+fn matches_normalized_prefix(normalized_path: &str, prefix: &str) -> bool {
     let clean = prefix.trim().trim_end_matches('/');
     if clean.is_empty() || clean == "/" {
         return false;
     }
-    let normalized = normalize_uri(path);
-    normalized == clean
-        || normalized
+    normalized_path == clean
+        || normalized_path
             .strip_prefix(clean)
             .is_some_and(|rest| rest.starts_with('/'))
 }
@@ -332,11 +352,14 @@ fn is_reserved_or_non_cms_path(
     mcp_path: &str,
     asset_prefix: Option<&str>,
 ) -> bool {
-    if matches_prefix(raw_path, cp_prefix) || matches_prefix(raw_path, mcp_path) {
+    let normalized = normalize_uri(raw_path);
+    if matches_normalized_prefix(&normalized, cp_prefix)
+        || matches_normalized_prefix(&normalized, mcp_path)
+    {
         return true;
     }
     if let Some(ap) = asset_prefix
-        && matches_prefix(raw_path, ap)
+        && matches_normalized_prefix(&normalized, ap)
     {
         return true;
     }
@@ -351,7 +374,7 @@ fn is_reserved_or_non_cms_path(
         "/_",
         "/f",
     ] {
-        if matches_prefix(raw_path, prefix) {
+        if matches_normalized_prefix(&normalized, prefix) {
             return true;
         }
     }

@@ -1,16 +1,29 @@
 /**
  * Dynamic Blueprint Draft 2020-12 JSON Schema resolver for `react-hook-form` (`R4.1 §3.2–3.4`).
  *
- * Built directly on `ajv/dist/2020` + `ajv-formats` (intentionally avoiding `@hookform/resolvers`,
- * which hardcodes Draft-07 `new Ajv()` and fails on Stoke's Draft 2020-12 `$schema`, nullable union
- * types, and 5 `x-stoke-*` keywords).
+ * Uses Stoke's pure-JS, zero-`eval` Draft 2020-12 validator directly so client-side Blueprint
+ * validation works identically under strict nonce-based CSP (`script-src 'self' 'nonce-...'`
+ * without `'unsafe-eval'`) with zero AJV runtime bundle overhead. Server-side `stoke-core`
+ * validation remains authoritative.
  */
 
-import Ajv2020, { type ErrorObject } from 'ajv/dist/2020';
-import addFormats from 'ajv-formats';
 import type { FieldErrors, FieldValues, Resolver, UseFormSetError } from 'react-hook-form';
 import { isFieldVisible } from '@/lib/conditions';
 import type { ResolvedFieldDef } from '@/types/blueprint';
+
+export interface SchemaErrorObject {
+    keyword: string;
+    instancePath: string;
+    schemaPath: string;
+    params: Record<string, unknown>;
+    message?: string;
+}
+
+export type ErrorObject = SchemaErrorObject;
+
+export interface StokeSchemaCompiler {
+    compile: (jsonSchema: Record<string, unknown>) => CompiledSchemaValidator;
+}
 
 export const STOKE_ANNOTATION_KEYWORDS = [
     'x-stoke-unique',
@@ -22,30 +35,22 @@ export const STOKE_ANNOTATION_KEYWORDS = [
 
 const SLUG_REGEX = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
 
-let cachedAjv: Ajv2020 | null = null;
+let cachedCompiler: StokeSchemaCompiler | null = null;
 
 /**
- * Returns the singleton Draft 2020-12 AJV instance configured for Stoke Blueprint schemas:
- * `allowUnionTypes: true`, `strictTypes: false`, `strictSchema: true`, `ajv-formats`,
- * and all 5 `x-stoke-*` annotation keywords explicitly registered.
+ * Returns the singleton zero-`eval` Draft 2020-12 schema compiler configured for Stoke
+ * Blueprint schemas (nullable union types, `x-stoke-*` annotations, strict CSP compliance).
  */
-export function getStokeAjv(): Ajv2020 {
-    if (cachedAjv) {
-        return cachedAjv;
+export function getStokeAjv(): StokeSchemaCompiler {
+    if (cachedCompiler) {
+        return cachedCompiler;
     }
-    const ajv = new Ajv2020({
-        allErrors: true,
-        allowUnionTypes: true,
-        strictTypes: false,
-        strictSchema: true,
-        $data: false,
-    });
-    addFormats(ajv);
-    for (const keyword of STOKE_ANNOTATION_KEYWORDS) {
-        ajv.addKeyword(keyword);
-    }
-    cachedAjv = ajv;
-    return ajv;
+    cachedCompiler = {
+        compile(jsonSchema: Record<string, unknown>): CompiledSchemaValidator {
+            return createCspSafeValidator(jsonSchema);
+        },
+    };
+    return cachedCompiler;
 }
 
 /**
@@ -66,15 +71,22 @@ export function ajvErrorToFieldPath(err: ErrorObject, rootPrefix = 'data'): stri
     return segments.length > 0 ? `${rootPrefix}.${segments.join('.')}` : rootPrefix;
 }
 
+const FORBIDDEN_PROTO_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+
+function hasOwn(obj: object, key: string): boolean {
+    return Object.prototype.hasOwnProperty.call(obj, key);
+}
+
 function setNestedRhfError(target: Record<string, unknown>, dotPath: string, message: string): void {
     const parts = dotPath.split('.').filter(Boolean);
     if (parts.length === 0) return;
+    if (parts.some((part) => FORBIDDEN_PROTO_KEYS.has(part))) return;
 
     let cursor = target;
     for (let i = 0; i < parts.length - 1; i += 1) {
         const key = parts[i];
         const nextIsIndex = /^\d+$/.test(parts[i + 1]);
-        const existing = cursor[key];
+        const existing = hasOwn(cursor, key) ? cursor[key] : undefined;
         if (!existing || typeof existing !== 'object') {
             cursor[key] = nextIsIndex ? [] : {};
         }
@@ -82,7 +94,7 @@ function setNestedRhfError(target: Record<string, unknown>, dotPath: string, mes
     }
 
     const leaf = parts[parts.length - 1];
-    if (!cursor[leaf]) {
+    if (!hasOwn(cursor, leaf) || !cursor[leaf]) {
         cursor[leaf] = { type: 'ajv', message };
     }
 }
@@ -143,7 +155,7 @@ function pruneAndNormalizeVisibleData(
             continue;
         }
 
-        const rawVal = localData[field.handle];
+        const rawVal = hasOwn(localData, field.handle) ? localData[field.handle] : undefined;
         const required = isFieldRequired(field);
         const conditional = isConditionalField(field);
 
@@ -152,7 +164,7 @@ function pruneAndNormalizeVisibleData(
             setNestedRhfError(errors, fieldPath, `${field.display} is required.`);
         }
 
-        if (!(field.handle in localData)) {
+        if (!hasOwn(localData, field.handle)) {
             continue;
         }
 
@@ -386,7 +398,7 @@ function resolveLocalRef(
         .map((seg) => seg.replace(/~1/g, '/').replace(/~0/g, '~'));
     let cursor: unknown = rootSchema;
     for (const part of parts) {
-        if (!cursor || typeof cursor !== 'object' || !(part in cursor)) {
+        if (!cursor || typeof cursor !== 'object' || !hasOwn(cursor, part)) {
             return null;
         }
         cursor = (cursor as Record<string, unknown>)[part];
@@ -584,6 +596,20 @@ function validateFallbackNode(
                 ),
             );
         }
+        if (typeof schema.multipleOf === 'number' && Number.isFinite(schema.multipleOf) && schema.multipleOf > 0) {
+            const quotient = value / schema.multipleOf;
+            const nearest = Math.round(quotient);
+            if (!Number.isFinite(quotient) || Math.abs(quotient - nearest) > 1e-9 * Math.max(1, Math.abs(quotient))) {
+                errors.push(
+                    makeError(
+                        instancePath,
+                        'multipleOf',
+                        { multipleOf: schema.multipleOf },
+                        `must be a multiple of ${schema.multipleOf}`,
+                    ),
+                );
+            }
+        }
     }
 
     if (Array.isArray(value)) {
@@ -629,7 +655,16 @@ function validateFallbackNode(
                 );
             }
         }
-        if (schema.items && typeof schema.items === 'object' && !Array.isArray(schema.items)) {
+        if (schema.items === false && value.length > 0) {
+            errors.push(
+                makeError(
+                    instancePath,
+                    'items',
+                    {},
+                    'must NOT have any items',
+                ),
+            );
+        } else if (schema.items && typeof schema.items === 'object' && !Array.isArray(schema.items)) {
             const itemSchema = schema.items as Record<string, unknown>;
             value.forEach((item, idx) => {
                 validateFallbackNode(
@@ -648,7 +683,7 @@ function validateFallbackNode(
         const obj = value as Record<string, unknown>;
         if (Array.isArray(schema.required)) {
             for (const req of schema.required) {
-                if (typeof req === 'string' && !(req in obj)) {
+                if (typeof req === 'string' && (!hasOwn(obj, req) || obj[req] === undefined)) {
                     errors.push(
                         makeError(
                             instancePath,
@@ -660,15 +695,17 @@ function validateFallbackNode(
                 }
             }
         }
-        if (
+        const props =
             schema.properties &&
             typeof schema.properties === 'object' &&
             !Array.isArray(schema.properties)
-        ) {
-            const props = schema.properties as Record<string, unknown>;
+                ? (schema.properties as Record<string, unknown>)
+                : null;
+        if (props) {
             for (const [key, propSchema] of Object.entries(props)) {
                 if (
-                    key in obj &&
+                    hasOwn(obj, key) &&
+                    obj[key] !== undefined &&
                     propSchema &&
                     typeof propSchema === 'object' &&
                     !Array.isArray(propSchema)
@@ -680,6 +717,21 @@ function validateFallbackNode(
                         `${instancePath}/${escapeJsonPointerSegment(key)}`,
                         errors,
                         depth + 1,
+                    );
+                }
+            }
+        }
+        if (schema.additionalProperties === false) {
+            for (const key of Object.keys(obj)) {
+                if (obj[key] === undefined) continue;
+                if (!props || !hasOwn(props, key)) {
+                    errors.push(
+                        makeError(
+                            instancePath,
+                            'additionalProperties',
+                            { additionalProperty: key },
+                            `must NOT have additional property '${key}'`,
+                        ),
                     );
                 }
             }
@@ -729,8 +781,34 @@ function validateFallbackNode(
         }
         const ok = unionKey === 'oneOf' ? matchedCount === 1 : matchedCount >= 1;
         if (!ok) {
-            // Surface errors from the closest-matching branch (e.g. matching discriminator `type`/`kind`).
-            branchErrors.sort((a, b) => a.length - b.length);
+            // Rank failing union branches by structural match before error count so an array/object
+            // branch with nested field errors is never beaten by a 1-error `{ type: "string" }` or
+            // `{ type: "null" }` branch (e.g. Aesop with `allow_markdown_input: true`, optional
+            // `link`, or Replicator/Aesop blocks with `const` `kind`/`type` discriminators).
+            const kindPath = `${instancePath}/kind`;
+            const typePath = `${instancePath}/type`;
+            const scoreBranch = (errs: ErrorObject[]): [number, number, number] => {
+                let rootTypeMismatch = 0;
+                let discriminatorMismatches = 0;
+                for (const err of errs) {
+                    if (err.instancePath === instancePath && err.keyword === 'type') {
+                        rootTypeMismatch = 1;
+                    } else if (
+                        (err.keyword === 'const' || err.keyword === 'enum') &&
+                        (err.instancePath === kindPath || err.instancePath === typePath)
+                    ) {
+                        discriminatorMismatches += 1;
+                    }
+                }
+                return [rootTypeMismatch, discriminatorMismatches, errs.length];
+            };
+            branchErrors.sort((a, b) => {
+                const [aType, aDisc, aLen] = scoreBranch(a);
+                const [bType, bDisc, bLen] = scoreBranch(b);
+                if (aType !== bType) return aType - bType;
+                if (aDisc !== bDisc) return aDisc - bDisc;
+                return aLen - bLen;
+            });
             if (branchErrors[0]) {
                 errors.push(...branchErrors[0]);
             }
@@ -762,39 +840,10 @@ export function createCspSafeValidator(
     return fn;
 }
 
-function hasStrictCspNonceMeta(): boolean {
-    return (
-        typeof document !== 'undefined' &&
-        typeof document.querySelector === 'function' &&
-        document.querySelector('meta[name="csp-nonce"]') !== null
-    );
-}
-
 function compileSchemaWithCspFallback(
     jsonSchema: Record<string, unknown>,
 ): CompiledSchemaValidator {
-    // Under Stoke's strict nonce-based CSP (`script-src 'self' 'nonce-...'` without `'unsafe-eval'`),
-    // calling `Ajv.compile()` triggers a real browser `securitypolicyviolation` event AND logs a
-    // verbose `console.error("Error compiling schema, function code: ...")` BEFORE throwing.
-    // Detect `<meta name="csp-nonce">` up front and run the pure-JS Draft 2020-12 validator directly
-    // so zero `eval` / `new Function` attempts ever fire in browsers.
-    if (hasStrictCspNonceMeta()) {
-        return createCspSafeValidator(jsonSchema);
-    }
-
-    try {
-        return getStokeAjv().compile(jsonSchema);
-    } catch (err: unknown) {
-        // Fallback for strict CSP environments without a `<meta name="csp-nonce">` tag.
-        if (
-            err instanceof EvalError ||
-            (err instanceof Error &&
-                /unsafe-eval|content security policy|eval/i.test(err.message))
-        ) {
-            return createCspSafeValidator(jsonSchema);
-        }
-        throw err;
-    }
+    return getStokeAjv().compile(jsonSchema);
 }
 
 /**
@@ -847,14 +896,19 @@ export function createBlueprintAjvResolver<T extends FieldValues>(
         const valid = validate(visibleData);
         if (!valid && validate.errors) {
             for (const err of validate.errors) {
-                // Skip noisy union-branch wrapper errors when specific leaf errors exist underneath.
+                // Skip noisy union-branch wrapper errors when specific leaf errors exist underneath
+                // (including `required` property errors attached to the same object `instancePath`).
                 if (
-                    err.keyword === 'oneOf' &&
+                    (err.keyword === 'oneOf' || err.keyword === 'anyOf') &&
                     validate.errors.some(
                         (other) =>
                             other !== err &&
-                            other.instancePath.startsWith(err.instancePath) &&
-                            other.instancePath.length > err.instancePath.length,
+                            other.keyword !== 'oneOf' &&
+                            other.keyword !== 'anyOf' &&
+                            ((other.instancePath.startsWith(`${err.instancePath}/`) &&
+                                other.instancePath.length > err.instancePath.length) ||
+                                (other.instancePath === err.instancePath &&
+                                    other.keyword === 'required')),
                     )
                 ) {
                     continue;

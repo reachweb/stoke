@@ -6782,8 +6782,10 @@ dependencies = [
 name = "stoke-templates"
 version = "0.4.3"
 dependencies = [
+ "arc-swap",
  "blake3",
  "chrono",
+ "futures-util",
  "html5ever",
  "indexmap",
  "minijinja",

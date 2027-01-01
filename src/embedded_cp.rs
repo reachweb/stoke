@@ -10,17 +10,24 @@
 //! 2. On-disk CP build manifest (`public/vendor/stoke-cp/.vite/manifest.json` or `manifest.json`)
 //! 3. Embedded CP Vite assets baked into the `stoke` binary at build time by `build.rs`
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, OnceLock, RwLock};
+use std::sync::{Arc, LazyLock, OnceLock, RwLock};
 use std::time::SystemTime;
 
-use laravel::http::header::{CACHE_CONTROL, CONTENT_TYPE, HeaderValue, X_CONTENT_TYPE_OPTIONS};
-use laravel::http::{IntoResponse, Response, StatusCode};
+use laravel::axum::body::{Body, Bytes};
+use laravel::http::header::{
+    ACCEPT_ENCODING, CACHE_CONTROL, CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_TYPE, HeaderValue,
+    VARY, X_CONTENT_TYPE_OPTIONS,
+};
+use laravel::http::{IntoResponse, Request, Response, StatusCode};
 use laravel::routing::Params;
 use serde::Deserialize;
 
+use crate::http::middleware::response_optimization::{
+    accept_encoding_headers_allow_gzip, gzip_compress,
+};
 use crate::http::middleware::security_headers::read_vite_hmr_origins;
 
 /// Public subdirectory housing isolated Control Panel Vite assets (`public/vendor/stoke-cp`).
@@ -361,13 +368,52 @@ fn render_vite_tags_from_manifest(
     (!html.is_empty()).then_some(html)
 }
 
+static EMBEDDED_GZIP_CACHE: LazyLock<RwLock<HashMap<&'static str, Option<Bytes>>>> =
+    LazyLock::new(|| RwLock::new(HashMap::new()));
+
+fn is_gzip_beneficial_asset(rel_path: &str) -> bool {
+    let lower = rel_path.to_ascii_lowercase();
+    lower.ends_with(".js")
+        || lower.ends_with(".mjs")
+        || lower.ends_with(".css")
+        || lower.ends_with(".svg")
+        || lower.ends_with(".json")
+        || lower.ends_with(".map")
+}
+
+fn cached_embedded_gzip(key: &'static str, raw: &'static [u8]) -> Option<Bytes> {
+    if raw.len() < 256 || !is_gzip_beneficial_asset(key) {
+        return None;
+    }
+    if let Ok(guard) = EMBEDDED_GZIP_CACHE.read()
+        && let Some(hit) = guard.get(key)
+    {
+        return hit.clone();
+    }
+    let compressed = gzip_compress(raw)
+        .ok()
+        .filter(|gz| gz.len() < raw.len())
+        .map(Bytes::from);
+    if let Ok(mut guard) = EMBEDDED_GZIP_CACHE.write() {
+        guard.insert(key, compressed.clone());
+    }
+    compressed
+}
+
 /// Stateless handler for `GET /vendor/stoke-cp/assets/{*path}` serving on-disk
 /// `public/vendor/stoke-cp/assets/*` first and transparently falling back to the CP build assets
 /// embedded in the `stoke` binary.
-pub async fn serve_build_asset(Params(path): Params<String>) -> Response {
+pub async fn serve_build_asset(Params(path): Params<String>, request: Request) -> Response {
     let Some(clean_rel) = sanitize_asset_subpath(&path) else {
         return StatusCode::NOT_FOUND.into_response();
     };
+    let accepts_gzip = accept_encoding_headers_allow_gzip(
+        request
+            .headers()
+            .get_all(ACCEPT_ENCODING)
+            .iter()
+            .filter_map(|v| v.to_str().ok()),
+    );
 
     // 1. Prefer on-disk `public/vendor/stoke-cp/assets/<rel>` when present (dev rebuilds / Docker).
     let disk_root = laravel::config()
@@ -380,31 +426,47 @@ pub async fn serve_build_asset(Params(path): Params<String>) -> Response {
             && canon_file.is_file()
             && let Ok(bytes) = tokio::fs::read(&canon_file).await
         {
-            return build_asset_response(bytes, &clean_rel);
+            return build_asset_response(Bytes::from(bytes), &clean_rel, false);
         }
     }
 
-    // 2. Fallback to CP Vite assets embedded inside the compiled binary.
+    // 2. Fallback to CP Vite assets embedded inside the compiled binary (zero-copy + pre-gzipped).
     if let Ok(idx) =
         generated::EMBEDDED_ASSET_FILES.binary_search_by_key(&clean_rel.as_str(), |(k, _)| *k)
     {
-        let (_, bytes) = generated::EMBEDDED_ASSET_FILES[idx];
-        return build_asset_response(bytes.to_vec(), &clean_rel);
+        let (key, bytes) = generated::EMBEDDED_ASSET_FILES[idx];
+        if accepts_gzip
+            && let Some(gz) = cached_embedded_gzip(key, bytes)
+        {
+            return build_asset_response(gz, &clean_rel, true);
+        }
+        return build_asset_response(Bytes::from_static(bytes), &clean_rel, false);
     }
 
     StatusCode::NOT_FOUND.into_response()
 }
 
-fn build_asset_response(bytes: Vec<u8>, rel_path: &str) -> Response {
-    let mut response = (StatusCode::OK, bytes).into_response();
-    let headers = response.headers_mut();
+fn build_asset_response(bytes: Bytes, rel_path: &str, is_gzip: bool) -> Response {
+    let len = bytes.len();
+    let mut http_resp = laravel::axum::http::Response::new(Body::from(bytes));
+    *http_resp.status_mut() = StatusCode::OK;
+    let headers = http_resp.headers_mut();
     headers.insert(CONTENT_TYPE, HeaderValue::from_static(mime_for_asset(rel_path)));
     headers.insert(
         CACHE_CONTROL,
         HeaderValue::from_static("public, max-age=31536000, immutable"),
     );
+    if let Ok(len_hdr) = HeaderValue::from_str(&len.to_string()) {
+        headers.insert(CONTENT_LENGTH, len_hdr);
+    }
+    if is_gzip {
+        headers.insert(CONTENT_ENCODING, HeaderValue::from_static("gzip"));
+        headers.insert(VARY, HeaderValue::from_static("Accept-Encoding"));
+    } else if is_gzip_beneficial_asset(rel_path) && len >= 256 {
+        headers.insert(VARY, HeaderValue::from_static("Accept-Encoding"));
+    }
     headers.insert(X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
-    response
+    Response::from_http(http_resp)
 }
 
 fn sanitize_asset_subpath(raw: &str) -> Option<String> {

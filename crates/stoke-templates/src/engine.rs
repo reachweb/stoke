@@ -8,10 +8,11 @@ use std::fmt;
 use std::io::ErrorKind as IoErrorKind;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, RwLock, mpsc};
+use std::sync::{Arc, Mutex, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
+use arc_swap::ArcSwap;
 use chrono::{DateTime, Utc};
 use minijinja::{
     AutoEscape, Environment, ErrorKind as MiniJinjaErrorKind, UndefinedBehavior, Value,
@@ -730,11 +731,17 @@ impl TemplateError {
 // TemplateEngine
 // =============================================================================
 
+struct TemplateSnapshot {
+    env: Arc<Environment<'static>>,
+    known_templates: Arc<HashSet<String>>,
+}
+
 /// CMS-owned MiniJinja template engine with `SafePath`-sandboxed loading, XSS auto-escaping,
 /// recursion limits, custom filters/functions, `compile_check_all()`, and hot reload.
 #[derive(Clone)]
 pub struct TemplateEngine {
-    env: Arc<RwLock<Arc<Environment<'static>>>>,
+    snapshot: Arc<ArcSwap<TemplateSnapshot>>,
+    reload_lock: Arc<std::sync::Mutex<()>>,
     templates_root: PathBuf,
     config: TemplateEngineConfig,
 }
@@ -770,9 +777,10 @@ impl TemplateEngine {
             raw_root
         };
 
-        let env = build_environment(&normalized_root, &config);
+        let snapshot = build_template_snapshot(&normalized_root, &config)?;
         Ok(Self {
-            env: Arc::new(RwLock::new(Arc::new(env))),
+            snapshot: Arc::new(ArcSwap::from_pointee(snapshot)),
+            reload_lock: Arc::new(std::sync::Mutex::new(())),
             templates_root: normalized_root,
             config,
         })
@@ -790,14 +798,14 @@ impl TemplateEngine {
         &self.config
     }
 
-    /// Returns `true` if `name` is a valid, safe relative template path that exists inside
-    /// `templates_root`.
+    /// Returns `true` if `name` is a valid, safe relative template path present in the loaded
+    /// `templates_root` snapshot (lock-free O(1) lookup with zero filesystem syscalls).
     #[must_use]
     pub fn has_template(&self, name: &str) -> bool {
         if validate_template_name(name).is_err() {
             return false;
         }
-        SafePath::resolve(&self.templates_root, name).is_ok_and(|safe| safe.as_path().is_file())
+        self.snapshot.load().known_templates.contains(name)
     }
 
     /// Renders `name` with any `Serialize` context.
@@ -818,13 +826,9 @@ impl TemplateEngine {
             });
         }
 
-        // Clone the `Arc<Environment>` and release the `RwLock` read guard BEFORE rendering
-        // so slow renders or re-entrant `render_with_graph` calls can never contend with or
-        // deadlock against `reload()` acquiring the write lock.
-        let env = {
-            let guard = self.env.read().map_err(|_| TemplateError::LockPoisoned)?;
-            Arc::clone(&guard)
-        };
+        // Lock-free snapshot load via `ArcSwap` so concurrent renders across cores never contend
+        // with each other or with `reload()`.
+        let env = Arc::clone(&self.snapshot.load().env);
         let tmpl = env
             .get_template(name)
             .map_err(|source| TemplateError::Render {
@@ -859,10 +863,7 @@ impl TemplateEngine {
         scope: RenderScope,
     ) -> Result<String, TemplateError> {
         let _guard = RenderScopeGuard::enter(scope);
-        let env = {
-            let guard = self.env.read().map_err(|_| TemplateError::LockPoisoned)?;
-            Arc::clone(&guard)
-        };
+        let env = Arc::clone(&self.snapshot.load().env);
         env.render_named_str("<inline>.html", source, ctx)
             .map_err(|err| TemplateError::Render {
                 template: "<inline>.html".to_owned(),
@@ -870,12 +871,18 @@ impl TemplateEngine {
             })
     }
 
-    /// Rebuilds the internal MiniJinja [`Environment`] from scratch and swaps it atomically
-    /// under the write lock so template edits on disk take effect immediately.
+    /// Rebuilds the internal MiniJinja [`Environment`] and template index from scratch and swaps
+    /// the snapshot atomically via `ArcSwap` so template edits on disk take effect immediately.
+    ///
+    /// Serializes concurrent writers via `reload_lock` (readers stay lock-free via `ArcSwap::load`)
+    /// and preserves the existing snapshot intact if directory discovery fails.
     pub fn reload(&self) -> Result<(), TemplateError> {
-        let fresh_env = Arc::new(build_environment(&self.templates_root, &self.config));
-        let mut guard = self.env.write().map_err(|_| TemplateError::LockPoisoned)?;
-        *guard = fresh_env;
+        let _guard = self
+            .reload_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let fresh = Arc::new(build_template_snapshot(&self.templates_root, &self.config)?);
+        self.snapshot.store(fresh);
         Ok(())
     }
 
@@ -895,7 +902,8 @@ impl TemplateEngine {
             });
         }
         let check_config = self.config.clone().with_debug_info(true);
-        let mut env = build_environment(&self.templates_root, &check_config);
+        let known = Arc::clone(&self.snapshot.load().known_templates);
+        let mut env = build_environment_with_known(&self.templates_root, &check_config, known);
         env.add_template_owned(name.to_owned(), source.to_owned())
             .map_err(|source_err| TemplateError::Compile {
                 template: name.to_owned(),
@@ -920,7 +928,8 @@ impl TemplateEngine {
         };
 
         let check_config = self.config.clone().with_debug_info(true);
-        let env = build_environment(&self.templates_root, &check_config);
+        let known: Arc<HashSet<String>> = Arc::new(names.iter().cloned().collect());
+        let env = build_environment_with_known(&self.templates_root, &check_config, known);
         let mut errors = Vec::new();
 
         for name in names {
@@ -948,8 +957,8 @@ impl TemplateEngine {
                 message: reason,
             });
         }
-        let guard = self.env.read().map_err(|_| TemplateError::LockPoisoned)?;
-        let tmpl = guard
+        let env = Arc::clone(&self.snapshot.load().env);
+        let tmpl = env
             .get_template(name)
             .map_err(|source| TemplateError::Compile {
                 template: name.to_owned(),
@@ -978,7 +987,31 @@ impl TemplateEngine {
 // Environment Builder & SafePath Loader
 // =============================================================================
 
-fn build_environment(templates_root: &Path, config: &TemplateEngineConfig) -> Environment<'static> {
+fn build_template_snapshot(
+    templates_root: &Path,
+    config: &TemplateEngineConfig,
+) -> Result<TemplateSnapshot, TemplateError> {
+    let known_templates: Arc<HashSet<String>> = Arc::new(
+        discover_template_names(templates_root)?
+            .into_iter()
+            .collect(),
+    );
+    let env = Arc::new(build_environment_with_known(
+        templates_root,
+        config,
+        Arc::clone(&known_templates),
+    ));
+    Ok(TemplateSnapshot {
+        env,
+        known_templates,
+    })
+}
+
+fn build_environment_with_known(
+    templates_root: &Path,
+    config: &TemplateEngineConfig,
+    known_templates: Arc<HashSet<String>>,
+) -> Environment<'static> {
     let mut env = Environment::new();
     env.set_recursion_limit(config.recursion_limit);
     env.set_fuel(config.fuel);
@@ -1020,6 +1053,7 @@ fn build_environment(templates_root: &Path, config: &TemplateEngineConfig) -> En
     register_functions(
         &mut env,
         templates_root.to_path_buf(),
+        known_templates,
         config.strict_missing_blocks,
         Arc::clone(&config.media_resolver),
         Arc::clone(&config.translator),

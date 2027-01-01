@@ -24,13 +24,13 @@ use minijinja::{Error as MiniJinjaError, ErrorKind as MiniJinjaErrorKind, State 
 use serde_json::Value as JsonValue;
 
 use stoke_core::augment::{
-    AugmentedLink, Augmenter, DEFAULT_MAX_AUGMENT_DEPTH, RenderedMarkdown, render_markdown,
-    render_prose_node_to_html,
+    AugmentedLink, Augmenter, DEFAULT_MAX_AUGMENT_DEPTH, RenderedMarkdown,
+    extract_markdown_plain_text, render_markdown, render_prose_node_to_html,
 };
 use stoke_core::models::{Entry, Term};
 use stoke_core::schema::{
     AesopNode, BlueprintFieldEntry, EntryStatus, FieldDefinition, FieldType, FieldValue,
-    ReplicatorBlock, ResolvedField,
+    ReplicatorBlock, ResolvedField, aesop_nodes_plain_text,
 };
 use stoke_core::store::ContentGraph;
 
@@ -282,8 +282,8 @@ impl LazyEntry {
                 if matches!(handle, "title" | "slug" | "excerpt") {
                     continue;
                 }
-                let raw_val = self.graph.resolve_entry_field(&self.entry, handle);
-                match (&rf.field.field_type, &raw_val) {
+                let raw_val = self.graph.resolve_entry_field_ref(&self.entry, handle);
+                match (&rf.field.field_type, raw_val.as_ref()) {
                     (FieldType::Markdown, FieldValue::String(md)) if !md.trim().is_empty() => {
                         let rendered = self.render_markdown_field(handle, md);
                         if !rendered.plain_text.is_empty() {
@@ -291,7 +291,7 @@ impl LazyEntry {
                         }
                     }
                     (FieldType::Aesop, FieldValue::Aesop(nodes)) => {
-                        let plain = FieldValue::Aesop(nodes.clone()).as_plain_text();
+                        let plain = aesop_nodes_plain_text(nodes);
                         if !plain.is_empty() {
                             parts.push(plain);
                         }
@@ -317,7 +317,7 @@ impl LazyEntry {
                 }
                 match raw_val {
                     FieldValue::Aesop(nodes) => {
-                        let plain = FieldValue::Aesop(nodes.clone()).as_plain_text();
+                        let plain = aesop_nodes_plain_text(nodes);
                         if !plain.is_empty() {
                             parts.push(plain);
                         }
@@ -335,7 +335,8 @@ impl LazyEntry {
             }
 
             if parts.is_empty() {
-                if let FieldValue::String(title) = self.graph.resolve_entry_field(&self.entry, "title")
+                if let FieldValue::String(title) =
+                    self.graph.resolve_entry_field_ref(&self.entry, "title").as_ref()
                     && !title.trim().is_empty()
                 {
                     parts.push(title.trim().to_owned());
@@ -351,8 +352,12 @@ impl LazyEntry {
                 word_count.div_ceil(WORDS_PER_MINUTE)
             };
 
-            let explicit_excerpt = match self.graph.resolve_entry_field(&self.entry, "excerpt") {
-                FieldValue::String(s) if !s.trim().is_empty() => Some(normalize_whitespace(&s)),
+            let explicit_excerpt = match self
+                .graph
+                .resolve_entry_field_ref(&self.entry, "excerpt")
+                .as_ref()
+            {
+                FieldValue::String(s) if !s.trim().is_empty() => Some(normalize_whitespace(s)),
                 _ => None,
             };
 
@@ -360,8 +365,12 @@ impl LazyEntry {
                 if !combined.is_empty() {
                     build_excerpt(&combined, DEFAULT_EXCERPT_MAX_CHARS)
                 } else {
-                    match self.graph.resolve_entry_field(&self.entry, "title") {
-                        FieldValue::String(s) => build_excerpt(&s, DEFAULT_EXCERPT_MAX_CHARS),
+                    match self
+                        .graph
+                        .resolve_entry_field_ref(&self.entry, "title")
+                        .as_ref()
+                    {
+                        FieldValue::String(s) => build_excerpt(s, DEFAULT_EXCERPT_MAX_CHARS),
                         _ => String::new(),
                     }
                 }
@@ -380,12 +389,14 @@ impl LazyEntry {
             if !block.enabled {
                 continue;
             }
-            let block_defs = self.block_field_defs(&block.block_type);
+            let block_fields = self.graph.resolved_fields_for_block(&block.block_type);
             let mut handled: HashSet<&str> = HashSet::new();
-            for def in &block_defs {
-                if let Some(val) = block.values.get(&def.handle) {
-                    handled.insert(def.handle.as_str());
-                    self.collect_block_value_plain_text(val, Some(def), parts);
+            if let Some(resolved) = &block_fields {
+                for rf in resolved.iter() {
+                    if let Some(val) = block.values.get(&rf.field.handle) {
+                        handled.insert(rf.field.handle.as_str());
+                        self.collect_block_value_plain_text(val, Some(&rf.field), parts);
+                    }
                 }
             }
             for (k, val) in &block.values {
@@ -406,16 +417,16 @@ impl LazyEntry {
             && field_def.field_type == FieldType::Markdown
             && let FieldValue::String(md) = val
         {
-            let rendered = render_markdown(md);
-            if !rendered.plain_text.is_empty() {
-                parts.push(rendered.plain_text);
+            let plain = extract_markdown_plain_text(md);
+            if !plain.is_empty() {
+                parts.push(plain);
             }
             return;
         }
         match val {
             FieldValue::String(s) if !s.trim().is_empty() => parts.push(s.trim().to_owned()),
             FieldValue::Aesop(nodes) => {
-                let plain = FieldValue::Aesop(nodes.clone()).as_plain_text();
+                let plain = aesop_nodes_plain_text(nodes);
                 if !plain.is_empty() {
                     parts.push(plain);
                 }
@@ -448,20 +459,20 @@ impl LazyEntry {
             .iter()
             .find(|rf| rf.field.handle == key)
         {
-            let raw_val = self.graph.resolve_entry_field(&self.entry, key);
-            return Some(self.hydrate_field_value(&raw_val, Some(&rf.field), Some(key), true));
+            let raw_val = self.graph.resolve_entry_field_ref(&self.entry, key);
+            return Some(self.hydrate_field_value(raw_val.as_ref(), Some(&rf.field), Some(key), true));
         }
 
         if self.entry.data.contains_key(key) {
-            let raw_val = self.graph.resolve_entry_field(&self.entry, key);
-            return Some(self.hydrate_field_value(&raw_val, None, Some(key), true));
+            let raw_val = self.graph.resolve_entry_field_ref(&self.entry, key);
+            return Some(self.hydrate_field_value(raw_val.as_ref(), None, Some(key), true));
         }
 
         // Support undeclared fields inherited via `origin_id` (e.g. zero-config localized entries).
         if self.entry.origin_id.is_some() {
-            let raw_val = self.graph.resolve_entry_field(&self.entry, key);
-            if !matches!(raw_val, FieldValue::Null) {
-                return Some(self.hydrate_field_value(&raw_val, None, Some(key), true));
+            let raw_val = self.graph.resolve_entry_field_ref(&self.entry, key);
+            if !matches!(raw_val.as_ref(), FieldValue::Null) {
+                return Some(self.hydrate_field_value(raw_val.as_ref(), None, Some(key), true));
             }
         }
 
@@ -614,19 +625,19 @@ impl LazyEntry {
                     if !*enabled {
                         continue;
                     }
-                    let block_defs = self.block_field_defs(block_type);
+                    let block_fields = self.graph.resolved_fields_for_block(block_type);
                     blocks.push(self.build_block_value(
                         id,
                         block_type,
                         values,
-                        &block_defs,
+                        block_fields.as_deref().map(Vec::as_slice).unwrap_or(&[]),
                         field_path,
                     ));
                 }
             }
         }
 
-        let plain_text = FieldValue::Aesop(nodes.to_vec()).as_plain_text();
+        let plain_text = aesop_nodes_plain_text(nodes);
         Value::from_iter([
             ("html".to_owned(), Value::from_safe_string(html)),
             ("blocks".to_owned(), Value::from(blocks)),
@@ -640,12 +651,12 @@ impl LazyEntry {
             if !block.enabled {
                 continue;
             }
-            let block_defs = self.block_field_defs(&block.block_type);
+            let block_fields = self.graph.resolved_fields_for_block(&block.block_type);
             out.push(self.build_block_value(
                 &block.id,
                 &block.block_type,
                 &block.values,
-                &block_defs,
+                block_fields.as_deref().map(Vec::as_slice).unwrap_or(&[]),
                 field_path,
             ));
         }
@@ -657,10 +668,10 @@ impl LazyEntry {
         id: &str,
         block_type: &str,
         raw_values: &IndexMap<String, FieldValue>,
-        defs: &[FieldDefinition],
+        resolved: &[ResolvedField],
         field_path: Option<&str>,
     ) -> Value {
-        let hydrated_pairs = self.hydrate_map_pairs_with_defs(raw_values, defs, None);
+        let hydrated_pairs = self.hydrate_map_pairs_with_resolved(raw_values, resolved, None);
         let values_map = Value::from_iter(hydrated_pairs.clone());
 
         let mut pairs: Vec<(String, Value)> = hydrated_pairs;
@@ -685,6 +696,35 @@ impl LazyEntry {
         parent_path: Option<&str>,
     ) -> Value {
         Value::from_iter(self.hydrate_map_pairs_with_defs(map, defs, parent_path))
+    }
+
+    fn hydrate_map_pairs_with_resolved(
+        &self,
+        map: &IndexMap<String, FieldValue>,
+        resolved: &[ResolvedField],
+        parent_path: Option<&str>,
+    ) -> Vec<(String, Value)> {
+        let mut pairs = Vec::with_capacity(map.len());
+        let mut handled: HashSet<&str> = HashSet::new();
+
+        for rf in resolved {
+            let def = &rf.field;
+            if let Some(raw_val) = map.get(&def.handle) {
+                handled.insert(def.handle.as_str());
+                let child_path = parent_path.map(|p| format!("{p}.{}", def.handle));
+                let val = self.hydrate_field_value(raw_val, Some(def), child_path.as_deref(), false);
+                pairs.push((def.handle.clone(), val));
+            }
+        }
+
+        for (k, v) in map {
+            if !handled.contains(k.as_str()) {
+                let child_path = parent_path.map(|p| format!("{p}.{k}"));
+                pairs.push((k.clone(), self.hydrate_untyped_value(v, child_path.as_deref())));
+            }
+        }
+
+        pairs
     }
 
     fn hydrate_map_pairs_with_defs(
@@ -713,16 +753,6 @@ impl LazyEntry {
         }
 
         pairs
-    }
-
-    fn block_field_defs(&self, block_type: &str) -> Vec<FieldDefinition> {
-        let Some(block_bp) = self.graph.blocks.get(block_type) else {
-            return Vec::new();
-        };
-        block_bp
-            .resolve_fields(&self.graph.fieldsets, &self.graph.blocks)
-            .map(|resolved| resolved.into_iter().map(|rf| rf.field).collect())
-            .unwrap_or_default()
     }
 
     fn hydrate_entries_value(
@@ -1624,8 +1654,7 @@ fn opt_str(s: Option<&str>) -> Value {
 fn resolve_blueprint_fields(graph: &ContentGraph, entry: &Entry) -> Arc<Vec<ResolvedField>> {
     graph
         .blueprint_for_entry(entry)
-        .and_then(|bp| bp.resolve_fields(&graph.fieldsets, &graph.blocks).ok())
-        .map(Arc::new)
+        .and_then(|bp| graph.resolved_fields_for_blueprint(bp))
         .unwrap_or_else(|| Arc::new(Vec::new()))
 }
 

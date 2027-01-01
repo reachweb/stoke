@@ -13,7 +13,7 @@ use std::io::ErrorKind;
 use std::path::{Component, Path, PathBuf};
 use std::str::FromStr;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use arc_swap::ArcSwap;
@@ -340,6 +340,29 @@ pub enum StoreEvent {
     },
 }
 
+impl StoreEvent {
+    /// Returns the [`ContentGraph::generation`] that produced this event.
+    #[must_use]
+    pub const fn generation(&self) -> u64 {
+        match self {
+            Self::EntryUpserted { generation, .. }
+            | Self::EntryDeleted { generation, .. }
+            | Self::BlueprintSaved { generation, .. }
+            | Self::CollectionSaved { generation, .. }
+            | Self::GlobalSaved { generation, .. }
+            | Self::NavigationSaved { generation, .. }
+            | Self::TreeSaved { generation, .. }
+            | Self::TaxonomySaved { generation, .. }
+            | Self::TaxonomyDeleted { generation, .. }
+            | Self::TermSaved { generation, .. }
+            | Self::TermsDeleted { generation, .. }
+            | Self::FormSaved { generation, .. }
+            | Self::FormDeleted { generation, .. }
+            | Self::GraphReloaded { generation } => *generation,
+        }
+    }
+}
+
 /// Internal result of preparing and validating an [`UpsertEntryInput`] against a graph snapshot.
 struct PreparedEntryCandidate {
     existing: Option<Arc<Entry>>,
@@ -568,6 +591,7 @@ pub struct ContentStore {
     event_hooks: std::sync::RwLock<Vec<StoreEventHook>>,
     echo_ring: std::sync::Mutex<EchoSuppressionRing>,
     has_disk_config: AtomicBool,
+    emitted_generation: AtomicU64,
     config_env_lookup: std::sync::RwLock<Option<ConfigEnvLookup>>,
 }
 
@@ -592,6 +616,7 @@ impl ContentStore {
             .map(|p| p.as_path().is_file())
             .unwrap_or(false);
         let graph = ContentGraph::build(&root_path, config.clone()).await?;
+        let initial_gen = graph.generation;
         let (events, _) = broadcast::channel(DEFAULT_EVENT_CHANNEL_CAPACITY);
 
         Ok(Self {
@@ -603,6 +628,7 @@ impl ContentStore {
             event_hooks: std::sync::RwLock::new(Vec::new()),
             echo_ring: std::sync::Mutex::new(EchoSuppressionRing::default()),
             has_disk_config: AtomicBool::new(has_disk_cfg),
+            emitted_generation: AtomicU64::new(initial_gen),
             config_env_lookup: std::sync::RwLock::new(None),
         })
     }
@@ -615,6 +641,7 @@ impl ContentStore {
         let has_disk_cfg = cfg_safe.as_path().is_file();
         let config = StokeConfig::load_from_file_or_default(cfg_safe.as_path())?;
         let graph = ContentGraph::build(&root_path, config.clone()).await?;
+        let initial_gen = graph.generation;
         let (events, _) = broadcast::channel(DEFAULT_EVENT_CHANNEL_CAPACITY);
 
         Ok(Self {
@@ -626,6 +653,7 @@ impl ContentStore {
             event_hooks: std::sync::RwLock::new(Vec::new()),
             echo_ring: std::sync::Mutex::new(EchoSuppressionRing::default()),
             has_disk_config: AtomicBool::new(has_disk_cfg),
+            emitted_generation: AtomicU64::new(initial_gen),
             config_env_lookup: std::sync::RwLock::new(None),
         })
     }
@@ -644,6 +672,7 @@ impl ContentStore {
             lookup(key)
         })?;
         let graph = ContentGraph::build(&root_path, config.clone()).await?;
+        let initial_gen = graph.generation;
         let (events, _) = broadcast::channel(DEFAULT_EVENT_CHANNEL_CAPACITY);
 
         Ok(Self {
@@ -655,6 +684,7 @@ impl ContentStore {
             event_hooks: std::sync::RwLock::new(Vec::new()),
             echo_ring: std::sync::Mutex::new(EchoSuppressionRing::default()),
             has_disk_config: AtomicBool::new(has_disk_cfg),
+            emitted_generation: AtomicU64::new(initial_gen),
             config_env_lookup: std::sync::RwLock::new(Some(lookup)),
         })
     }
@@ -717,8 +747,16 @@ impl ContentStore {
         self.publish_graph_and_emit_all(next, vec![event]);
     }
 
+    /// Returns the highest [`ContentGraph::generation`] whose full event batch has finished
+    /// broadcasting to subscribers.
+    #[must_use]
+    pub fn emitted_generation(&self) -> u64 {
+        self.emitted_generation.load(Ordering::Acquire)
+    }
+
     /// Publishes one graph snapshot and every event that describes how it changed.
     fn publish_graph_and_emit_all(&self, next: ContentGraph, events: Vec<StoreEvent>) {
+        let generation = next.generation;
         let next_arc = Arc::new(next);
         self.graph.store(Arc::clone(&next_arc));
         let hooks: Vec<StoreEventHook> = self
@@ -732,6 +770,7 @@ impl ContentStore {
             }
             let _ = self.events.send(event);
         }
+        self.emitted_generation.store(generation, Ordering::Release);
     }
 
     /// Records a self-initiated write in the echo-suppression ring.
@@ -987,14 +1026,13 @@ impl ContentStore {
         // prevent clobbering across macOS APFS / Windows NTFS).
         let mut slug_collision_recorded = false;
         if slug_valid
-            && let Some(conflict) = current.entries_by_id.values().find(|e| {
-                e.id != entry_id && posix_path(&e.source_path).eq_ignore_ascii_case(&canonical_rel)
-            })
+            && let Some(conflict_id) =
+                current.conflicting_entry_id_by_source_path_ci(&canonical_rel, &entry_id)
         {
             if !collect_all_errors {
                 return Err(StoreError::AlreadyExists {
                     kind: "entry_path",
-                    id: format!("{canonical_rel} (owned by '{}')", conflict.id),
+                    id: format!("{canonical_rel} (owned by '{conflict_id}')"),
                 });
             }
             slug_collision_recorded = true;
@@ -1007,12 +1045,10 @@ impl ContentStore {
                 expected: format!("Unique slug in collection '{}'", collection_cfg.handle),
                 actual: truncate_actual(&input.slug),
                 message: format!(
-                    "Entry path '{canonical_rel}' collides with existing entry '{}'.",
-                    conflict.id
+                    "Entry path '{canonical_rel}' collides with existing entry '{conflict_id}'."
                 ),
                 fix_hint: format!(
-                    "Choose a different slug so it does not collide with '{}'.",
-                    conflict.id
+                    "Choose a different slug so it does not collide with '{conflict_id}'."
                 ),
             });
         }
@@ -1116,7 +1152,8 @@ impl ContentStore {
                 .with_site(&site)
                 .with_collection(&collection_cfg.handle)
                 .with_entry_id(&entry_id)
-                .with_referential(current.as_ref());
+                .with_referential(current.as_ref())
+                .with_resolved_blueprints(current.resolved_blueprints_map());
 
             let bp_diagnostics = if candidate_entry.origin_id.is_some() && !lineage_has_errors {
                 let effective = current.build_effective_data_for_validation(&candidate_entry, bp);
@@ -2063,7 +2100,8 @@ impl ContentStore {
             let ctx = ValidationContext::new(&current.fieldsets, &current.blocks)
                 .with_file(&canonical_rel)
                 .with_site(&global.site)
-                .with_referential(current.as_ref());
+                .with_referential(current.as_ref())
+                .with_resolved_blueprints(current.resolved_blueprints_map());
             let effective_data = current.build_effective_global_data(&global);
             let errors: Vec<ValidationDiagnostic> = current
                 .validate_data_for_blueprint(bp, &effective_data, &ctx)

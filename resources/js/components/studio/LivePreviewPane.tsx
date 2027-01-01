@@ -28,9 +28,9 @@ import {
 import {
     getRealtimeEcho,
     getRealtimeSocketId,
-    isRealtimeEnabled,
     shouldUsePollingFallback,
     STOKE_EVENTS,
+    useRealtimeEcho,
     useRealtimeStatus,
     type RealtimeStatus,
 } from '@/lib/echo';
@@ -293,6 +293,7 @@ export function LivePreviewPane({
     const doFetch = fetchImpl ?? globalThis.fetch;
 
     const liveRealtimeStatus = useRealtimeStatus();
+    const realtimeEcho = useRealtimeEcho();
     const realtimeStatus = realtimeStatusOverride ?? liveRealtimeStatus;
     const isReconnecting = isDroppedRealtimeStatus(realtimeStatus);
     const shouldPoll =
@@ -774,8 +775,8 @@ export function LivePreviewPane({
         const channelName = sessionState?.channel;
         if (!token || !channelName) return undefined;
 
-        const echoInstance = getRealtimeEcho();
-        if (!echoInstance || !isRealtimeEnabled()) {
+        const echoInstance = realtimeEcho;
+        if (!echoInstance) {
             return undefined;
         }
 
@@ -866,7 +867,14 @@ export function LivePreviewPane({
                 // Ignore teardown errors.
             }
         };
-    }, [applyHtmlVersion, doFetch, normalizedPrefix, sessionState?.channel, sessionState?.token]);
+    }, [
+        applyHtmlVersion,
+        doFetch,
+        normalizedPrefix,
+        realtimeEcho,
+        sessionState?.channel,
+        sessionState?.token,
+    ]);
 
     // Bounded 1,500ms HTTP polling fallback whenever Reverb is disconnected/reconnecting/disabled.
     React.useEffect(() => {

@@ -812,17 +812,24 @@ pub fn validate_allowlisted_path_with_media(
     raw_path: &str,
     media_prefix: Option<&str>,
 ) -> Result<String, GitError> {
-    let normalized = normalize_and_check_lexical_with_media(raw_path, media_prefix)?;
-
     let canonical_root = fs::canonicalize(repo_root)?;
     if !canonical_root.is_dir() {
         return Err(GitError::NotARepository {
             root: repo_root.to_path_buf(),
         });
     }
+    validate_allowlisted_path_canonical(&canonical_root, raw_path, media_prefix)
+}
+
+fn validate_allowlisted_path_canonical(
+    canonical_root: &Path,
+    raw_path: &str,
+    media_prefix: Option<&str>,
+) -> Result<String, GitError> {
+    let normalized = normalize_and_check_lexical_with_media(raw_path, media_prefix)?;
 
     // Reject symlinks anywhere along the component chain (including in-repo symlinks!).
-    let mut current = canonical_root.clone();
+    let mut current = canonical_root.to_path_buf();
     let mut rel_chain = String::new();
     for segment in normalized.split('/') {
         if !rel_chain.is_empty() {
@@ -852,7 +859,7 @@ pub fn validate_allowlisted_path_with_media(
 
     // Defense-in-depth: also validate through `stoke_core::fs::SafePath` without echoing raw
     // server-side canonical filesystem paths in client-facing error reasons.
-    let safe = SafePath::resolve(&canonical_root, &normalized).map_err(|_| {
+    let safe = SafePath::resolve(canonical_root, &normalized).map_err(|_| {
         GitError::DisallowedPath {
             path: raw_path.to_owned(),
             reason: "path failed workspace sandbox validation".to_owned(),
@@ -2117,7 +2124,7 @@ fn collect_status_entries(
 
         let raw_path = item.location().to_str_lossy().replace('\\', "/");
         let Ok(clean_path) =
-            validate_allowlisted_path_with_media(&canonical_root, &raw_path, media_prefix)
+            validate_allowlisted_path_canonical(&canonical_root, &raw_path, media_prefix)
         else {
             continue;
         };
@@ -2193,28 +2200,22 @@ fn collect_status_entries(
                 .unwrap_or(FileChangeStatus::Modified)
         };
 
-        let (additions, deletions, is_binary) = if compute_diff_stats {
-            match compute_file_diff_with_tree(
+        let (additions, deletions, is_binary, unchanged) = if compute_diff_stats {
+            compute_file_line_stats_with_tree(
                 &canonical_root,
                 head_tree.as_ref(),
                 &path,
                 effective_status,
-            ) {
-                Ok(diff) => (diff.additions, diff.deletions, diff.is_binary),
-                Err(_) => (0, 0, false),
-            }
+                in_head,
+                on_disk,
+            )
         } else {
-            (0, 0, false)
+            (0, 0, false, false)
         };
 
         // If the file exists in both HEAD and worktree with zero net byte diff, skip it.
-        if in_head && on_disk && compute_diff_stats && !is_binary && additions == 0 && deletions == 0
-        {
-            let head_bytes = read_head_blob_bytes(head_tree.as_ref(), &path);
-            let work_bytes = read_worktree_bytes_capped(&canonical_root.join(&path)).ok();
-            if head_bytes.as_deref() == work_bytes.as_ref().map(|(b, _)| b.as_slice()) {
-                continue;
-            }
+        if unchanged {
+            continue;
         }
 
         results.push(ChangedFile {
@@ -2231,6 +2232,63 @@ fn collect_status_entries(
     }
 
     Ok(results)
+}
+
+/// Fast line-stat counter for `GitService::status()` avoiding full hunk/unified-diff allocations
+/// and reading HEAD/worktree bytes at most once per changed file.
+///
+/// Returns `(additions, deletions, is_binary, unchanged_vs_head)`.
+fn compute_file_line_stats_with_tree(
+    canonical_root: &Path,
+    head_tree: Option<&gix::Tree<'_>>,
+    rel_path: &str,
+    status: FileChangeStatus,
+    in_head: bool,
+    on_disk: bool,
+) -> (usize, usize, bool, bool) {
+    let mut old_bytes = match status {
+        FileChangeStatus::Added => Some(Vec::new()),
+        _ => read_head_blob_bytes(head_tree, rel_path),
+    };
+    let mut old_truncated = false;
+    if let Some(ref mut bytes) = old_bytes
+        && bytes.len() > MAX_DIFF_BYTES
+    {
+        bytes.truncate(MAX_DIFF_BYTES);
+        old_truncated = true;
+    }
+
+    let (new_bytes, new_truncated) = match status {
+        FileChangeStatus::Deleted => (Vec::new(), false),
+        _ => match read_worktree_bytes_capped(&canonical_root.join(rel_path)) {
+            Ok(pair) => pair,
+            Err(_) => return (0, 0, false, false),
+        },
+    };
+    let truncated = old_truncated || new_truncated;
+
+    if in_head && on_disk && !truncated && old_bytes.as_deref() == Some(new_bytes.as_slice()) {
+        return (0, 0, false, true);
+    }
+
+    let old_slice = old_bytes.as_deref().unwrap_or(&[]);
+    let is_binary = is_binary_bytes(old_slice) || is_binary_bytes(&new_bytes);
+    if is_binary {
+        return (0, 0, true, false);
+    }
+
+    let (Ok(old_text), Ok(new_text)) = (
+        std::str::from_utf8(old_slice),
+        std::str::from_utf8(&new_bytes),
+    ) else {
+        return (0, 0, true, false);
+    };
+    let input = InternedInput::new(old_text, new_text);
+    let diff = diff_with_slider_heuristics(Algorithm::Histogram, &input);
+    let additions = diff.count_additions() as usize;
+    let deletions = diff.count_removals() as usize;
+
+    (additions, deletions, false, false)
 }
 
 fn read_head_blob_bytes(head_tree: Option<&gix::Tree<'_>>, rel_path: &str) -> Option<Vec<u8>> {
@@ -3810,5 +3868,54 @@ mod tests {
             .validate_path("storage/app/private/form-uploads/contact/2026-12/fil_01.pdf")
             .unwrap_err();
         assert!(matches!(err, GitError::DisallowedPath { .. }));
+    }
+
+    #[tokio::test]
+    async fn line_stats_mark_non_utf8_without_nul_as_binary_and_cap_large_head_blobs() {
+        let dir = init_fixture_repo();
+        let svc = GitService::new(dir.path());
+
+        // 1. Non-UTF-8 file with zero NUL bytes must be treated as binary (matching file_diff).
+        write_file(
+            dir.path(),
+            "content/collections/articles/latin1.md",
+            b"invalid utf8: \xff\xfe\xfd\n",
+        );
+        // 2. Tracked >1 MiB file modified by 1 line must not report thousands of bogus deletions.
+        let mut big = String::with_capacity(MAX_DIFF_BYTES + 20_000);
+        for i in 0..70_000 {
+            big.push_str(&format!("line-{i:06}-padding-text\n"));
+        }
+        assert!(big.len() > MAX_DIFF_BYTES);
+        write_file(dir.path(), "content/collections/articles/big.md", big.as_bytes());
+        svc.stage_and_commit(
+            &["content/collections/articles/big.md".to_owned()],
+            "seed large file",
+            &GitAuthor::new("Tester", "tester@example.com"),
+        )
+        .await
+        .unwrap();
+
+        let edited = big.replacen("line-000000", "line-edited", 1);
+        write_file(dir.path(), "content/collections/articles/big.md", edited.as_bytes());
+
+        let status = svc.status().await.unwrap();
+        let latin1 = status
+            .iter()
+            .find(|f| f.path == "content/collections/articles/latin1.md")
+            .expect("latin1.md in status");
+        assert!(latin1.is_binary);
+        assert_eq!((latin1.additions, latin1.deletions), (0, 0));
+
+        let big_stat = status
+            .iter()
+            .find(|f| f.path == "content/collections/articles/big.md")
+            .expect("big.md in status");
+        assert!(!big_stat.is_binary);
+        assert!(
+            big_stat.deletions <= 5,
+            "capped HEAD vs worktree diff must not report bogus deletions, got {}",
+            big_stat.deletions
+        );
     }
 }

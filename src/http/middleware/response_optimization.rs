@@ -460,7 +460,7 @@ fn weaken_strong_etag(headers: &mut HeaderMap) {
     }
 }
 
-fn gzip_compress(input: &[u8]) -> std::io::Result<Vec<u8>> {
+pub(crate) fn gzip_compress(input: &[u8]) -> std::io::Result<Vec<u8>> {
     let mut encoder = GzEncoder::new(Vec::with_capacity(input.len() / 2), Compression::new(4));
     encoder.write_all(input)?;
     encoder.finish()

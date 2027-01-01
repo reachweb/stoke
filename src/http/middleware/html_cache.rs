@@ -12,23 +12,27 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, PoisonError, RwLock};
+use std::sync::{Arc, Mutex as StdMutex, OnceLock, PoisonError, RwLock};
 
 use chrono::{DateTime, Duration, Utc};
-use laravel::axum::body::{Body, HttpBody as _, to_bytes};
+use laravel::axum::body::{Body, Bytes, HttpBody as _, to_bytes};
 use laravel::axum::http as axum_http;
 use laravel::http::header::{
-    CACHE_CONTROL, CONTENT_DISPOSITION, CONTENT_LENGTH, CONTENT_TYPE, ETAG, HeaderName,
-    HeaderValue, SET_COOKIE, X_CONTENT_TYPE_OPTIONS,
+    ACCEPT_ENCODING, AUTHORIZATION, CACHE_CONTROL, CONTENT_DISPOSITION, CONTENT_ENCODING,
+    CONTENT_LENGTH, CONTENT_TYPE, ETAG, HeaderName, HeaderValue, SET_COOKIE, VARY,
+    X_CONTENT_TYPE_OPTIONS,
 };
 use laravel::http::{IntoResponse, Method, Middleware, Next, Request, Response, StatusCode};
 use stoke_core::config::CacheConfig;
-use stoke_core::schema::EntryStatus;
 use stoke_core::store::{ContentGraph, ContentStore, StoreEvent, normalize_uri};
 use stoke_templates::{RouteMatch, SiteRouter};
 use tokio::sync::broadcast::error::RecvError;
+use tokio::sync::watch;
 
 use crate::http::handlers::http_utils::{extract_host, if_none_match_matches};
+use crate::http::middleware::response_optimization::{
+    accept_encoding_headers_allow_gzip, gzip_compress,
+};
 use crate::state::AppState;
 
 /// Default maximum number of HTML responses retained in [`StaticHtmlCache`].
@@ -36,6 +40,20 @@ pub const DEFAULT_MAX_CACHE_ENTRIES: usize = 4096;
 
 /// Default maximum HTML body size eligible for caching (4 MiB).
 pub const DEFAULT_MAX_CACHED_BODY_BYTES: usize = 4 * 1024 * 1024;
+
+/// Default total memory cap across all cached HTML bodies (128 MiB).
+pub const DEFAULT_MAX_TOTAL_CACHE_BYTES: usize = 128 * 1024 * 1024;
+
+/// Minimum uncompressed body length worth pre-compressing with gzip.
+const MIN_PREGZIP_BYTES: usize = 256;
+
+/// Maximum uncompressed body length eligible for pre-compressed gzip caching (2 MiB).
+const MAX_PREGZIP_BYTES: usize = 2 * 1024 * 1024;
+
+/// Response extension attached by `public::resolve` carrying pre-computed cache tags so
+/// [`StaticHtmlCacheMiddleware`] skips a duplicate `SiteRouter::resolve` on cache misses.
+#[derive(Debug, Clone)]
+pub(crate) struct ResolvedRouteCacheTags(pub HashSet<String>);
 
 /// Custom response header indicating static HTML cache disposition (`HIT`, `MISS`, `BYPASS`).
 pub const HEADER_X_CACHE: HeaderName = HeaderName::from_static("x-cache");
@@ -52,8 +70,10 @@ pub type CacheKey = (String, String);
 /// Single cached public HTML response stored inside [`StaticHtmlCache`].
 #[derive(Debug, Clone)]
 pub struct CachedHtmlResponse {
-    /// Cached HTML payload bytes.
-    pub body: Arc<[u8]>,
+    /// Zero-copy cached HTML payload bytes (eliminates per-hit memcpy and duplicate buffers).
+    pub body: Bytes,
+    /// Lazily pre-compressed gzip representation (computed at most once per cached entry).
+    gzip_body: Arc<OnceLock<Option<Bytes>>>,
     /// Unquoted strong ETag digest (e.g. BLAKE3 hex).
     pub etag: Arc<str>,
     /// Response `Content-Type` header value (e.g. `"text/html; charset=utf-8"`).
@@ -80,13 +100,60 @@ impl CachedHtmlResponse {
         tags: HashSet<String>,
     ) -> Self {
         Self {
-            body,
+            body: Bytes::from_owner(body),
+            gzip_body: Arc::new(OnceLock::new()),
             etag,
             content_type,
             cached_at,
             expires_at,
             tags,
             seq: 0,
+        }
+    }
+
+    fn from_bytes(
+        body: Bytes,
+        etag: Arc<str>,
+        content_type: Arc<str>,
+        cached_at: DateTime<Utc>,
+        expires_at: DateTime<Utc>,
+        tags: HashSet<String>,
+    ) -> Self {
+        Self {
+            body,
+            gzip_body: Arc::new(OnceLock::new()),
+            etag,
+            content_type,
+            cached_at,
+            expires_at,
+            tags,
+            seq: 0,
+        }
+    }
+
+    fn gzip_bytes(&self) -> Option<&Bytes> {
+        let len = self.body.len();
+        if !(MIN_PREGZIP_BYTES..=MAX_PREGZIP_BYTES).contains(&len) {
+            return None;
+        }
+        self.gzip_body
+            .get_or_init(|| {
+                gzip_compress(&self.body)
+                    .ok()
+                    .filter(|gz| gz.len() < self.body.len())
+                    .map(Bytes::from)
+            })
+            .as_ref()
+    }
+
+    /// Worst-case RAM reservation for `StaticHtmlCache` accounting: raw `body.len()` plus an
+    /// upper-bound allowance for a lazily populated gzip variant (which is strictly `< body.len()`).
+    fn accounted_bytes(&self) -> usize {
+        let raw = self.body.len();
+        if (MIN_PREGZIP_BYTES..=MAX_PREGZIP_BYTES).contains(&raw) {
+            raw.saturating_add(raw / 2)
+        } else {
+            raw
         }
     }
 
@@ -99,8 +166,9 @@ impl CachedHtmlResponse {
 
 #[derive(Debug, Default)]
 struct CacheInner {
-    entries: HashMap<CacheKey, CachedHtmlResponse>,
+    entries: HashMap<CacheKey, Arc<CachedHtmlResponse>>,
     tag_index: HashMap<String, HashSet<CacheKey>>,
+    total_bytes: usize,
     /// Highest graph generation that performed a global `clear()`.
     cleared_generation: u64,
     /// Per-tag highest invalidated graph generation (prevents render-vs-invalidation TOCTOU races).
@@ -109,8 +177,9 @@ struct CacheInner {
 }
 
 impl CacheInner {
-    fn remove_key(&mut self, key: &CacheKey) -> Option<CachedHtmlResponse> {
+    fn remove_key(&mut self, key: &CacheKey) -> Option<Arc<CachedHtmlResponse>> {
         let removed = self.entries.remove(key)?;
+        self.total_bytes = self.total_bytes.saturating_sub(removed.accounted_bytes());
         for tag in &removed.tags {
             if let Some(bucket) = self.tag_index.get_mut(tag) {
                 bucket.remove(key);
@@ -137,6 +206,41 @@ impl CacheInner {
     }
 }
 
+type InFlightCacheTx = watch::Sender<Option<Option<Arc<CachedHtmlResponse>>>>;
+type InFlightCacheMap = StdMutex<HashMap<CacheKey, InFlightCacheTx>>;
+
+struct HtmlCacheInFlightGuard {
+    map: Arc<InFlightCacheMap>,
+    key: CacheKey,
+    tx: Option<InFlightCacheTx>,
+}
+
+impl HtmlCacheInFlightGuard {
+    fn complete(mut self, result: Option<Arc<CachedHtmlResponse>>) {
+        // Remove the in-flight key BEFORE notifying waiters so no post-invalidation request can
+        // subscribe to an already-completing channel and receive an evicted snapshot.
+        if let Ok(mut guard) = self.map.lock() {
+            guard.remove(&self.key);
+        }
+        if let Some(tx) = self.tx.take() {
+            let _ = tx.send(Some(result));
+        }
+    }
+}
+
+impl Drop for HtmlCacheInFlightGuard {
+    fn drop(&mut self) {
+        if let Some(tx) = self.tx.take() {
+            // Remove the in-flight key BEFORE notifying waiters (preserving the exact same
+            // ordering as `complete()` and avoiding evicting a subsequent leader after `complete`).
+            if let Ok(mut guard) = self.map.lock() {
+                guard.remove(&self.key);
+            }
+            let _ = tx.send(Some(None));
+        }
+    }
+}
+
 /// Thread-safe, bounded, tag-indexed in-memory cache for anonymous public HTML responses.
 #[derive(Debug, Clone)]
 pub struct StaticHtmlCache {
@@ -144,7 +248,9 @@ pub struct StaticHtmlCache {
     ttl: Duration,
     max_entries: usize,
     max_body_bytes: usize,
+    max_total_bytes: usize,
     inner: Arc<RwLock<CacheInner>>,
+    in_flight: Arc<InFlightCacheMap>,
 }
 
 impl StaticHtmlCache {
@@ -157,7 +263,9 @@ impl StaticHtmlCache {
             ttl: Duration::seconds(clamped_secs),
             max_entries: DEFAULT_MAX_CACHE_ENTRIES,
             max_body_bytes: DEFAULT_MAX_CACHED_BODY_BYTES,
+            max_total_bytes: DEFAULT_MAX_TOTAL_CACHE_BYTES,
             inner: Arc::new(RwLock::new(CacheInner::default())),
+            in_flight: Arc::new(StdMutex::new(HashMap::new())),
         }
     }
 
@@ -229,6 +337,18 @@ impl StaticHtmlCache {
     /// Looks up a fresh cached response for `(site, uri)` at explicit timestamp `now`.
     #[must_use]
     pub fn get_at(&self, site: &str, uri: &str, now: DateTime<Utc>) -> Option<CachedHtmlResponse> {
+        self.get_arc_at(site, uri, now)
+            .map(|arc| (*arc).clone())
+    }
+
+    /// Zero-clone hot-path lookup returning `Arc<CachedHtmlResponse>` without cloning `tags` or body.
+    #[must_use]
+    pub fn get_arc_at(
+        &self,
+        site: &str,
+        uri: &str,
+        now: DateTime<Utc>,
+    ) -> Option<Arc<CachedHtmlResponse>> {
         let key = (site.to_owned(), normalize_uri(uri));
         let guard = self.inner.read().unwrap_or_else(PoisonError::into_inner);
         guard
@@ -246,7 +366,7 @@ impl StaticHtmlCache {
         uri: impl Into<String>,
         entry: CachedHtmlResponse,
     ) {
-        self.insert_internal(site.into(), uri.into(), entry, None);
+        let _ = self.insert_internal(site.into(), uri.into(), entry, None);
     }
 
     /// Inserts `entry` only if neither a global clear nor any of `entry.tags` has been
@@ -261,6 +381,7 @@ impl StaticHtmlCache {
         snapshot_generation: u64,
     ) -> bool {
         self.insert_internal(site.into(), uri.into(), entry, Some(snapshot_generation))
+            .is_some()
     }
 
     fn insert_internal(
@@ -269,10 +390,15 @@ impl StaticHtmlCache {
         uri: String,
         mut entry: CachedHtmlResponse,
         snapshot_generation: Option<u64>,
-    ) -> bool {
+    ) -> Option<Arc<CachedHtmlResponse>> {
         let now = Utc::now();
-        if !entry.is_fresh_at(now) || entry.body.len() > self.max_body_bytes {
-            return false;
+        let raw_bytes = entry.body.len();
+        let entry_bytes = entry.accounted_bytes();
+        if !entry.is_fresh_at(now)
+            || raw_bytes > self.max_body_bytes
+            || entry_bytes > self.max_total_bytes
+        {
+            return None;
         }
 
         let key = (site, normalize_uri(&uri));
@@ -280,7 +406,7 @@ impl StaticHtmlCache {
 
         if let Some(gen_id) = snapshot_generation {
             if guard.cleared_generation > gen_id {
-                return false;
+                return None;
             }
             if entry.tags.iter().any(|tag| {
                 guard
@@ -288,16 +414,20 @@ impl StaticHtmlCache {
                     .get(tag)
                     .is_some_and(|&inv_gen| inv_gen > gen_id)
             }) {
-                return false;
+                return None;
             }
         }
 
         // Remove any previous entry and its reverse-tag references for this key.
         let _ = guard.remove_key(&key);
 
-        if guard.entries.len() >= self.max_entries {
+        if guard.entries.len() >= self.max_entries
+            || guard.total_bytes.saturating_add(entry_bytes) > self.max_total_bytes
+        {
             guard.prune_expired(now);
-            while guard.entries.len() >= self.max_entries {
+            while guard.entries.len() >= self.max_entries
+                || guard.total_bytes.saturating_add(entry_bytes) > self.max_total_bytes
+            {
                 let oldest_key = guard
                     .entries
                     .iter()
@@ -314,16 +444,18 @@ impl StaticHtmlCache {
 
         guard.next_seq = guard.next_seq.wrapping_add(1);
         entry.seq = guard.next_seq;
+        let arc_entry = Arc::new(entry);
 
-        for tag in &entry.tags {
+        for tag in &arc_entry.tags {
             guard
                 .tag_index
                 .entry(tag.clone())
                 .or_default()
                 .insert(key.clone());
         }
-        guard.entries.insert(key, entry);
-        true
+        guard.total_bytes = guard.total_bytes.saturating_add(entry_bytes);
+        guard.entries.insert(key, Arc::clone(&arc_entry));
+        Some(arc_entry)
     }
 
     /// Invalidates every cached entry carrying `tag` in O(affected keys), returning the
@@ -403,6 +535,7 @@ impl StaticHtmlCache {
         let count = guard.entries.len();
         guard.entries.clear();
         guard.tag_index.clear();
+        guard.total_bytes = 0;
         count
     }
 
@@ -532,19 +665,13 @@ pub fn compute_cache_tags(route_match: &RouteMatch, graph: &ContentGraph) -> Has
 }
 
 /// Returns the earliest upcoming scheduled publication timestamp (`published_at > now`) among
-/// all [`EntryStatus::Published`] entries in `graph`.
+/// all `Published` entries in `graph` in O(log K) via the pre-sorted graph schedule index.
 #[must_use]
 pub fn next_scheduled_publish_at(
     graph: &ContentGraph,
     now: DateTime<Utc>,
 ) -> Option<DateTime<Utc>> {
-    graph
-        .entries_by_id
-        .values()
-        .filter(|entry| entry.status == EntryStatus::Published)
-        .filter_map(|entry| entry.published_at)
-        .filter(|&dt| dt > now)
-        .min()
+    graph.next_scheduled_publish_at(now)
 }
 
 /// Computes the effective cache expiration timestamp capped at both `now + ttl` and the earliest
@@ -638,6 +765,22 @@ fn extract_unquoted_etag(headers: &laravel::http::HeaderMap) -> Option<String> {
 
 fn build_cache_hit_response(request: &Request, cached: &CachedHtmlResponse) -> Response {
     let quoted_etag = format!("\"{}\"", cached.etag);
+    let wants_gzip = !request.headers().contains_key(AUTHORIZATION)
+        && accept_encoding_headers_allow_gzip(
+            request
+                .headers()
+                .get_all(ACCEPT_ENCODING)
+                .iter()
+                .filter_map(|v| v.to_str().ok()),
+        );
+    let gzip_selected = wants_gzip && cached.gzip_bytes().is_some();
+    let representation_etag = if gzip_selected {
+        format!("W/{quoted_etag}")
+    } else {
+        quoted_etag.clone()
+    };
+    let should_vary_encoding = gzip_selected || cached.body.len() >= 256;
+
     if if_none_match_matches(request, &cached.etag) {
         let mut resp = StatusCode::NOT_MODIFIED.into_response();
         let headers = resp.headers_mut();
@@ -645,7 +788,10 @@ fn build_cache_hit_response(request: &Request, cached: &CachedHtmlResponse) -> R
             CACHE_CONTROL,
             HeaderValue::from_static(PUBLIC_HTML_CACHE_CONTROL),
         );
-        if let Ok(etag_hdr) = HeaderValue::from_str(&quoted_etag) {
+        if should_vary_encoding {
+            headers.insert(VARY, HeaderValue::from_static("Accept-Encoding"));
+        }
+        if let Ok(etag_hdr) = HeaderValue::from_str(&representation_etag) {
             headers.insert(ETAG, etag_hdr);
         }
         headers.insert(X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
@@ -653,8 +799,17 @@ fn build_cache_hit_response(request: &Request, cached: &CachedHtmlResponse) -> R
         return resp;
     }
 
-    let mut resp = (StatusCode::OK, cached.body.as_ref().to_vec()).into_response();
-    let headers = resp.headers_mut();
+    let (body, content_len) = if gzip_selected
+        && let Some(gz) = cached.gzip_bytes()
+    {
+        (Body::from(gz.clone()), gz.len())
+    } else {
+        (Body::from(cached.body.clone()), cached.body.len())
+    };
+
+    let mut http_resp = axum_http::Response::new(body);
+    *http_resp.status_mut() = StatusCode::OK;
+    let headers = http_resp.headers_mut();
     let ct = HeaderValue::from_str(&cached.content_type)
         .unwrap_or_else(|_| HeaderValue::from_static("text/html; charset=utf-8"));
     headers.insert(CONTENT_TYPE, ct);
@@ -662,12 +817,21 @@ fn build_cache_hit_response(request: &Request, cached: &CachedHtmlResponse) -> R
         CACHE_CONTROL,
         HeaderValue::from_static(PUBLIC_HTML_CACHE_CONTROL),
     );
-    if let Ok(etag_hdr) = HeaderValue::from_str(&quoted_etag) {
+    if let Ok(len_hdr) = HeaderValue::from_str(&content_len.to_string()) {
+        headers.insert(CONTENT_LENGTH, len_hdr);
+    }
+    if gzip_selected {
+        headers.insert(CONTENT_ENCODING, HeaderValue::from_static("gzip"));
+    }
+    if should_vary_encoding {
+        headers.insert(VARY, HeaderValue::from_static("Accept-Encoding"));
+    }
+    if let Ok(etag_hdr) = HeaderValue::from_str(&representation_etag) {
         headers.insert(ETAG, etag_hdr);
     }
     headers.insert(X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
     headers.insert(HEADER_X_CACHE, HeaderValue::from_static("HIT"));
-    resp
+    Response::from_http(http_resp)
 }
 
 #[derive(Clone)]
@@ -770,7 +934,51 @@ impl Middleware for StaticHtmlCacheMiddleware {
         let start_graph = deps.store.load();
         let (site, normalized_uri) = SiteRouter::resolve_site(&start_graph, &host, &path);
 
-        if let Some(cached) = deps.cache.get_at(&site.handle, &normalized_uri, now) {
+        if let Some(cached) = deps.cache.get_arc_at(&site.handle, &normalized_uri, now) {
+            return Ok(build_cache_hit_response(&request, &cached));
+        }
+
+        // Per-key singleflight coalescing on cache misses: if another task is already rendering
+        // the exact same anonymous `(site, normalized_uri)`, wait for its cacheable result so
+        // cold-cache stampedes only render once; non-cacheable/bypass responses fall through
+        // independently so private/cookie responses are never shared.
+        let cache_key: CacheKey = (site.handle.clone(), normalized_uri.clone());
+        let leader_guard = {
+            let mut follower_rx = None;
+            let mut maybe_guard = None;
+            if let Ok(mut map) = deps.cache.in_flight.lock() {
+                if let Some(existing_tx) = map.get(&cache_key) {
+                    follower_rx = Some(existing_tx.subscribe());
+                } else {
+                    let (tx, _rx) = watch::channel(None);
+                    map.insert(cache_key.clone(), tx.clone());
+                    maybe_guard = Some(HtmlCacheInFlightGuard {
+                        map: Arc::clone(&deps.cache.in_flight),
+                        key: cache_key.clone(),
+                        tx: Some(tx),
+                    });
+                }
+            }
+            if let Some(mut rx) = follower_rx {
+                let waited = rx
+                    .wait_for(Option::is_some)
+                    .await
+                    .ok()
+                    .and_then(|val| val.clone().flatten());
+                if let Some(cached) = waited
+                    && cached.is_fresh_at(Utc::now())
+                {
+                    return Ok(build_cache_hit_response(&request, &cached));
+                }
+            }
+            maybe_guard
+        };
+
+        // Re-check cache after winning/falling through singleflight in case it just populated.
+        if let Some(cached) = deps.cache.get_arc_at(&site.handle, &normalized_uri, Utc::now()) {
+            if let Some(guard) = leader_guard {
+                guard.complete(Some(Arc::clone(&cached)));
+            }
             return Ok(build_cache_hit_response(&request, &cached));
         }
 
@@ -778,6 +986,9 @@ impl Middleware for StaticHtmlCacheMiddleware {
         let mut response = next.run(request).await;
 
         if !is_response_cacheable(&response) {
+            if let Some(guard) = leader_guard {
+                guard.complete(None);
+            }
             response
                 .headers_mut()
                 .insert(HEADER_X_CACHE, HeaderValue::from_static("BYPASS"));
@@ -800,6 +1011,9 @@ impl Middleware for StaticHtmlCacheMiddleware {
                 .is_some_and(|exact| exact <= max_bytes as u64);
 
         if !body_eligible {
+            if let Some(guard) = leader_guard {
+                guard.complete(None);
+            }
             response
                 .headers_mut()
                 .insert(HEADER_X_CACHE, HeaderValue::from_static("BYPASS"));
@@ -817,6 +1031,7 @@ impl Middleware for StaticHtmlCacheMiddleware {
             }
         };
 
+        let mut inserted_arc: Option<Arc<CachedHtmlResponse>> = None;
         let end_graph = deps.store.load();
         if end_graph.generation == start_graph.generation && bytes.len() <= max_bytes {
             let etag: Arc<str> = extract_unquoted_etag(&parts.headers)
@@ -834,31 +1049,41 @@ impl Middleware for StaticHtmlCacheMiddleware {
                     Arc::from,
                 );
 
-            let route_match = deps.router.resolve_request_with_engine_at(
-                &end_graph,
-                &host,
-                &path,
-                false,
-                now,
-                &deps.templates,
-            );
-            let tags = compute_cache_tags(&route_match, &end_graph);
+            // Reuse tags attached by `public::resolve` to avoid a duplicate `SiteRouter::resolve`.
+            let tags = if let Some(precomputed) = parts.extensions.remove::<ResolvedRouteCacheTags>()
+            {
+                precomputed.0
+            } else {
+                let route_match = deps.router.resolve_request_with_engine_at(
+                    &end_graph,
+                    &host,
+                    &path,
+                    false,
+                    now,
+                    &deps.templates,
+                );
+                compute_cache_tags(&route_match, &end_graph)
+            };
             let expires_at = compute_cache_expiry(&end_graph, now, deps.cache.ttl());
 
-            let cached = CachedHtmlResponse::new(
-                Arc::from(bytes.as_ref()),
+            let cached = CachedHtmlResponse::from_bytes(
+                bytes.clone(),
                 etag,
                 content_type,
                 now,
                 expires_at,
                 tags,
             );
-            let _ = deps.cache.insert_for_generation(
+            inserted_arc = deps.cache.insert_internal(
                 site.handle,
                 normalized_uri,
                 cached,
-                start_graph.generation,
+                Some(start_graph.generation),
             );
+        }
+
+        if let Some(guard) = leader_guard {
+            guard.complete(inserted_arc);
         }
 
         parts
@@ -1100,5 +1325,43 @@ mod tests {
             "fresh render from generation 2 must be accepted"
         );
         assert!(cache.get("default", "/articles/e1").is_some());
+    }
+
+    #[test]
+    fn in_flight_guard_drop_after_complete_preserves_subsequent_leader_entry() {
+        let map: Arc<InFlightCacheMap> = Arc::new(StdMutex::new(HashMap::new()));
+        let key: CacheKey = ("default".to_owned(), "/articles/race".to_owned());
+
+        let (tx1, _rx1) = watch::channel(None);
+        map.lock().unwrap().insert(key.clone(), tx1.clone());
+        let guard1 = HtmlCacheInFlightGuard {
+            map: Arc::clone(&map),
+            key: key.clone(),
+            tx: Some(tx1),
+        };
+
+        // Simulate leader 1 completing, removing `key`, and leader 2 immediately registering `tx2`
+        // BEFORE leader 1's guard finishes dropping.
+        guard1.complete(None);
+        let (tx2, _rx2) = watch::channel(None);
+        map.lock().unwrap().insert(key.clone(), tx2);
+
+        assert!(
+            map.lock().unwrap().contains_key(&key),
+            "leader 2's active in-flight entry must not be removed"
+        );
+
+        // Dropping an uncompleted guard must remove the key AND notify waiters with `Some(None)`.
+        let (tx3, rx3) = watch::channel(None);
+        map.lock().unwrap().insert(key.clone(), tx3.clone());
+        {
+            let _guard3 = HtmlCacheInFlightGuard {
+                map: Arc::clone(&map),
+                key: key.clone(),
+                tx: Some(tx3),
+            };
+        }
+        assert!(!map.lock().unwrap().contains_key(&key));
+        assert!(matches!(*rx3.borrow(), Some(None)));
     }
 }

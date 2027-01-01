@@ -11,7 +11,30 @@ import {
     type ReactNodeViewRendererOptions,
 } from '@tiptap/react';
 import StarterKit from '@tiptap/starter-kit';
-import { common, createLowlight } from 'lowlight';
+import bash from 'highlight.js/lib/languages/bash';
+import c from 'highlight.js/lib/languages/c';
+import cpp from 'highlight.js/lib/languages/cpp';
+import css from 'highlight.js/lib/languages/css';
+import diff from 'highlight.js/lib/languages/diff';
+import go from 'highlight.js/lib/languages/go';
+import graphql from 'highlight.js/lib/languages/graphql';
+import ini from 'highlight.js/lib/languages/ini';
+import java from 'highlight.js/lib/languages/java';
+import javascript from 'highlight.js/lib/languages/javascript';
+import json from 'highlight.js/lib/languages/json';
+import makefile from 'highlight.js/lib/languages/makefile';
+import markdown from 'highlight.js/lib/languages/markdown';
+import php from 'highlight.js/lib/languages/php';
+import plaintext from 'highlight.js/lib/languages/plaintext';
+import python from 'highlight.js/lib/languages/python';
+import ruby from 'highlight.js/lib/languages/ruby';
+import rust from 'highlight.js/lib/languages/rust';
+import scss from 'highlight.js/lib/languages/scss';
+import sql from 'highlight.js/lib/languages/sql';
+import typescript from 'highlight.js/lib/languages/typescript';
+import xml from 'highlight.js/lib/languages/xml';
+import yaml from 'highlight.js/lib/languages/yaml';
+import { createLowlight } from 'lowlight';
 import { AlertCircle, Loader2, Upload } from 'lucide-react';
 import { toast } from 'sonner';
 import { ulid } from 'ulid';
@@ -54,7 +77,84 @@ declare module '@tiptap/core' {
     }
 }
 
-const lowlight = createLowlight(common);
+const lowlight = createLowlight({
+    bash,
+    c,
+    cpp,
+    css,
+    diff,
+    go,
+    graphql,
+    ini,
+    java,
+    javascript,
+    json,
+    makefile,
+    markdown,
+    php,
+    plaintext,
+    python,
+    ruby,
+    rust,
+    scss,
+    sql,
+    typescript,
+    xml,
+    yaml,
+});
+lowlight.registerAlias({
+    bash: ['sh', 'shell', 'zsh'],
+    cpp: ['c++', 'cc', 'hpp'],
+    ini: ['toml'],
+    javascript: ['js', 'jsx'],
+    markdown: ['md'],
+    plaintext: ['plain', 'txt', 'text'],
+    python: ['py'],
+    ruby: ['rb'],
+    rust: ['rs'],
+    typescript: ['ts', 'tsx'],
+    xml: ['html', 'svg'],
+    yaml: ['yml'],
+});
+
+interface MinimalPmDoc {
+    childCount: number;
+    child(index: number): {
+        type: { name: string };
+        eq(other: unknown): boolean;
+    };
+}
+
+/**
+ * Checks whether a ProseMirror transaction added, removed, reordered (even past prose paragraphs),
+ * or mutated any top-level `stokeSet` block node — without serializing the entire document via
+ * `editor.getJSON()`.
+ */
+function transactionTouchesStokeSet(transaction: {
+    steps: readonly unknown[];
+    before: MinimalPmDoc;
+    doc: MinimalPmDoc;
+}): boolean {
+    if (transaction.steps.length === 0) return false;
+    const beforeSets: Array<{ index: number; node: ReturnType<MinimalPmDoc['child']> }> = [];
+    for (let i = 0; i < transaction.before.childCount; i += 1) {
+        const child = transaction.before.child(i);
+        if (child.type.name === 'stokeSet') {
+            beforeSets.push({ index: i, node: child });
+        }
+    }
+    let afterIdx = 0;
+    for (let i = 0; i < transaction.doc.childCount; i += 1) {
+        const child = transaction.doc.child(i);
+        if (child.type.name !== 'stokeSet') continue;
+        const prev = beforeSets[afterIdx];
+        if (!prev || prev.index !== i || (prev.node !== child && !prev.node.eq(child))) {
+            return true;
+        }
+        afterIdx += 1;
+    }
+    return afterIdx !== beforeSets.length;
+}
 
 const ALLOWED_UPLOAD_IMAGE_MIMES = new Set([
     'image/png',
@@ -226,6 +326,7 @@ export function AesopEditor({
     const lastSyncedSignatureRef = React.useRef<string>(
         JSON.stringify(tiptapDocToAesopNodes(initialDoc)),
     );
+    const lastEmittedValueRef = React.useRef<readonly AesopNode[] | null>(null);
     const debounceTimerRef = React.useRef<ReturnType<typeof setTimeout> | null>(null);
     const editorInstanceRef = React.useRef<ReturnType<typeof useEditor>>(null);
 
@@ -238,22 +339,23 @@ export function AesopEditor({
         const signature = JSON.stringify(encoded);
         if (signature !== lastSyncedSignatureRef.current) {
             lastSyncedSignatureRef.current = signature;
+            lastEmittedValueRef.current = encoded;
             onChangeRef.current(encoded);
         }
     }, []);
 
-    const scheduleEmit = React.useCallback(
-        (docJson: JSONContent) => {
-            if (debounceTimerRef.current) {
-                clearTimeout(debounceTimerRef.current);
+    const scheduleEmit = React.useCallback(() => {
+        if (debounceTimerRef.current) {
+            clearTimeout(debounceTimerRef.current);
+        }
+        debounceTimerRef.current = setTimeout(() => {
+            debounceTimerRef.current = null;
+            const ed = editorInstanceRef.current;
+            if (ed && !ed.isDestroyed) {
+                flushEmit(ed.getJSON());
             }
-            debounceTimerRef.current = setTimeout(() => {
-                debounceTimerRef.current = null;
-                flushEmit(docJson);
-            }, 40);
-        },
-        [flushEmit],
-    );
+        }, 40);
+    }, [flushEmit]);
 
     React.useEffect(() => {
         if (typeof window === 'undefined') return;
@@ -268,6 +370,11 @@ export function AesopEditor({
             window.removeEventListener('stoke:flush-editors', onFlush);
             if (debounceTimerRef.current) {
                 clearTimeout(debounceTimerRef.current);
+                debounceTimerRef.current = null;
+                const ed = editorInstanceRef.current;
+                if (ed && !ed.isDestroyed) {
+                    flushEmit(ed.getJSON());
+                }
             }
         };
     }, [flushEmit]);
@@ -485,12 +592,12 @@ export function AesopEditor({
             },
         },
         onUpdate: ({ editor: ed, transaction }) => {
-            // Flush structural block/set mutations synchronously; debounce pure prose keystrokes.
-            const hasSetNode = transaction.steps.length > 0 && ed.getJSON().content?.some((n) => n.type === 'stokeSet');
-            if (hasSetNode && !transaction.isGeneric) {
+            // Flush structural block/set mutations synchronously; debounce pure prose keystrokes
+            // without calling `ed.getJSON()` on every keystroke.
+            if (transactionTouchesStokeSet(transaction)) {
                 flushEmit(ed.getJSON());
             } else {
-                scheduleEmit(ed.getJSON());
+                scheduleEmit();
             }
         },
         onBlur: ({ editor: ed }) => {
@@ -511,12 +618,17 @@ export function AesopEditor({
     // Sync external value changes (e.g. form.reset() / Discard changes / entry change).
     React.useEffect(() => {
         if (!editor || editor.isDestroyed) return;
+        // O(1) fast path when React Hook Form echoes back the exact array we just emitted.
+        if (value === lastEmittedValueRef.current) {
+            return;
+        }
         const incomingDoc = aesopNodesToTiptapDoc(value);
         const incomingSig = JSON.stringify(tiptapDocToAesopNodes(incomingDoc));
         if (incomingSig === lastSyncedSignatureRef.current) {
             return;
         }
         lastSyncedSignatureRef.current = incomingSig;
+        lastEmittedValueRef.current = null;
         editor.commands.setContent(incomingDoc, { emitUpdate: false });
     }, [editor, value]);
 

@@ -265,6 +265,7 @@ fn collect_translation_kwargs(values: &Kwargs) -> Result<Vec<(&str, String)>, Er
 pub(crate) fn register_functions(
     env: &mut Environment<'static>,
     templates_root: PathBuf,
+    known_templates: Arc<HashSet<String>>,
     strict_missing_blocks: bool,
     media_resolver: Arc<dyn MediaUrlResolver>,
     translator: Arc<dyn TemplateTranslator>,
@@ -328,7 +329,13 @@ pub(crate) fn register_functions(
     env.add_function(
         "render_blocks",
         move |state: &State<'_, '_>, blocks: Value| {
-            render_blocks_impl(state, blocks, &templates_root, strict_missing_blocks)
+            render_blocks_impl(
+                state,
+                blocks,
+                &templates_root,
+                &known_templates,
+                strict_missing_blocks,
+            )
         },
     );
 }
@@ -1659,6 +1666,7 @@ pub(crate) fn render_blocks_impl(
     state: &State<'_, '_>,
     blocks: Value,
     templates_root: &Path,
+    known_templates: &HashSet<String>,
     strict_missing: bool,
 ) -> Result<Value, Error> {
     if blocks.is_undefined() || blocks.is_none() {
@@ -1708,13 +1716,18 @@ pub(crate) fn render_blocks_impl(
         }
 
         // Layer 2: Defense-in-depth `SafePath::resolve` inside `templates_root`.
+        // Templates already verified during `discover_template_names` (which skips symlinks and
+        // enforces `validate_template_name`) skip redundant per-block disk canonicalization while
+        // still enforcing `SafePath::resolve` inside the loader and for any unknown path.
         let rel_template = format!("blocks/{block_type}.html");
-        SafePath::resolve(templates_root, &rel_template).map_err(|err| {
-            Error::new(
-                ErrorKind::InvalidOperation,
-                format!("unsafe block template path {rel_template:?}: {err}"),
-            )
-        })?;
+        if !known_templates.contains(&rel_template) {
+            SafePath::resolve(templates_root, &rel_template).map_err(|err| {
+                Error::new(
+                    ErrorKind::InvalidOperation,
+                    format!("unsafe block template path {rel_template:?}: {err}"),
+                )
+            })?;
+        }
 
         // Layer 3: Direct `state.env().get_template(...)` (NEVER `state.get_template(...)`).
         let tmpl = match state.env().get_template(&rel_template) {
@@ -2710,9 +2723,9 @@ fn taxonomy_field_handles_for_entry(
 ) -> Vec<String> {
     let mut handles: Vec<String> = Vec::new();
     if let Some(bp) = graph.blueprint_for_entry(entry)
-        && let Ok(fields) = bp.resolve_fields(&graph.fieldsets, &graph.blocks)
+        && let Some(fields) = graph.resolved_fields_for_blueprint(bp)
     {
-        for rf in fields {
+        for rf in fields.iter() {
             if rf.field.field_type != FieldType::Terms {
                 continue;
             }
@@ -2724,7 +2737,7 @@ fn taxonomy_field_handles_for_entry(
                 .map(|arr| arr.iter().filter_map(JsonValue::as_str).collect())
                 .unwrap_or_default();
             if allowed.is_empty() || allowed.contains(&taxonomy) {
-                handles.push(rf.field.handle);
+                handles.push(rf.field.handle.clone());
             }
         }
     }
