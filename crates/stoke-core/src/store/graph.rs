@@ -1393,6 +1393,34 @@ impl ContentGraph {
         current.id.clone()
     }
 
+    /// Returns the deterministically sorted entry IDs belonging to `entry`'s translation cluster
+    /// (entries in the same collection sharing [`Self::lineage_root_id`]).
+    #[must_use]
+    pub fn translation_cluster_ids(&self, entry: &Entry) -> Option<&[String]> {
+        let root_id = self.lineage_root_id(entry);
+        self.entries_by_lineage_root
+            .get(&(entry.collection.clone(), root_id))
+            .map(Vec::as_slice)
+    }
+
+    /// Returns the public URI for a navigation item referencing `entry` while rendering
+    /// `target_site`.
+    ///
+    /// When `entry.site` lies in `target_site`'s fallback chain (so `SiteRouter` serves `entry`
+    /// under `target_site`'s `url_prefix`), prefixes with `target_site`'s `url_prefix`.
+    /// Otherwise (an untranslated origin fallback when `fallback_site` is unset), falls back to
+    /// `entry`'s own routable [`Self::public_entry_uri`] so the link never 404s.
+    #[must_use]
+    pub fn public_nav_entry_uri(&self, entry: &Entry, target_site: &str) -> Option<String> {
+        let local_uri = entry.uri.as_deref()?;
+        let site_chain = self.resolve_site_fallback_chain(target_site);
+        if site_chain.iter().any(|candidate| candidate == &entry.site) {
+            Some(self.public_uri_for_site(target_site, local_uri))
+        } else {
+            self.public_entry_uri(entry)
+        }
+    }
+
     /// Resolves `entry` to the best translation in `target_site` (walking
     /// [`Self::resolve_site_fallback_chain`]), falling back to `entry` itself when no
     /// translation exists in the chain.
@@ -1416,11 +1444,7 @@ impl ContentGraph {
             return Arc::clone(entry);
         }
 
-        let root_id = self.lineage_root_id(entry);
-        let Some(cluster_ids) = self
-            .entries_by_lineage_root
-            .get(&(entry.collection.clone(), root_id))
-        else {
+        let Some(cluster_ids) = self.translation_cluster_ids(entry) else {
             return Arc::clone(entry);
         };
 
@@ -1444,6 +1468,64 @@ impl ContentGraph {
         }
 
         Arc::clone(entry)
+    }
+
+    /// Resolves an entry reference (`id` or `slug`) for `target_site`, walking
+    /// [`Self::resolve_site_fallback_chain`] and preferring candidates satisfying `accept`
+    /// (for example, public publication visibility) while falling back to the original or first
+    /// matching entry when no acceptable candidate exists.
+    #[must_use]
+    pub fn resolve_entry_reference_matching(
+        &self,
+        id_or_slug: &str,
+        allowed_collections: &[String],
+        target_site: &str,
+        accept: impl Fn(&Entry) -> bool,
+    ) -> Option<Arc<Entry>> {
+        if id_or_slug.trim().is_empty() {
+            return None;
+        }
+
+        if let Some(entry) = self.entry(id_or_slug)
+            && (allowed_collections.is_empty()
+                || allowed_collections.iter().any(|c| c == &entry.collection))
+        {
+            return Some(self.resolve_entry_for_site_matching(entry, target_site, accept));
+        }
+
+        let site_chain = self.resolve_site_fallback_chain(target_site);
+        let mut first_fallback: Option<Arc<Entry>> = None;
+        for candidate_site in &site_chain {
+            if !allowed_collections.is_empty() {
+                for col in allowed_collections {
+                    if let Some(entry) = self.entry_by_slug(col, candidate_site, id_or_slug) {
+                        if accept(entry) {
+                            return Some(Arc::clone(entry));
+                        }
+                        if first_fallback.is_none() {
+                            first_fallback = Some(Arc::clone(entry));
+                        }
+                    }
+                }
+            } else {
+                let mut matches: Vec<&Arc<Entry>> = self
+                    .entries_by_id
+                    .values()
+                    .filter(|e| &e.site == candidate_site && e.slug == id_or_slug)
+                    .collect();
+                matches.sort_by(|a, b| a.id.cmp(&b.id));
+                if let Some(visible) = matches.iter().copied().find(|e| accept(e)) {
+                    return Some(Arc::clone(visible));
+                }
+                if first_fallback.is_none()
+                    && let Some(found) = matches.into_iter().next()
+                {
+                    first_fallback = Some(Arc::clone(found));
+                }
+            }
+        }
+
+        first_fallback
     }
 
     fn rebuild_lineage_clusters_for_collection(&mut self, collection: &str) {

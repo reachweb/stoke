@@ -911,7 +911,7 @@ function EntryEditorWorkspace(props: EntryEditorPayload) {
             setSelectedPreviewTarget(null);
             setPreviewSelectionOrigin(null);
             openEntrySlideout({
-                title: `Edit ${refEntry.blueprintTitle} · ${refEntry.title}`,
+                title: `${refEntry.canEdit ? 'Edit' : 'View'} ${refEntry.blueprintTitle} · ${refEntry.title}`,
                 parentTitle: collection.title,
                 collection: refEntry.collection,
                 entryId: refEntry.id,

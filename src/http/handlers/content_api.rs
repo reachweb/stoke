@@ -1126,7 +1126,9 @@ fn filter_nav_nodes(
                 continue;
             }
             resolved_entry_id = Some(entry.id.clone());
-            node.url.clone().or_else(|| graph.public_entry_uri(&entry))
+            node.url
+                .clone()
+                .or_else(|| graph.public_nav_entry_uri(&entry, target_site))
         } else {
             node.url.clone()
         };

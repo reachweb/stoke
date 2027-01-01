@@ -713,16 +713,8 @@ pub(crate) fn resolve_nav_node(
                 return None;
             }
             resolved_entry_id = Some(entry.id.clone());
-            entry
-                .uri
-                .as_deref()
-                .map(|uri| {
-                    let prefixed = prefix_site_url(&site.url_prefix, uri);
-                    stoke_core::store::graph::apply_trailing_slash(
-                        &prefixed,
-                        graph.config.trailing_slash,
-                    )
-                })
+            graph
+                .public_nav_entry_uri(&entry, &site.handle)
                 .or_else(|| node.url.clone())
         } else {
             node.url.clone()
@@ -2283,5 +2275,114 @@ tree:
             .render_with_graph("child.html", minijinja::Value::from_object(ctx), scope)
             .unwrap();
         assert_eq!(rendered, "CTA=NONE|REL=0");
+    }
+
+    #[tokio::test]
+    async fn nav_entry_fallback_uses_origin_uri_when_site_has_no_fallback_chain() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let config = stoke_core::config::StokeConfig {
+            sites: vec![
+                SiteConfig {
+                    handle: "el".to_owned(),
+                    name: "Greek".to_owned(),
+                    locale: "el".to_owned(),
+                    og_locale: None,
+                    url_prefix: "/".to_owned(),
+                    url: "https://example.com".to_owned(),
+                    default: true,
+                    fallback_site: None,
+                },
+                SiteConfig {
+                    handle: "en".to_owned(),
+                    name: "English".to_owned(),
+                    locale: "en".to_owned(),
+                    og_locale: None,
+                    url_prefix: "/en".to_owned(),
+                    url: "https://example.com".to_owned(),
+                    default: false,
+                    fallback_site: None,
+                },
+                SiteConfig {
+                    handle: "fr".to_owned(),
+                    name: "French".to_owned(),
+                    locale: "fr".to_owned(),
+                    og_locale: None,
+                    url_prefix: "/fr".to_owned(),
+                    url: "https://example.com".to_owned(),
+                    default: false,
+                    fallback_site: Some("el".to_owned()),
+                },
+            ],
+            ..stoke_core::config::StokeConfig::default()
+        };
+
+        write_file(
+            dir.path(),
+            "blueprints/collections/games/game.yaml",
+            "handle: game\nnamespace: collections/games\ntitle: Game\nsections:\n  main:\n    display: Main\n    fields:\n      - handle: title\n        display: Title\n        type: text\n",
+        );
+        write_file(
+            dir.path(),
+            "content/collections/games/collection.yaml",
+            "title: Games\nroute: /games/{slug}\ndefault_blueprint: collections/games/game\nsites:\n  - el\n  - en\n  - fr\n",
+        );
+        write_file(
+            dir.path(),
+            "content/collections/games/el/skaki.md",
+            "---\nid: g_skaki_el\ntitle: Skaki\nslug: skaki\nstatus: published\n---\n",
+        );
+        write_file(
+            dir.path(),
+            "content/collections/games/en/chess.md",
+            "---\nid: g_skaki_en\norigin_id: g_skaki_el\ntitle: Chess\nslug: chess\nstatus: published\n---\n",
+        );
+        write_file(
+            dir.path(),
+            "content/collections/games/el/tavli.md",
+            "---\nid: g_tavli_el\ntitle: Tavli\nslug: tavli\nstatus: published\n---\n",
+        );
+        write_file(
+            dir.path(),
+            "content/trees/navigations/el/main.yaml",
+            "title: Main\ntree:\n  - id: n1\n    title: Skaki\n    entry_id: g_skaki_el\n  - id: n2\n    title: Tavli\n    entry_id: g_tavli_el\n",
+        );
+        write_file(
+            dir.path(),
+            "content/trees/navigations/en/main.yaml",
+            "title: Main EN\ntree:\n  - id: n1\n    title: Chess\n    entry_id: g_skaki_el\n  - id: n2\n    title: Tavli\n    entry_id: g_tavli_el\n",
+        );
+
+        let graph = ContentGraph::build(dir.path(), config).await.unwrap();
+        let now = Utc.with_ymd_and_hms(2026, 12, 1, 0, 0, 0).unwrap();
+
+        // On `en` (`fallback_site: None`), translated `g_skaki_el` -> `/en/games/chess`, while
+        // untranslated `g_tavli_el` stays at routable `/games/tavli` (never 404 `/en/games/tavli`).
+        let en_match = SiteRouter::resolve_at(&graph, "example.com", "/en/games/chess", false, now);
+        let en_cascade = DataCascade::assemble_with_options(
+            &Augmenter::new(&graph),
+            &en_match,
+            &CascadeRequest::from_uri("example.com", "/en/games/chess"),
+            false,
+            now,
+        );
+        let en_nav = en_cascade.get("nav").unwrap()["main"].as_array().unwrap();
+        assert_eq!(en_nav[0]["entry_id"], "g_skaki_en");
+        assert_eq!(en_nav[0]["url"], "/en/games/chess");
+        assert_eq!(en_nav[1]["entry_id"], "g_tavli_el");
+        assert_eq!(en_nav[1]["url"], "/games/tavli");
+
+        // On `fr` (`fallback_site: Some("el")`), `SiteRouter` serves `el` entries under `/fr/*`,
+        // so inherited nav preserves `/fr/games/tavli`.
+        let fr_match = SiteRouter::resolve_at(&graph, "example.com", "/fr/games/tavli", false, now);
+        let fr_cascade = DataCascade::assemble_with_options(
+            &Augmenter::new(&graph),
+            &fr_match,
+            &CascadeRequest::from_uri("example.com", "/fr/games/tavli"),
+            false,
+            now,
+        );
+        let fr_nav = fr_cascade.get("nav").unwrap()["main"].as_array().unwrap();
+        assert_eq!(fr_nav[1]["entry_id"], "g_tavli_el");
+        assert_eq!(fr_nav[1]["url"], "/fr/games/tavli");
     }
 }

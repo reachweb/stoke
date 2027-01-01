@@ -843,6 +843,84 @@ async fn live_preview_reports_rbac_filtered_referenced_entries_from_collection_l
             "user without games permission must not receive games in referencedEntries: {scoped_refs:?}"
         );
 
+        // 3. `entries.create:games` alone cannot read existing entries via `entries::edit`, so it
+        //    must NOT receive existing `games` metadata in `referencedEntries`.
+        let create_only_user = create!(User {
+            name: "Games Creator Only",
+            email: "games-create-only@fieldnotes.dev",
+            password: "GamesCreatePass2026!",
+            is_super_admin: false,
+        })
+        .await?;
+        let create_only_role = create!(Role {
+            handle: "games_create_only_preview",
+            title: "Games Creator Only",
+            permissions: json!(["entries.view:articles", "entries.create:games"]),
+        })
+        .await?;
+        assign_role(&create_only_user, &create_only_role).await?;
+        let create_session =
+            sign_in_session(&app, &create_only_user.email, "GamesCreatePass2026!").await;
+        let create_csrf = create_session.cookie("XSRF-TOKEN").expect("csrf");
+        let create_mint = app
+            .post("/cp/preview/session")
+            .with_cookies_from(&create_session)
+            .header("x-csrf-token", &create_csrf)
+            .header("accept", "application/json")
+            .json(json!({
+                "collection": "articles",
+                "entryId": ARTICLE_ID,
+                "data": { "title": "Create Only Preview" }
+            }))
+            .await;
+        create_mint.assert_ok();
+        assert!(
+            create_mint.json()["referencedEntries"]
+                .as_array()
+                .expect("referencedEntries")
+                .is_empty(),
+            "entries.create alone must not expose existing entries in referencedEntries"
+        );
+
+        // 4. `entries.publish:games` without `entries.edit:games` can view the entry slideout
+        //    read-only (`canEdit == false`), matching `build_collection_meta`.
+        let publisher_user = create!(User {
+            name: "Games Publisher",
+            email: "games-publisher@fieldnotes.dev",
+            password: "GamesPublishPass2026!",
+            is_super_admin: false,
+        })
+        .await?;
+        let publisher_role = create!(Role {
+            handle: "games_publisher_preview",
+            title: "Games Publisher",
+            permissions: json!(["entries.view:articles", "entries.publish:games"]),
+        })
+        .await?;
+        assign_role(&publisher_user, &publisher_role).await?;
+        let pub_session =
+            sign_in_session(&app, &publisher_user.email, "GamesPublishPass2026!").await;
+        let pub_csrf = pub_session.cookie("XSRF-TOKEN").expect("csrf");
+        let pub_mint = app
+            .post("/cp/preview/session")
+            .with_cookies_from(&pub_session)
+            .header("x-csrf-token", &pub_csrf)
+            .header("accept", "application/json")
+            .json(json!({
+                "collection": "articles",
+                "entryId": ARTICLE_ID,
+                "data": { "title": "Publisher Preview" }
+            }))
+            .await;
+        pub_mint.assert_ok();
+        let pub_refs = pub_mint.json()["referencedEntries"]
+            .as_array()
+            .expect("referencedEntries")
+            .clone();
+        assert_eq!(pub_refs.len(), 1);
+        assert_eq!(pub_refs[0]["id"], GAME_ID);
+        assert_eq!(pub_refs[0]["canEdit"], false);
+
         Ok(())
     })
     .await

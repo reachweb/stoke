@@ -377,6 +377,7 @@ export function LivePreviewPane({
     const pushSeqRef = React.useRef<number>(0);
     const pushAbortRef = React.useRef<AbortController | null>(null);
     const htmlAbortRef = React.useRef<AbortController | null>(null);
+    const metaAbortRef = React.useRef<AbortController | null>(null);
     const sessionTokenRef = React.useRef<string | null>(null);
     const sessionPreviewUrlRef = React.useRef<string | null>(null);
     const mountedRef = React.useRef(true);
@@ -424,6 +425,8 @@ export function LivePreviewPane({
     );
 
     const lastPushedSignatureRef = React.useRef<string | null>(null);
+    const latestDraftSignatureRef = React.useRef(draftSignature);
+    latestDraftSignatureRef.current = draftSignature;
 
     React.useEffect(() => {
         mountedRef.current = true;
@@ -530,10 +533,12 @@ export function LivePreviewPane({
             if (!token) return;
 
             pushAbortRef.current?.abort();
+            metaAbortRef.current?.abort();
             const controller = new AbortController();
             pushAbortRef.current = controller;
             const seq = ++pushSeqRef.current;
             const draft = latestDraftRef.current;
+            lastPushedSignatureRef.current = latestDraftSignatureRef.current;
 
             setIsPushing(true);
             try {
@@ -723,6 +728,7 @@ export function LivePreviewPane({
             controller.abort();
             pushAbortRef.current?.abort();
             htmlAbortRef.current?.abort();
+            metaAbortRef.current?.abort();
             const tokenToRelease = sessionTokenRef.current;
             sessionTokenRef.current = null;
             if (tokenToRelease && typeof doFetch === 'function') {
@@ -804,6 +810,7 @@ export function LivePreviewPane({
                 return;
             }
 
+            const isNewerVersion = payload.version > lastKnownVersionRef.current;
             lastKnownVersionRef.current = payload.version;
             setSessionState((prev) =>
                 prev && payload.version >= prev.version
@@ -821,6 +828,33 @@ export function LivePreviewPane({
                     : prev,
             );
             void applyHtmlVersion(previewUrl, payload.version);
+
+            // When a newer version arrives via Reverb (e.g. from another tab or external update),
+            // sync JSON metadata so `referencedEntries` stays aligned with the morphed HTML.
+            if (isNewerVersion) {
+                metaAbortRef.current?.abort();
+                const metaController = new AbortController();
+                metaAbortRef.current = metaController;
+                void doFetch(`${previewUrl}?format=json`, {
+                    method: 'GET',
+                    credentials: 'same-origin',
+                    headers: { Accept: 'application/json', 'X-Requested-With': 'XMLHttpRequest' },
+                    signal: metaController.signal,
+                })
+                    .then((r) => (r.ok ? (r.json() as Promise<PreviewSessionState>) : null))
+                    .then((meta) => {
+                        if (
+                            meta &&
+                            mountedRef.current &&
+                            !metaController.signal.aborted &&
+                            meta.version >= lastKnownVersionRef.current
+                        ) {
+                            lastKnownVersionRef.current = meta.version;
+                            setSessionState(meta);
+                        }
+                    })
+                    .catch(() => {});
+            }
         };
 
         privateChannel.listen(STOKE_EVENTS.PREVIEW_UPDATED, handleUpdated);

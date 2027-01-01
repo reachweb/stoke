@@ -43,6 +43,104 @@ pub const DEFAULT_TEMPLATE_FUEL: u64 = 1_000_000;
 /// Maximum number of distinct referenced entry IDs recorded during a Live Preview render.
 pub const MAX_RECORDED_PREVIEW_ENTRIES: usize = 256;
 
+/// Bounded, thread-safe collector for entry IDs referenced during an authenticated Control Panel
+/// Live Preview render (`visual_edit_markers == true`).
+///
+/// Explicit `{{ stoke_entry(item) }}` markers live in a dedicated priority bucket so large
+/// implicit `collection()` queries earlier in a template (for example `collection('articles') | length`)
+/// never starve explicit click-through cards out of the [`MAX_RECORDED_PREVIEW_ENTRIES`] budget.
+#[derive(Debug, Default)]
+pub struct PreviewEntryCollector {
+    excluded_entry_id: Option<String>,
+    inner: Mutex<PreviewEntryCollectorState>,
+}
+
+#[derive(Debug, Default)]
+struct PreviewEntryCollectorState {
+    explicit: Vec<String>,
+    implicit: Vec<String>,
+}
+
+impl PreviewEntryCollector {
+    /// Creates an empty preview entry collector.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Creates a preview entry collector that skips `entry_id` (such as the entry currently
+    /// being edited) so self-references never consume capacity.
+    #[must_use]
+    pub fn with_excluded_entry(entry_id: impl Into<String>) -> Self {
+        let id = entry_id.into();
+        Self {
+            excluded_entry_id: (!id.is_empty()).then_some(id),
+            inner: Mutex::new(PreviewEntryCollectorState::default()),
+        }
+    }
+
+    /// Records an implicitly accessed entry ID (`collection()`, `entry_by_id()`, `entries`, `link`).
+    pub fn record_implicit(&self, entry_id: &str) {
+        self.record(entry_id, false);
+    }
+
+    /// Records an explicitly instrumented `{{ stoke_entry(...) }}` entry ID with priority over
+    /// implicit collection queries.
+    pub fn record_explicit(&self, entry_id: &str) {
+        self.record(entry_id, true);
+    }
+
+    fn record(&self, entry_id: &str, explicit: bool) {
+        if entry_id.is_empty() || self.excluded_entry_id.as_deref() == Some(entry_id) {
+            return;
+        }
+        let mut state = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if explicit {
+            if state.explicit.len() < MAX_RECORDED_PREVIEW_ENTRIES
+                && !state.explicit.iter().any(|id| id == entry_id)
+            {
+                state.explicit.push(entry_id.to_owned());
+            }
+        } else if state.implicit.len() < MAX_RECORDED_PREVIEW_ENTRIES
+            && !state.implicit.iter().any(|id| id == entry_id)
+            && !state.explicit.iter().any(|id| id == entry_id)
+        {
+            state.implicit.push(entry_id.to_owned());
+        }
+    }
+
+    /// Returns deduplicated entry IDs (explicit `stoke_entry()` markers first, then remaining
+    /// implicit references), bounded to [`MAX_RECORDED_PREVIEW_ENTRIES`].
+    #[must_use]
+    pub fn snapshot_ids(&self) -> Vec<String> {
+        let state = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut out = Vec::with_capacity(
+            (state.explicit.len() + state.implicit.len()).min(MAX_RECORDED_PREVIEW_ENTRIES),
+        );
+        for id in &state.explicit {
+            if out.len() >= MAX_RECORDED_PREVIEW_ENTRIES {
+                break;
+            }
+            out.push(id.clone());
+        }
+        for id in &state.implicit {
+            if out.len() >= MAX_RECORDED_PREVIEW_ENTRIES {
+                break;
+            }
+            if !out.iter().any(|existing| existing == id) {
+                out.push(id.clone());
+            }
+        }
+        out
+    }
+}
+
 /// Default template hot-reload filesystem debounce duration.
 pub const DEFAULT_WATCHER_DEBOUNCE: Duration = Duration::from_millis(100);
 
@@ -88,9 +186,9 @@ pub struct RenderScope {
     pub form_action_base_url: Option<String>,
     /// Optional collector populated strictly during authenticated CP Live Preview renders
     /// (`visual_edit_markers == true`) with distinct entry IDs accessed via `collection()`,
-    /// `entry_by_id()`, `entries` relations, and `stoke_entry()`. Always `None` on public SSR,
-    /// static export, and MCP previews.
-    pub referenced_entries: Option<Arc<Mutex<Vec<String>>>>,
+    /// `entry_by_id()`, `entries` relations, entry `link` fields, and `stoke_entry()`. Always
+    /// `None` on public SSR, static export, and MCP previews.
+    pub referenced_entries: Option<Arc<PreviewEntryCollector>>,
 }
 
 impl RenderScope {
@@ -121,7 +219,7 @@ impl RenderScope {
     #[must_use]
     pub fn with_referenced_entries_collector(
         mut self,
-        collector: Arc<Mutex<Vec<String>>>,
+        collector: Arc<PreviewEntryCollector>,
     ) -> Self {
         self.referenced_entries = Some(collector);
         self
@@ -243,10 +341,20 @@ pub(crate) fn visual_edit_markers_enabled() -> bool {
     with_optional_render_scope(|scope| scope.visual_edit_markers).unwrap_or(false)
 }
 
-/// Records `entry_id` into the active [`RenderScope`]'s preview referenced-entries collector when
-/// `visual_edit_markers` is enabled and a collector is attached. No-op on public SSR, static
-/// exports, and MCP previews.
+/// Records an implicitly accessed `entry_id` into the active [`RenderScope`]'s preview
+/// referenced-entries collector when `visual_edit_markers` is enabled and a collector is attached.
+/// No-op on public SSR, static exports, and MCP previews.
 pub(crate) fn record_referenced_entry_id(entry_id: &str) {
+    record_preview_entry_id(entry_id, false);
+}
+
+/// Records an explicitly marked `{{ stoke_entry(...) }}` `entry_id` into the active
+/// [`RenderScope`]'s preview collector with priority over implicit `collection()` queries.
+pub(crate) fn record_explicit_referenced_entry_id(entry_id: &str) {
+    record_preview_entry_id(entry_id, true);
+}
+
+fn record_preview_entry_id(entry_id: &str, explicit: bool) {
     if entry_id.is_empty() {
         return;
     }
@@ -257,13 +365,11 @@ pub(crate) fn record_referenced_entry_id(entry_id: &str) {
         let Some(ref collector) = scope.referenced_entries else {
             return;
         };
-        let mut ids = collector
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if ids.len() >= MAX_RECORDED_PREVIEW_ENTRIES || ids.iter().any(|id| id == entry_id) {
-            return;
+        if explicit {
+            collector.record_explicit(entry_id);
+        } else {
+            collector.record_implicit(entry_id);
         }
-        ids.push(entry_id.to_owned());
     });
 }
 
@@ -2664,5 +2770,89 @@ sections:
             out_el,
             "g1-el:el:G1-EL:/games/g1|g2-el:el:G2-EL:/games/g2|g3-el:el:G3-EL:/games/g3|"
         );
+
+        // `entry_by_id()` on `/en` preserves active-site resolution for related entries, and
+        // `link` (`kind: entry`) fields record referenced entries during Live Preview renders.
+        fs::write(
+            tpl_dir.join("via_query.html"),
+            "{% set h = entry_by_id('home-el') %}{% for g in h.games %}{{ g.id }}|{% endfor %}",
+        )
+        .unwrap();
+        let via_query = engine
+            .render_with_graph(
+                "via_query.html",
+                Value::from_object(LazyCascadeContext::new(IndexMap::new(), None)),
+                RenderScope::new(Arc::clone(&graph), "en", "/").with_now(now),
+            )
+            .unwrap();
+        assert_eq!(via_query, "g1-en|g2-el|g3-el|g4-en|");
+
+        // Verify `hydrate_link` records referenced entry IDs in Live Preview mode.
+        write(
+            "blueprints/collections/home/home.yaml",
+            r#"handle: home
+namespace: collections/home
+title: Home
+sections:
+  main:
+    display: Main
+    fields:
+      - handle: title
+        display: Title
+        type: text
+        localizable: true
+      - handle: games
+        display: Games
+        type: entries
+        localizable: false
+        config:
+          collections: ["games"]
+      - handle: spotlight
+        display: Spotlight
+        type: link
+        localizable: false
+        config:
+          collections: ["games"]
+"#,
+        );
+        write(
+            "content/collections/home/el/home.md",
+            "---\nid: home-el\ntitle: Home EL\nslug: home\nstatus: published\ngames:\n  - g1-el\nspotlight:\n  kind: entry\n  entry_id: g2-el\n  label: Featured\n---\n",
+        );
+        let graph2 = Arc::new(
+            ContentGraph::build(
+                root,
+                StokeConfig {
+                    sites: graph.config.sites.clone(),
+                    ..StokeConfig::default()
+                },
+            )
+            .await
+            .unwrap(),
+        );
+        fs::write(
+            tpl_dir.join("spotlight.html"),
+            r#"<a href="{{ entry.spotlight.url }}">{{ entry.spotlight.label }}</a>"#,
+        )
+        .unwrap();
+        let collector = Arc::new(PreviewEntryCollector::with_excluded_entry("home-en"));
+        let lazy_spot = Arc::new(LazyEntry::with_site(
+            Arc::clone(&graph2),
+            graph2.entry("home-en").unwrap().clone(),
+            "en",
+        ));
+        let spot_html = engine
+            .render_with_graph(
+                "spotlight.html",
+                Value::from_object(LazyCascadeContext::new(IndexMap::new(), Some(lazy_spot))),
+                RenderScope::new(Arc::clone(&graph2), "en", "/")
+                    .with_include_drafts(true)
+                    .with_visual_edit_markers(true)
+                    .with_referenced_entries_collector(Arc::clone(&collector))
+                    .with_now(now),
+            )
+            .unwrap();
+        assert_eq!(spot_html, r#"<a href="/games/g2">Featured</a>"#);
+        assert_eq!(collector.snapshot_ids(), vec!["g2-el".to_owned()]);
     }
 }

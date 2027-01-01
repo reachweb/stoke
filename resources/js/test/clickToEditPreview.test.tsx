@@ -8,7 +8,9 @@ import {
 } from '@/components/studio/LivePreviewPane';
 import { TooltipProvider } from '@/components/ui/tooltip';
 import {
+    buildReferencedEntryIndex,
     computeOverlayGeometry,
+    matchHrefToReferencedEntry,
     resolveBlockTarget,
     resolveFieldTarget,
 } from '@/lib/previewClickToEdit';
@@ -1370,5 +1372,209 @@ describe('v0.2 Entries/Edit Click-to-Edit Sync, Details Sheet & Block Quick Acti
         await waitFor(() => {
             expect(postCount).toBe(1);
         });
+    });
+
+    it('rejects query-only/bare-relative hrefs, normalizes UTF-8 percent encoding, and handles cross-realm iframe elements', () => {
+        const homeEntry = {
+            id: '01JHOME0000000000000000001',
+            collection: 'pages',
+            collectionTitle: 'Pages',
+            blueprintTitle: 'Page',
+            title: 'Home',
+            site: 'el',
+            status: 'published',
+            uri: '/',
+            localUri: '/',
+            publicUrl: 'https://example.com/',
+            editUrl: '/cp/collections/pages/entries/01JHOME0000000000000000001',
+            jsonUrl: '/cp/collections/pages/entries/01JHOME0000000000000000001',
+            canEdit: true,
+        };
+        const greekGame = {
+            id: '01JGAME0000000000000000009',
+            collection: 'games',
+            collectionTitle: 'Games',
+            blueprintTitle: 'Game',
+            title: 'Σκάκι',
+            site: 'el',
+            status: 'published',
+            uri: '/games/σκάκι',
+            localUri: '/games/σκάκι',
+            publicUrl: 'https://example.com/games/σκάκι',
+            editUrl: '/cp/collections/games/entries/01JGAME0000000000000000009',
+            jsonUrl: '/cp/collections/games/entries/01JGAME0000000000000000009',
+            canEdit: true,
+        };
+        const index = buildReferencedEntryIndex([homeEntry, greekGame]);
+
+        // Query-only pagination/filter links and bare relative paths must NOT hijack to `/`.
+        expect(matchHrefToReferencedEntry('?page=2', 'http://localhost:8080', index)).toBeNull();
+        expect(matchHrefToReferencedEntry('?sort=asc#top', 'http://localhost:8080', index)).toBeNull();
+        expect(matchHrefToReferencedEntry('chess', 'http://localhost:8080', index)).toBeNull();
+        expect(matchHrefToReferencedEntry('#section', 'http://localhost:8080', index)).toBeNull();
+
+        // Explicit root path `/` still matches the homepage entry.
+        expect(matchHrefToReferencedEntry('/', 'http://localhost:8080', index)).toEqual(homeEntry);
+
+        // Both raw UTF-8 and percent-encoded paths match UTF-8 entry URIs.
+        expect(matchHrefToReferencedEntry('/games/σκάκι', 'http://localhost:8080', index)).toEqual(
+            greekGame,
+        );
+        expect(
+            matchHrefToReferencedEntry(
+                '/games/%CF%83%CE%BA%CE%AC%CE%BA%CE%B9',
+                'http://localhost:8080',
+                index,
+            ),
+        ).toEqual(greekGame);
+        expect(
+            matchHrefToReferencedEntry(
+                'https://example.com/games/%CF%83%CE%BA%CE%AC%CE%BA%CE%B9/',
+                'http://localhost:8080',
+                index,
+            ),
+        ).toEqual(greekGame);
+    });
+
+    it('handles cross-realm iframe elements (where instanceof window.HTMLElement is false) and disables entry markers when onSelectEntry is omitted', async () => {
+        const gameChess = {
+            id: '01JGAME0000000000000000001',
+            collection: 'games',
+            collectionTitle: 'Games',
+            blueprintTitle: 'Game',
+            title: 'Chess Master',
+            site: 'en',
+            status: 'published',
+            uri: '/en/games/chess',
+            localUri: '/games/chess',
+            publicUrl: 'https://example.com/en/games/chess',
+            editUrl: '/cp/collections/games/entries/01JGAME0000000000000000001',
+            jsonUrl: '/cp/collections/games/entries/01JGAME0000000000000000001',
+            canEdit: true,
+        };
+        const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+            const url = typeof input === 'string' ? input : input.toString();
+            if (url.endsWith('/cp/preview/session')) {
+                return new Response(
+                    JSON.stringify({
+                        ...makePreviewSession({ version: 1, lastGoodVersion: 1 }),
+                        referencedEntries: [gameChess],
+                    }),
+                    { status: 200, headers: { 'Content-Type': 'application/json' } },
+                );
+            }
+            return new Response('<!doctype html><html><body></body></html>', {
+                status: 200,
+                headers: { 'Content-Type': 'text/html' },
+            });
+        });
+
+        // 1. Cross-realm elements (SVGElement / foreign iframe prototype failing `instanceof HTMLElement`).
+        const onSelectTarget = vi.fn();
+        const onSelectEntry = vi.fn();
+        const { unmount } = render(
+            <TooltipProvider>
+                <LivePreviewPane
+                    collection="home"
+                    entryId="01JHOME0000000000000000001"
+                    site="en"
+                    blueprint="collections/home/home"
+                    blueprintDef={SAMPLE_BLUEPRINT}
+                    slug="home"
+                    status="published"
+                    publishedAt="2026-12-15T09:00:00Z"
+                    originId={null}
+                    data={{ title: 'Home' }}
+                    bodyMarkdown=""
+                    isDirty={false}
+                    fallbackUri="/en"
+                    fetchImpl={fetchMock as unknown as typeof fetch}
+                    realtimeStatusOverride="connected"
+                    onSelectTarget={onSelectTarget}
+                    onSelectEntry={onSelectEntry}
+                />
+            </TooltipProvider>,
+        );
+
+        const iframe = (await screen.findByTitle('Live preview')) as HTMLIFrameElement;
+        const doc = attachPreviewIframeDocument(
+            iframe,
+            `<!doctype html><html><body>
+                <svg id="svg-logo" data-stoke-field="title"><rect width="20" height="20" /></svg>
+                <a id="foreign-link" href="/en/games/chess">Chess Master</a>
+            </body></html>`,
+            {
+                '#svg-logo': { left: 10, top: 10, width: 40, height: 40 },
+                '#foreign-link': { left: 10, top: 70, width: 120, height: 24 },
+            },
+        );
+
+        // SVGElement is never `instanceof HTMLElement`, mimicking cross-realm iframe elements.
+        const svgEl = doc.querySelector('#svg-logo')!;
+        expect(svgEl instanceof HTMLElement).toBe(false);
+        act(() => {
+            svgEl.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, button: 0 }));
+        });
+        expect(onSelectTarget).toHaveBeenCalledWith({
+            kind: 'field',
+            fieldPath: 'title',
+            labelOverride: null,
+        });
+
+        // Simulate a foreign-realm `<a>` whose `Symbol.hasInstance` check against `HTMLElement` returns false.
+        const anchorEl = doc.querySelector('#foreign-link')!;
+        const foreignProto = Object.create(Element.prototype);
+        Object.setPrototypeOf(anchorEl, foreignProto);
+        expect(anchorEl instanceof HTMLElement).toBe(false);
+        act(() => {
+            anchorEl.dispatchEvent(
+                new MouseEvent('click', { bubbles: true, cancelable: true, button: 0 }),
+            );
+        });
+        expect(onSelectEntry).toHaveBeenCalledWith(gameChess);
+        unmount();
+
+        // 2. When `onSelectEntry` is omitted, entry links/markers are ignored and do not leak to `onSelectTarget`.
+        const onSelectTargetOnly = vi.fn();
+        render(
+            <TooltipProvider>
+                <LivePreviewPane
+                    collection="home"
+                    entryId="01JHOME0000000000000000001"
+                    site="en"
+                    blueprint="collections/home/home"
+                    blueprintDef={SAMPLE_BLUEPRINT}
+                    slug="home"
+                    status="published"
+                    publishedAt="2026-12-15T09:00:00Z"
+                    originId={null}
+                    data={{ title: 'Home' }}
+                    bodyMarkdown=""
+                    isDirty={false}
+                    fallbackUri="/en"
+                    fetchImpl={fetchMock as unknown as typeof fetch}
+                    realtimeStatusOverride="connected"
+                    onSelectTarget={onSelectTargetOnly}
+                />
+            </TooltipProvider>,
+        );
+        const iframe2 = (await screen.findByTitle('Live preview')) as HTMLIFrameElement;
+        const doc2 = attachPreviewIframeDocument(
+            iframe2,
+            `<!doctype html><html><body><article id="card" data-stoke-entry="${gameChess.id}"><a id="link" href="/en/games/chess">Chess</a></article></body></html>`,
+            {
+                '#card': { left: 10, top: 20, width: 200, height: 40 },
+                '#link': { left: 10, top: 20, width: 100, height: 20 },
+            },
+        );
+        await waitFor(() => {
+            expect(screen.getByTestId('preview-no-markers-notice')).toBeInTheDocument();
+        });
+        act(() => {
+            doc2.querySelector('#link')!.dispatchEvent(
+                new MouseEvent('click', { bubbles: true, cancelable: true, button: 0 }),
+            );
+        });
+        expect(onSelectTargetOnly).not.toHaveBeenCalled();
     });
 });

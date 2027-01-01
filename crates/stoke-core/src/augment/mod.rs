@@ -808,56 +808,10 @@ impl<'a> Augmenter<'a> {
         allowed_collections: &[String],
         site: &str,
     ) -> Option<Arc<Entry>> {
-        if id_or_slug.trim().is_empty() {
-            return None;
-        }
-
-        if let Some(entry) = self.graph.entry(id_or_slug)
-            && (allowed_collections.is_empty()
-                || allowed_collections.iter().any(|c| c == &entry.collection))
-        {
-            return Some(self.graph.resolve_entry_for_site_matching(
-                entry,
-                site,
-                |cand| self.is_entry_acceptable(cand),
-            ));
-        }
-
-        let site_chain = self.graph.resolve_site_fallback_chain(site);
-        let mut first_fallback: Option<Arc<Entry>> = None;
-        for candidate_site in &site_chain {
-            if !allowed_collections.is_empty() {
-                for col in allowed_collections {
-                    if let Some(entry) = self.graph.entry_by_slug(col, candidate_site, id_or_slug) {
-                        if self.is_entry_acceptable(entry) {
-                            return Some(Arc::clone(entry));
-                        }
-                        if first_fallback.is_none() {
-                            first_fallback = Some(Arc::clone(entry));
-                        }
-                    }
-                }
-            } else {
-                let mut matches: Vec<&Arc<Entry>> = self
-                    .graph
-                    .entries_by_id
-                    .values()
-                    .filter(|e| &e.site == candidate_site && e.slug == id_or_slug)
-                    .collect();
-                matches.sort_by(|a, b| a.id.cmp(&b.id));
-                if let Some(visible) = matches.iter().copied().find(|e| self.is_entry_acceptable(e))
-                {
-                    return Some(Arc::clone(visible));
-                }
-                if first_fallback.is_none()
-                    && let Some(found) = matches.into_iter().next()
-                {
-                    first_fallback = Some(Arc::clone(found));
-                }
-            }
-        }
-
-        first_fallback
+        self.graph
+            .resolve_entry_reference_matching(id_or_slug, allowed_collections, site, |cand| {
+                self.is_entry_acceptable(cand)
+            })
     }
 
     fn augment_terms_value(

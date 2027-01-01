@@ -139,47 +139,120 @@ export function previewTargetsEqual(a: PreviewTarget | null, b: PreviewTarget | 
 }
 
 /**
- * Normalizes a URL path for click-through entry matching: ensures a leading `/`, strips trailing
- * slashes (except for `/`), and drops any query/hash suffixes.
+ * Normalizes a URL path for click-through entry matching: decodes percent-encoded UTF-8
+ * segments, ensures a leading `/`, strips trailing slashes (except for `/`), and drops any
+ * query/hash suffixes.
  */
 export function normalizePreviewPathname(rawPath: string): string {
     const trimmed = rawPath.trim();
     if (!trimmed) return '';
     const withoutQuery = trimmed.split(/[?#]/, 1)[0] ?? '';
     if (!withoutQuery) return '';
-    const withLeading = withoutQuery.startsWith('/') ? withoutQuery : `/${withoutQuery}`;
+    let decoded = withoutQuery;
+    try {
+        decoded = decodeURIComponent(withoutQuery);
+    } catch {
+        // Keep malformed percent sequences untouched rather than throwing.
+    }
+    const withLeading = decoded.startsWith('/') ? decoded : `/${decoded}`;
     const collapsed = withLeading.replace(/\/{2,}/g, '/');
     return collapsed.length > 1 ? collapsed.replace(/\/+$/, '') : collapsed;
 }
 
+export interface IndexedReferencedEntry {
+    entry: PreviewReferencedEntry;
+    publicOrigin: string | null;
+}
+
+export interface ReferencedEntryIndex {
+    readonly size: number;
+    readonly byId: ReadonlyMap<string, PreviewReferencedEntry>;
+    readonly byPublicPath: ReadonlyMap<string, readonly IndexedReferencedEntry[]>;
+    readonly byLocalPath: ReadonlyMap<string, readonly IndexedReferencedEntry[]>;
+}
+
+function parseOriginSafe(rawUrl: string | null | undefined): string | null {
+    if (!rawUrl) return null;
+    try {
+        return new URL(rawUrl).origin;
+    } catch {
+        return null;
+    }
+}
+
+/**
+ * Builds an O(1) lookup index over `referencedEntries` so Live Preview hover/click and marker
+ * scans avoid O(anchors × entries) loops and repeated `new URL()` allocations.
+ */
+export function buildReferencedEntryIndex(
+    entries: readonly PreviewReferencedEntry[],
+): ReferencedEntryIndex {
+    const byId = new Map<string, PreviewReferencedEntry>();
+    const byPublicPath = new Map<string, IndexedReferencedEntry[]>();
+    const byLocalPath = new Map<string, IndexedReferencedEntry[]>();
+
+    for (const entry of entries) {
+        byId.set(entry.id, entry);
+        const indexed: IndexedReferencedEntry = {
+            entry,
+            publicOrigin: parseOriginSafe(entry.publicUrl),
+        };
+        if (entry.uri) {
+            const path = normalizePreviewPathname(entry.uri);
+            if (path) {
+                const bucket = byPublicPath.get(path);
+                if (bucket) bucket.push(indexed);
+                else byPublicPath.set(path, [indexed]);
+            }
+        } else if (entry.localUri) {
+            const path = normalizePreviewPathname(entry.localUri);
+            if (path) {
+                const bucket = byLocalPath.get(path);
+                if (bucket) bucket.push(indexed);
+                else byLocalPath.set(path, [indexed]);
+            }
+        }
+    }
+
+    return { size: entries.length, byId, byPublicPath, byLocalPath };
+}
+
+function isReferencedEntryIndex(
+    value: readonly PreviewReferencedEntry[] | ReferencedEntryIndex,
+): value is ReferencedEntryIndex {
+    return !Array.isArray(value);
+}
+
 /**
  * Matches an anchor `href` inside the Live Preview iframe against the server-verified
- * `referencedEntries` collected from `collection()`, `entry_by_id()`, and `entries` relations.
+ * `referencedEntries` collected from `collection()`, `entry_by_id()`, `entries` relations, and
+ * entry `link` fields.
  *
- * Rejects non-HTTP(S) schemes (`mailto:`, `tel:`, `javascript:`), hash-only links, and external
- * origins that match neither the preview iframe origin nor the entry's configured `publicUrl`.
+ * Rejects non-HTTP(S) schemes (`mailto:`, `tel:`, `javascript:`), hash-only links (`#...`),
+ * query-only links (`?page=2`), bare relative paths (`chess`), and external origins that match
+ * neither the preview iframe origin nor the entry's configured `publicUrl`.
  */
 export function matchHrefToReferencedEntry(
     rawHref: string | null | undefined,
     iframeOrigin: string,
-    entries: readonly PreviewReferencedEntry[],
+    entriesOrIndex: readonly PreviewReferencedEntry[] | ReferencedEntryIndex,
 ): PreviewReferencedEntry | null {
-    if (!rawHref || entries.length === 0) return null;
+    const index = isReferencedEntryIndex(entriesOrIndex)
+        ? entriesOrIndex
+        : buildReferencedEntryIndex(entriesOrIndex);
+    if (!rawHref || index.size === 0) return null;
     const trimmed = rawHref.trim();
-    if (!trimmed || trimmed.startsWith('#')) return null;
+    if (!trimmed || trimmed.startsWith('#') || trimmed.startsWith('?')) return null;
 
     const lower = trimmed.toLowerCase();
-    if (
-        lower.startsWith('mailto:') ||
-        lower.startsWith('tel:') ||
-        lower.startsWith('javascript:') ||
-        lower.startsWith('data:')
-    ) {
+    const isSlashPrefixed = trimmed.startsWith('/');
+    const isExplicitHttp = lower.startsWith('http://') || lower.startsWith('https://');
+    if (!isSlashPrefixed && !isExplicitHttp) {
         return null;
     }
 
     const fallbackOrigin = iframeOrigin && iframeOrigin !== 'null' ? iframeOrigin : 'http://localhost';
-    const isRootRelative = trimmed.startsWith('/') && !trimmed.startsWith('//');
+    const isRootRelative = isSlashPrefixed && !trimmed.startsWith('//');
 
     let parsedUrl: URL;
     try {
@@ -195,31 +268,30 @@ export function matchHrefToReferencedEntry(
     const targetPath = normalizePreviewPathname(parsedUrl.pathname);
     if (!targetPath) return null;
 
-    const originMatchesEntry = (entry: PreviewReferencedEntry): boolean => {
+    const originMatchesCandidate = (candidate: IndexedReferencedEntry): boolean => {
         if (isRootRelative || parsedUrl.origin === fallbackOrigin) {
             return true;
         }
-        if (!entry.publicUrl) return false;
-        try {
-            return new URL(entry.publicUrl).origin === parsedUrl.origin;
-        } catch {
-            return false;
-        }
+        return candidate.publicOrigin !== null && candidate.publicOrigin === parsedUrl.origin;
     };
 
     // Pass 1: exact public `uri` match (e.g. `/en/games/chess`, `/articles/welcome`).
-    for (const entry of entries) {
-        if (!entry.uri || !originMatchesEntry(entry)) continue;
-        if (normalizePreviewPathname(entry.uri) === targetPath) {
-            return entry;
+    const publicMatches = index.byPublicPath.get(targetPath);
+    if (publicMatches) {
+        for (const candidate of publicMatches) {
+            if (originMatchesCandidate(candidate)) {
+                return candidate.entry;
+            }
         }
     }
 
     // Pass 2: fallback to `localUri` only when `uri` is absent.
-    for (const entry of entries) {
-        if (entry.uri || !entry.localUri || !originMatchesEntry(entry)) continue;
-        if (normalizePreviewPathname(entry.localUri) === targetPath) {
-            return entry;
+    const localMatches = index.byLocalPath.get(targetPath);
+    if (localMatches) {
+        for (const candidate of localMatches) {
+            if (originMatchesCandidate(candidate)) {
+                return candidate.entry;
+            }
         }
     }
 

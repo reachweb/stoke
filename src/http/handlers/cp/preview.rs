@@ -13,7 +13,7 @@
 //! - `DELETE /cp/preview/{token}`  — Release an editor's preview session from memory.
 
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Instant;
 
 use chrono::{DateTime, Utc};
@@ -40,15 +40,15 @@ use stoke_core::schema::{
 use stoke_core::store::{ContentGraph, normalize_uri};
 use stoke_core::validation::ValidationContext;
 use stoke_templates::{
-    CascadeRequest, DataCascade, LazyCascadeContext, LazyEntry, RenderScope, RouteMatch,
-    TemplateError, entry_template_candidates_in_graph,
+    CascadeRequest, DataCascade, LazyCascadeContext, LazyEntry, PreviewEntryCollector, RenderScope,
+    RouteMatch, TemplateError, entry_template_candidates_in_graph,
 };
 
 use crate::compat::inertia::{FieldError, to_invalid_input};
 use crate::events::PreviewUpdated;
 use crate::http::handlers::cp::entries::{
     json_map_to_field_values, json_no_store, load_user_roles, not_found_response, parse_query_map,
-    resolve_site, roles_allow_any, wants_json_api,
+    resolve_site, roles_allow_any, roles_allow_permission, wants_json_api,
 };
 use crate::http::handlers::cp::shared::extract_site_domain;
 use crate::http::middleware::security_headers::read_vite_hmr_origins;
@@ -69,6 +69,11 @@ const PREVIEW_ACCESS_PERMISSIONS: &[&str] = &[
     "entries.create",
     "entries.publish",
 ];
+
+/// Collection permissions matching `entries::edit` (`GET /cp/collections/{handle}/entries/{id}`),
+/// used to authorize click-through entry metadata in Live Preview `referencedEntries`.
+const REFERENCED_ENTRY_READ_PERMISSIONS: &[&str] =
+    &["entries.view", "entries.edit", "entries.publish"];
 
 /// Strict CSP applied to `GET /cp/preview/{token}` HTML responses (`R5.1 §1.5`).
 ///
@@ -554,7 +559,8 @@ pub async fn render_draft(
     // Broadcast compact metadata immediately over `private-cp.preview.{token}` (never embed HTML).
     broadcast_preview_updated(&snapshot).await;
 
-    let dto = PreviewSessionResponseDto::from_snapshot(&snapshot, cp_prefix);
+    let mut dto = PreviewSessionResponseDto::from_snapshot(&snapshot, cp_prefix);
+    filter_referenced_entries_for_user(&mut dto.referenced_entries, &user, &roles);
     Ok(json_no_store(StatusCode::OK, dto))
 }
 
@@ -625,22 +631,7 @@ pub async fn show(
 
     if wants_json {
         let mut dto = PreviewSessionResponseDto::from_snapshot(&snapshot, cp_prefix);
-        dto.referenced_entries.retain(|entry| {
-            roles_allow_any(
-                &user,
-                &roles,
-                PREVIEW_ACCESS_PERMISSIONS,
-                Some(&entry.collection),
-            )
-        });
-        for entry in &mut dto.referenced_entries {
-            entry.can_edit = roles_allow_any(
-                &user,
-                &roles,
-                &["entries.edit", "entries.publish"],
-                Some(&entry.collection),
-            );
-        }
+        filter_referenced_entries_for_user(&mut dto.referenced_entries, &user, &roles);
         return Ok(json_no_store(StatusCode::OK, dto));
     }
 
@@ -1186,7 +1177,9 @@ async fn render_and_store_snapshot(
     base_vars.insert("is_preview".to_owned(), MiniJinjaValue::from(true));
     base_vars.insert("seo_noindex".to_owned(), MiniJinjaValue::from(true));
 
-    let referenced_collector = Arc::new(Mutex::new(Vec::new()));
+    let referenced_collector = Arc::new(PreviewEntryCollector::with_excluded_entry(
+        &overlaid_entry.id,
+    ));
     let ctx = LazyCascadeContext::new(base_vars, Some(lazy_entry));
     let scope = RenderScope::new(
         Arc::clone(&overlaid_graph),
@@ -1205,10 +1198,7 @@ async fn render_and_store_snapshot(
         Ok(html) => {
             let render_us = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
             let layout_signature = compute_layout_signature(&template_name, &html);
-            let collected_ids = referenced_collector
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .clone();
+            let collected_ids = referenced_collector.snapshot_ids();
             let referenced_entries = build_preview_referenced_entries(
                 &overlaid_graph,
                 &collected_ids,
@@ -1261,6 +1251,29 @@ async fn render_and_store_snapshot(
     }
 }
 
+fn filter_referenced_entries_for_user(
+    entries: &mut Vec<PreviewReferencedEntry>,
+    user: &User,
+    roles: &[Role],
+) {
+    entries.retain(|entry| {
+        roles_allow_any(
+            user,
+            roles,
+            REFERENCED_ENTRY_READ_PERMISSIONS,
+            Some(&entry.collection),
+        )
+    });
+    for entry in entries {
+        entry.can_edit = roles_allow_permission(
+            user,
+            roles,
+            "entries.edit",
+            Some(&entry.collection),
+        );
+    }
+}
+
 fn build_preview_referenced_entries(
     graph: &ContentGraph,
     collected_ids: &[String],
@@ -1280,15 +1293,15 @@ fn build_preview_referenced_entries(
         if !roles_allow_any(
             user,
             roles,
-            PREVIEW_ACCESS_PERMISSIONS,
+            REFERENCED_ENTRY_READ_PERMISSIONS,
             Some(&ref_entry.collection),
         ) {
             continue;
         }
-        let can_edit = roles_allow_any(
+        let can_edit = roles_allow_permission(
             user,
             roles,
-            &["entries.edit", "entries.publish"],
+            "entries.edit",
             Some(&ref_entry.collection),
         );
         let collection_title = graph

@@ -7,7 +7,7 @@ use chrono::{DateTime, Utc};
 use stoke_core::config::SiteConfig;
 use stoke_core::models::Entry;
 use stoke_core::schema::EntryStatus;
-use stoke_core::store::{ContentGraph, MAX_LINEAGE_HOPS};
+use stoke_core::store::ContentGraph;
 
 use super::{
     collection_allows_site, entry_is_seo_noindex, entry_seo_canonical,
@@ -29,33 +29,10 @@ pub(crate) struct HreflangLink {
     pub(crate) href: String,
 }
 
-/// Computes the deterministic translation cluster root key for `entry`, walking `origin_id`
-/// with cycle protection (`MAX_LINEAGE_HOPS`).
+/// Computes the deterministic translation cluster root key for `entry`, delegating to
+/// [`ContentGraph::lineage_root_id`].
 pub(crate) fn cluster_root_key(graph: &ContentGraph, entry: &Entry) -> String {
-    let Some(mut next_origin) = entry.origin_id.as_deref() else {
-        return entry.id.clone();
-    };
-
-    let mut visited: HashSet<&str> = HashSet::new();
-    visited.insert(entry.id.as_str());
-    let mut current_id = entry.id.as_str();
-
-    for _ in 0..MAX_LINEAGE_HOPS {
-        if !visited.insert(next_origin) {
-            break;
-        }
-        if let Some(parent) = graph.entries_by_id.get(next_origin) {
-            current_id = parent.id.as_str();
-            match parent.origin_id.as_deref() {
-                Some(oid) => next_origin = oid,
-                None => return current_id.to_owned(),
-            }
-        } else {
-            return next_origin.to_owned();
-        }
-    }
-
-    current_id.to_owned()
+    graph.lineage_root_id(entry)
 }
 
 /// Strict cluster eligibility filter shared identically between `seo_head()` and `/sitemap.xml`:
@@ -321,10 +298,12 @@ pub(crate) fn collect_entry_translations(
     let target_cluster = cluster_root_key(graph, entry);
     let mut by_site: HashMap<&str, &Arc<Entry>> = HashMap::new();
 
-    // `origin_id` clusters cannot cross collections, so scanning only `entry.collection` avoids
-    // full-graph O(N) traversals on multi-collection workspaces.
+    // Use the precomputed lineage-cluster index when available (O(cluster_size)), falling back to
+    // the collection index / full graph only if an entry was not indexed.
     let candidates: Box<dyn Iterator<Item = &Arc<Entry>> + '_> =
-        if let Some(col_ids) = graph.entries_by_collection.get(&entry.collection) {
+        if let Some(cluster_ids) = graph.translation_cluster_ids(entry) {
+            Box::new(cluster_ids.iter().filter_map(|id| graph.entries_by_id.get(id)))
+        } else if let Some(col_ids) = graph.entries_by_collection.get(&entry.collection) {
             Box::new(col_ids.iter().filter_map(|id| graph.entries_by_id.get(id)))
         } else {
             Box::new(graph.entries_by_id.values())

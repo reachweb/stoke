@@ -34,8 +34,9 @@ use stoke_core::store::ContentGraph;
 
 use crate::cascade::{ResolvedNavNode, resolve_nav_node};
 use crate::engine::{
-    RenderScope, current_render_scope_site_locale, record_referenced_entry_id,
-    visual_edit_markers_enabled, with_optional_render_scope, with_render_scope,
+    RenderScope, current_render_scope_site_locale, record_explicit_referenced_entry_id,
+    record_referenced_entry_id, visual_edit_markers_enabled, with_optional_render_scope,
+    with_render_scope,
 };
 use crate::filters::{
     ImageTransformRequest, MediaUrlResolver, extract_asset_input, is_safe_raw_asset_url,
@@ -395,7 +396,11 @@ fn fn_collection(_state: &State<'_, '_>, handle: &str, kwargs: Kwargs) -> Result
                 .into_iter()
                 .map(|entry| {
                     record_referenced_entry_id(&entry.id);
-                    Value::from_object(LazyEntry::new(Arc::clone(&scope.graph), entry))
+                    Value::from_object(LazyEntry::with_site(
+                        Arc::clone(&scope.graph),
+                        entry,
+                        target_site,
+                    ))
                 })
                 .collect();
             return Ok(Value::from_iter([
@@ -421,7 +426,11 @@ fn fn_collection(_state: &State<'_, '_>, handle: &str, kwargs: Kwargs) -> Result
             .into_iter()
             .map(|entry| {
                 record_referenced_entry_id(&entry.id);
-                Value::from_object(LazyEntry::new(Arc::clone(&scope.graph), entry))
+                Value::from_object(LazyEntry::with_site(
+                    Arc::clone(&scope.graph),
+                    entry,
+                    target_site,
+                ))
             })
             .collect();
 
@@ -436,7 +445,11 @@ fn fn_entry_by_id(_state: &State<'_, '_>, id: &str) -> Result<Value, Error> {
         match scope.graph.entry(id) {
             Some(entry) if is_entry_visible(entry, scope.include_drafts, now) => {
                 record_referenced_entry_id(&entry.id);
-                Value::from_object(LazyEntry::new(Arc::clone(&scope.graph), Arc::clone(entry)))
+                Value::from_object(LazyEntry::with_site(
+                    Arc::clone(&scope.graph),
+                    Arc::clone(entry),
+                    &scope.site,
+                ))
             }
             _ => Value::from(()),
         }
@@ -2020,7 +2033,7 @@ fn fn_stoke_entry(
         _ => None,
     };
 
-    record_referenced_entry_id(entry_id);
+    record_explicit_referenced_entry_id(entry_id);
 
     let mut out = String::with_capacity(entry_id.len() + collection_handle.len() + 56);
     out.push_str("data-stoke-entry=\"");
@@ -4253,7 +4266,7 @@ sections:
         let engine = TemplateEngine::new(&tpl_dir).unwrap();
 
         // 1. Public render (`visual_edit_markers = false`): emits zero `data-stoke-entry` bytes and records nothing.
-        let public_collector = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let public_collector = Arc::new(crate::PreviewEntryCollector::new());
         let public_scope = RenderScope::new(Arc::clone(&graph), "en", "/")
             .with_now(Utc.with_ymd_and_hms(2026, 6, 1, 0, 0, 0).unwrap())
             .with_referenced_entries_collector(Arc::clone(&public_collector));
@@ -4261,10 +4274,10 @@ sections:
             .render_with_graph("home.html", context! {}, public_scope)
             .unwrap();
         assert!(!public_html.contains("data-stoke-entry"), "{public_html}");
-        assert!(public_collector.lock().unwrap().is_empty());
+        assert!(public_collector.snapshot_ids().is_empty());
 
         // 2. Preview render (`visual_edit_markers = true`): emits `data-stoke-entry`, escapes label, and collects unique IDs.
-        let preview_collector = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let preview_collector = Arc::new(crate::PreviewEntryCollector::new());
         let preview_scope = RenderScope::new(Arc::clone(&graph), "en", "/")
             .with_now(Utc.with_ymd_and_hms(2026, 6, 1, 0, 0, 0).unwrap())
             .with_visual_edit_markers(true)
@@ -4284,13 +4297,27 @@ sections:
             ),
             "{preview_html}"
         );
-        let collected = preview_collector.lock().unwrap().clone();
+        let collected = preview_collector.snapshot_ids();
         assert!(collected.contains(&"e1".to_owned()), "{collected:?}");
         assert_eq!(
             collected.iter().filter(|id| *id == "e1").count(),
             1,
             "collector must deduplicate entry IDs: {collected:?}"
         );
+
+        // 2b. Explicit `stoke_entry()` markers are never starved by a saturated implicit bucket,
+        //     and the excluded current entry ID never consumes capacity.
+        let saturated = crate::PreviewEntryCollector::with_excluded_entry("self_entry");
+        saturated.record_implicit("self_entry");
+        saturated.record_explicit("self_entry");
+        for i in 0..(crate::MAX_RECORDED_PREVIEW_ENTRIES + 32) {
+            saturated.record_implicit(&format!("bulk_{i}"));
+        }
+        saturated.record_explicit("explicit_card");
+        let snap = saturated.snapshot_ids();
+        assert_eq!(snap.len(), crate::MAX_RECORDED_PREVIEW_ENTRIES);
+        assert_eq!(snap.first().map(String::as_str), Some("explicit_card"));
+        assert!(!snap.iter().any(|id| id == "self_entry"));
 
         // 3. Rejects malicious `id` and `collection` tokens in preview mode (fail-closed).
         for bad_entry in [

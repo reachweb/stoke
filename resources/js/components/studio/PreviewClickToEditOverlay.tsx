@@ -10,6 +10,7 @@ import {
 import { iconForBlock } from '@/components/editor/blockIcons';
 import { iconForFieldType } from '@/lib/fieldTypeIcon';
 import {
+    buildReferencedEntryIndex,
     computeOverlayGeometry,
     humanizeHandle,
     matchHrefToReferencedEntry,
@@ -22,6 +23,7 @@ import {
     type PreviewReferencedEntry,
     type PreviewSelectionOrigin,
     type PreviewTarget,
+    type ReferencedEntryIndex,
     type ResolvedPreviewBlock,
     type SimpleRect,
 } from '@/lib/previewClickToEdit';
@@ -47,9 +49,20 @@ function iconForField(handle: string, fieldType: FieldType | 'status'): LucideIc
     return iconForFieldType(fieldType === 'status' ? 'select' : fieldType);
 }
 
+const EMPTY_REFERENCED_ENTRY_INDEX: ReferencedEntryIndex = buildReferencedEntryIndex([]);
+
+/**
+ * Realm-safe Element check for nodes originating inside an iframe's `contentDocument`
+ * (where `el instanceof window.HTMLElement` is always `false` in real browsers) and SVG elements.
+ */
+function isDomElement(value: unknown): value is Element {
+    return typeof value === 'object' && value !== null && (value as Node).nodeType === 1;
+}
+
 function readTargetFromElement(
     el: Element,
-    referencedEntriesById: ReadonlyMap<string, PreviewReferencedEntry>,
+    referencedIndex: ReferencedEntryIndex,
+    allowEntries: boolean,
 ): PreviewTarget | null {
     const fieldAttr = el.getAttribute('data-stoke-field')?.trim();
     if (fieldAttr) {
@@ -68,14 +81,16 @@ function readTargetFromElement(
             blockField: el.getAttribute('data-stoke-block-field')?.trim() || null,
         };
     }
-    const entryAttr = el.getAttribute('data-stoke-entry')?.trim();
-    if (entryAttr && referencedEntriesById.has(entryAttr)) {
-        return {
-            kind: 'entry',
-            entryId: entryAttr,
-            collection: el.getAttribute('data-stoke-entry-collection')?.trim() || null,
-            labelOverride: el.getAttribute('data-stoke-label')?.trim() || null,
-        };
+    if (allowEntries) {
+        const entryAttr = el.getAttribute('data-stoke-entry')?.trim();
+        if (entryAttr && referencedIndex.byId.has(entryAttr)) {
+            return {
+                kind: 'entry',
+                entryId: entryAttr,
+                collection: el.getAttribute('data-stoke-entry-collection')?.trim() || null,
+                labelOverride: el.getAttribute('data-stoke-label')?.trim() || null,
+            };
+        }
     }
     return null;
 }
@@ -93,19 +108,19 @@ function resolveInteractiveElement(
     rawTarget: EventTarget | null,
     doc: Document,
     win: Window,
-    referencedEntries: readonly PreviewReferencedEntry[],
-    referencedEntriesById: ReadonlyMap<string, PreviewReferencedEntry>,
-): { element: HTMLElement; target: PreviewTarget } | null {
+    referencedIndex: ReferencedEntryIndex,
+    allowEntries: boolean,
+): { element: Element; target: PreviewTarget } | null {
     if (!rawTarget) return null;
     const node = rawTarget as Node;
-    const startEl = node.nodeType === 1 ? (node as Element) : (node.parentElement ?? null);
+    const startEl = isDomElement(node) ? node : (node.parentElement ?? null);
     if (!startEl) return null;
 
-    // Walk up explicit markers, skipping any unauthorized `data-stoke-entry` elements.
+    // Walk up explicit markers, skipping any unauthorized or disabled `data-stoke-entry` elements.
     let explicitEl: Element | null = startEl.closest(MARKER_SELECTOR);
     let explicitTarget: PreviewTarget | null = null;
     while (explicitEl) {
-        const candidate = readTargetFromElement(explicitEl, referencedEntriesById);
+        const candidate = readTargetFromElement(explicitEl, referencedIndex, allowEntries);
         if (candidate) {
             explicitTarget = candidate;
             break;
@@ -114,14 +129,14 @@ function resolveInteractiveElement(
     }
 
     // Check for an `<a href>` link matching an entry rendered from `collection()` / relations.
-    let linkMatch: { element: HTMLElement; entry: PreviewReferencedEntry } | null = null;
-    if (referencedEntries.length > 0) {
+    let linkMatch: { element: Element; entry: PreviewReferencedEntry } | null = null;
+    if (allowEntries && referencedIndex.size > 0) {
         const anchor = startEl.closest('a[href]');
-        if (anchor instanceof HTMLElement && !anchor.closest('nav')) {
+        if (isDomElement(anchor) && !anchor.closest('nav')) {
             const matched = matchHrefToReferencedEntry(
                 anchor.getAttribute('href'),
                 getIframeOrigin(doc, win),
-                referencedEntries,
+                referencedIndex,
             );
             if (matched) {
                 linkMatch = { element: anchor, entry: matched };
@@ -132,7 +147,7 @@ function resolveInteractiveElement(
     if (linkMatch) {
         // Explicit `data-stoke-entry` wrapping an anchor to the same entry wins so the whole card highlights.
         if (
-            explicitEl instanceof HTMLElement &&
+            isDomElement(explicitEl) &&
             explicitTarget?.kind === 'entry' &&
             explicitTarget.entryId === linkMatch.entry.id &&
             explicitEl.contains(linkMatch.element)
@@ -141,7 +156,7 @@ function resolveInteractiveElement(
         }
         // Inside an explicit `data-stoke-field` (e.g. prose links inside body), keep the field target.
         if (
-            explicitEl instanceof HTMLElement &&
+            isDomElement(explicitEl) &&
             explicitTarget?.kind === 'field' &&
             explicitEl.contains(linkMatch.element)
         ) {
@@ -160,7 +175,7 @@ function resolveInteractiveElement(
         }
     }
 
-    if (explicitEl instanceof HTMLElement && explicitTarget) {
+    if (isDomElement(explicitEl) && explicitTarget) {
         return { element: explicitEl, target: explicitTarget };
     }
 
@@ -170,18 +185,18 @@ function resolveInteractiveElement(
 function countInteractiveTargets(
     doc: Document,
     win: Window,
-    referencedEntries: readonly PreviewReferencedEntry[],
-    referencedEntriesById: ReadonlyMap<string, PreviewReferencedEntry>,
+    referencedIndex: ReferencedEntryIndex,
+    allowEntries: boolean,
 ): number {
     let count = doc.querySelectorAll('[data-stoke-field], [data-stoke-block]').length;
-    if (referencedEntries.length === 0) {
+    if (!allowEntries || referencedIndex.size === 0) {
         return count;
     }
 
     const entryMarkers = doc.querySelectorAll('[data-stoke-entry]');
     for (let i = 0; i < entryMarkers.length; i += 1) {
         const id = entryMarkers[i].getAttribute('data-stoke-entry')?.trim();
-        if (id && referencedEntriesById.has(id)) {
+        if (id && referencedIndex.byId.has(id)) {
             count += 1;
         }
     }
@@ -193,7 +208,7 @@ function countInteractiveTargets(
         if (anchor.closest('nav') || anchor.closest('[data-stoke-field]')) {
             continue;
         }
-        if (matchHrefToReferencedEntry(anchor.getAttribute('href'), origin, referencedEntries)) {
+        if (matchHrefToReferencedEntry(anchor.getAttribute('href'), origin, referencedIndex)) {
             count += 1;
         }
     }
@@ -205,23 +220,23 @@ function findElementForTarget(
     doc: Document,
     win: Window,
     target: PreviewTarget,
-    referencedEntries: readonly PreviewReferencedEntry[],
-): HTMLElement | null {
+    referencedIndex: ReferencedEntryIndex,
+): Element | null {
     if (target.kind === 'entry') {
-        const byMarker = doc.querySelector<HTMLElement>(
+        const byMarker = doc.querySelector(
             `[data-stoke-entry="${escapeAttrValue(target.entryId)}"]`,
         );
         if (byMarker) return byMarker;
 
         const origin = getIframeOrigin(doc, win);
-        const anchors = doc.querySelectorAll<HTMLElement>('a[href]');
+        const anchors = doc.querySelectorAll('a[href]');
         for (let i = 0; i < anchors.length; i += 1) {
             const anchor = anchors[i];
             if (anchor.closest('nav') || anchor.closest('[data-stoke-field]')) continue;
             const matched = matchHrefToReferencedEntry(
                 anchor.getAttribute('href'),
                 origin,
-                referencedEntries,
+                referencedIndex,
             );
             if (matched?.id === target.entryId) {
                 return anchor;
@@ -231,12 +246,12 @@ function findElementForTarget(
     }
 
     if (target.kind === 'block') {
-        const byId = doc.querySelector<HTMLElement>(
+        const byId = doc.querySelector(
             `[data-stoke-block="${escapeAttrValue(target.blockId)}"]`,
         );
         if (byId) return byId;
         if (target.blockType) {
-            return doc.querySelector<HTMLElement>(
+            return doc.querySelector(
                 `[data-stoke-block="${escapeAttrValue(target.blockType)}"]`,
             );
         }
@@ -244,7 +259,7 @@ function findElementForTarget(
     }
 
     for (const candidate of templateFieldPathCandidates(target.fieldPath)) {
-        const match = doc.querySelector<HTMLElement>(
+        const match = doc.querySelector(
             `[data-stoke-field="${escapeAttrValue(candidate)}"]`,
         );
         if (match) return match;
@@ -253,7 +268,7 @@ function findElementForTarget(
 }
 
 function isBoxLikeElement(
-    el: HTMLElement,
+    el: Element,
     target: PreviewTarget,
     win: Window | null,
 ): boolean {
@@ -289,7 +304,7 @@ function isBoxLikeElement(
     return true;
 }
 
-function collectObstacleRects(doc: Document, targetEl: HTMLElement, targetRect: SimpleRect): SimpleRect[] {
+function collectObstacleRects(doc: Document, targetEl: Element, targetRect: SimpleRect): SimpleRect[] {
     const out: SimpleRect[] = [];
     const nodes = doc.querySelectorAll(OBSTACLE_SELECTOR);
     for (let i = 0; i < nodes.length; i += 1) {
@@ -421,7 +436,7 @@ export function PreviewClickToEditOverlay({
     const hoveredTargetRef = React.useRef<PreviewTarget | null>(null);
     hoveredTargetRef.current = hoveredTarget;
 
-    const hoveredElementRef = React.useRef<HTMLElement | null>(null);
+    const hoveredElementRef = React.useRef<Element | null>(null);
 
     const selectedTargetRef = React.useRef<PreviewTarget | null>(selectedTarget);
     selectedTargetRef.current = selectedTarget;
@@ -432,18 +447,17 @@ export function PreviewClickToEditOverlay({
     const dataRef = React.useRef(data);
     dataRef.current = data;
 
-    const referencedEntriesRef = React.useRef<readonly PreviewReferencedEntry[]>(referencedEntries);
-    referencedEntriesRef.current = referencedEntries;
+    const referencedEntryIndex = React.useMemo(
+        () =>
+            referencedEntries.length > 0
+                ? buildReferencedEntryIndex(referencedEntries)
+                : EMPTY_REFERENCED_ENTRY_INDEX,
+        [referencedEntries],
+    );
+    const referencedEntryIndexRef = React.useRef<ReferencedEntryIndex>(referencedEntryIndex);
+    referencedEntryIndexRef.current = referencedEntryIndex;
 
-    const referencedEntriesById = React.useMemo(() => {
-        const map = new Map<string, PreviewReferencedEntry>();
-        for (const entry of referencedEntries) {
-            map.set(entry.id, entry);
-        }
-        return map;
-    }, [referencedEntries]);
-    const referencedEntriesByIdRef = React.useRef(referencedEntriesById);
-    referencedEntriesByIdRef.current = referencedEntriesById;
+    const markerCountRef = React.useRef<number | null>(null);
 
     const onSelectTargetRef = React.useRef(onSelectTarget);
     onSelectTargetRef.current = onSelectTarget;
@@ -475,12 +489,12 @@ export function PreviewClickToEditOverlay({
             iframe: HTMLIFrameElement,
             target: PreviewTarget,
             variant: 'selected' | 'hover',
-            preferredEl?: HTMLElement | null,
+            preferredEl?: Element | null,
         ): OverlayPresentation | null => {
             const el =
                 preferredEl && preferredEl.isConnected && doc.contains(preferredEl)
                     ? preferredEl
-                    : findElementForTarget(doc, win, target, referencedEntriesRef.current);
+                    : findElementForTarget(doc, win, target, referencedEntryIndexRef.current);
             if (!el) return null;
 
             const rawRect = el.getBoundingClientRect();
@@ -506,7 +520,7 @@ export function PreviewClickToEditOverlay({
             let resolvedBlock: ResolvedPreviewBlock | null = null;
 
             if (target.kind === 'entry') {
-                const refEntry = referencedEntriesByIdRef.current.get(target.entryId);
+                const refEntry = referencedEntryIndexRef.current.byId.get(target.entryId);
                 if (!refEntry) return null;
                 label = target.labelOverride?.trim() || refEntry.title;
                 mono = refEntry.collection;
@@ -592,53 +606,62 @@ export function PreviewClickToEditOverlay({
         [],
     );
 
-    const refreshGeometryAndMarkers = React.useCallback(() => {
-        if (!enabled) {
-            setSelectedOverlay(null);
-            setHoverOverlay(null);
-            return;
-        }
-
-        const iframe = iframeRef.current;
-        const ctx = getIframeDocumentSafe(iframe);
-        if (!iframe || !ctx) {
-            onMarkersCountChangeRef.current?.(null);
-            setSelectedOverlay(null);
-            setHoverOverlay(null);
-            return;
-        }
-
-        const { doc, win } = ctx;
-        const markerCount = countInteractiveTargets(
-            doc,
-            win,
-            referencedEntriesRef.current,
-            referencedEntriesByIdRef.current,
-        );
-        onMarkersCountChangeRef.current?.(markerCount);
-
-        if (markerCount === 0) {
-            setSelectedOverlay(null);
-            setHoverOverlay(null);
-            if (doc.documentElement) {
-                doc.documentElement.style.cursor = '';
+    const refreshGeometryAndMarkers = React.useCallback(
+        (recomputeMarkers = true) => {
+            if (!enabled) {
+                markerCountRef.current = null;
+                setSelectedOverlay(null);
+                setHoverOverlay(null);
+                return;
             }
-            return;
-        }
 
-        const curSelected = selectedTargetRef.current;
-        const nextSelected = curSelected
-            ? buildPresentation(doc, win, iframe, curSelected, 'selected')
-            : null;
-        setSelectedOverlay(nextSelected);
+            const iframe = iframeRef.current;
+            const ctx = getIframeDocumentSafe(iframe);
+            if (!iframe || !ctx) {
+                markerCountRef.current = null;
+                onMarkersCountChangeRef.current?.(null);
+                setSelectedOverlay(null);
+                setHoverOverlay(null);
+                return;
+            }
 
-        const curHover = hoveredTargetRef.current;
-        const showHover = curHover && !previewTargetsEqual(curHover, curSelected);
-        const nextHover = showHover
-            ? buildPresentation(doc, win, iframe, curHover, 'hover', hoveredElementRef.current)
-            : null;
-        setHoverOverlay(nextHover);
-    }, [buildPresentation, enabled, iframeRef]);
+            const { doc, win } = ctx;
+            let markerCount = markerCountRef.current;
+            if (recomputeMarkers || markerCount === null) {
+                markerCount = countInteractiveTargets(
+                    doc,
+                    win,
+                    referencedEntryIndexRef.current,
+                    Boolean(onSelectEntryRef.current),
+                );
+                markerCountRef.current = markerCount;
+                onMarkersCountChangeRef.current?.(markerCount);
+            }
+
+            if (markerCount === 0) {
+                setSelectedOverlay(null);
+                setHoverOverlay(null);
+                if (doc.documentElement) {
+                    doc.documentElement.style.cursor = '';
+                }
+                return;
+            }
+
+            const curSelected = selectedTargetRef.current;
+            const nextSelected = curSelected
+                ? buildPresentation(doc, win, iframe, curSelected, 'selected')
+                : null;
+            setSelectedOverlay(nextSelected);
+
+            const curHover = hoveredTargetRef.current;
+            const showHover = curHover && !previewTargetsEqual(curHover, curSelected);
+            const nextHover = showHover
+                ? buildPresentation(doc, win, iframe, curHover, 'hover', hoveredElementRef.current)
+                : null;
+            setHoverOverlay(nextHover);
+        },
+        [buildPresentation, enabled, iframeRef],
+    );
 
     // Clear hover immediately when Click to edit is turned OFF.
     React.useEffect(() => {
@@ -669,14 +692,22 @@ export function PreviewClickToEditOverlay({
 
         const { doc, win } = ctx;
         let rafId: number | null = null;
+        let pendingRecomputeMarkers = false;
 
-        const scheduleRefresh = () => {
+        const scheduleRefresh = (recomputeMarkers = false) => {
+            if (recomputeMarkers) {
+                pendingRecomputeMarkers = true;
+            }
             if (rafId !== null) return;
             rafId = window.requestAnimationFrame(() => {
                 rafId = null;
-                refreshGeometryAndMarkers();
+                const shouldRecount = pendingRecomputeMarkers;
+                pendingRecomputeMarkers = false;
+                refreshGeometryAndMarkers(shouldRecount);
             });
         };
+        const scheduleGeometryOnly = () => scheduleRefresh(false);
+        const scheduleWithMarkerScan = () => scheduleRefresh(true);
 
         const setCursorPointer = (active: boolean) => {
             try {
@@ -693,8 +724,8 @@ export function PreviewClickToEditOverlay({
                 event.target,
                 doc,
                 win,
-                referencedEntriesRef.current,
-                referencedEntriesByIdRef.current,
+                referencedEntryIndexRef.current,
+                Boolean(onSelectEntryRef.current),
             );
             const nextTarget = resolved?.target ?? null;
             const nextElement = resolved?.element ?? null;
@@ -706,7 +737,7 @@ export function PreviewClickToEditOverlay({
                 hoveredTargetRef.current = nextTarget;
                 hoveredElementRef.current = nextElement;
                 setHoveredTarget(nextTarget);
-                scheduleRefresh();
+                scheduleGeometryOnly();
             }
         };
 
@@ -716,7 +747,7 @@ export function PreviewClickToEditOverlay({
                 hoveredTargetRef.current = null;
                 hoveredElementRef.current = null;
                 setHoveredTarget(null);
-                scheduleRefresh();
+                scheduleGeometryOnly();
             }
         };
 
@@ -730,8 +761,8 @@ export function PreviewClickToEditOverlay({
                 event.target,
                 doc,
                 win,
-                referencedEntriesRef.current,
-                referencedEntriesByIdRef.current,
+                referencedEntryIndexRef.current,
+                Boolean(onSelectEntryRef.current),
             );
             if (!resolved) {
                 if (selectedTargetRef.current !== null) {
@@ -740,10 +771,9 @@ export function PreviewClickToEditOverlay({
                 // While Click to edit is ON, also block accidental navigation on unannotated `<a href>`
                 // links (e.g. site header nav) so the preview iframe never leaves `/cp/preview/{token}`.
                 const targetNode = event.target as Node | null;
-                const el =
-                    targetNode && targetNode.nodeType === 1
-                        ? (targetNode as Element)
-                        : targetNode?.parentElement ?? null;
+                const el = isDomElement(targetNode)
+                    ? targetNode
+                    : (targetNode?.parentElement ?? null);
                 if (el?.closest?.('a[href]')) {
                     event.preventDefault();
                 }
@@ -757,7 +787,7 @@ export function PreviewClickToEditOverlay({
             event.stopPropagation();
 
             if (nextTarget.kind === 'entry') {
-                const refEntry = referencedEntriesByIdRef.current.get(nextTarget.entryId);
+                const refEntry = referencedEntryIndexRef.current.byId.get(nextTarget.entryId);
                 if (refEntry && onSelectEntryRef.current) {
                     hoveredTargetRef.current = null;
                     hoveredElementRef.current = null;
@@ -791,12 +821,12 @@ export function PreviewClickToEditOverlay({
         doc.addEventListener('pointerleave', onPointerLeave, { passive: true });
         doc.addEventListener('click', onClickCapture, true);
         doc.addEventListener('keydown', onKeyDown);
-        win.addEventListener('scroll', scheduleRefresh, { passive: true });
-        win.addEventListener('resize', scheduleRefresh, { passive: true });
+        win.addEventListener('scroll', scheduleGeometryOnly, { passive: true });
+        win.addEventListener('resize', scheduleGeometryOnly, { passive: true });
 
         let mutationObserver: MutationObserver | null = null;
         if (typeof MutationObserver !== 'undefined' && doc.body) {
-            mutationObserver = new MutationObserver(scheduleRefresh);
+            mutationObserver = new MutationObserver(scheduleWithMarkerScan);
             mutationObserver.observe(doc.body, {
                 childList: true,
                 subtree: true,
@@ -819,7 +849,7 @@ export function PreviewClickToEditOverlay({
 
         let resizeObserver: ResizeObserver | null = null;
         if (typeof ResizeObserver !== 'undefined') {
-            resizeObserver = new ResizeObserver(scheduleRefresh);
+            resizeObserver = new ResizeObserver(scheduleGeometryOnly);
             resizeObserver.observe(iframe);
             if (doc.documentElement) {
                 resizeObserver.observe(doc.documentElement);
@@ -835,28 +865,31 @@ export function PreviewClickToEditOverlay({
             doc.removeEventListener('pointerleave', onPointerLeave);
             doc.removeEventListener('click', onClickCapture, true);
             doc.removeEventListener('keydown', onKeyDown);
-            win.removeEventListener('scroll', scheduleRefresh);
-            win.removeEventListener('resize', scheduleRefresh);
+            win.removeEventListener('scroll', scheduleGeometryOnly);
+            win.removeEventListener('resize', scheduleGeometryOnly);
             mutationObserver?.disconnect();
             resizeObserver?.disconnect();
         };
     }, [enabled, iframeRef, iframeLoadRevision, refreshGeometryAndMarkers]);
 
-    // Recompute overlays whenever selected/hovered target, Blueprint, form data, or Idiomorph revision updates
-    // without tearing down iframe listeners or resetting pointer cursor.
+    // Recompute marker counts and overlays whenever structural inputs change.
     React.useEffect(() => {
-        refreshGeometryAndMarkers();
+        refreshGeometryAndMarkers(true);
     }, [
         blueprint,
         data,
         enabled,
-        hoveredTarget,
         iframeLoadRevision,
         morphRevision,
-        referencedEntries,
+        onSelectEntry,
+        referencedEntryIndex,
         refreshGeometryAndMarkers,
-        selectedTarget,
     ]);
+
+    // Recompute overlay geometry only on hover/selection changes without rescanning DOM markers.
+    React.useEffect(() => {
+        refreshGeometryAndMarkers(false);
+    }, [hoveredTarget, refreshGeometryAndMarkers, selectedTarget]);
 
     // Post-paint refinement: once a newly mounted pill is measured in the DOM, re-solve geometry once
     // if its real rendered width differs meaningfully from the initial estimate.
@@ -929,7 +962,7 @@ export function PreviewClickToEditOverlay({
         const ctx = getIframeDocumentSafe(iframe);
         if (!iframe || !ctx) return;
 
-        const el = findElementForTarget(ctx.doc, ctx.win, selectedTarget, referencedEntriesRef.current);
+        const el = findElementForTarget(ctx.doc, ctx.win, selectedTarget, referencedEntryIndexRef.current);
         if (!el) return;
 
         const rect = el.getBoundingClientRect();

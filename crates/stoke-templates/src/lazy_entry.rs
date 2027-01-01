@@ -798,62 +798,18 @@ impl LazyEntry {
         id_or_slug: &str,
         allowed_collections: &[String],
     ) -> Option<Arc<Entry>> {
-        if id_or_slug.trim().is_empty() {
-            return None;
-        }
-
         let scope_vis =
             with_optional_render_scope(|scope| (scope.include_drafts, scope.effective_now()));
         let is_acceptable = |cand: &Entry| match scope_vis {
             Some((include_drafts, now)) => is_entry_visible(cand, include_drafts, now),
             None => true,
         };
-
-        if let Some(entry) = self.graph.entry(id_or_slug)
-            && (allowed_collections.is_empty()
-                || allowed_collections.iter().any(|c| c == &entry.collection))
-        {
-            return Some(self.graph.resolve_entry_for_site_matching(
-                entry,
-                &self.resolve_site,
-                is_acceptable,
-            ));
-        }
-
-        let site_chain = self.graph.resolve_site_fallback_chain(&self.resolve_site);
-        let mut first_fallback: Option<Arc<Entry>> = None;
-        for candidate_site in &site_chain {
-            if !allowed_collections.is_empty() {
-                for col in allowed_collections {
-                    if let Some(entry) = self.graph.entry_by_slug(col, candidate_site, id_or_slug) {
-                        if is_acceptable(entry) {
-                            return Some(Arc::clone(entry));
-                        }
-                        if first_fallback.is_none() {
-                            first_fallback = Some(Arc::clone(entry));
-                        }
-                    }
-                }
-            } else {
-                let mut matches: Vec<&Arc<Entry>> = self
-                    .graph
-                    .entries_by_id
-                    .values()
-                    .filter(|e| &e.site == candidate_site && e.slug == id_or_slug)
-                    .collect();
-                matches.sort_by(|a, b| a.id.cmp(&b.id));
-                if let Some(visible) = matches.iter().copied().find(|e| is_acceptable(e)) {
-                    return Some(Arc::clone(visible));
-                }
-                if first_fallback.is_none()
-                    && let Some(found) = matches.into_iter().next()
-                {
-                    first_fallback = Some(Arc::clone(found));
-                }
-            }
-        }
-
-        first_fallback
+        self.graph.resolve_entry_reference_matching(
+            id_or_slug,
+            allowed_collections,
+            &self.resolve_site,
+            is_acceptable,
+        )
     }
 
     fn hydrate_terms_value(&self, value: &FieldValue, allowed_taxonomies: &[String]) -> Value {
@@ -884,7 +840,7 @@ impl LazyEntry {
     ) -> Value {
         if let Some(term) = self.resolve_related_term(slug_or_id, allowed_taxonomies) {
             let active_site = with_optional_render_scope(|scope| scope.site.clone())
-                .unwrap_or_else(|| self.entry.site.clone());
+                .unwrap_or_else(|| self.resolve_site.clone());
             term_to_value(&self.graph, Some(&active_site), &term)
         } else {
             Value::from(slug_or_id)
@@ -974,6 +930,7 @@ impl LazyEntry {
                     if hidden {
                         return None;
                     }
+                    record_referenced_entry_id(&target.id);
                     resolved_entry_id = Some(target.id.clone());
                     self.graph.public_entry_uri(&target).or(explicit_url)
                 } else {
