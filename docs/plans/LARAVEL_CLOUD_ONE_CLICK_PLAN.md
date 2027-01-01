@@ -47,7 +47,7 @@ Make Stoke CMS deployable as a **clean, reliable, zero-footgun One-Click Install
 | Wave | Scope | Tasks | Status |
 | :--- | :--- | :---: | :---: |
 | **Wave 1** | Laravel Cloud Zero-Config Boot (Postgres, `LaravelCloudDisk`, IPv6/Proxy, FTS5 lazy boot) | `T12.1`–`T12.2` | `2 / 2` |
-| **Wave 2** | Object-Storage Private Form Uploads (`StokeDisk`) & `FormUploadService` Cleanup | `T12.3`–`T12.4` | `0 / 2` |
+| **Wave 2** | Object-Storage Private Form Uploads (`StokeDisk`) & `FormUploadService` Cleanup | `T12.3`–`T12.4` | `2 / 2` |
 | **Wave 3** | Pure-HTTPS GitHub Git Data API Transport & Stateless Mutation Durability | `T12.5`–`T12.7` | `0 / 3` |
 | **Wave 4** | Single-Container Supervised Worker (`stoke serve --worker`) & Supervisor Cleanup | `T12.8`–`T12.9` | `0 / 2` |
 | **Wave 5** | CP Git Transport Settings, One-Click Starter Template, Binary Installer & Docs | `T12.10`–`T12.11` | `0 / 2` |
@@ -196,7 +196,7 @@ flowchart LR
 
 ### Wave 2 — Object-Storage Private Form Uploads (`StokeDisk`) & `FormUploadService` Cleanup
 
-#### - [ ] `T12.3` — Refactor `FormUploadService` onto `Arc<dyn StokeDisk>` with `0o600` Local Parity & Private-Bucket Fail-Closed Guard
+#### - [x] `T12.3` — Refactor `FormUploadService` onto `Arc<dyn StokeDisk>` with `0o600` Local Parity & Private-Bucket Fail-Closed Guard
 - **Depends on:** `T12.1`
 - **Files:**
   - `src/compat/storage.rs`
@@ -236,7 +236,7 @@ flowchart LR
     2. Local `LocalFsDisk` backend still creates `0o600` files on Unix and rejects `..`/symlink escapes.
     3. `UnconfiguredPrivateCloud` fails closed on private uploads without touching disk or public buckets.
 
-#### - [ ] `T12.4` — Mount `Arc<FormUploadService>` on `AppState` and Eliminate 15+ Ad-Hoc Instantiations
+#### - [x] `T12.4` — Mount `Arc<FormUploadService>` on `AppState` and Eliminate 15+ Ad-Hoc Instantiations
 - **Depends on:** `T12.3`
 - **Files:**
   - `src/state.rs`
