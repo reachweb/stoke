@@ -255,6 +255,10 @@ path = "tests/integration/cp_forms.rs"
 name = "cp_form_submissions"
 path = "tests/integration/cp_form_submissions.rs"
 
+[[test]]
+name = "serve_worker"
+path = "tests/integration/serve_worker.rs"
+
 [[bench]]
 name = "content_engine"
 harness = false

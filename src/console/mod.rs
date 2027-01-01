@@ -18,6 +18,7 @@ pub mod prune;
 pub mod reindex;
 pub mod serve;
 pub mod skills;
+pub mod supervisor;
 pub mod token;
 pub mod token_revoke;
 pub mod update_check;
@@ -59,7 +60,10 @@ pub use prune::{
     MaintenancePruneCommand, MaintenancePruneReport, PruneRetentionConfig, PruneTableSummary,
 };
 pub use reindex::{SearchReindexCommand, SearchReindexReport, SemanticReindexSummary};
-pub use serve::ServeCommand;
+pub use serve::{
+    DEFAULT_WORKER_QUEUES, ENV_EMBEDDED_SCHEDULER, ENV_EMBEDDED_WORKER, ENV_WORKER_QUEUES,
+    EmbeddedWorkerPlan, ServeCommand,
+};
 pub use skills::SkillsSyncCommand;
 pub use token::TokenCreateCommand;
 pub use token_revoke::TokenRevokeCommand;

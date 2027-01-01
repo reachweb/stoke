@@ -13,9 +13,13 @@ use std::time::Duration;
 
 use laravel::Enum as _;
 use laravel::console::{Console, clap};
-use tokio::io::{AsyncBufReadExt, AsyncRead, BufReader};
-use tokio::process::{Child, Command};
+use tokio::process::Command;
 use tokio::task::JoinHandle;
+
+use crate::console::supervisor::{
+    ChildLogMode, ChildSupervisor, RestartPolicy, SupervisedChildSpec, attach_prefixed_logs,
+    configure_child_process_group, shutdown_child, wait_for_shutdown_signal,
+};
 
 /// Supported package/toolchain runners for the workspace frontend dev script.
 #[derive(
@@ -251,7 +255,7 @@ impl DevCommand {
         })?;
 
         let mut log_tasks: Vec<JoinHandle<()>> = Vec::new();
-        let mut aux_children: Vec<(&'static str, Child)> = Vec::new();
+        let mut aux_supervisor = ChildSupervisor::new(Duration::from_secs(2));
         let hot_file_path = workspace_root.join("public/hot");
         let pre_existing_hot = hot_file_path.exists();
         let mut spawned_frontend = false;
@@ -283,23 +287,15 @@ impl DevCommand {
         // 2. Optionally spawn `stoke reverb:start`.
         if self.reverb {
             console.info("Starting local Reverb WebSocket server (`stoke reverb:start`)...");
-            let mut reverb_cmd = Command::new(&current_exe);
-            reverb_cmd
-                .current_dir(&workspace_root)
-                .arg("reverb:start")
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
-                .kill_on_drop(true);
-            configure_child_process_group(&mut reverb_cmd);
-            match reverb_cmd.spawn() {
-                Ok(mut child) => {
-                    attach_prefixed_logs(&mut child, "reverb", &mut log_tasks);
-                    aux_children.push(("reverb", child));
-                }
-                Err(err) => {
-                    console.warn(format!("Could not start `stoke reverb:start`: {err}"));
-                }
-            }
+            aux_supervisor.spawn(SupervisedChildSpec {
+                label: "reverb",
+                program: current_exe.clone(),
+                args: vec!["reverb:start".to_owned()],
+                cwd: Some(workspace_root.clone()),
+                env: Vec::new(),
+                log_mode: ChildLogMode::Prefixed("reverb"),
+                restart: RestartPolicy::disabled(),
+            });
         }
 
         // 2b. Optionally spawn `stoke queue:work --queue=default,workflows,webhooks,mail,ai,git`.
@@ -307,23 +303,18 @@ impl DevCommand {
             console.info(
                 "Starting local queue worker (`stoke queue:work --queue=default,workflows,webhooks,mail,ai,git`)...",
             );
-            let mut worker_cmd = Command::new(&current_exe);
-            worker_cmd
-                .current_dir(&workspace_root)
-                .args(["queue:work", "--queue=default,workflows,webhooks,mail,ai,git"])
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
-                .kill_on_drop(true);
-            configure_child_process_group(&mut worker_cmd);
-            match worker_cmd.spawn() {
-                Ok(mut child) => {
-                    attach_prefixed_logs(&mut child, "worker", &mut log_tasks);
-                    aux_children.push(("worker", child));
-                }
-                Err(err) => {
-                    console.warn(format!("Could not start `stoke queue:work`: {err}"));
-                }
-            }
+            aux_supervisor.spawn(SupervisedChildSpec {
+                label: "worker",
+                program: current_exe.clone(),
+                args: vec![
+                    "queue:work".to_owned(),
+                    "--queue=default,workflows,webhooks,mail,ai,git".to_owned(),
+                ],
+                cwd: Some(workspace_root.clone()),
+                env: Vec::new(),
+                log_mode: ChildLogMode::Prefixed("worker"),
+                restart: RestartPolicy::disabled(),
+            });
         }
 
         // 3. Optionally spawn the workspace frontend dev server (`vp dev` / `npm run dev`).
@@ -338,27 +329,16 @@ impl DevCommand {
                         "Starting frontend dev server (`{}`)...",
                         runner.display_command()
                     ));
-                    let mut fe_cmd = Command::new(&runner.program);
-                    fe_cmd
-                        .current_dir(&workspace_root)
-                        .args(&runner.args)
-                        .stdout(Stdio::piped())
-                        .stderr(Stdio::piped())
-                        .kill_on_drop(true);
-                    configure_child_process_group(&mut fe_cmd);
-                    match fe_cmd.spawn() {
-                        Ok(mut child) => {
-                            spawned_frontend = true;
-                            attach_prefixed_logs(&mut child, runner.label, &mut log_tasks);
-                            aux_children.push((runner.label, child));
-                        }
-                        Err(err) => {
-                            console.warn(format!(
-                                "Failed to spawn `{}` ({err}). Continuing with `stoke serve` only.",
-                                runner.display_command()
-                            ));
-                        }
-                    }
+                    spawned_frontend = true;
+                    aux_supervisor.spawn(SupervisedChildSpec {
+                        label: runner.label,
+                        program: runner.program,
+                        args: runner.args,
+                        cwd: Some(workspace_root.clone()),
+                        env: Vec::new(),
+                        log_mode: ChildLogMode::Prefixed(runner.label),
+                        restart: RestartPolicy::disabled(),
+                    });
                 }
             } else {
                 console.info(
@@ -392,10 +372,12 @@ impl DevCommand {
             }
         };
 
-        shutdown_child(&mut serve_child).await;
-        for (_, child) in &mut aux_children {
-            shutdown_child(child).await;
-        }
+        // Trigger sibling teardown concurrently with `stoke serve` shutdown.
+        aux_supervisor.trigger_shutdown();
+        let (_, _) = tokio::join!(
+            shutdown_child(&mut serve_child, Duration::from_secs(2)),
+            aux_supervisor.shutdown(),
+        );
         if spawned_frontend && !pre_existing_hot {
             remove_stale_hot_file(&hot_file_path);
         }
@@ -405,106 +387,6 @@ impl DevCommand {
 
         Ok(exit_code)
     }
-}
-
-fn attach_prefixed_logs(
-    child: &mut Child,
-    label: &'static str,
-    tasks: &mut Vec<JoinHandle<()>>,
-) {
-    if let Some(stdout) = child.stdout.take() {
-        tasks.push(spawn_stream_forwarder(stdout, label, false));
-    }
-    if let Some(stderr) = child.stderr.take() {
-        tasks.push(spawn_stream_forwarder(stderr, label, true));
-    }
-}
-
-fn spawn_stream_forwarder<R>(reader: R, label: &'static str, is_stderr: bool) -> JoinHandle<()>
-where
-    R: AsyncRead + Unpin + Send + 'static,
-{
-    tokio::spawn(async move {
-        let mut lines = BufReader::new(reader).lines();
-        while let Ok(Some(line)) = lines.next_line().await {
-            if is_stderr {
-                eprintln!("[{label}] {line}");
-            } else {
-                println!("[{label}] {line}");
-            }
-        }
-    })
-}
-
-fn configure_child_process_group(cmd: &mut Command) {
-    #[cfg(unix)]
-    {
-        // Put each supervised child (and any wrapper grandchildren such as `npm run dev` -> `vp dev`)
-        // in its own process group so graceful SIGTERM and fallback SIGKILL reach the entire tree.
-        cmd.process_group(0);
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = cmd;
-    }
-}
-
-async fn wait_for_shutdown_signal() -> std::io::Result<()> {
-    #[cfg(unix)]
-    {
-        use tokio::signal::unix::{SignalKind, signal};
-        let mut sigterm = signal(SignalKind::terminate())?;
-        tokio::select! {
-            res = tokio::signal::ctrl_c() => res,
-            _ = sigterm.recv() => Ok(()),
-        }
-    }
-    #[cfg(not(unix))]
-    {
-        tokio::signal::ctrl_c().await
-    }
-}
-
-#[cfg(unix)]
-fn signal_child_process_group(child: &Child, sig: i32) {
-    let Some(pid) = child.id() else {
-        return;
-    };
-    let Ok(pgid) = i32::try_from(pid) else {
-        return;
-    };
-    // Strictly require positive PGID so `-pgid` can never target 0 (self group) or -1 (all procs).
-    if pgid <= 0 {
-        return;
-    }
-    // SAFETY: `kill(-pgid, sig)` signals the dedicated process group created via `process_group(0)`.
-    unsafe {
-        let _ = libc::kill(-pgid, sig);
-    }
-}
-
-async fn shutdown_child(child: &mut Child) {
-    if child.try_wait().ok().flatten().is_some() {
-        return;
-    }
-
-    // Deliver graceful termination to the child process group first so `laravel-vite-plugin`
-    // can clean up `public/hot` and sibling servers can close cleanly before force-killing.
-    #[cfg(unix)]
-    signal_child_process_group(child, libc::SIGTERM);
-
-    if tokio::time::timeout(Duration::from_secs(2), child.wait())
-        .await
-        .is_ok()
-    {
-        return;
-    }
-
-    #[cfg(unix)]
-    signal_child_process_group(child, libc::SIGKILL);
-
-    let _ = child.kill().await;
-    let _ = child.wait().await;
 }
 
 /// Removes a stale `public/hot` file left behind after a force-killed frontend dev server.
@@ -610,7 +492,7 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(50)).await;
 
         let started = std::time::Instant::now();
-        shutdown_child(&mut child).await;
+        shutdown_child(&mut child, Duration::from_secs(2)).await;
         assert!(
             started.elapsed() < Duration::from_millis(1500),
             "shutdown_child should terminate via SIGTERM before the 2s SIGKILL fallback"

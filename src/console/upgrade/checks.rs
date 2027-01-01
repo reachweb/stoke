@@ -208,6 +208,25 @@ fn check_dotenv_hygiene(root: &Path, config: &StokeConfig, out: &mut Vec<Upgrade
         });
     }
 
+    let embedded_worker_enabled = dotenv
+        .get("STOKE_EMBEDDED_WORKER")
+        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true"))
+        || std::env::var("STOKE_EMBEDDED_WORKER")
+            .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true"));
+    if embedded_worker_enabled
+        && dotenv
+            .get("QUEUE_CONNECTION")
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "sync" | "discard"))
+    {
+        out.push(UpgradeAdvisory {
+            severity: AdvisorySeverity::Info,
+            code: "embedded_worker_with_sync_queue".to_owned(),
+            path: Some(".env".to_owned()),
+            message: "`STOKE_EMBEDDED_WORKER=true` is set alongside `QUEUE_CONNECTION=sync` (or `discard`), so the embedded queue worker will be skipped.".to_owned(),
+            hint: "Set `QUEUE_CONNECTION=database` (or `cloud` with Laravel Cloud Managed Queues) to process background jobs asynchronously.".to_owned(),
+        });
+    }
+
     let ai_enabled = config.ai.enabled
         || dotenv
             .get("STOKE_AI_ENABLED")
@@ -383,6 +402,7 @@ fn check_compose_worker_queues(root: &Path, out: &mut Vec<UpgradeAdvisory>) {
             continue;
         };
         if contents.contains("queue:work")
+            && !contents.contains("serve --worker")
             && (!contents.contains("mail")
                 || !contents.contains("webhooks")
                 || !contents.contains("ai")
@@ -395,7 +415,7 @@ fn check_compose_worker_queues(root: &Path, out: &mut Vec<UpgradeAdvisory>) {
                 message: format!(
                     "`{rel}` runs `queue:work` without subscribing to all Stoke queues (`default,mail,workflows,webhooks,ai,git`)."
                 ),
-                hint: "Update worker commands to `stoke queue:work --queue=default,workflows,webhooks,mail,ai,git` so scheduled publishes, form emails, webhooks, background AI, and Git sync jobs all drain.".to_owned(),
+                hint: "Update worker commands to `stoke queue:work --queue=default,workflows,webhooks,mail,ai,git` (or use `stoke serve --worker` for single-container setups) so scheduled publishes, form emails, webhooks, background AI, and Git sync jobs all drain.".to_owned(),
             });
         }
     }

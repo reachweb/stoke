@@ -2485,7 +2485,7 @@ pub fn spawn_in_process_git_worker(
 /// Evaluates whether queued Git jobs appear to be stalling without an active `queue:work` process.
 pub async fn check_git_worker_health() -> GitWorkerHealth {
     let queue_connection = laravel::config().queue.default.clone();
-    let is_sync_queue = queue_connection == "sync";
+    let is_sync_queue = matches!(queue_connection.as_str(), "sync" | "discard");
 
     if is_sync_queue {
         return GitWorkerHealth {
@@ -2534,7 +2534,11 @@ pub async fn check_git_worker_health() -> GitWorkerHealth {
         age >= threshold
     });
     let hint = worker_likely_idle.then(|| {
-        "Background Git sync is queued — ensure `stoke queue:work --queue=default,workflows,webhooks,ai,git` is running, or run `stoke git:sync`.".to_owned()
+        if queue_connection == "cloud" {
+            "Background Git sync is queued on Laravel Cloud Managed Queues — ensure your worker cluster or `stoke serve --worker` is draining the `git` queue, or run `stoke git:sync`.".to_owned()
+        } else {
+            "Background Git sync is queued — ensure `stoke serve --worker` or `stoke queue:work --queue=default,workflows,webhooks,mail,ai,git` is running, or run `stoke git:sync`.".to_owned()
+        }
     });
 
     GitWorkerHealth {
