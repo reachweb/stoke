@@ -151,6 +151,7 @@ import {
     resolveFieldTarget,
     rhfPathToTemplateFieldPath,
     type BlockQuickAction,
+    type PreviewReferencedEntry,
     type PreviewSelectionOrigin,
     type PreviewTarget,
     type ResolvedPreviewBlock,
@@ -903,9 +904,35 @@ function EntryEditorWorkspace(props: EntryEditorPayload) {
     );
 
     // Preview -> Editor click jump (`frame:br0qt008pt`, `frame:2w7gt43uej`).
+    const [previewRefreshTick, setPreviewRefreshTick] = React.useState(0);
+
+    const handleOpenPreviewReferencedEntry = React.useCallback(
+        (refEntry: PreviewReferencedEntry) => {
+            setSelectedPreviewTarget(null);
+            setPreviewSelectionOrigin(null);
+            openEntrySlideout({
+                title: `${refEntry.canEdit ? 'Edit' : 'View'} ${refEntry.blueprintTitle} · ${refEntry.title}`,
+                parentTitle: collection.title,
+                collection: refEntry.collection,
+                entryId: refEntry.id,
+                jsonUrl: refEntry.jsonUrl,
+                editUrl: refEntry.editUrl,
+                onSaved: (updated) => {
+                    setEntriesByRef((prev) => ({
+                        ...prev,
+                        [updated.id]: updated,
+                        [updated.slug]: updated,
+                    }));
+                    setPreviewRefreshTick((tick) => tick + 1);
+                },
+            });
+        },
+        [collection.title, openEntrySlideout],
+    );
+
     const handleSelectPreviewTarget = React.useCallback(
         (target: PreviewTarget | null) => {
-            if (!target) {
+            if (!target || target.kind === 'entry') {
                 setSelectedPreviewTarget(null);
                 setPreviewSelectionOrigin(null);
                 return;
@@ -2617,6 +2644,7 @@ function EntryEditorWorkspace(props: EntryEditorPayload) {
                             [updated.id]: updated,
                             [updated.slug]: updated,
                         }));
+                        setPreviewRefreshTick((tick) => tick + 1);
                     },
                 });
             },
@@ -3993,9 +4021,11 @@ function EntryEditorWorkspace(props: EntryEditorPayload) {
                                 }
                                 selectionOrigin={previewSelectionOrigin}
                                 onSelectTarget={handleSelectPreviewTarget}
+                                onSelectEntry={handleOpenPreviewReferencedEntry}
                                 onBlockAction={handlePreviewBlockAction}
                                 onMarkersAvailableChange={handleMarkersAvailableChange}
                                 onRequestCloseOverlayUi={() => setSplitDetailsOpen(false)}
+                                refreshTrigger={previewRefreshTick}
                                 readOnly={!canWrite || saving}
                                 onUriChange={setLivePreviewUri}
                             />

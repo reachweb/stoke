@@ -36,6 +36,7 @@ import {
 } from '@/lib/echo';
 import type {
     BlockQuickAction,
+    PreviewReferencedEntry,
     PreviewSelectionOrigin,
     PreviewTarget,
     ResolvedPreviewBlock,
@@ -80,6 +81,7 @@ export interface PreviewSessionState {
     warnings: PreviewWarningDto[];
     renderError?: PreviewRenderErrorDto | null;
     isUnsavedOverlay: boolean;
+    referencedEntries?: PreviewReferencedEntry[];
     updatedAt: string;
     lastGoodAt?: string | null;
 }
@@ -128,12 +130,16 @@ export interface LivePreviewPaneProps {
     onClickToEditChange?: (enabled: boolean) => void;
     /** Fired when the user clicks an annotated element (or clears selection) in the preview. */
     onSelectTarget?: (target: PreviewTarget | null) => void;
+    /** Fired when the user clicks through to an entry rendered from `collection()` / relations / `stoke_entry()`. */
+    onSelectEntry?: (entry: PreviewReferencedEntry) => void;
     /** Fired when the user invokes a block quick action (`↑`, `↓`, `EyeOff`) on a selected block pill. */
     onBlockAction?: (resolved: ResolvedPreviewBlock, action: BlockQuickAction) => void;
     /** Fired when marker detection changes (`true` when `>= 1` marker exists, `false` otherwise). */
     onMarkersAvailableChange?: (hasMarkers: boolean) => void;
     /** Fired when `Esc` is pressed inside the preview iframe. */
     onRequestCloseOverlayUi?: () => void;
+    /** Monotonic counter triggering an in-place re-render (e.g. after saving a slideout entry). */
+    refreshTrigger?: number;
     /** Disables block quick actions when the editor is read-only or saving. */
     readOnly?: boolean;
     className?: string;
@@ -275,9 +281,11 @@ export function LivePreviewPane({
     clickToEditEnabled,
     onClickToEditChange,
     onSelectTarget,
+    onSelectEntry,
     onBlockAction,
     onMarkersAvailableChange,
     onRequestCloseOverlayUi,
+    refreshTrigger = 0,
     readOnly = false,
     className,
 }: LivePreviewPaneProps) {
@@ -369,6 +377,7 @@ export function LivePreviewPane({
     const pushSeqRef = React.useRef<number>(0);
     const pushAbortRef = React.useRef<AbortController | null>(null);
     const htmlAbortRef = React.useRef<AbortController | null>(null);
+    const metaAbortRef = React.useRef<AbortController | null>(null);
     const sessionTokenRef = React.useRef<string | null>(null);
     const sessionPreviewUrlRef = React.useRef<string | null>(null);
     const mountedRef = React.useRef(true);
@@ -416,6 +425,8 @@ export function LivePreviewPane({
     );
 
     const lastPushedSignatureRef = React.useRef<string | null>(null);
+    const latestDraftSignatureRef = React.useRef(draftSignature);
+    latestDraftSignatureRef.current = draftSignature;
 
     React.useEffect(() => {
         mountedRef.current = true;
@@ -522,10 +533,12 @@ export function LivePreviewPane({
             if (!token) return;
 
             pushAbortRef.current?.abort();
+            metaAbortRef.current?.abort();
             const controller = new AbortController();
             pushAbortRef.current = controller;
             const seq = ++pushSeqRef.current;
             const draft = latestDraftRef.current;
+            lastPushedSignatureRef.current = latestDraftSignatureRef.current;
 
             setIsPushing(true);
             try {
@@ -715,6 +728,7 @@ export function LivePreviewPane({
             controller.abort();
             pushAbortRef.current?.abort();
             htmlAbortRef.current?.abort();
+            metaAbortRef.current?.abort();
             const tokenToRelease = sessionTokenRef.current;
             sessionTokenRef.current = null;
             if (tokenToRelease && typeof doFetch === 'function') {
@@ -744,6 +758,15 @@ export function LivePreviewPane({
 
         return () => window.clearTimeout(timer);
     }, [debounceMs, draftSignature, pushDraftToSession, sessionState?.token]);
+
+    // Trigger an immediate in-place refresh when external state changes (e.g. saving a slideout entry).
+    const lastRefreshTriggerRef = React.useRef(refreshTrigger);
+    React.useEffect(() => {
+        if (refreshTrigger === lastRefreshTriggerRef.current) return;
+        lastRefreshTriggerRef.current = refreshTrigger;
+        if (!sessionTokenRef.current) return;
+        void pushDraftToSession({ retry: false });
+    }, [pushDraftToSession, refreshTrigger]);
 
     // Subscribe to Reverb `private-cp.preview.{token}` for instant `.preview.updated` events.
     React.useEffect(() => {
@@ -787,6 +810,7 @@ export function LivePreviewPane({
                 return;
             }
 
+            const isNewerVersion = payload.version > lastKnownVersionRef.current;
             lastKnownVersionRef.current = payload.version;
             setSessionState((prev) =>
                 prev && payload.version >= prev.version
@@ -804,6 +828,33 @@ export function LivePreviewPane({
                     : prev,
             );
             void applyHtmlVersion(previewUrl, payload.version);
+
+            // When a newer version arrives via Reverb (e.g. from another tab or external update),
+            // sync JSON metadata so `referencedEntries` stays aligned with the morphed HTML.
+            if (isNewerVersion) {
+                metaAbortRef.current?.abort();
+                const metaController = new AbortController();
+                metaAbortRef.current = metaController;
+                void doFetch(`${previewUrl}?format=json`, {
+                    method: 'GET',
+                    credentials: 'same-origin',
+                    headers: { Accept: 'application/json', 'X-Requested-With': 'XMLHttpRequest' },
+                    signal: metaController.signal,
+                })
+                    .then((r) => (r.ok ? (r.json() as Promise<PreviewSessionState>) : null))
+                    .then((meta) => {
+                        if (
+                            meta &&
+                            mountedRef.current &&
+                            !metaController.signal.aborted &&
+                            meta.version >= lastKnownVersionRef.current
+                        ) {
+                            lastKnownVersionRef.current = meta.version;
+                            setSessionState(meta);
+                        }
+                    })
+                    .catch(() => {});
+            }
         };
 
         privateChannel.listen(STOKE_EVENTS.PREVIEW_UPDATED, handleUpdated);
@@ -1326,10 +1377,12 @@ export function LivePreviewPane({
                                     morphRevision={morphRevision}
                                     blueprint={blueprintDef}
                                     data={data}
+                                    referencedEntries={sessionState?.referencedEntries ?? []}
                                     selectedTarget={selectedTarget}
                                     selectionOrigin={selectionOrigin}
                                     readOnly={readOnly}
                                     onSelectTarget={onSelectTarget}
+                                    onSelectEntry={onSelectEntry}
                                     onBlockAction={onBlockAction}
                                     onMarkersCountChange={handleMarkersCountChange}
                                     onRequestCloseOverlayUi={onRequestCloseOverlayUi}

@@ -13,7 +13,7 @@ Toggle Split Preview in the Entry Editor with `Cmd+Shift+P` / `Ctrl+Shift+P` or 
 
 ## 2. Instrumenting templates for Click-to-Edit
 
-Click-to-Edit uses two preview-only MiniJinja helpers plus automatic block instrumentation. Markers emit only when `RenderScope.visual_edit_markers` is `true` (on in authenticated CP Live Preview; `false` on public SSR, `stoke build --static`, `stoke validate`, and MCP `render_route_preview`).
+Click-to-Edit uses three preview-only MiniJinja helpers (`stoke_field`, `stoke_block`, and `stoke_entry`), automatic block instrumentation in `render_blocks()`, and automatic click-through on links to entries returned by `collection()`, `entry_by_id()`, `entries` relation fields, or entry `link` fields. Markers emit only when `RenderScope.visual_edit_markers` is `true` (on in authenticated CP Live Preview; `false` on public SSR, `stoke build --static`, `stoke validate`, and MCP `render_route_preview`).
 
 ### Field markers: `{{ stoke_field(path, label=none) }}`
 
@@ -76,6 +76,23 @@ For custom block loops outside `render_blocks()`, or to pin the overlay onto a s
 
 If a partial's root tag already has `data-stoke-block`, `render_blocks()` skips adding a duplicate.
 
+### Entry markers & `collection()` click-through: `{{ stoke_entry(item, label=none) }}`
+
+When a page renders entries from other collections (via `collection()`, `entry_by_id()`, `entries` relation fields, or entry `link` fields), Live Preview automatically lets editors hover and click `<a href="{{ item.uri }}">` links to open that entry in a Control Panel Slideout Drawer (and refreshes the preview in place on save).
+
+To make an entire card clickable — or to enable click-through on entries from unrouted collections — add `{{ stoke_entry(item) }}` to the card's opening tag:
+
+```jinja
+{% for post in collection('articles', sort='published_at:desc', limit=3) %}
+  <article {{ stoke_entry(post) }}>
+    <h3><a href="{{ post.uri }}">{{ post.title }}</a></h3>
+  </article>
+{% endfor %}
+```
+
+- **Public SSR / static export / MCP preview:** emits nothing (`<article>...</article>`).
+- **CP Live Preview:** emits `data-stoke-entry="<id>" data-stoke-entry-collection="<collection>"` (plus optional HTML-escaped `data-stoke-label`) and verifies collection view permissions server-side before enabling click-through.
+
 ## 3. Editor and preview interactions
 
 | Interaction | Behavior |
@@ -87,8 +104,9 @@ If a partial's root tag already has `data-stoke-block`, `render_blocks()` skips 
 | **Click a Replicator or Aesop block** | Expands the block card if collapsed, switches tabs or opens `Details` if it lives in a sidebar section, focuses its primary input with a 3px coral left edge, and shows inline **Block Quick Actions** (`↑` Move up, `↓` Move down, `EyeOff` Hide) in the dark Ink preview pill. |
 | **Block Quick Actions (`↑`, `↓`, `EyeOff`)** | Reorder or disable (`enabled: false`) Replicator blocks (form state) and Aesop inline sets (ProseMirror transactions), feeding straight into the 150ms debounced preview update. |
 | **Editor -> Preview focus sync** | Focusing a field or block card in the editor or `Details` sheet highlights the matching target in the preview and scrolls it into view if off-screen. |
-| **Links inside preview** | While Click-to-Edit is on, plain clicks on `<a href>` links (annotated or not) are intercepted so you don't navigate away from `/cp/preview/{token}`. Hold `Cmd+Click` / `Ctrl+Click` or turn Click-to-Edit off to follow links. |
-| **Uninstrumented template notice** | If a rendered preview has no `[data-stoke-field]` or `[data-stoke-block]` markers while Click-to-Edit is on, a dismissible grey strip appears under the toolbar with a **Copy helper** button (`{{ stoke_field('title') }}`). It clears once markers appear or on reload. |
+| **Click an entry from `collection()` / `stoke_entry()`** | Opens the target entry directly in a stacked `SlideoutDrawer` (with full Blueprint fields, source path, and an **Open in full editor** button) and refreshes the Live Preview via `Idiomorph` when saved. Only entries in collections the current user can view are exposed. |
+| **Links inside preview** | While Click-to-Edit is on, `<a href>` links pointing to entries rendered by `collection()`, `entry_by_id()`, `entries` relations, or entry `link` fields click through to edit that entry (outside `<nav>` and `[data-stoke-field]`). Other `<a href>` links are intercepted so you don't navigate away from `/cp/preview/{token}`. Hold `Cmd+Click` / `Ctrl+Click` or turn Click-to-Edit off to follow links. |
+| **Uninstrumented template notice** | If a rendered preview has no `[data-stoke-field]`, `[data-stoke-block]`, or clickable `collection()`/`[data-stoke-entry]` targets while Click-to-Edit is on, a dismissible grey strip appears under the toolbar with a **Copy helper** button (`{{ stoke_field('title') }}`). It clears once markers appear or on reload. |
 
 ## 4. Security and architecture
 

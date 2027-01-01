@@ -354,13 +354,13 @@ pub async fn list_collection_entries(
     }
 
     let paginated = query.paginate(page, per_page);
-    let augmenter = Augmenter::new(&graph);
+    let augmenter = Augmenter::new(&graph).with_published_as_of(now);
     let data: Vec<PublicEntry> = paginated
         .items
         .iter()
         .filter(|entry| is_entry_publicly_visible(entry, now))
         .map(|entry| {
-            let augmented = augmenter.augment(entry);
+            let augmented = augmenter.augment_for_site(entry, &site);
             PublicEntry::from_augmented(&augmented, &graph, now)
         })
         .collect();
@@ -432,7 +432,9 @@ pub async fn show_collection_entry(
         );
     }
 
-    let augmented = Augmenter::new(&graph).augment(entry);
+    let augmented = Augmenter::new(&graph)
+        .with_published_as_of(now)
+        .augment_for_site(entry, &site);
     let public_entry = PublicEntry::from_augmented(&augmented, &graph, now);
 
     api_json_response(
@@ -509,7 +511,7 @@ pub async fn show_global(
             format!("Global set '{handle}' was not found."),
         );
     }
-    let values = augment_global_values(&effective_global, &graph, now);
+    let values = augment_global_values(&effective_global, &site, &graph, now);
 
     api_json_response(
         StatusCode::OK,
@@ -555,7 +557,7 @@ pub async fn show_nav(
         );
     };
 
-    let items = filter_nav_nodes(&nav.tree, &graph, now);
+    let items = filter_nav_nodes(&nav.tree, &site, &graph, now);
 
     api_json_response(
         StatusCode::OK,
@@ -941,6 +943,7 @@ fn api_json_response(status: StatusCode, payload: Value) -> Response {
 
 fn augment_global_values(
     global: &GlobalSet,
+    target_site: &str,
     graph: &ContentGraph,
     now: DateTime<Utc>,
 ) -> IndexMap<String, Value> {
@@ -968,7 +971,9 @@ fn augment_global_values(
         content_hash: String::new(),
     };
 
-    let augmented = Augmenter::new(graph).augment(&synthetic);
+    let augmented = Augmenter::new(graph)
+        .with_published_as_of(now)
+        .augment_for_site(&synthetic, target_site);
     let mut out = IndexMap::with_capacity(augmented.fields.len());
     for (key, val) in &augmented.fields {
         let projected = sanitize_augmented_value(val, graph, now).unwrap_or(Value::Null);
@@ -1101,24 +1106,34 @@ fn sanitize_field_value(val: &FieldValue) -> Value {
 
 fn filter_nav_nodes(
     nodes: &[NavNode],
+    target_site: &str,
     graph: &ContentGraph,
     now: DateTime<Utc>,
 ) -> Vec<PublicNavItem> {
     let mut out = Vec::with_capacity(nodes.len());
     for node in nodes {
+        let mut resolved_entry_id = node.entry_id.clone();
         let resolved_url = if let Some(eid) = node.entry_id.as_deref().filter(|s| !s.is_empty()) {
-            let Some(entry) = graph.entry(eid) else {
+            let Some(raw_entry) = graph.entry(eid) else {
                 continue;
             };
-            if !is_entry_publicly_visible(entry, now) {
+            let entry = graph.resolve_entry_for_site_matching(
+                raw_entry,
+                target_site,
+                |cand| is_entry_publicly_visible(cand, now),
+            );
+            if !is_entry_publicly_visible(&entry, now) {
                 continue;
             }
-            node.url.clone().or_else(|| graph.public_entry_uri(entry))
+            resolved_entry_id = Some(entry.id.clone());
+            node.url
+                .clone()
+                .or_else(|| graph.public_nav_entry_uri(&entry, target_site))
         } else {
             node.url.clone()
         };
 
-        let children = filter_nav_nodes(&node.children, graph, now);
+        let children = filter_nav_nodes(&node.children, target_site, graph, now);
         let data = node
             .data
             .iter()
@@ -1130,7 +1145,7 @@ fn filter_nav_nodes(
             title: node.title.clone(),
             url: resolved_url,
             target: node.target.clone(),
-            entry_id: node.entry_id.clone(),
+            entry_id: resolved_entry_id,
             data,
             children,
         });

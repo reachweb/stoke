@@ -57,6 +57,27 @@ pub struct PreviewRenderError {
     pub occurred_at: String,
 }
 
+/// Server-verified metadata for another entry referenced during a Live Preview render
+/// (via `collection()`, `entry_by_id()`, `entries` relations, or `stoke_entry()`), enabling
+/// click-through editing in a Control Panel `SlideoutDrawer`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PreviewReferencedEntry {
+    pub id: String,
+    pub collection: String,
+    pub collection_title: String,
+    pub blueprint_title: String,
+    pub title: String,
+    pub site: String,
+    pub status: String,
+    pub uri: Option<String>,
+    pub local_uri: Option<String>,
+    pub public_url: Option<String>,
+    pub edit_url: String,
+    pub json_url: String,
+    pub can_edit: bool,
+}
+
 /// Immutable snapshot of a single Live Preview session's latest render state.
 #[derive(Debug, Clone)]
 pub struct PreviewSnapshot {
@@ -92,6 +113,10 @@ pub struct PreviewSnapshot {
     pub render_error: Option<PreviewRenderError>,
     /// Whether the transient draft differs from the persisted on-disk entry.
     pub is_unsaved_overlay: bool,
+    /// RBAC-filtered entries referenced during the latest successful render (`collection()`,
+    /// `entry_by_id()`, `entries` relations, `stoke_entry()`). Preserved alongside `html` on
+    /// subsequent render errors.
+    pub referenced_entries: Vec<PreviewReferencedEntry>,
     /// UTC timestamp of the latest render attempt.
     pub updated_at: DateTime<Utc>,
     /// Sliding UTC expiration timestamp.
@@ -138,6 +163,7 @@ pub struct RecordPreviewSuccess {
     pub layout_signature: String,
     pub warnings: Vec<PreviewWarning>,
     pub is_unsaved_overlay: bool,
+    pub referenced_entries: Vec<PreviewReferencedEntry>,
     pub ttl: Duration,
 }
 
@@ -249,6 +275,7 @@ impl PreviewStore {
             warnings: input.warnings,
             render_error: None,
             is_unsaved_overlay: input.is_unsaved_overlay,
+            referenced_entries: input.referenced_entries,
             updated_at: now,
             expires_at: now + input.ttl,
         };
@@ -274,6 +301,9 @@ impl PreviewStore {
         let prev_layout_sig = existing
             .map(|prev| prev.layout_signature.clone())
             .unwrap_or_default();
+        let prev_referenced = existing
+            .map(|prev| prev.referenced_entries.clone())
+            .unwrap_or_default();
 
         let snapshot = PreviewSnapshot {
             token_id: input.token_id.clone(),
@@ -292,6 +322,7 @@ impl PreviewStore {
             warnings: input.warnings,
             render_error: Some(input.render_error),
             is_unsaved_overlay: input.is_unsaved_overlay,
+            referenced_entries: prev_referenced,
             updated_at: now,
             expires_at: now + input.ttl,
         };
@@ -477,6 +508,7 @@ mod tests {
                 layout_signature: "sig-a".to_owned(),
                 warnings: Vec::new(),
                 is_unsaved_overlay: true,
+                referenced_entries: Vec::new(),
                 ttl: DEFAULT_PREVIEW_TTL,
             },
             now,
@@ -538,6 +570,7 @@ mod tests {
                 layout_signature: "sig".to_owned(),
                 warnings: Vec::new(),
                 is_unsaved_overlay: true,
+                referenced_entries: Vec::new(),
                 ttl: Duration::minutes(5),
             },
             now,
@@ -581,6 +614,7 @@ mod tests {
                     layout_signature: "sig".to_owned(),
                     warnings: Vec::new(),
                     is_unsaved_overlay: true,
+                    referenced_entries: Vec::new(),
                     ttl: Duration::seconds(ttl_secs),
                 },
                 now,

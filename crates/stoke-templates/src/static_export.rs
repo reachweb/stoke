@@ -1607,9 +1607,11 @@ fn render_matched_route_html(
     let cascade_req = CascadeRequest::from_uri(host, uri);
     let augmenter = Augmenter::new(graph);
     let lazy_entry = match route_match {
-        RouteMatch::Entry { entry, .. } => {
-            Some(Arc::new(LazyEntry::new(Arc::clone(graph), Arc::clone(entry))))
-        }
+        RouteMatch::Entry { site, entry, .. } => Some(Arc::new(LazyEntry::with_site(
+            Arc::clone(graph),
+            Arc::clone(entry),
+            &site.handle,
+        ))),
         _ => None,
     };
 

@@ -1463,7 +1463,7 @@ fn render_home_template(has_agency: bool) -> String {
     <h2 id="featured-work" class="text-2xl font-semibold tracking-tight text-ink">Featured Work</h2>
     <div class="grid gap-4">
       {% for project in projects %}
-        <article class="rounded-xl border border-line bg-surface p-6 shadow-xs">
+        <article class="rounded-xl border border-line bg-surface p-6 shadow-xs" {{ stoke_entry(project) }}>
           <h3 class="text-lg font-semibold tracking-tight"><a class="no-underline hover:underline" href="{{ project.uri }}">{{ project.title }}</a></h3>
           <p class="mt-2 text-sm text-muted mb-0">{{ project.summary }}</p>
         </article>
@@ -1493,7 +1493,7 @@ fn render_home_template(has_agency: bool) -> String {
     <h2 id="latest-articles" class="text-2xl font-semibold tracking-tight text-ink">Latest Articles</h2>
     <div class="grid gap-4">
       {{% for post in recent %}}
-        <article class="rounded-xl border border-line bg-surface p-6 shadow-xs">
+        <article class="rounded-xl border border-line bg-surface p-6 shadow-xs" {{{{ stoke_entry(post) }}}}>
           <h3 class="text-lg font-semibold tracking-tight"><a class="no-underline hover:underline" href="{{{{ post.uri }}}}">{{{{ post.title | widont }}}}</a></h3>
           {{% if post.excerpt %}}<p class="mt-2 text-sm text-muted mb-0">{{{{ post.excerpt }}}}</p>{{% endif %}}
         </article>

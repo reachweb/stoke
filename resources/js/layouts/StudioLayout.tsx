@@ -103,20 +103,22 @@ const RAIL_COLLAPSED_KEY = 'stoke-rail-collapsed';
 
 /**
  * Expanded state of a rail submenu: open while its section is active, otherwise as last left
- * (persisted in `localStorage`).
+ * (persisted in `localStorage`, falling back to `defaultExpanded` when unset).
  */
 function useRailSubmenuState(
     storageKey: string,
     sectionActive: boolean,
     activeHandle?: string,
+    defaultExpanded = false,
 ): readonly [boolean, () => void] {
     const [expanded, setExpanded] = React.useState<boolean>(() => {
         if (sectionActive) return true;
-        if (typeof window === 'undefined') return false;
+        if (typeof window === 'undefined') return defaultExpanded;
         try {
-            return window.localStorage.getItem(storageKey) === 'true';
+            const stored = window.localStorage.getItem(storageKey);
+            return stored === null ? defaultExpanded : stored === 'true';
         } catch {
-            return false;
+            return defaultExpanded;
         }
     });
 
@@ -283,6 +285,7 @@ export function StudioLayout({
         'stoke-collections-submenu-open',
         activeSection === 'collections',
         activeCollectionHandle,
+        true,
     );
     const [taxonomiesExpanded, toggleTaxonomiesExpanded] = useRailSubmenuState(
         'stoke-taxonomies-submenu-open',

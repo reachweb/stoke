@@ -40,22 +40,22 @@ use stoke_core::schema::{
 use stoke_core::store::{ContentGraph, normalize_uri};
 use stoke_core::validation::ValidationContext;
 use stoke_templates::{
-    CascadeRequest, DataCascade, LazyCascadeContext, LazyEntry, RenderScope, RouteMatch,
-    TemplateError, entry_template_candidates_in_graph,
+    CascadeRequest, DataCascade, LazyCascadeContext, LazyEntry, PreviewEntryCollector, RenderScope,
+    RouteMatch, TemplateError, entry_template_candidates_in_graph,
 };
 
 use crate::compat::inertia::{FieldError, to_invalid_input};
 use crate::events::PreviewUpdated;
 use crate::http::handlers::cp::entries::{
     json_map_to_field_values, json_no_store, load_user_roles, not_found_response, parse_query_map,
-    resolve_site, roles_allow_any, wants_json_api,
+    resolve_site, roles_allow_any, roles_allow_permission, wants_json_api,
 };
 use crate::http::handlers::cp::shared::extract_site_domain;
 use crate::http::middleware::security_headers::read_vite_hmr_origins;
-use crate::models::User;
+use crate::models::{Role, User};
 use crate::services::preview_store::{
-    DEFAULT_PREVIEW_TTL, PreviewRenderError, PreviewSnapshot, PreviewWarning, RecordPreviewError,
-    RecordPreviewSuccess, compute_layout_signature,
+    DEFAULT_PREVIEW_TTL, PreviewReferencedEntry, PreviewRenderError, PreviewSnapshot,
+    PreviewWarning, RecordPreviewError, RecordPreviewSuccess, compute_layout_signature,
 };
 use crate::state::{AppState, hash_preview_session_id, is_valid_preview_channel_token};
 
@@ -69,6 +69,11 @@ const PREVIEW_ACCESS_PERMISSIONS: &[&str] = &[
     "entries.create",
     "entries.publish",
 ];
+
+/// Collection permissions matching `entries::edit` (`GET /cp/collections/{handle}/entries/{id}`),
+/// used to authorize click-through entry metadata in Live Preview `referencedEntries`.
+const REFERENCED_ENTRY_READ_PERMISSIONS: &[&str] =
+    &["entries.view", "entries.edit", "entries.publish"];
 
 /// Strict CSP applied to `GET /cp/preview/{token}` HTML responses (`R5.1 §1.5`).
 ///
@@ -206,6 +211,7 @@ pub struct PreviewSessionResponseDto {
     pub warnings: Vec<PreviewWarning>,
     pub render_error: Option<PreviewRenderError>,
     pub is_unsaved_overlay: bool,
+    pub referenced_entries: Vec<PreviewReferencedEntry>,
     pub updated_at: String,
     pub last_good_at: Option<String>,
 }
@@ -230,6 +236,7 @@ impl PreviewSessionResponseDto {
             warnings: snap.warnings.clone(),
             render_error: snap.render_error.clone(),
             is_unsaved_overlay: snap.is_unsaved_overlay,
+            referenced_entries: snap.referenced_entries.clone(),
             updated_at: snap.updated_at.to_rfc3339(),
             last_good_at: snap.last_good_at.map(|dt| dt.to_rfc3339()),
         }
@@ -350,8 +357,10 @@ pub async fn create_session(
         &base_graph,
         RenderSnapshotArgs {
             token_id: &token_id,
-            owner_user_id: user.id,
+            owner_user: &user,
+            owner_roles: &roles,
             owner_session_hash: session_hash,
+            cp_prefix,
             collection: &collection_handle,
             entry_id: existing_entry.as_ref().map(|e| e.id.clone()),
             site: &site,
@@ -532,8 +541,10 @@ pub async fn render_draft(
         &base_graph,
         RenderSnapshotArgs {
             token_id: &token,
-            owner_user_id: user.id,
+            owner_user: &user,
+            owner_roles: &roles,
             owner_session_hash: updated_overlay.owner_session_hash,
+            cp_prefix,
             collection: &collection_handle,
             entry_id: existing_entry.as_ref().map(|e| e.id.clone()),
             site: &site,
@@ -548,7 +559,8 @@ pub async fn render_draft(
     // Broadcast compact metadata immediately over `private-cp.preview.{token}` (never embed HTML).
     broadcast_preview_updated(&snapshot).await;
 
-    let dto = PreviewSessionResponseDto::from_snapshot(&snapshot, cp_prefix);
+    let mut dto = PreviewSessionResponseDto::from_snapshot(&snapshot, cp_prefix);
+    filter_referenced_entries_for_user(&mut dto.referenced_entries, &user, &roles);
     Ok(json_no_store(StatusCode::OK, dto))
 }
 
@@ -618,7 +630,8 @@ pub async fn show(
         || wants_json_api(&request);
 
     if wants_json {
-        let dto = PreviewSessionResponseDto::from_snapshot(&snapshot, cp_prefix);
+        let mut dto = PreviewSessionResponseDto::from_snapshot(&snapshot, cp_prefix);
+        filter_referenced_entries_for_user(&mut dto.referenced_entries, &user, &roles);
         return Ok(json_no_store(StatusCode::OK, dto));
     }
 
@@ -723,8 +736,10 @@ struct DraftBuildInput<'a> {
 
 struct RenderSnapshotArgs<'a> {
     token_id: &'a str,
-    owner_user_id: i64,
+    owner_user: &'a User,
+    owner_roles: &'a [Role],
     owner_session_hash: Option<[u8; 32]>,
+    cp_prefix: &'a str,
     collection: &'a str,
     entry_id: Option<String>,
     site: &'a str,
@@ -1040,7 +1055,7 @@ async fn render_and_store_snapshot(
             return state.live_preview_store.record_error(
                 RecordPreviewError {
                     token_id: args.token_id.to_owned(),
-                    owner_user_id: args.owner_user_id,
+                    owner_user_id: args.owner_user.id,
                     owner_session_hash: args.owner_session_hash,
                     collection: collection_handle,
                     entry_id: args.entry_id,
@@ -1103,7 +1118,7 @@ async fn render_and_store_snapshot(
         return state.live_preview_store.record_error(
             RecordPreviewError {
                 token_id: args.token_id.to_owned(),
-                owner_user_id: args.owner_user_id,
+                owner_user_id: args.owner_user.id,
                 owner_session_hash: args.owner_session_hash,
                 collection: collection_handle,
                 entry_id: args.entry_id,
@@ -1141,9 +1156,10 @@ async fn render_and_store_snapshot(
     let cascade_req = CascadeRequest::from_uri(&host, &public_uri);
 
     let augmenter = Augmenter::new(&overlaid_graph);
-    let lazy_entry = Arc::new(LazyEntry::new(
+    let lazy_entry = Arc::new(LazyEntry::with_site(
         Arc::clone(&overlaid_graph),
         Arc::clone(&overlaid_entry),
+        &site_cfg.handle,
     ));
     let cascade = DataCascade::assemble_lazy_base_with_options(
         &augmenter,
@@ -1161,6 +1177,9 @@ async fn render_and_store_snapshot(
     base_vars.insert("is_preview".to_owned(), MiniJinjaValue::from(true));
     base_vars.insert("seo_noindex".to_owned(), MiniJinjaValue::from(true));
 
+    let referenced_collector = Arc::new(PreviewEntryCollector::with_excluded_entry(
+        &overlaid_entry.id,
+    ));
     let ctx = LazyCascadeContext::new(base_vars, Some(lazy_entry));
     let scope = RenderScope::new(
         Arc::clone(&overlaid_graph),
@@ -1169,6 +1188,7 @@ async fn render_and_store_snapshot(
     )
     .with_include_drafts(true)
     .with_visual_edit_markers(true)
+    .with_referenced_entries_collector(Arc::clone(&referenced_collector))
     .with_now(args.now);
 
     match state
@@ -1178,10 +1198,19 @@ async fn render_and_store_snapshot(
         Ok(html) => {
             let render_us = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
             let layout_signature = compute_layout_signature(&template_name, &html);
+            let collected_ids = referenced_collector.snapshot_ids();
+            let referenced_entries = build_preview_referenced_entries(
+                &overlaid_graph,
+                &collected_ids,
+                &overlaid_entry.id,
+                args.owner_user,
+                args.owner_roles,
+                args.cp_prefix,
+            );
             state.live_preview_store.record_success(
                 RecordPreviewSuccess {
                     token_id: args.token_id.to_owned(),
-                    owner_user_id: args.owner_user_id,
+                    owner_user_id: args.owner_user.id,
                     owner_session_hash: args.owner_session_hash,
                     collection: collection_handle,
                     entry_id: args.entry_id,
@@ -1192,6 +1221,7 @@ async fn render_and_store_snapshot(
                     layout_signature,
                     warnings: args.warnings,
                     is_unsaved_overlay: args.is_unsaved_overlay,
+                    referenced_entries,
                     ttl: DEFAULT_PREVIEW_TTL,
                 },
                 args.now,
@@ -1203,7 +1233,7 @@ async fn render_and_store_snapshot(
             state.live_preview_store.record_error(
                 RecordPreviewError {
                     token_id: args.token_id.to_owned(),
-                    owner_user_id: args.owner_user_id,
+                    owner_user_id: args.owner_user.id,
                     owner_session_hash: args.owner_session_hash,
                     collection: collection_handle,
                     entry_id: args.entry_id,
@@ -1219,6 +1249,106 @@ async fn render_and_store_snapshot(
             )
         }
     }
+}
+
+fn filter_referenced_entries_for_user(
+    entries: &mut Vec<PreviewReferencedEntry>,
+    user: &User,
+    roles: &[Role],
+) {
+    entries.retain(|entry| {
+        roles_allow_any(
+            user,
+            roles,
+            REFERENCED_ENTRY_READ_PERMISSIONS,
+            Some(&entry.collection),
+        )
+    });
+    for entry in entries {
+        entry.can_edit = roles_allow_permission(
+            user,
+            roles,
+            "entries.edit",
+            Some(&entry.collection),
+        );
+    }
+}
+
+fn build_preview_referenced_entries(
+    graph: &ContentGraph,
+    collected_ids: &[String],
+    current_entry_id: &str,
+    user: &User,
+    roles: &[Role],
+    cp_prefix: &str,
+) -> Vec<PreviewReferencedEntry> {
+    let mut out = Vec::with_capacity(collected_ids.len());
+    for entry_id in collected_ids {
+        if entry_id == current_entry_id {
+            continue;
+        }
+        let Some(ref_entry) = graph.entry(entry_id) else {
+            continue;
+        };
+        if !roles_allow_any(
+            user,
+            roles,
+            REFERENCED_ENTRY_READ_PERMISSIONS,
+            Some(&ref_entry.collection),
+        ) {
+            continue;
+        }
+        let can_edit = roles_allow_permission(
+            user,
+            roles,
+            "entries.edit",
+            Some(&ref_entry.collection),
+        );
+        let collection_title = graph
+            .collections
+            .get(&ref_entry.collection)
+            .map_or_else(|| ref_entry.collection.clone(), |c| c.title.clone());
+        let blueprint_title = graph
+            .blueprint_for_entry(ref_entry)
+            .map_or_else(|| ref_entry.blueprint.clone(), |bp| bp.title.clone());
+        let title = match graph.resolve_entry_field(ref_entry, "title") {
+            FieldValue::String(s) if !s.trim().is_empty() => s.trim().to_owned(),
+            _ => match graph.resolve_entry_field(ref_entry, "name") {
+                FieldValue::String(s) if !s.trim().is_empty() => s.trim().to_owned(),
+                _ => ref_entry.slug.clone(),
+            },
+        };
+        let uri = graph.public_entry_uri(ref_entry);
+        let public_url = uri.as_deref().and_then(|public_path| {
+            let site_url = graph
+                .config
+                .site(&ref_entry.site)
+                .or_else(|| graph.config.default_site())
+                .map(|s| s.url.trim().trim_end_matches('/'))
+                .filter(|s| !s.is_empty())?;
+            Some(format!("{site_url}{public_path}"))
+        });
+        let edit_url = format!(
+            "{cp_prefix}/collections/{}/entries/{}",
+            ref_entry.collection, ref_entry.id
+        );
+        out.push(PreviewReferencedEntry {
+            id: ref_entry.id.clone(),
+            collection: ref_entry.collection.clone(),
+            collection_title,
+            blueprint_title,
+            title,
+            site: ref_entry.site.clone(),
+            status: ref_entry.status.as_str().to_owned(),
+            uri,
+            local_uri: ref_entry.uri.clone(),
+            public_url,
+            json_url: edit_url.clone(),
+            edit_url,
+            can_edit,
+        });
+    }
+    out
 }
 
 fn prepend_site_prefix(url_prefix: &str, local_uri: &str) -> String {

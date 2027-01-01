@@ -216,6 +216,9 @@ pub struct Augmenter<'a> {
     pub graph: &'a ContentGraph,
     /// Maximum recursive entry-relation expansion depth (defaults to [`DEFAULT_MAX_AUGMENT_DEPTH`]).
     pub max_depth: usize,
+    /// Optional publication visibility cutoff used when resolving localized related entries so
+    /// public renders skip draft/future translations and fall back cleanly to published origins.
+    published_as_of: Option<DateTime<Utc>>,
 }
 
 impl<'a> Augmenter<'a> {
@@ -225,6 +228,7 @@ impl<'a> Augmenter<'a> {
         Self {
             graph,
             max_depth: DEFAULT_MAX_AUGMENT_DEPTH,
+            published_as_of: None,
         }
     }
 
@@ -235,11 +239,27 @@ impl<'a> Augmenter<'a> {
         self
     }
 
+    /// Restricts localized relation resolution to published entries with `published_at <= now`,
+    /// falling back to the original referenced entry when no visible translation exists.
+    #[must_use]
+    pub const fn with_published_as_of(mut self, now: DateTime<Utc>) -> Self {
+        self.published_as_of = Some(now);
+        self
+    }
+
     /// Augments `entry` starting at depth `0` with a fresh cycle-tracking stack.
     #[must_use]
     pub fn augment(&self, entry: &Entry) -> AugmentedEntry {
+        self.augment_for_site(entry, &entry.site)
+    }
+
+    /// Augments `entry` starting at depth `0`, resolving related entries, terms, links, and
+    /// localized asset alt text for `target_site` (falling back along its site chain and then
+    /// to original referenced entries).
+    #[must_use]
+    pub fn augment_for_site(&self, entry: &Entry, target_site: &str) -> AugmentedEntry {
         let mut visited = HashSet::new();
-        self.augment_entry(entry, 0, &mut visited)
+        self.augment_entry_for_site(entry, target_site, 0, &mut visited)
     }
 
     /// Augments `entry` at recursion `depth` using `visited` as the active recursion stack.
@@ -255,6 +275,16 @@ impl<'a> Augmenter<'a> {
         depth: usize,
         visited: &mut HashSet<String>,
     ) -> AugmentedEntry {
+        self.augment_entry_for_site(entry, &entry.site, depth, visited)
+    }
+
+    fn augment_entry_for_site(
+        &self,
+        entry: &Entry,
+        target_site: &str,
+        depth: usize,
+        visited: &mut HashSet<String>,
+    ) -> AugmentedEntry {
         let inserted = visited.insert(entry.id.clone());
 
         let mut fields = IndexMap::new();
@@ -267,8 +297,13 @@ impl<'a> Augmenter<'a> {
                 let handle = rf.field.handle.clone();
                 declared_handles.insert(handle.clone());
                 let raw_val = self.graph.resolve_entry_field(entry, &handle);
-                let augmented =
-                    self.augment_field_value(&raw_val, Some(&rf.field), &entry.site, depth, visited);
+                let augmented = self.augment_field_value(
+                    &raw_val,
+                    Some(&rf.field),
+                    target_site,
+                    depth,
+                    visited,
+                );
                 fields.insert(handle, augmented);
             }
         }
@@ -278,7 +313,7 @@ impl<'a> Augmenter<'a> {
             if !declared_handles.contains(key) {
                 let raw_val = self.graph.resolve_entry_field(entry, key);
                 let augmented =
-                    self.augment_field_value(&raw_val, None, &entry.site, depth, visited);
+                    self.augment_field_value(&raw_val, None, target_site, depth, visited);
                 fields.insert(key.clone(), augmented);
             }
         }
@@ -751,7 +786,20 @@ impl<'a> Augmenter<'a> {
             return AugmentedValue::EntrySummary(self.entry_summary(&target, true));
         }
 
-        AugmentedValue::Entry(Box::new(self.augment_entry(&target, depth + 1, visited)))
+        AugmentedValue::Entry(Box::new(self.augment_entry_for_site(
+            &target,
+            site,
+            depth + 1,
+            visited,
+        )))
+    }
+
+    fn is_entry_acceptable(&self, candidate: &Entry) -> bool {
+        let Some(now) = self.published_as_of else {
+            return true;
+        };
+        candidate.status == EntryStatus::Published
+            && candidate.published_at.is_none_or(|dt| dt <= now)
     }
 
     fn resolve_related_entry(
@@ -760,40 +808,10 @@ impl<'a> Augmenter<'a> {
         allowed_collections: &[String],
         site: &str,
     ) -> Option<Arc<Entry>> {
-        if id_or_slug.trim().is_empty() {
-            return None;
-        }
-
-        if let Some(entry) = self.graph.entry(id_or_slug)
-            && (allowed_collections.is_empty()
-                || allowed_collections.iter().any(|c| c == &entry.collection))
-        {
-            return Some(Arc::clone(entry));
-        }
-
-        let site_chain = self.graph.resolve_site_fallback_chain(site);
-        for candidate_site in &site_chain {
-            if !allowed_collections.is_empty() {
-                for col in allowed_collections {
-                    if let Some(entry) = self.graph.entry_by_slug(col, candidate_site, id_or_slug) {
-                        return Some(Arc::clone(entry));
-                    }
-                }
-            } else {
-                let mut matches: Vec<&Arc<Entry>> = self
-                    .graph
-                    .entries_by_id
-                    .values()
-                    .filter(|e| &e.site == candidate_site && e.slug == id_or_slug)
-                    .collect();
-                matches.sort_by(|a, b| a.id.cmp(&b.id));
-                if let Some(found) = matches.into_iter().next() {
-                    return Some(Arc::clone(found));
-                }
-            }
-        }
-
-        None
+        self.graph
+            .resolve_entry_reference_matching(id_or_slug, allowed_collections, site, |cand| {
+                self.is_entry_acceptable(cand)
+            })
     }
 
     fn augment_terms_value(
@@ -908,12 +926,19 @@ impl<'a> Augmenter<'a> {
             _ => None,
         };
 
+        let mut resolved_entry_id = entry_id;
         let url = match kind.as_str() {
-            "entry" => entry_id
-                .as_deref()
-                .and_then(|ref_id| self.resolve_related_entry(ref_id, allowed_collections, site))
-                .and_then(|target| self.graph.public_entry_uri(&target))
-                .or(explicit_url),
+            "entry" => {
+                if let Some(target) = resolved_entry_id
+                    .as_deref()
+                    .and_then(|ref_id| self.resolve_related_entry(ref_id, allowed_collections, site))
+                {
+                    resolved_entry_id = Some(target.id.clone());
+                    self.graph.public_entry_uri(&target).or(explicit_url)
+                } else {
+                    explicit_url
+                }
+            }
             "email" => email
                 .as_deref()
                 .map(|addr| format!("mailto:{addr}"))
@@ -926,7 +951,7 @@ impl<'a> Augmenter<'a> {
             url,
             label,
             new_tab,
-            entry_id,
+            entry_id: resolved_entry_id,
             email,
         }
     }
@@ -1857,5 +1882,214 @@ status: published
         // Default site fallback when site is None
         let def = augmenter.resolve_asset("public", "heroes/cover.jpg");
         assert_eq!(def.alt.as_deref(), Some("Sunrise over the harbor"));
+    }
+
+    #[tokio::test]
+    async fn related_entries_and_links_resolve_to_localized_versions_with_origin_fallback() {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path();
+
+        let config = StokeConfig {
+            sites: vec![
+                SiteConfig {
+                    handle: "el".to_owned(),
+                    name: "Greek".to_owned(),
+                    locale: "el".to_owned(),
+                    og_locale: None,
+                    url_prefix: "/".to_owned(),
+                    url: "https://example.com".to_owned(),
+                    default: true,
+                    fallback_site: None,
+                },
+                SiteConfig {
+                    handle: "en".to_owned(),
+                    name: "English".to_owned(),
+                    locale: "en".to_owned(),
+                    og_locale: None,
+                    url_prefix: "/en".to_owned(),
+                    url: "https://example.com".to_owned(),
+                    default: false,
+                    fallback_site: None,
+                },
+                SiteConfig {
+                    handle: "en_gb".to_owned(),
+                    name: "British English".to_owned(),
+                    locale: "en-GB".to_owned(),
+                    og_locale: None,
+                    url_prefix: "/en-gb".to_owned(),
+                    url: "https://example.com".to_owned(),
+                    default: false,
+                    fallback_site: Some("en".to_owned()),
+                },
+            ],
+            ..StokeConfig::default()
+        };
+
+        write_file(
+            root,
+            "blueprints/collections/home/home.yaml",
+            r#"handle: home
+namespace: collections/home
+title: Home
+sections:
+  main:
+    display: Main
+    fields:
+      - handle: title
+        display: Title
+        type: text
+        localizable: true
+      - handle: games
+        display: Games
+        type: entries
+        localizable: false
+        config:
+          collections: ["games"]
+      - handle: spotlight
+        display: Spotlight
+        type: link
+        localizable: false
+        config:
+          collections: ["games"]
+"#,
+        );
+        write_file(
+            root,
+            "blueprints/collections/games/game.yaml",
+            r#"handle: game
+namespace: collections/games
+title: Game
+sections:
+  main:
+    display: Main
+    fields:
+      - handle: title
+        display: Title
+        type: text
+        localizable: true
+"#,
+        );
+        write_file(
+            root,
+            "content/collections/home/collection.yaml",
+            "title: Home\nroute: /\ndefault_blueprint: collections/home/home\nsites:\n  - el\n  - en\n  - en_gb\n",
+        );
+        write_file(
+            root,
+            "content/collections/games/collection.yaml",
+            "title: Games\nroute: /games/{slug}\ndefault_blueprint: collections/games/game\nsites:\n  - el\n  - en\n  - en_gb\n",
+        );
+
+        // Games on default site (el)
+        write_file(
+            root,
+            "content/collections/games/el/skaki.md",
+            "---\nid: game-1-el\ntitle: Σκάκι\nslug: skaki\nstatus: published\n---\n",
+        );
+        write_file(
+            root,
+            "content/collections/games/el/tavli.md",
+            "---\nid: game-2-el\ntitle: Τάβλι\nslug: tavli\nstatus: published\n---\n",
+        );
+        write_file(
+            root,
+            "content/collections/games/el/dama.md",
+            "---\nid: game-3-el\ntitle: Ντάμα\nslug: dama\nstatus: published\n---\n",
+        );
+
+        // English translations: game-1 is published, game-2 has no English version, game-3 is draft
+        write_file(
+            root,
+            "content/collections/games/en/chess.md",
+            "---\nid: game-1-en\norigin_id: game-1-el\ntitle: Chess\nslug: chess\nstatus: published\n---\n",
+        );
+        write_file(
+            root,
+            "content/collections/games/en/checkers.md",
+            "---\nid: game-3-en\norigin_id: game-3-el\ntitle: Checkers Draft\nslug: checkers\nstatus: draft\n---\n",
+        );
+
+        // Home entries: `games` & `spotlight` are NOT localizable so `/en` & `/en-gb` inherit the Greek IDs
+        write_file(
+            root,
+            "content/collections/home/el/home.md",
+            "---\nid: home-el\ntitle: Αρχική\nslug: home\nstatus: published\ngames:\n  - game-1-el\n  - game-2-el\n  - game-3-el\nspotlight:\n  kind: entry\n  entry_id: game-1-el\n  label: Featured\n---\n",
+        );
+        write_file(
+            root,
+            "content/collections/home/en/home.md",
+            "---\nid: home-en\norigin_id: home-el\ntitle: Home\nslug: home\nstatus: published\n---\n",
+        );
+        write_file(
+            root,
+            "content/collections/home/en_gb/home.md",
+            "---\nid: home-en-gb\norigin_id: home-el\ntitle: Home UK\nslug: home\nstatus: published\n---\n",
+        );
+
+        let graph = ContentGraph::build(root, config).await.unwrap();
+        let now = Utc::now();
+
+        // 1. Public augmenter (`with_published_as_of`): skips draft `game-3-en` and falls back to `game-3-el`.
+        let pub_aug = Augmenter::new(&graph).with_published_as_of(now);
+        let en_home = pub_aug.augment(graph.entry("home-en").unwrap());
+        let AugmentedValue::List(games) = en_home.fields.get("games").unwrap() else {
+            panic!("expected hydrated games list");
+        };
+        assert_eq!(games.len(), 3);
+        let ids: Vec<(&str, &str, Option<&str>)> = games
+            .iter()
+            .map(|v| match v {
+                AugmentedValue::Entry(e) => (e.id.as_str(), e.site.as_str(), e.uri.as_deref()),
+                other => panic!("expected AugmentedValue::Entry, got {other:?}"),
+            })
+            .collect();
+        assert_eq!(
+            ids,
+            vec![
+                ("game-1-en", "en", Some("/en/games/chess")),
+                ("game-2-el", "el", Some("/games/tavli")),
+                ("game-3-el", "el", Some("/games/dama")),
+            ]
+        );
+
+        // Link field resolves to English version's URI & ID as well.
+        match en_home.fields.get("spotlight").unwrap() {
+            AugmentedValue::Link(link) => {
+                assert_eq!(link.entry_id.as_deref(), Some("game-1-en"));
+                assert_eq!(link.url.as_deref(), Some("/en/games/chess"));
+            }
+            other => panic!("expected Link, got {other:?}"),
+        }
+
+        // 2. Unfiltered augmenter (preview): resolves `game-3-en` even while draft.
+        let preview_aug = Augmenter::new(&graph);
+        let en_home_preview = preview_aug.augment(graph.entry("home-en").unwrap());
+        let AugmentedValue::List(preview_games) = en_home_preview.fields.get("games").unwrap()
+        else {
+            panic!("expected hydrated games list");
+        };
+        let preview_ids: Vec<&str> = preview_games
+            .iter()
+            .map(|v| match v {
+                AugmentedValue::Entry(e) => e.id.as_str(),
+                other => panic!("expected Entry, got {other:?}"),
+            })
+            .collect();
+        assert_eq!(preview_ids, vec!["game-1-en", "game-2-el", "game-3-en"]);
+
+        // 3. Multi-hop site fallback chain (`en_gb -> en`): inherits `game-1-en` from `en`,
+        //    and falls back to original `game-2-el` when neither `en_gb` nor `en` has a version.
+        let gb_home = pub_aug.augment(graph.entry("home-en-gb").unwrap());
+        let AugmentedValue::List(gb_games) = gb_home.fields.get("games").unwrap() else {
+            panic!("expected hydrated games list");
+        };
+        let gb_ids: Vec<&str> = gb_games
+            .iter()
+            .map(|v| match v {
+                AugmentedValue::Entry(e) => e.id.as_str(),
+                other => panic!("expected Entry, got {other:?}"),
+            })
+            .collect();
+        assert_eq!(gb_ids, vec!["game-1-en", "game-2-el", "game-3-el"]);
     }
 }

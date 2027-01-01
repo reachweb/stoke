@@ -1,4 +1,4 @@
-import { fireEvent, render, screen } from '@testing-library/react';
+import { fireEvent, render, screen, within } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { Button } from '@/components/ui/button';
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from '@/components/ui/dialog';
@@ -456,6 +456,47 @@ describe('T4.2 StudioLayout, Dashboard & StudioPortalContext', () => {
         );
         expect(customSvgRender.container.querySelector('svg[data-stoke-logo]')).toBeNull();
         customSvgRender.unmount();
+    });
+
+    it('opens the Collections submenu by default and respects an explicit collapse preference', () => {
+        window.localStorage.removeItem('stoke-collections-submenu-open');
+        const first = render(
+            <TooltipProvider>
+                <StudioLayout breadcrumbs={[{ label: 'Home' }]} activeSection="home">
+                    <div>Dashboard</div>
+                </StudioLayout>
+            </TooltipProvider>,
+        );
+
+        const nav = within(first.getByRole('navigation', { name: 'Primary studio navigation' }));
+        const collapseBtn = nav.getByRole('button', { name: 'Collapse Collections' });
+        expect(collapseBtn).toHaveAttribute('aria-expanded', 'true');
+        expect(nav.getByRole('link', { name: /Articles/ })).toHaveAttribute(
+            'href',
+            '/cp/collections/articles',
+        );
+
+        // Collapsing persists 'false' so a subsequent render on Home stays collapsed.
+        fireEvent.click(collapseBtn);
+        expect(window.localStorage.getItem('stoke-collections-submenu-open')).toBe('false');
+        expect(nav.queryByRole('link', { name: /Articles/ })).toBeNull();
+        first.unmount();
+
+        const second = render(
+            <TooltipProvider>
+                <StudioLayout breadcrumbs={[{ label: 'Home' }]} activeSection="home">
+                    <div>Dashboard</div>
+                </StudioLayout>
+            </TooltipProvider>,
+        );
+        const secondNav = within(
+            second.getByRole('navigation', { name: 'Primary studio navigation' }),
+        );
+        expect(
+            secondNav.getByRole('button', { name: 'Expand Collections' }),
+        ).toHaveAttribute('aria-expanded', 'false');
+        expect(secondNav.queryByRole('link', { name: /Articles/ })).toBeNull();
+        second.unmount();
     });
 
     it('bridges session-shared flash errors into Sonner toasts on AuthLayout', () => {
