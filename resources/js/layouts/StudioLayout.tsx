@@ -28,6 +28,7 @@ import { AiIcon } from '@/components/icons/AiIcon';
 import { CommandPalette } from '@/components/studio/CommandPalette';
 import { RailSubmenu, type RailSubmenuItem } from '@/components/studio/RailSubmenu';
 import { StokeLogo, shouldUseStokeLogo } from '@/components/studio/StokeLogo';
+import { ViewSiteLink } from '@/components/studio/ViewSiteLink';
 import {
     DropdownMenu,
     DropdownMenuContent,
@@ -67,6 +68,8 @@ export interface StudioTopBarHelpers {
     openCommandPalette: () => void;
     openMobileNav: () => void;
     userMenu: React.ReactNode;
+    /** "View site" link to the active site's public homepage, placed directly left of `userMenu`. */
+    viewSiteLink: React.ReactNode;
 }
 
 export interface StudioLayoutProps {
@@ -1082,6 +1085,10 @@ export function StudioLayout({
                         </DropdownMenu>
                     );
 
+                    const viewSiteLink = (
+                        <ViewSiteLink site={activeSiteOverride ?? activeSite} />
+                    );
+
                     if (customTopBar) {
                         return (
                             <header className="sticky top-0 z-20 flex h-[var(--topbar-height)] shrink-0 items-center border-b border-border bg-surface px-3 lg:px-5">
@@ -1089,6 +1096,7 @@ export function StudioLayout({
                                     openCommandPalette: () => setPaletteOpen(true),
                                     openMobileNav: () => setMobileDrawerOpen(true),
                                     userMenu,
+                                    viewSiteLink,
                                 })}
                             </header>
                         );
@@ -1190,6 +1198,8 @@ export function StudioLayout({
                                 </button>
 
                                 {mobileAction && <div className="lg:hidden">{mobileAction}</div>}
+
+                                {viewSiteLink}
 
                                 {userMenu}
                             </div>

@@ -715,7 +715,7 @@ pub async fn switch_site(
             StatusCode::OK,
             json!({
                 "ok": true,
-                "activeSite": SharedSite::from(site_cfg),
+                "activeSite": SharedSite::for_host(&config, &request.host(), site_cfg),
             }),
         ));
     }

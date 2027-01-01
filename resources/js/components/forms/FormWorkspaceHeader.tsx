@@ -125,6 +125,8 @@ export function FormWorkspaceHeader({
                 </div>
             </div>
 
+            <div className="flex shrink-0 lg:hidden">{helpers.viewSiteLink}</div>
+
             {mobileRightAction ? (
                 <div className="flex shrink-0 items-center gap-1.5 lg:hidden">
                     {mobileRightAction}
@@ -243,6 +245,8 @@ export function FormWorkspaceHeader({
                     </Button>
                 )}
 
+                {/* Tabs and actions already fill this bar below `xl`. */}
+                <div className="hidden xl:flex">{helpers.viewSiteLink}</div>
                 {helpers.userMenu}
             </div>
         </header>

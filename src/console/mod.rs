@@ -13,6 +13,7 @@ pub mod git_cred;
 pub mod init;
 pub mod mcp;
 pub mod new;
+pub mod preflight;
 pub mod prune;
 pub mod reindex;
 pub mod serve;
@@ -45,6 +46,14 @@ pub use mcp::{
     is_mcp_stdio_invocation,
 };
 pub use new::NewCommand;
+pub use preflight::{
+    CliDaemonMode, CliInvocation, CliPreflightOutcome, STOKE_VERSION_BANNER,
+    cli_process_verbosity, configure_cli_process_state, has_leading_quiet_verbose_conflict,
+    is_cli_process, mark_cli_daemon_booted, mark_cli_unhandled_error_reported,
+    preflight_cli_invocation, print_cli_error_block, print_cli_muted_hint,
+    record_cli_error_details, render_top_level_help, should_log_structured_server_error,
+    take_cli_error_details, take_cli_unhandled_error_reported,
+};
 pub use prune::{
     MaintenancePruneCommand, MaintenancePruneReport, PruneRetentionConfig, PruneTableSummary,
 };
@@ -61,28 +70,13 @@ pub use user::UserCreateCommand;
 pub use user_role::UserRoleCommand;
 pub use validate::{ValidateCommand, ValidateCommandReport, run_workspace_validation};
 
-use std::io::IsTerminal as _;
-
 use laravel::console::{Console, clap};
 
-/// Canonical CLI version banner displayed by `stoke --version`, `stoke -V`, `stoke help`, and `stoke list`.
-pub const STOKE_VERSION_BANNER: &str = concat!("Stoke ", env!("CARGO_PKG_VERSION"));
-
-/// Renders a clap `StyledStr` preserving ANSI color only on interactive TTYs without `NO_COLOR`.
-fn format_help_text(help: &clap::builder::StyledStr) -> String {
-    let rendered = if std::io::stdout().is_terminal() && std::env::var_os("NO_COLOR").is_none() {
-        help.ansi().to_string()
-    } else {
-        help.to_string()
-    };
-    rendered.trim_end_matches('\n').to_owned()
-}
-
-fn branded_commands_definition() -> clap::Command {
-    laravel::console::commands()
-        .display_name("Stoke")
-        .version(env!("CARGO_PKG_VERSION"))
-}
+use preflight::{
+    branded_commands_definition, format_help_text, is_config_tolerant_subcommand,
+    is_keyless_subcommand, is_readonly_diagnostic_subcommand, is_safe_no_value_global_flag,
+    is_workspace_path_subcommand, suggest_similar_command,
+};
 
 /// Replaces `laravel-rust`'s built-in `list` command so the top banner displays `Stoke <version>`.
 #[derive(Debug, Clone, clap::Parser)]
@@ -119,20 +113,16 @@ impl HelpCommand {
             console.line(format_help_text(&command.render_long_help()));
             Ok(0)
         } else {
-            console.error(format!("unknown command `{name}`"));
+            if let Some(suggestion) = suggest_similar_command(&definition, &name) {
+                console.error(format!(
+                    "unknown command `{name}` (did you mean `{suggestion}`?)"
+                ));
+            } else {
+                console.error(format!("unknown command `{name}`"));
+            }
             Ok(2)
         }
     }
-}
-
-/// Returns `true` for safe no-value global CLI flags (`-q`, `--quiet`, `-n`, `--no-interaction`,
-/// `--verbose`, and short `-v`/`-q`/`-n` clusters) that may precede a subcommand without taking
-/// a positional value argument.
-fn is_safe_no_value_global_flag(arg: &str) -> bool {
-    matches!(arg, "-q" | "--quiet" | "-n" | "--no-interaction" | "--verbose")
-        || arg.strip_prefix('-').is_some_and(|flags| {
-            !flags.is_empty() && flags.chars().all(|c| matches!(c, 'v' | 'q' | 'n'))
-        })
 }
 
 /// Returns `true` when CLI arguments ask for top-level `stoke --version` / `stoke -V`
@@ -191,39 +181,6 @@ where
         return false;
     }
     true
-}
-
-/// Renders the branded top-level `Stoke <version>` command list without loading `.env`,
-/// `config/stoke.yaml`, or `StokeCoreProvider` (so it always succeeds in any directory).
-///
-/// # Errors
-///
-/// Returns an error if the lightweight Tokio runtime or command registry cannot be initialized.
-pub fn render_top_level_help(program: Option<&std::ffi::OsStr>) -> Result<String, String> {
-    let bin_name = program
-        .and_then(|p| std::path::Path::new(p).file_name())
-        .and_then(|name| name.to_str())
-        .filter(|name| !name.is_empty())
-        .unwrap_or("stoke")
-        .to_owned();
-
-    let app = laravel::Application::configure()
-        .replace_env(laravel::config::Env::from_iter([("APP_ENV", "local")]))
-        .with_commands(|commands, _| {
-            crate::routes::console::register(commands);
-        })
-        .try_create()
-        .map_err(|err| err.to_string())?;
-
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .map_err(|err| format!("failed to start help runtime: {err}"))?;
-
-    Ok(rt.block_on(app.scope(async || {
-        let mut definition = branded_commands_definition().bin_name(bin_name);
-        format_help_text(&definition.render_help())
-    })))
 }
 
 /// Computes a deterministic 16-hex-character isolation lock identifier for a filesystem target
@@ -379,34 +336,7 @@ where
         }
     }
 
-    matches!(
-        first_command.as_deref(),
-        Some(
-            "help"
-                | "list"
-                | "new"
-                | "stoke:new"
-                | "init"
-                | "stoke:init"
-                | "dev"
-                | "stoke:dev"
-                | "validate"
-                | "stoke:validate"
-                | "build"
-                | "stoke:build"
-                | "assets:sync"
-                | "stoke:assets:sync"
-                | "mcp"
-                | "stoke:mcp"
-                | "skills:sync"
-                | "stoke:skills:sync"
-                | "upgrade"
-                | "stoke:upgrade"
-                | "key:generate"
-                | "lang:publish"
-                | "route:list"
-        )
-    )
+    first_command.as_deref().is_some_and(is_keyless_subcommand)
 }
 
 /// Returns `true` when CLI arguments invoke a Stoke command that accepts a `--path` / `--root`
@@ -448,50 +378,7 @@ where
         }
     }
 
-    has_path_flag
-        && matches!(
-            first_command.as_deref(),
-            Some(
-                "init"
-                    | "stoke:init"
-                    | "dev"
-                    | "stoke:dev"
-                    | "validate"
-                    | "stoke:validate"
-                    | "build"
-                    | "stoke:build"
-                    | "assets:sync"
-                    | "stoke:assets:sync"
-                    | "mcp"
-                    | "stoke:mcp"
-                    | "forms:list"
-                    | "stoke:forms:list"
-                    | "forms:export"
-                    | "stoke:forms:export"
-                    | "forms:prune"
-                    | "stoke:forms:prune"
-                    | "upgrade"
-                    | "stoke:upgrade"
-                    | "skills:sync"
-                    | "stoke:skills:sync"
-                    | "git:status"
-                    | "stoke:git:status"
-                    | "git:sync"
-                    | "stoke:git:sync"
-                    | "git:push"
-                    | "stoke:git:push"
-                    | "search:reindex"
-                    | "stoke:search:reindex"
-                    | "ai:status"
-                    | "stoke:ai:status"
-                    | "ai:translate"
-                    | "stoke:ai:translate"
-                    | "ai:alt-text"
-                    | "stoke:ai:alt-text"
-                    | "ai:seo-fill"
-                    | "stoke:ai:seo-fill"
-            )
-        )
+    has_path_flag && first_command.as_deref().is_some_and(is_workspace_path_subcommand)
 }
 
 /// Returns `true` when CLI arguments invoke a command that must tolerate a missing, malformed, or
@@ -530,30 +417,9 @@ where
         }
     }
 
-    matches!(
-        first_command.as_deref(),
-        Some(
-            "help"
-                | "list"
-                | "new"
-                | "stoke:new"
-                | "init"
-                | "stoke:init"
-                | "validate"
-                | "stoke:validate"
-                | "build"
-                | "stoke:build"
-                | "assets:sync"
-                | "stoke:assets:sync"
-                | "mcp"
-                | "stoke:mcp"
-                | "upgrade"
-                | "stoke:upgrade"
-                | "skills:sync"
-                | "stoke:skills:sync"
-                | "key:generate"
-        )
-    )
+    first_command
+        .as_deref()
+        .is_some_and(is_config_tolerant_subcommand)
 }
 
 /// Returns `true` when CLI arguments explicitly invoke a read-only diagnostic command
@@ -579,10 +445,7 @@ where
             }
             return false;
         }
-        return matches!(
-            arg,
-            "ai:status" | "stoke:ai:status" | "git:status" | "stoke:git:status"
-        );
+        return is_readonly_diagnostic_subcommand(arg);
     }
     false
 }

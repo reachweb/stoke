@@ -71,6 +71,8 @@ export interface SharedSite {
     locale: string;
     urlPrefix: string;
     domain: string;
+    /** Public homepage: a path on this host, or an absolute URL when another host serves the site. */
+    homeUrl?: string;
     monogram: string;
     isDefault: boolean;
 }

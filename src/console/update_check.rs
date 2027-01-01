@@ -365,20 +365,13 @@ fn is_truthy_env_value(raw: &str) -> bool {
 }
 
 fn is_safe_no_value_global_flag(arg: &str) -> bool {
-    matches!(arg, "-q" | "--quiet" | "-n" | "--no-interaction" | "--verbose")
-        || arg.strip_prefix('-').is_some_and(|flags| {
-            !flags.is_empty() && flags.chars().all(|c| matches!(c, 'v' | 'q' | 'n'))
-        })
+    crate::console::preflight::is_safe_no_value_global_flag(arg)
 }
 
 fn is_quiet_or_non_interactive_flag(arg: &str) -> bool {
     matches!(arg, "-q" | "--quiet" | "-n" | "--no-interaction" | "--json")
-        || arg.strip_prefix('-').is_some_and(|flags| {
-            !flags.is_empty()
-                && !flags.starts_with('-')
-                && flags.chars().all(|c| matches!(c, 'v' | 'q' | 'n'))
-                && flags.chars().any(|c| matches!(c, 'q' | 'n'))
-        })
+        || crate::console::preflight::parse_short_global_flag_cluster(arg)
+            .is_some_and(|flags| flags.chars().any(|c| matches!(c, 'q' | 'n')))
 }
 
 /// Classifies a CLI invocation to decide whether and when an update check should run.

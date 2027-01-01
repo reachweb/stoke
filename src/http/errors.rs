@@ -282,34 +282,118 @@ impl std::error::Error for StartupConfigError {}
 /// Structured `5xx` error reporter registered with `errors.report_all(...)` alongside
 /// `errors.capture_backtraces(true)` in `src/app.rs`.
 ///
-/// Resolves structured [`Frame`]s lazily and logs up to 12 in-app frames via `tracing::error!`
-/// for operational debugging without ever exposing stack traces to HTTP clients.
+/// - During running HTTP servers/workers (and non-CLI integration tests), resolves structured
+///   [`Frame`]s lazily and logs up to 12 meaningful in-app frames via `tracing::error!` for
+///   operational debugging without ever exposing stack traces to HTTP clients.
+/// - During one-off CLI commands and CLI startup/boot failures, suppresses noisy server-error
+///   tracing dumps by default (so the user sees only the clean CLI error) and records structured
+///   diagnostics (and stack frames with `-vv`/`-vvv`) when `-v` / `--verbose` is passed.
 pub fn log_reported_server_error(error: &laravel::Error) {
-    if error.is::<StartupConfigError>() {
+    let has_context = laravel::context::Context::current().is_some();
+    let has_host = has_context && laravel::foundation::host().is_some();
+
+    if crate::console::should_log_structured_server_error(has_context, has_host) {
+        if error.is::<StartupConfigError>() {
+            return;
+        }
+        let frames = error.frames();
+        let selected_frames = select_diagnostic_frames(&frames);
+
+        tracing::error!(
+            target: "stoke::errors",
+            error_type = error.type_name(),
+            status = error.status().as_u16(),
+            error = %error,
+            total_frames = frames.len(),
+            frames = ?selected_frames,
+            "Unhandled server error"
+        );
         return;
     }
-    let frames = error.frames();
+
+    let verbosity = crate::console::cli_process_verbosity();
+    if verbosity < laravel::console::Verbosity::Verbose {
+        if !error.is::<StartupConfigError>()
+            && verbosity >= laravel::console::Verbosity::Normal
+        {
+            crate::console::mark_cli_unhandled_error_reported();
+        }
+        return;
+    }
+
+    let include_frames = verbosity >= laravel::console::Verbosity::VeryVerbose;
+    crate::console::record_cli_error_details(format_cli_verbose_error_details(
+        error,
+        include_frames,
+    ));
+}
+
+fn is_meaningful_frame(frame: &Frame) -> bool {
+    if frame.file.is_some() {
+        return true;
+    }
+    matches!(
+        frame.function.as_deref(),
+        Some(func) if !func.is_empty() && func != "__mh_execute_header" && func != "<unknown>"
+    )
+}
+
+pub(crate) fn select_diagnostic_frames(frames: &[Frame]) -> Vec<String> {
     let app_frames: Vec<String> = frames
         .iter()
-        .filter(|frame| frame.in_app)
+        .filter(|frame| frame.in_app && is_meaningful_frame(frame))
         .take(12)
         .map(format_frame)
         .collect();
-    let selected_frames: Vec<String> = if app_frames.is_empty() {
-        frames.iter().take(8).map(format_frame).collect()
-    } else {
-        app_frames
-    };
+    if !app_frames.is_empty() {
+        return app_frames;
+    }
+    frames
+        .iter()
+        .filter(|frame| is_meaningful_frame(frame))
+        .take(8)
+        .map(format_frame)
+        .collect()
+}
 
-    tracing::error!(
-        target: "stoke::errors",
-        error_type = error.type_name(),
-        status = error.status().as_u16(),
-        error = %error,
-        total_frames = frames.len(),
-        frames = ?selected_frames,
-        "Unhandled server error"
-    );
+pub(crate) fn format_cli_verbose_error_details(
+    error: &laravel::Error,
+    include_frames: bool,
+) -> String {
+    use std::fmt::Write as _;
+
+    let mut out = String::from("Details:\n");
+    let _ = writeln!(out, "  type: {}", error.type_name());
+    if let Some(location) = error.location() {
+        let _ = writeln!(out, "  location: {}:{}", location.file(), location.line());
+    }
+
+    let causes: Vec<String> = error.chain().map(ToString::to_string).collect();
+    if causes.len() > 1 {
+        out.push_str("  causes:\n");
+        for (idx, cause) in causes.iter().enumerate() {
+            let _ = writeln!(out, "    {}. {cause}", idx + 1);
+        }
+    }
+
+    if include_frames {
+        let frames = error.frames();
+        let selected = select_diagnostic_frames(&frames);
+        out.push_str("  backtrace:\n");
+        if selected.is_empty() {
+            let _ = writeln!(
+                out,
+                "    (unavailable — {} raw frames in stripped binary)",
+                frames.len()
+            );
+        } else {
+            for frame in &selected {
+                let _ = writeln!(out, "    at {frame}");
+            }
+        }
+    }
+
+    out.trim_end_matches('\n').to_owned()
 }
 
 fn format_frame(frame: &Frame) -> String {
@@ -525,5 +609,23 @@ mod tests {
             assert_eq!(body["message"], "Missing item");
         })
         .await;
+    }
+
+    #[test]
+    fn cli_verbose_error_details_format_type_causes_and_suppress_stripped_header_noise() {
+        let err = laravel::Error::from(std::io::Error::other("root failure"))
+            .context("outer operation failed");
+
+        let without_frames = format_cli_verbose_error_details(&err, false);
+        assert!(without_frames.contains("Details:"));
+        assert!(without_frames.contains("type:"));
+        assert!(without_frames.contains("causes:"));
+        assert!(without_frames.contains("outer operation failed"));
+        assert!(without_frames.contains("root failure"));
+        assert!(!without_frames.contains("backtrace:"));
+
+        let with_frames = format_cli_verbose_error_details(&err, true);
+        assert!(with_frames.contains("backtrace:"));
+        assert!(!with_frames.contains("__mh_execute_header"));
     }
 }
