@@ -10,7 +10,11 @@ use app::console::upgrade::binary::{
     BinaryUpgradeOptions, BinaryUpgradeStatus, check_or_update_binary, reexec_site_upgrade,
 };
 use app::console::upgrade::migrations::MigrationsStatus;
-use app::console::upgrade::{EMBEDDED_MIGRATIONS, SearchUpgradeStatus, UpgradeReport};
+use app::console::upgrade::{
+    EMBEDDED_MIGRATIONS, LockfileUpgradeStatus, SearchUpgradeStatus, UpgradeReport,
+};
+use app::console::{VersionReport, VersionSyncStatus};
+use stoke_core::lockfile::{LOCKFILE_FILENAME, StokeLockfile};
 use flate2::Compression;
 use flate2::write::GzEncoder;
 use laravel::Application;
@@ -1670,4 +1674,438 @@ async fn cli_update_notifier_prints_non_blocking_cached_notice_only_on_interacti
 
     assert_eq!(hits.load(Ordering::SeqCst), 1);
     server.abort();
+}
+
+#[tokio::test]
+async fn stoke_lock_lifecycle_version_command_upgrade_and_validate_end_to_end() {
+    let host_dir = TempDir::new().expect("host dir");
+    let app = build_cli_app(host_dir.path());
+    let current = env!("CARGO_PKG_VERSION");
+
+    // 1. Fresh `stoke init` creates `stoke.lock` matching the running binary, passes
+    //    `stoke version --check --json`, and keeps `--force` non-destructive to locked addons.
+    let workspace = TempDir::new().expect("workspace");
+    app.command(&format!(
+        "init --name \"Lockfile Site\" --preset minimal --path {}",
+        workspace.path().display()
+    ))
+    .await
+    .assert_successful();
+
+    let lock_path = workspace.path().join(LOCKFILE_FILENAME);
+    assert!(lock_path.is_file(), "stoke init must create stoke.lock");
+
+    let ver_res = app
+        .command(&format!(
+            "version --check --json --path {}",
+            workspace.path().display()
+        ))
+        .await;
+    ver_res.assert_successful();
+    let ver_report: VersionReport =
+        serde_json::from_str(ver_res.output()).expect("valid version JSON");
+    assert!(ver_report.ok);
+    assert_eq!(ver_report.binary_version, current);
+    assert_eq!(ver_report.site_version.as_deref(), Some(current));
+    assert_eq!(ver_report.status, VersionSyncStatus::Matches);
+    assert!(ver_report.addons.is_empty());
+
+    // 2. Legacy workspace missing `stoke.lock`: `stoke version --check` fails,
+    //    `stoke upgrade --dry-run` reports `would_create`, and `stoke upgrade --site-only` creates it.
+    fs::remove_file(&lock_path).unwrap();
+
+    let missing_ver = app
+        .command(&format!(
+            "version --check --json --path {}",
+            workspace.path().display()
+        ))
+        .await;
+    missing_ver.assert_exit_code(1);
+    let missing_report: VersionReport =
+        serde_json::from_str(missing_ver.output()).expect("missing lockfile JSON");
+    assert!(!missing_report.ok);
+    assert_eq!(missing_report.status, VersionSyncStatus::MissingLockfile);
+
+    let dry_missing = app
+        .command(&format!(
+            "upgrade --site-only --dry-run --skip-migrations --skip-reindex --json --path {}",
+            workspace.path().display()
+        ))
+        .await;
+    dry_missing.assert_successful();
+    let dry_missing_report: UpgradeReport =
+        serde_json::from_str(dry_missing.output()).expect("dry-run missing lockfile JSON");
+    assert!(dry_missing_report.updates_available);
+    assert_eq!(
+        dry_missing_report.lockfile.as_ref().unwrap().status,
+        LockfileUpgradeStatus::WouldCreate
+    );
+    assert!(!lock_path.exists(), "dry-run must not write stoke.lock");
+
+    let apply_create = app
+        .command(&format!(
+            "upgrade --site-only --skip-migrations --skip-reindex --json --path {}",
+            workspace.path().display()
+        ))
+        .await;
+    apply_create.assert_successful();
+    let apply_create_report: UpgradeReport =
+        serde_json::from_str(apply_create.output()).expect("create lockfile JSON");
+    assert_eq!(
+        apply_create_report.lockfile.as_ref().unwrap().status,
+        LockfileUpgradeStatus::Created
+    );
+    assert!(lock_path.is_file());
+
+    // 3. Site on an older Stoke version with forward-compatible locked addons & extensions:
+    //    - `stoke version --check` exits 1 (`site_older` + incompatible addon)
+    //    - `stoke validate --strict` emits lockfile warnings
+    //    - `stoke init --force` preserves addons while refreshing stoke.version
+    //    - `stoke upgrade --site-only` advances stoke.version, preserves addons/extra verbatim,
+    //      and emits `addon_stoke_version_incompatible` + `lockfile_constraint_mismatch` advisories.
+    let older_lock_yaml = r#"lockfile_version: 1
+stoke:
+  version: 0.4.0
+  constraint: "^0.3"
+  future_stoke_meta: kept
+addons:
+  reachweb/easy-forms:
+    version: 1.0.0
+    constraint: "^1.0"
+    stoke: ">=0.4.0, <1.0.0"
+    source:
+      type: git
+      url: https://github.com/reachweb/easy-forms.git
+      reference: v1.0.0
+      commit: 9f86d081884c7d659a2feaa0c55ad015a3bf4f1b
+    install_mode: mounted
+    frontend:
+      npm: "@reachweb/easy-forms"
+      css: "@reachweb/easy-forms/forms.css"
+    files:
+      - templates/vendor/easy-forms/form.html
+    future_addon_flag: true
+  reachweb/stoke-filters:
+    version: 2.0.0
+    stoke: ">=9.0.0"
+    source:
+      type: npm
+      package: "@reachweb/stoke-filters"
+future_section:
+  keep: yes-as-string
+"#;
+    fs::write(&lock_path, older_lock_yaml).unwrap();
+
+    // `stoke version --check --json` reports site_older + both addons + 1 incompatible addon.
+    let older_ver = app
+        .command(&format!(
+            "version --check --json --path {}",
+            workspace.path().display()
+        ))
+        .await;
+    older_ver.assert_exit_code(1);
+    let older_ver_report: VersionReport =
+        serde_json::from_str(older_ver.output()).expect("older version JSON");
+    assert_eq!(
+        older_ver_report.status,
+        VersionSyncStatus::SiteOlder,
+        "unexpected version report: {older_ver_report:?}"
+    );
+    assert_eq!(older_ver_report.site_version.as_deref(), Some("0.4.0"));
+    assert_eq!(older_ver_report.constraint_satisfied, Some(false));
+    assert_eq!(older_ver_report.addons.len(), 2);
+    assert_eq!(older_ver_report.incompatible_addons.len(), 1);
+    assert_eq!(
+        older_ver_report.incompatible_addons[0].addon,
+        "reachweb/stoke-filters"
+    );
+
+    // `stoke validate --strict --json` catches the older lockfile + constraint + incompatible addon.
+    let val_strict = app
+        .command(&format!(
+            "validate --strict --skip-links --json --path {}",
+            workspace.path().display()
+        ))
+        .await;
+    val_strict.assert_exit_code(1);
+    let val_json: serde_json::Value =
+        serde_json::from_str(val_strict.output()).expect("validate JSON");
+    let rules: Vec<&str> = val_json["diagnostics"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|d| d["rule"].as_str())
+        .collect();
+    assert!(rules.contains(&"lockfile_site_older"), "rules: {rules:?}");
+    assert!(
+        rules.contains(&"lockfile_constraint_mismatch"),
+        "rules: {rules:?}"
+    );
+    assert!(
+        rules.contains(&"lockfile_addon_incompatible"),
+        "rules: {rules:?}"
+    );
+
+    // `stoke upgrade --site-only` advances stoke.version while preserving addons & extra fields.
+    let upgrade_res = app
+        .command(&format!(
+            "upgrade --site-only --skip-migrations --skip-reindex --json --path {}",
+            workspace.path().display()
+        ))
+        .await;
+    upgrade_res.assert_successful();
+    let upgrade_report: UpgradeReport =
+        serde_json::from_str(upgrade_res.output()).expect("upgrade lockfile JSON");
+    let lock_rep = upgrade_report.lockfile.as_ref().unwrap();
+    assert_eq!(lock_rep.status, LockfileUpgradeStatus::Updated);
+    assert_eq!(lock_rep.previous_version.as_deref(), Some("0.4.0"));
+    assert_eq!(lock_rep.target_version, current);
+    assert_eq!(lock_rep.addon_count, 2);
+    assert_eq!(lock_rep.incompatible_addons.len(), 1);
+    let adv_codes: Vec<&str> = upgrade_report
+        .advisories
+        .iter()
+        .map(|a| a.code.as_str())
+        .collect();
+    assert!(
+        adv_codes.contains(&"lockfile_constraint_mismatch"),
+        "adv_codes: {adv_codes:?}"
+    );
+    assert!(
+        adv_codes.contains(&"addon_stoke_version_incompatible"),
+        "adv_codes: {adv_codes:?}"
+    );
+
+    let reloaded = StokeLockfile::load_from_workspace(workspace.path())
+        .expect("reload stoke.lock")
+        .expect("stoke.lock exists");
+    assert_eq!(reloaded.stoke.version, current);
+    assert_eq!(reloaded.stoke.constraint.as_deref(), Some("^0.3"));
+    assert_eq!(
+        reloaded.stoke.extra.get("future_stoke_meta"),
+        Some(&serde_json::json!("kept"))
+    );
+    assert_eq!(
+        reloaded.extra.get("future_section"),
+        Some(&serde_json::json!({ "keep": "yes-as-string" }))
+    );
+    assert_eq!(reloaded.addons.len(), 2);
+    assert_eq!(
+        reloaded.addons["reachweb/easy-forms"]
+            .extra
+            .get("future_addon_flag"),
+        Some(&serde_json::json!(true))
+    );
+
+    // `stoke init --force` also preserves locked addons and extra fields.
+    app.command(&format!(
+        "init --name \"Lockfile Site\" --preset minimal --force --path {}",
+        workspace.path().display()
+    ))
+    .await
+    .assert_successful();
+    let after_force = StokeLockfile::load_from_workspace(workspace.path())
+        .expect("reload after init --force")
+        .expect("stoke.lock exists");
+    assert_eq!(after_force.addons.len(), 2);
+    assert_eq!(after_force.extra, reloaded.extra);
+
+    // 4. Site pinned to a NEWER Stoke version (`9.9.9`): `stoke upgrade --site-only` fails closed
+    //    without downgrading `stoke.lock` or creating backups/mutations.
+    let newer_lock = StokeLockfile::for_version("9.9.9").unwrap();
+    newer_lock.write_to_workspace(workspace.path()).unwrap();
+
+    let blocked = app
+        .command(&format!(
+            "upgrade --site-only --skip-migrations --skip-reindex --json --path {}",
+            workspace.path().display()
+        ))
+        .await;
+    blocked.assert_exit_code(1);
+    let blocked_report: UpgradeReport =
+        serde_json::from_str(blocked.output()).expect("blocked upgrade JSON");
+    assert!(!blocked_report.ok);
+    assert!(
+        blocked_report
+            .error
+            .as_deref()
+            .unwrap_or("")
+            .contains("newer than the installed binary"),
+        "expected newer-site guard error, got: {:?}",
+        blocked_report.error
+    );
+    let still_newer = StokeLockfile::load_from_workspace(workspace.path())
+        .unwrap()
+        .unwrap();
+    assert_eq!(still_newer.stoke.version, "9.9.9");
+
+    // 5. Unsupported future `lockfile_version: 2`: fails closed in `version`, `validate`, `upgrade`,
+    //    and `init --force` (never clobbering the v2 lockfile).
+    let v2_lock_yaml = "lockfile_version: 2\nstoke:\n  version: 2.0.0\n";
+    fs::write(&lock_path, v2_lock_yaml).unwrap();
+    let v2_ver = app
+        .command(&format!(
+            "version --json --path {}",
+            workspace.path().display()
+        ))
+        .await;
+    v2_ver.assert_exit_code(1);
+    let v2_ver_report: VersionReport = serde_json::from_str(v2_ver.output()).unwrap();
+    assert_eq!(v2_ver_report.status, VersionSyncStatus::InvalidLockfile);
+    assert!(
+        v2_ver_report
+            .error
+            .as_deref()
+            .unwrap_or("")
+            .contains("stoke upgrade --binary-only")
+    );
+
+    let v2_upg = app
+        .command(&format!(
+            "upgrade --site-only --json --path {}",
+            workspace.path().display()
+        ))
+        .await;
+    v2_upg.assert_exit_code(1);
+
+    let v2_init_force = app
+        .command(&format!(
+            "init --name \"Lockfile Site\" --preset minimal --force --path {}",
+            workspace.path().display()
+        ))
+        .await;
+    v2_init_force.assert_exit_code(1);
+    assert_eq!(
+        fs::read_to_string(&lock_path).unwrap(),
+        v2_lock_yaml,
+        "init --force must not overwrite future lockfile_version"
+    );
+
+    let v2_val = app
+        .command(&format!(
+            "validate --skip-links --json --path {}",
+            workspace.path().display()
+        ))
+        .await;
+    v2_val.assert_exit_code(1);
+    let v2_val_json: serde_json::Value = serde_json::from_str(v2_val.output()).unwrap();
+    assert_eq!(v2_val_json["valid"], serde_json::Value::Bool(false));
+
+    // 5b. Clean site with an older `stoke.lock`: `--site-only --dry-run --strict` succeeds
+    //     (reconciling the pending `lockfile_site_older` warning), while `--check --strict`
+    //     still exits 1 because `updates_available` is true.
+    StokeLockfile::for_version("0.4.0")
+        .unwrap()
+        .write_to_workspace(workspace.path())
+        .unwrap();
+    let dry_strict = app
+        .command(&format!(
+            "upgrade --site-only --dry-run --strict --skip-migrations --skip-reindex --json --path {}",
+            workspace.path().display()
+        ))
+        .await;
+    dry_strict.assert_successful();
+    let dry_strict_report: UpgradeReport =
+        serde_json::from_str(dry_strict.output()).expect("dry-run strict JSON");
+    assert!(dry_strict_report.ok);
+    assert!(dry_strict_report.updates_available);
+    assert_eq!(
+        dry_strict_report.lockfile.as_ref().unwrap().status,
+        LockfileUpgradeStatus::WouldUpdate
+    );
+    assert!(dry_strict_report.validation.as_ref().unwrap().valid);
+
+    let check_strict = app
+        .command(&format!(
+            "upgrade --site-only --check --strict --skip-migrations --skip-reindex --json --path {}",
+            workspace.path().display()
+        ))
+        .await;
+    check_strict.assert_exit_code(1);
+    let check_strict_report: UpgradeReport =
+        serde_json::from_str(check_strict.output()).expect("check strict JSON");
+    assert!(!check_strict_report.ok);
+    assert!(check_strict_report.updates_available);
+
+    // 6. `.gitignore` accidentally ignoring `stoke.lock` triggers `lockfile_gitignored` advisory.
+    StokeLockfile::for_current_version()
+        .write_to_workspace(workspace.path())
+        .unwrap();
+    let git_init = std::process::Command::new("git")
+        .args(["init", "-q"])
+        .current_dir(workspace.path())
+        .status();
+    if git_init.is_ok_and(|s| s.success()) {
+        let mut gi = fs::read_to_string(workspace.path().join(".gitignore")).unwrap();
+        gi.push_str("\nstoke.lock\n");
+        fs::write(workspace.path().join(".gitignore"), gi).unwrap();
+
+        let gi_res = app
+            .command(&format!(
+                "upgrade --site-only --dry-run --skip-migrations --skip-reindex --json --path {}",
+                workspace.path().display()
+            ))
+            .await;
+        gi_res.assert_successful();
+        let gi_report: UpgradeReport = serde_json::from_str(gi_res.output()).unwrap();
+        assert!(
+            gi_report
+                .advisories
+                .iter()
+                .any(|a| a.code == "lockfile_gitignored"),
+            "expected lockfile_gitignored advisory, got: {:?}",
+            gi_report.advisories
+        );
+    }
+}
+
+#[tokio::test]
+async fn stoke_version_cli_binary_works_keyless_with_pure_json_stdout() {
+    let bin = env!("CARGO_BIN_EXE_stoke");
+    let workspace = TempDir::new().expect("workspace");
+
+    // Initialize workspace via the compiled binary.
+    let init = std::process::Command::new(bin)
+        .args([
+            "init",
+            "--name",
+            "Binary Version Site",
+            "--path",
+            workspace.path().to_str().unwrap(),
+        ])
+        .env_remove("APP_KEY")
+        .env("STOKE_NO_UPDATE_NOTIFIER", "1")
+        .output()
+        .expect("run stoke init");
+    assert!(
+        init.status.success(),
+        "stoke init failed: {}",
+        String::from_utf8_lossy(&init.stderr)
+    );
+
+    // `stoke version --check --json` works keyless even with `LOG_CHANNEL=stdout` and emits pure JSON.
+    let ver = std::process::Command::new(bin)
+        .args([
+            "version",
+            "--check",
+            "--json",
+            "--path",
+            workspace.path().to_str().unwrap(),
+        ])
+        .env_remove("APP_KEY")
+        .env("LOG_CHANNEL", "stdout")
+        .env("STOKE_NO_UPDATE_NOTIFIER", "1")
+        .output()
+        .expect("run stoke version --check --json");
+    assert!(
+        ver.status.success(),
+        "stoke version failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&ver.stdout),
+        String::from_utf8_lossy(&ver.stderr)
+    );
+    let parsed: VersionReport = serde_json::from_str(&String::from_utf8_lossy(&ver.stdout))
+        .expect("stoke version --json must emit pure JSON");
+    assert!(parsed.ok);
+    assert_eq!(parsed.status, VersionSyncStatus::Matches);
+    assert_eq!(parsed.site_version.as_deref(), Some(env!("CARGO_PKG_VERSION")));
 }

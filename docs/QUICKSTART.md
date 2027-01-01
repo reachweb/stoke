@@ -158,7 +158,15 @@ Open the workspace in Claude Code, Cursor, or Antigravity to expose Stoke's 24 M
 
 To hold local agent writes as drafts for human review, change `"args"` to `["mcp", "--draft-only"]`. For remote Streamable HTTP (`/mcp`) and Personal Access Tokens (`stoke token:create`), see [`docs/MCP_GUIDE.md`](MCP_GUIDE.md).
 
-## 8. Upgrade to the latest Stoke release (`stoke upgrade`)
+## 8. Check version (`stoke version`) and upgrade (`stoke upgrade`)
+
+Every site commits a `stoke.lock` file recording its pinned Stoke version and locked addons. Check the installed binary against the current site at any time:
+
+```bash
+stoke version
+# Or in CI (exits 1 if stoke.lock is missing, out of sync, or has incompatible addons)
+stoke version --check --json
+```
 
 When a new Stoke version ships, run `stoke upgrade` inside your site directory:
 
@@ -167,7 +175,7 @@ When a new Stoke version ships, run `stoke upgrade` inside your site directory:
 stoke upgrade --dry-run
 
 # Download/verify the latest release binary, back up SQLite, run migrations,
-# sync Agent Skills, reindex search, and validate the site
+# sync Agent Skills, update stoke.lock, reindex search, and validate the site
 stoke upgrade
 ```
 

@@ -8,7 +8,7 @@ use crate::console::{
     GitPushCommand, GitStatusCommand, GitSyncCommand, HelpCommand, InitCommand, ListCommand,
     MaintenancePruneCommand, McpCommand, NewCommand, SearchReindexCommand, ServeCommand,
     SkillsSyncCommand, TokenCreateCommand, TokenRevokeCommand, UpgradeCommand, UserCreateCommand,
-    UserRoleCommand, ValidateCommand,
+    UserRoleCommand, ValidateCommand, VersionCommand,
 };
 
 /// Registers Stoke CLI console commands with the `laravel-rust` command registry.
@@ -20,6 +20,7 @@ pub fn register(commands: &mut Commands) {
     commands.add::<ServeCommand>();
     commands.add::<DevCommand>();
     commands.add::<ValidateCommand>();
+    commands.add::<VersionCommand>();
     commands.add::<BuildCommand>();
     commands.add::<AssetsSyncCommand>();
     commands.add::<UpgradeCommand>();

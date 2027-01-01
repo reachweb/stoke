@@ -25,6 +25,7 @@ pub mod upgrade;
 pub mod user;
 pub mod user_role;
 pub mod validate;
+pub mod version;
 pub(crate) mod workspace_db;
 
 pub use ai_alt_text::{AiAltTextCliItem, AiAltTextCliReport, AiAltTextCommand};
@@ -69,6 +70,10 @@ pub use upgrade::{UpgradeCommand, UpgradeReport};
 pub use user::UserCreateCommand;
 pub use user_role::UserRoleCommand;
 pub use validate::{ValidateCommand, ValidateCommandReport, run_workspace_validation};
+pub use version::{
+    VersionAddonSummary, VersionCommand, VersionReport, VersionSyncStatus,
+    inspect_workspace_version,
+};
 
 use laravel::console::{Console, clap};
 
@@ -585,6 +590,8 @@ where
                     | "stoke:user:role"
                     | "validate"
                     | "stoke:validate"
+                    | "version"
+                    | "stoke:version"
                     | "route:list"
             )
         )
@@ -672,6 +679,10 @@ mod tests {
         assert!(is_keyless_cli_invocation(["stoke", "init", "--preset", "editorial"]));
         assert!(is_keyless_cli_invocation(["stoke", "dev", "--port", "8000"]));
         assert!(is_keyless_cli_invocation(["stoke", "validate", "--strict"]));
+        assert!(is_keyless_cli_invocation(["stoke", "version", "--check"]));
+        assert!(is_keyless_cli_invocation(["stoke", "stoke:version", "--json"]));
+        assert!(is_config_tolerant_cli_invocation(["stoke", "version", "--json"]));
+        assert!(is_config_tolerant_cli_invocation(["stoke", "stoke:version"]));
         assert!(is_keyless_cli_invocation(["stoke", "build", "--static", "--out", "dist"]));
         assert!(is_keyless_cli_invocation(["stoke", "mcp", "--draft-only"]));
         assert!(is_keyless_cli_invocation(["stoke", "skills:sync", "--check"]));
@@ -794,6 +805,19 @@ mod tests {
             "stoke",
             "validate",
             "--strict",
+            "--json",
+            "--path",
+            "/tmp/site"
+        ]));
+        assert!(is_json_output_cli_invocation([
+            "stoke",
+            "version",
+            "--json"
+        ]));
+        assert!(is_json_output_cli_invocation([
+            "stoke",
+            "stoke:version",
+            "--check",
             "--json",
             "--path",
             "/tmp/site"
