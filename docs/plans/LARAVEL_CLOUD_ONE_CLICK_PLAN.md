@@ -48,7 +48,7 @@ Make Stoke CMS deployable as a **clean, reliable, zero-footgun One-Click Install
 | :--- | :--- | :---: | :---: |
 | **Wave 1** | Laravel Cloud Zero-Config Boot (Postgres, `LaravelCloudDisk`, IPv6/Proxy, FTS5 lazy boot) | `T12.1`–`T12.2` | `2 / 2` |
 | **Wave 2** | Object-Storage Private Form Uploads (`StokeDisk`) & `FormUploadService` Cleanup | `T12.3`–`T12.4` | `2 / 2` |
-| **Wave 3** | Pure-HTTPS GitHub Git Data API Transport & Stateless Mutation Durability | `T12.5`–`T12.7` | `0 / 3` |
+| **Wave 3** | Pure-HTTPS GitHub Git Data API Transport & Stateless Mutation Durability | `T12.5`–`T12.7` | `3 / 3` |
 | **Wave 4** | Single-Container Supervised Worker (`stoke serve --worker`) & Supervisor Cleanup | `T12.8`–`T12.9` | `0 / 2` |
 | **Wave 5** | CP Git Transport Settings, One-Click Starter Template, Binary Installer & Docs | `T12.10`–`T12.11` | `0 / 2` |
 | **Wave 6** *(Scale-Out)* | Multi-Replica Shared Cache (`PreviewStore` / HTML Cache Epochs) & GitHub Sync Webhook | `T12.12`–`T12.13` | `0 / 2` |
@@ -261,7 +261,7 @@ flowchart LR
 
 ### Wave 3 — Pure-HTTPS GitHub Git Data API Transport & Stateless Mutation Durability
 
-#### - [ ] `T12.5` — Add `git.transport` (`auto | local_cli | github_api`) and `git.repository` (`owner/repo`) to `StokeConfig`
+#### - [x] `T12.5` — Add `git.transport` (`auto | local_cli | github_api`) and `git.repository` (`owner/repo`) to `StokeConfig`
 - **Depends on:** Wave 1
 - **Files:**
   - `crates/stoke-core/src/config.rs`
@@ -278,7 +278,7 @@ flowchart LR
 - **Verification:**
   - Unit tests in `crates/stoke-core/src/config.rs` covering YAML round-trip, env overrides, `owner/repo` injection rejection, and `github_api` + `ssh_deploy_key` fail-closed validation.
 
-#### - [ ] `T12.6` — Implement Atomic Multi-File GitHub Git Data API Backend in `crates/stoke-git`
+#### - [x] `T12.6` — Implement Atomic Multi-File GitHub Git Data API Backend in `crates/stoke-git`
 - **Depends on:** `T12.5`
 - **Files:**
   - `crates/stoke-git/src/github.rs`
@@ -335,7 +335,7 @@ flowchart LR
     7. Path traversal / non-allowlisted path (`.env`, `storage/stoke.sqlite`) is rejected fail-closed before any HTTP call.
     8. Secrets are redacted from every error path.
 
-#### - [ ] `T12.7` — Persist Stateless Mutation Payloads in `git_pending_mutations` & Wire `GithubApi` into `GitAutomationService`
+#### - [x] `T12.7` — Persist Stateless Mutation Payloads in `git_pending_mutations` & Wire `GithubApi` into `GitAutomationService`
 - **Depends on:** `T12.3`, `T12.6`
 - **Files:**
   - `database/migrations/2027_01_01_000019_add_git_mutation_payloads.rs` *(new)*
