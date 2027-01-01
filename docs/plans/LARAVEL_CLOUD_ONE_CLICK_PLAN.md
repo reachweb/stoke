@@ -51,7 +51,7 @@ Make Stoke CMS deployable as a **clean, reliable, zero-footgun One-Click Install
 | **Wave 3** | Pure-HTTPS GitHub Git Data API Transport & Stateless Mutation Durability | `T12.5`–`T12.7` | `3 / 3` |
 | **Wave 4** | Single-Container Supervised Worker (`stoke serve --worker`) & Supervisor Cleanup | `T12.8`–`T12.9` | `2 / 2` |
 | **Wave 5** | CP Git Transport Settings, One-Click Starter Template, Binary Installer & Docs | `T12.10`–`T12.11` | `2 / 2` |
-| **Wave 6** *(Scale-Out)* | Multi-Replica Shared Cache (`PreviewStore` / HTML Cache Epochs) & GitHub Sync Webhook | `T12.12`–`T12.13` | `0 / 2` |
+| **Wave 6** *(Scale-Out)* | Multi-Replica Shared Cache (`PreviewStore` / HTML Cache Epochs) & GitHub Sync Webhook | `T12.12`–`T12.13` | `2 / 2` |
 
 ---
 
@@ -502,7 +502,7 @@ flowchart LR
 
 > Waves 1–5 deliver a complete, production-ready One-Click Laravel Cloud install on a single Starter container (plus optional dedicated worker cluster). Implement Wave 6 to support horizontal autoscaling across `>= 2` web replicas with zero Live Preview or cache skew.
 
-#### - [ ] `T12.12` — Shared-Cache Backing for `PreviewStore` & Distributed `StaticHtmlCache` Invalidation Epochs
+#### - [x] `T12.12` — Shared-Cache Backing for `PreviewStore` & Distributed `StaticHtmlCache` Invalidation Epochs
 - **Depends on:** Wave 1
 - **Files:**
   - `src/services/preview_store.rs`
@@ -516,7 +516,7 @@ flowchart LR
 - **Verification:**
   - Integration tests simulating two independent `AppState` instances sharing a cache store verifying cross-replica preview reads and HTML cache invalidation.
 
-#### - [ ] `T12.13` — Signed GitHub Content-Sync Webhook & Boot Refresh (Zero-Rebuild Multi-Replica Content Sync)
+#### - [x] `T12.13` — Signed GitHub Content-Sync Webhook & Boot Refresh (Zero-Rebuild Multi-Replica Content Sync)
 - **Depends on:** `T12.6`, `T12.7`
 - **Files:**
   - `crates/stoke-git/src/github_api_sync.rs`
@@ -567,13 +567,13 @@ Every wave review pass must explicitly verify:
 ## 6. Definition of Done (Exit Criteria for `/goal`)
 
 Waves 1–5 are complete when ALL of the following are true:
-- [ ] All tasks `T12.1` through `T12.11` are checked off `[x]`.
-- [ ] `cargo clippy --workspace --all-targets -- -D warnings` passes with zero warnings.
-- [ ] `cargo test --workspace` passes 100% (including new `cloud_boot`, `serve_worker`, `github_api_sync`, S3/Cloud `form_uploads`, and `install-stoke.sh` tests).
-- [ ] `npm run typecheck && npm run test:coverage && npm run build` passes without lowering any coverage thresholds in `vitest.config.ts`.
-- [ ] `cargo build --bin stoke && npm run test:e2e` passes cleanly.
-- [ ] Code & security review pass completed for every wave (`§5` checklist verified with zero open P0/P1 findings).
-- [ ] `docs/DEPLOYMENT.md`, `.env.example`, `README.md`, and `.agents/skills/stoke-architecture/SKILL.md` reflect the verified Laravel Cloud one-click workflow.
+- [x] All tasks `T12.1` through `T12.11` are checked off `[x]` (plus Wave 6 scale-out tasks `T12.12`–`T12.13`).
+- [x] `cargo clippy --workspace --all-targets -- -D warnings` passes with zero warnings.
+- [x] `cargo test --workspace` passes 100% (including new `cloud_boot`, `serve_worker`, `github_api_sync`, S3/Cloud `form_uploads`, and `install-stoke.sh` tests).
+- [x] `npm run typecheck && npm run test:coverage && npm run build` passes without lowering any coverage thresholds in `vitest.config.ts`.
+- [x] `cargo build --bin stoke && npm run test:e2e` passes cleanly.
+- [x] Code & security review pass completed for every wave (`§5` checklist verified with zero open P0/P1 findings).
+- [x] `docs/DEPLOYMENT.md`, `.env.example`, `README.md`, and `.agents/skills/stoke-architecture/SKILL.md` reflect the verified Laravel Cloud one-click workflow.
 
 ---
 
