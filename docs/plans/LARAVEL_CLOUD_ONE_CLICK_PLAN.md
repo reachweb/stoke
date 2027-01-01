@@ -50,7 +50,7 @@ Make Stoke CMS deployable as a **clean, reliable, zero-footgun One-Click Install
 | **Wave 2** | Object-Storage Private Form Uploads (`StokeDisk`) & `FormUploadService` Cleanup | `T12.3`–`T12.4` | `2 / 2` |
 | **Wave 3** | Pure-HTTPS GitHub Git Data API Transport & Stateless Mutation Durability | `T12.5`–`T12.7` | `3 / 3` |
 | **Wave 4** | Single-Container Supervised Worker (`stoke serve --worker`) & Supervisor Cleanup | `T12.8`–`T12.9` | `2 / 2` |
-| **Wave 5** | CP Git Transport Settings, One-Click Starter Template, Binary Installer & Docs | `T12.10`–`T12.11` | `0 / 2` |
+| **Wave 5** | CP Git Transport Settings, One-Click Starter Template, Binary Installer & Docs | `T12.10`–`T12.11` | `2 / 2` |
 | **Wave 6** *(Scale-Out)* | Multi-Replica Shared Cache (`PreviewStore` / HTML Cache Epochs) & GitHub Sync Webhook | `T12.12`–`T12.13` | `0 / 2` |
 
 ---
@@ -422,7 +422,7 @@ flowchart LR
 
 ### Wave 5 — CP Git Transport UI, One-Click Laravel Cloud Starter Template, Binary Installer & Docs
 
-#### - [ ] `T12.10` — Expose `transport` & `repository` in `/cp/settings/git` and Support API-Only Mode in `/cp/git`
+#### - [x] `T12.10` — Expose `transport` & `repository` in `/cp/settings/git` and Support API-Only Mode in `/cp/git`
 - **Depends on:** `T12.5`, `T12.6`, `T12.7`
 - **Paraframe Reference:** Reuses existing approved frames `frame:9ul5skf7tl` (Settings: Git), `frame:up1fxjped7` (Git: changes), and `frame:90bfqweucb` (Git: push & sync activity). No new screens/modals/drawers.
 - **Files:**
@@ -450,7 +450,7 @@ flowchart LR
   - `cargo test --test cp_git_push`
   - `npm run typecheck && npm run test:coverage && npm run build` (verify coverage floors remain met or raised; never lower `vitest.config.ts`).
 
-#### - [ ] `T12.11` — One-Click Laravel Cloud Starter Scaffolding, Verified Prebuilt Binary Installer & Documentation Overhaul
+#### - [x] `T12.11` — One-Click Laravel Cloud Starter Scaffolding, Verified Prebuilt Binary Installer & Documentation Overhaul
 - **Depends on:** Waves 1–4 (`T12.1`–`T12.9`)
 - **Files:**
   - `crates/stoke-core/src/scaffold/templates.rs`
