@@ -112,7 +112,7 @@ On interactive TTY terminals, Stoke checks GitHub Releases at most once every 24
 [GitHub Releases](https://github.com/reachweb/stoke/releases) ships tarballs (`stoke-<tag>-<target>.tar.gz`) and `SHA256SUMS.txt` for `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`, and `aarch64-apple-darwin`, with the Control Panel (`public/vendor/stoke-cp/` and `resources/views/app.html`) embedded in the binary.
 
 ```bash
-VERSION="v0.4.3"
+VERSION="v0.4.4"
 TARGET="x86_64-unknown-linux-gnu" # or aarch64-unknown-linux-gnu
 
 curl -fsSLO "https://github.com/reachweb/stoke/releases/download/${VERSION}/stoke-${VERSION}-${TARGET}.tar.gz"
@@ -340,17 +340,17 @@ sqlite3 /srv/stoke/storage/stoke.sqlite ".backup '/var/backups/stoke/stoke-$(dat
 
 Tagged releases publish `linux/amd64` and `linux/arm64` images to `ghcr.io/reachweb/stoke` from [`Dockerfile`](../Dockerfile), with Control Panel assets in `/app/public/vendor/stoke-cp` and embedded in `/usr/local/bin/stoke`:
 
-- **Slim runtime (`runtime`):** `ghcr.io/reachweb/stoke:0.4.3`, `ghcr.io/reachweb/stoke:0.4`, `ghcr.io/reachweb/stoke:latest`
-- **Distroless runtime (`runtime-distroless`):** `ghcr.io/reachweb/stoke:0.4.3-distroless`, `ghcr.io/reachweb/stoke:0.4-distroless`, `ghcr.io/reachweb/stoke:distroless`
+- **Slim runtime (`runtime`):** `ghcr.io/reachweb/stoke:0.4.4`, `ghcr.io/reachweb/stoke:0.4`, `ghcr.io/reachweb/stoke:latest`
+- **Distroless runtime (`runtime-distroless`):** `ghcr.io/reachweb/stoke:0.4.4-distroless`, `ghcr.io/reachweb/stoke:0.4-distroless`, `ghcr.io/reachweb/stoke:distroless`
 
 ```bash
-# Pull the slim runtime (or :0.4.3-distroless for distroless)
-docker pull ghcr.io/reachweb/stoke:0.4.3
+# Pull the slim runtime (or :0.4.4-distroless for distroless)
+docker pull ghcr.io/reachweb/stoke:0.4.4
 
 # Run migrations and start Stoke against your site directory
 docker run --rm --env-file .env \
   -v "$(pwd)/storage:/app/storage" \
-  ghcr.io/reachweb/stoke:0.4.3 migrate --force
+  ghcr.io/reachweb/stoke:0.4.4 migrate --force
 
 docker run -d --name stoke --restart unless-stopped --env-file .env \
   -p 8000:8000 \
@@ -362,10 +362,10 @@ docker run -d --name stoke --restart unless-stopped --env-file .env \
   -v "$(pwd)/templates:/app/templates" \
   -v "$(pwd)/public/build:/app/public/build:ro" \
   -v "$(pwd)/storage:/app/storage" \
-  ghcr.io/reachweb/stoke:0.4.3
+  ghcr.io/reachweb/stoke:0.4.4
 ```
 
-To use the GHCR image with `docker-compose.yml` instead of building locally, point `image:` (or `docker-compose.override.yml`) at `ghcr.io/reachweb/stoke:0.4.3` and run `docker compose up -d`.
+To use the GHCR image with `docker-compose.yml` instead of building locally, point `image:` (or `docker-compose.override.yml`) at `ghcr.io/reachweb/stoke:0.4.4` and run `docker compose up -d`.
 
 ### Image targets (`Dockerfile`)
 

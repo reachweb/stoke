@@ -11,7 +11,7 @@ Go from a fresh install to a validated site, a signed-in Control Panel, a static
 GitHub Releases ships prebuilt `stoke` binaries (with the Control Panel embedded) for `aarch64-apple-darwin`, `x86_64-unknown-linux-gnu`, and `aarch64-unknown-linux-gnu`, plus multi-arch GHCR container images (`ghcr.io/reachweb/stoke`).
 
 ```bash
-VERSION="v0.4.3"
+VERSION="v0.4.4"
 TARGET="aarch64-apple-darwin" # or x86_64-unknown-linux-gnu / aarch64-unknown-linux-gnu
 
 curl -fsSLO "https://github.com/reachweb/stoke/releases/download/${VERSION}/stoke-${VERSION}-${TARGET}.tar.gz"
@@ -154,7 +154,7 @@ This writes clean-URL HTML files (`index.html`, `about/index.html`, `articles/in
 }
 ```
 
-Open the workspace in Claude Code, Cursor, or Antigravity to expose Stoke's 24 MCP tools, 6 `stoke://` resources, and 6 `.agents/skills/stoke-*/SKILL.md` skills.
+Open the workspace in Claude Code, Cursor, or Antigravity to expose Stoke's 33 MCP tools, 10 `stoke://` resources, 4 MCP Prompts, and 6 `.agents/skills/stoke-*/SKILL.md` skills.
 
 To hold local agent writes as drafts for human review, change `"args"` to `["mcp", "--draft-only"]`. For remote Streamable HTTP (`/mcp`) and Personal Access Tokens (`stoke token:create`), see [`docs/MCP_GUIDE.md`](MCP_GUIDE.md).
 
