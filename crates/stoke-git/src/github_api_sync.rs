@@ -28,7 +28,7 @@ use stoke_core::config::{
 use ulid::Ulid;
 
 use crate::auth::sign_github_app_jwt;
-use crate::github::{GitHubTreeEntryInput, PullRequestRequest};
+use crate::github::{GitHubTreeEntryInput, MAX_API_BLOB_BYTES, PullRequestRequest};
 use crate::remote::{
     GitRemoteError, GitRemoteOptions, PushOutcome, RemoteConnectionTestResult,
     invalidate_cached_iat, resolve_github_app_pem_async, resolve_https_api_token,
@@ -744,6 +744,286 @@ pub async fn summary_api(opts: &GitRemoteOptions, pending_count: usize) -> GitSu
             "GitHub API".to_owned()
         },
     }
+}
+
+/// Maximum allowlisted paths fetched/removed in a single inbound webhook push event.
+pub const MAX_WEBHOOK_SYNC_PATHS: usize = 200;
+
+/// Maximum allowlisted files fetched during a single boot refresh sync (`STOKE_GIT_SYNC_ON_BOOT`).
+pub const MAX_BOOT_SYNC_FILES: usize = 1000;
+
+/// Summary of allowlisted flat-file updates pulled from GitHub into the local workspace (`T12.13`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RemoteFileSyncReport {
+    pub ref_name: String,
+    pub updated_files: Vec<String>,
+    pub deleted_files: Vec<String>,
+    pub skipped_files: Vec<String>,
+}
+
+/// Pulls ONLY allowlisted changed/deleted flat files from GitHub into `root` using [`SafePath`]
+/// and atomic writes (`T12.13` inbound push webhook).
+///
+/// Any non-allowlisted or traversal path (`.env`, `storage/`, `../`, etc.) is cleanly skipped
+/// without making an HTTP request or touching disk.
+pub async fn fetch_changed_allowlisted_files_from_github(
+    opts: &GitRemoteOptions,
+    root: &Path,
+    allowed_media_prefix: Option<&str>,
+    added_or_modified: &[String],
+    removed: &[String],
+    git_ref: Option<&str>,
+) -> Result<RemoteFileSyncReport, GitRemoteError> {
+    let repo = require_api_repo_and_auth(opts)?;
+    let target_ref = git_ref
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| opts.git_config.branch.trim());
+    if target_ref.is_empty() {
+        return Err(GitRemoteError::InvalidBranch {
+            branch: target_ref.to_owned(),
+            reason: "target branch or commit ref cannot be empty".to_owned(),
+        });
+    }
+
+    let mut report = RemoteFileSyncReport {
+        ref_name: target_ref.to_owned(),
+        ..RemoteFileSyncReport::default()
+    };
+
+    // Coalesce path operations (upsert vs delete) while validating strictly against the allowlist.
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Op {
+        Upsert,
+        Delete,
+    }
+    let mut ops: BTreeMap<String, Op> = BTreeMap::new();
+    for raw in added_or_modified {
+        match validate_allowlisted_path_lexical_with_media(raw, allowed_media_prefix) {
+            Ok(clean) => {
+                ops.insert(clean, Op::Upsert);
+            }
+            Err(_) => {
+                report.skipped_files.push(raw.clone());
+            }
+        }
+    }
+    for raw in removed {
+        match validate_allowlisted_path_lexical_with_media(raw, allowed_media_prefix) {
+            Ok(clean) => {
+                ops.insert(clean, Op::Delete);
+            }
+            Err(_) => {
+                report.skipped_files.push(raw.clone());
+            }
+        }
+    }
+
+    if ops.is_empty() {
+        return Ok(report);
+    }
+
+    if ops.len() > MAX_WEBHOOK_SYNC_PATHS {
+        return Err(GitRemoteError::GitHubApi {
+            status: None,
+            message: format!(
+                "push event touches {} allowlisted files, exceeding webhook sync cap ({MAX_WEBHOOK_SYNC_PATHS})",
+                ops.len()
+            ),
+        });
+    }
+
+    let client = opts.github_client()?;
+    let (mut token, mut was_cached) = resolve_https_api_token(opts).await?;
+
+    for (rel_path, op) in ops {
+        match op {
+            Op::Upsert => {
+                let fetched = match client
+                    .get_file_contents_at_ref(&token, &repo, &rel_path, target_ref, MAX_API_BLOB_BYTES)
+                    .await
+                {
+                    Err(GitRemoteError::AuthFailed { .. }) if was_cached => {
+                        invalidate_cached_iat(opts).await;
+                        let (fresh, _) = resolve_https_api_token(opts).await?;
+                        token = fresh;
+                        was_cached = false;
+                        client
+                            .get_file_contents_at_ref(
+                                &token,
+                                &repo,
+                                &rel_path,
+                                target_ref,
+                                MAX_API_BLOB_BYTES,
+                            )
+                            .await?
+                    }
+                    other => other?,
+                };
+
+                let Some(bytes) = fetched else {
+                    report.skipped_files.push(rel_path);
+                    continue;
+                };
+
+                let root_buf = root.to_path_buf();
+                let rel_clone = rel_path.clone();
+                tokio::task::spawn_blocking(move || -> Result<(), GitError> {
+                    let safe = stoke_core::fs::SafePath::resolve(&root_buf, &rel_clone)
+                        .map_err(|err| GitError::DisallowedPath {
+                            path: rel_clone.clone(),
+                            reason: err.to_string(),
+                        })?;
+                    stoke_core::fs::atomic_write_bytes(safe.as_path(), &bytes)
+                        .map(|_| ())
+                        .map_err(|err| GitError::Io(std::io::Error::other(err.to_string())))
+                })
+                .await
+                .map_err(|err| GitRemoteError::Network {
+                    message: format!("failed writing synced file '{rel_path}': {err}"),
+                })?
+                .map_err(GitRemoteError::Local)?;
+
+                report.updated_files.push(rel_path);
+            }
+            Op::Delete => {
+                let root_buf = root.to_path_buf();
+                let rel_clone = rel_path.clone();
+                let deleted = tokio::task::spawn_blocking(move || -> Result<bool, GitError> {
+                    let safe = stoke_core::fs::SafePath::resolve(&root_buf, &rel_clone)
+                        .map_err(|err| GitError::DisallowedPath {
+                            path: rel_clone.clone(),
+                            reason: err.to_string(),
+                        })?;
+                    match std::fs::symlink_metadata(safe.as_path()) {
+                        Ok(meta) if meta.file_type().is_file() => {
+                            std::fs::remove_file(safe.as_path()).map_err(GitError::Io)?;
+                            Ok(true)
+                        }
+                        Ok(_) => Ok(false),
+                        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
+                        Err(err) => Err(GitError::Io(err)),
+                    }
+                })
+                .await
+                .map_err(|err| GitRemoteError::Network {
+                    message: format!("failed deleting synced file '{rel_path}': {err}"),
+                })?
+                .map_err(GitRemoteError::Local)?;
+
+                if deleted {
+                    report.deleted_files.push(rel_path);
+                }
+            }
+        }
+    }
+
+    Ok(report)
+}
+
+/// Refreshes any changed allowlisted flat files on `opts.git_config.branch` from GitHub into
+/// `root` by comparing remote Git blob SHA-1 OIDs against local files (`STOKE_GIT_SYNC_ON_BOOT`).
+pub async fn sync_allowlisted_tree_from_github(
+    opts: &GitRemoteOptions,
+    root: &Path,
+    allowed_media_prefix: Option<&str>,
+) -> Result<RemoteFileSyncReport, GitRemoteError> {
+    let repo = require_api_repo_and_auth(opts)?;
+    let branch = opts.git_config.branch.trim();
+    if branch.is_empty() {
+        return Err(GitRemoteError::InvalidBranch {
+            branch: branch.to_owned(),
+            reason: "target branch cannot be empty".to_owned(),
+        });
+    }
+
+    let client = opts.github_client()?;
+    let (mut token, was_cached) = resolve_https_api_token(opts).await?;
+    let tip_opt = match client.get_ref(&token, &repo, branch).await {
+        Err(GitRemoteError::AuthFailed { .. }) if was_cached => {
+            invalidate_cached_iat(opts).await;
+            let (fresh, _) = resolve_https_api_token(opts).await?;
+            token = fresh;
+            client.get_ref(&token, &repo, branch).await?
+        }
+        other => other?,
+    };
+    let Some(tip_sha) = tip_opt else {
+        return Ok(RemoteFileSyncReport {
+            ref_name: branch.to_owned(),
+            ..RemoteFileSyncReport::default()
+        });
+    };
+
+    let commit = client.get_commit(&token, &repo, &tip_sha).await?;
+    let tree = client.get_tree_recursive(&token, &repo, &commit.tree_sha).await?;
+    if tree.truncated {
+        tracing::warn!(
+            target: "stoke::git::boot_sync",
+            tree_sha = %tree.sha,
+            entries = tree.tree.len(),
+            "GitHub recursive tree response was truncated during boot content sync; only returned allowlisted subset will be compared"
+        );
+    }
+
+    let mut changed_paths = Vec::new();
+    for entry in tree.tree {
+        if entry.entry_type != "blob" {
+            continue;
+        }
+        let Ok(clean) = validate_allowlisted_path_lexical_with_media(&entry.path, allowed_media_prefix)
+        else {
+            continue;
+        };
+        let local_matches = {
+            let root_buf = root.to_path_buf();
+            let path_clone = clean.clone();
+            let remote_sha = entry.sha.clone();
+            tokio::task::spawn_blocking(move || {
+                let Ok(safe) = stoke_core::fs::SafePath::resolve(&root_buf, &path_clone) else {
+                    return false;
+                };
+                let Ok(bytes) = std::fs::read(safe.as_path()) else {
+                    return false;
+                };
+                compute_git_blob_sha1_hex(&bytes).eq_ignore_ascii_case(&remote_sha)
+            })
+            .await
+            .unwrap_or(false)
+        };
+        if !local_matches {
+            changed_paths.push(clean);
+            if changed_paths.len() >= MAX_BOOT_SYNC_FILES {
+                break;
+            }
+        }
+    }
+
+    if changed_paths.is_empty() {
+        return Ok(RemoteFileSyncReport {
+            ref_name: tip_sha,
+            ..RemoteFileSyncReport::default()
+        });
+    }
+
+    let mut report = RemoteFileSyncReport {
+        ref_name: tip_sha.clone(),
+        ..RemoteFileSyncReport::default()
+    };
+    for chunk in changed_paths.chunks(MAX_WEBHOOK_SYNC_PATHS) {
+        let partial = fetch_changed_allowlisted_files_from_github(
+            opts,
+            root,
+            allowed_media_prefix,
+            chunk,
+            &[],
+            Some(&tip_sha),
+        )
+        .await?;
+        report.updated_files.extend(partial.updated_files);
+        report.skipped_files.extend(partial.skipped_files);
+    }
+    Ok(report)
 }
 
 /// Maps a local `GitError` check helper for non-allowlisted paths.

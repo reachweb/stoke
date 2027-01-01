@@ -925,3 +925,213 @@ async fn live_preview_reports_rbac_filtered_referenced_entries_from_collection_l
     })
     .await
 }
+
+#[laravel::test]
+async fn cross_replica_shared_cache_serves_preview_and_enforces_owner_and_session_isolation()
+-> laravel::Result<()> {
+    use app::services::preview_store::{DEFAULT_PREVIEW_TTL, PreviewStore, RecordPreviewSuccess};
+    use app::state::{PreviewOverlayStore, hash_preview_session_id};
+    use chrono::Utc;
+
+    let ws_a = build_preview_workspace();
+    let ws_b = build_preview_workspace();
+    let db_dir = TempDir::new().expect("shared cache sqlite dir");
+    let db_path = db_dir.path().join("shared_preview.sqlite");
+    fs::write(&db_path, []).unwrap();
+    let db_url = format!("sqlite://{}", db_path.display());
+
+    let replica_a = app::app::configure_with_root(ws_a.path())
+        .for_testing(env!("CARGO_MANIFEST_DIR"))
+        .with_envs([
+            ("APP_ENV", "testing"),
+            (
+                "APP_KEY",
+                "base64:dGVzdC1zdG9rZS1wcmV2aWV3LXJlcGxpY2EtYS1rZXk=",
+            ),
+            ("DB_CONNECTION", "sqlite"),
+            ("DATABASE_URL", db_url.as_str()),
+            ("CACHE_STORE", "database"),
+        ])
+        .create();
+    replica_a.command("migrate --force").await.assert_successful();
+
+    let replica_b = app::app::configure_with_root(ws_b.path())
+        .for_testing(env!("CARGO_MANIFEST_DIR"))
+        .with_envs([
+            ("APP_ENV", "testing"),
+            (
+                "APP_KEY",
+                "base64:dGVzdC1zdG9rZS1wcmV2aWV3LXJlcGxpY2EtYi1rZXk=",
+            ),
+            ("DB_CONNECTION", "sqlite"),
+            ("DATABASE_URL", db_url.as_str()),
+            ("CACHE_STORE", "database"),
+        ])
+        .create();
+
+    let now = Utc::now();
+    let session_id = "replica-sess-alpha-123";
+    let session_hash = Some(hash_preview_session_id(session_id));
+
+    // Replica A mints a preview session & records a snapshot, mirroring both to shared DB cache.
+    let token_id = replica_a
+        .scope(async || {
+            let overlay_store_a = PreviewOverlayStore::new();
+            let preview_store_a = PreviewStore::new();
+            let token = overlay_store_a.mint_cp_session(
+                42,
+                Some(session_id),
+                Some("articles".to_owned()),
+                Some("default".to_owned()),
+                Some("/articles/cross-replica".to_owned()),
+                None,
+                DEFAULT_PREVIEW_TTL,
+            );
+            let minted = overlay_store_a.get(&token, now).expect("local overlay");
+            overlay_store_a.mirror_to_shared_cache(&minted).await;
+
+            let snap = preview_store_a.record_success(
+                RecordPreviewSuccess {
+                    token_id: token.clone(),
+                    owner_user_id: 42,
+                    owner_session_hash: session_hash,
+                    collection: "articles".to_owned(),
+                    entry_id: Some(ARTICLE_ID.to_owned()),
+                    site: "default".to_owned(),
+                    uri: Some("/articles/cross-replica".to_owned()),
+                    html: "<html><body><h1>Rendered on Replica A</h1></body></html>".to_owned(),
+                    render_us: 900,
+                    layout_signature: "sig-a".to_owned(),
+                    warnings: Vec::new(),
+                    is_unsaved_overlay: true,
+                    referenced_entries: Vec::new(),
+                    ttl: DEFAULT_PREVIEW_TTL,
+                },
+                now,
+            );
+            preview_store_a.mirror_to_shared_cache(&snap).await;
+            Ok::<_, laravel::Error>(token)
+        })
+        .await?;
+
+    // Replica B starts with completely empty local RAM and serves the preview from shared cache
+    // while enforcing exact owner_user_id & constant-time owner_session_hash checks!
+    replica_b
+        .scope(async || {
+            let overlay_store_b = PreviewOverlayStore::new();
+            let preview_store_b = PreviewStore::new();
+
+            // Fail-closed: wrong user ID or wrong session ID MUST return None.
+            assert!(
+                overlay_store_b
+                    .authorize_owner_shared(&token_id, 99, Some(session_id), now)
+                    .await
+                    .is_none()
+            );
+            assert!(
+                overlay_store_b
+                    .authorize_owner_shared(&token_id, 42, Some("wrong-session"), now)
+                    .await
+                    .is_none()
+            );
+            assert!(
+                preview_store_b
+                    .get_owned_shared(&token_id, 99, Some(session_id), now)
+                    .await
+                    .is_none()
+            );
+            assert!(
+                preview_store_b
+                    .get_owned_shared(&token_id, 42, Some("wrong-session"), now)
+                    .await
+                    .is_none()
+            );
+
+            // Fail-closed: non-owner cannot evict the shared preview cache entry!
+            assert!(
+                !preview_store_b
+                    .remove_owned_shared(&token_id, 99, Some(session_id), now)
+                    .await
+            );
+
+            // Authorized owner on Replica B loads both overlay and HTML snapshot from Replica A!
+            let overlay = overlay_store_b
+                .authorize_owner_shared(&token_id, 42, Some(session_id), now)
+                .await
+                .expect("Replica B should load overlay from shared cache");
+            assert_eq!(overlay.collection.as_deref(), Some("articles"));
+
+            let snap = preview_store_b
+                .get_owned_shared(&token_id, 42, Some(session_id), now)
+                .await
+                .expect("Replica B should load preview HTML from shared cache");
+            assert_eq!(snap.version, 1);
+            assert_eq!(
+                snap.html.as_deref().map(String::as_str),
+                Some("<html><body><h1>Rendered on Replica A</h1></body></html>")
+            );
+
+            // Replica B hydrates Replica A's v1 snapshot before rendering v2 on a fresh store ->
+            // version must advance monotonically to 2 (never regress to 1!).
+            let replica_b_editor = PreviewStore::new();
+            replica_b_editor
+                .hydrate_from_shared_cache(&token_id, 42, session_hash, now)
+                .await;
+            let snap_v2 = replica_b_editor.record_success(
+                RecordPreviewSuccess {
+                    token_id: token_id.clone(),
+                    owner_user_id: 42,
+                    owner_session_hash: session_hash,
+                    collection: "articles".to_owned(),
+                    entry_id: Some(ARTICLE_ID.to_owned()),
+                    site: "default".to_owned(),
+                    uri: Some("/articles/cross-replica".to_owned()),
+                    html: "<html><body><h1>Edited on Replica B</h1></body></html>".to_owned(),
+                    render_us: 800,
+                    layout_signature: "sig-b".to_owned(),
+                    warnings: Vec::new(),
+                    is_unsaved_overlay: true,
+                    referenced_entries: Vec::new(),
+                    ttl: DEFAULT_PREVIEW_TTL,
+                },
+                now,
+            );
+            assert_eq!(snap_v2.version, 2);
+            replica_b_editor.mirror_to_shared_cache(&snap_v2).await;
+
+            // Replica B's earlier local copy (v1) transparently upgrades to v2 on read!
+            let upgraded = preview_store_b
+                .get_owned_shared(&token_id, 42, Some(session_id), now)
+                .await
+                .expect("upgraded v2 snapshot");
+            assert_eq!(upgraded.version, 2);
+            assert_eq!(
+                upgraded.html.as_deref().map(String::as_str),
+                Some("<html><body><h1>Edited on Replica B</h1></body></html>")
+            );
+
+            // Owner removes the session on Replica B -> cleared from shared cache AND any
+            // sibling replica holding a stale local RAM copy immediately fails closed!
+            assert!(
+                preview_store_b
+                    .remove_owned_shared(&token_id, 42, Some(session_id), now)
+                    .await
+            );
+            assert!(
+                overlay_store_b
+                    .remove_owned_shared(&token_id, 42, Some(session_id), now)
+                    .await
+            );
+            assert!(
+                replica_b_editor
+                    .get_owned_shared(&token_id, 42, Some(session_id), now)
+                    .await
+                    .is_none(),
+                "stale local RAM snapshot must be evicted fail-closed once revoked in shared cache"
+            );
+            Ok::<_, laravel::Error>(())
+        })
+        .await?;
+
+    Ok(())
+}

@@ -2012,3 +2012,100 @@ async fn deploy_webhook_unique_lock_absorption_returns_none_and_suppresses_phant
     })
     .await;
 }
+
+#[tokio::test]
+async fn distributed_html_cache_invalidation_epoch_flushes_sibling_replica() {
+    use app::http::middleware::html_cache::{CachedHtmlResponse, StaticHtmlCache};
+    use std::collections::HashSet;
+
+    let ws = TempDir::new().expect("ws");
+    let db_dir = TempDir::new().expect("shared db");
+    let db_path = db_dir.path().join("shared_html_cache.sqlite");
+    fs::write(&db_path, []).unwrap();
+    let db_url = format!("sqlite://{}", db_path.display());
+
+    let replica_a_app = app::app::configure_with_root(ws.path())
+        .for_testing(env!("CARGO_MANIFEST_DIR"))
+        .with_envs([
+            ("APP_ENV", "testing"),
+            (
+                "APP_KEY",
+                "base64:dGVzdC1zdG9rZS1odG1sLWNhY2hlLWVwb2NoLWEta2V5",
+            ),
+            ("DB_CONNECTION", "sqlite"),
+            ("DATABASE_URL", db_url.as_str()),
+            ("CACHE_STORE", "database"),
+        ])
+        .create();
+    replica_a_app
+        .command("migrate --force")
+        .await
+        .assert_successful();
+
+    let replica_b_app = app::app::configure_with_root(ws.path())
+        .for_testing(env!("CARGO_MANIFEST_DIR"))
+        .with_envs([
+            ("APP_ENV", "testing"),
+            (
+                "APP_KEY",
+                "base64:dGVzdC1zdG9rZS1odG1sLWNhY2hlLWVwb2NoLWIta2V5",
+            ),
+            ("DB_CONNECTION", "sqlite"),
+            ("DATABASE_URL", db_url.as_str()),
+            ("CACHE_STORE", "database"),
+        ])
+        .create();
+
+    let cache_a = StaticHtmlCache::new(true, 3600)
+        .with_distributed_epoch_poll_interval(StdDuration::ZERO);
+    let cache_b = StaticHtmlCache::new(true, 3600)
+        .with_distributed_epoch_poll_interval(StdDuration::ZERO);
+
+    let now = Utc::now();
+    let mut tags = HashSet::new();
+    tags.insert("collection:articles".to_owned());
+    let sample = CachedHtmlResponse::new(
+        Arc::from(b"<html><body>v1</body></html>".as_slice()),
+        Arc::from("etag-v1"),
+        Arc::from("text/html; charset=utf-8"),
+        now,
+        now + Duration::hours(1),
+        tags,
+    );
+    cache_a.insert("default", "/articles/hello", sample.clone());
+    cache_b.insert("default", "/articles/hello", sample);
+
+    // Before any publish, Replica B's epoch sync does not flush its warm cache.
+    replica_b_app
+        .scope(async || {
+            assert!(!cache_b.sync_distributed_epoch().await);
+            assert!(cache_b.get("default", "/articles/hello").is_some());
+        })
+        .await;
+
+    // Replica A publishes -> bumps distributed invalidation epoch in shared DB cache.
+    replica_a_app
+        .scope(async || {
+            cache_a.clear();
+            cache_a.bump_distributed_epoch().await;
+            // Replica A recorded its own bump so it does not needlessly re-flush on next check.
+            assert!(!cache_a.sync_distributed_epoch().await);
+        })
+        .await;
+
+    // Replica B checks epoch on next request -> detects advance and flushes stale local HTML!
+    replica_b_app
+        .scope(async || {
+            assert!(
+                cache_b.sync_distributed_epoch().await,
+                "Replica B must flush local HTML cache after Replica A bumped distributed epoch"
+            );
+            assert!(
+                cache_b.get("default", "/articles/hello").is_none(),
+                "stale entry must be evicted on Replica B"
+            );
+            // Subsequent sync with no new bump is a clean no-op.
+            assert!(!cache_b.sync_distributed_epoch().await);
+        })
+        .await;
+}

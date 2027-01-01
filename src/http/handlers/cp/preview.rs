@@ -351,6 +351,9 @@ pub async fn create_session(
         Some(Arc::clone(&transient_entry)),
         DEFAULT_PREVIEW_TTL,
     );
+    if let Some(minted) = state.preview_store.get(&token_id, now) {
+        state.preview_store.mirror_to_shared_cache(&minted).await;
+    }
 
     let snapshot = render_and_store_snapshot(
         &state,
@@ -389,12 +392,11 @@ pub async fn render_draft(
     let session_id = session.id();
 
     // Fail closed on malformed, missing, expired, cross-user, or cross-session preview tokens.
-    let Some(overlay) = state.preview_store.authorize_owner(
-        &token,
-        user.id,
-        Some(session_id.as_str()),
-        now,
-    ) else {
+    let Some(overlay) = state
+        .preview_store
+        .authorize_owner_shared(&token, user.id, Some(session_id.as_str()), now)
+        .await
+    else {
         return Ok(preview_forbidden_json(
             "Preview session is invalid, expired, or owned by another user or session.",
         ));
@@ -521,15 +523,19 @@ pub async fn render_draft(
     let computed_uri = base_graph.compute_preview_uri(&transient_entry);
 
     // Refresh overlay TTL and transient entry in `PreviewOverlayStore` (re-verifying ownership).
-    let Some(updated_overlay) = state.preview_store.update_cp_session(
-        &token,
-        user.id,
-        Some(session_id.as_str()),
-        Some(Arc::clone(&transient_entry)),
-        computed_uri,
-        DEFAULT_PREVIEW_TTL,
-        now,
-    ) else {
+    let Some(updated_overlay) = state
+        .preview_store
+        .update_cp_session_shared(
+            &token,
+            user.id,
+            Some(session_id.as_str()),
+            Some(Arc::clone(&transient_entry)),
+            computed_uri,
+            DEFAULT_PREVIEW_TTL,
+            now,
+        )
+        .await
+    else {
         return Ok(preview_forbidden_json(
             "Preview session expired or is no longer owned by this session.",
         ));
@@ -578,12 +584,11 @@ pub async fn show(
     let session_id = session.id();
 
     // 1. Fail-closed owner + session verification against `PreviewOverlayStore`.
-    let Some(overlay) = state.preview_store.authorize_owner(
-        &token,
-        user.id,
-        Some(session_id.as_str()),
-        now,
-    ) else {
+    let Some(overlay) = state
+        .preview_store
+        .authorize_owner_shared(&token, user.id, Some(session_id.as_str()), now)
+        .await
+    else {
         return Ok(preview_forbidden_response(&request));
     };
 
@@ -614,12 +619,11 @@ pub async fn show(
     }
 
     // 3. Defense-in-depth owner + session verification against `PreviewStore`.
-    let Some(snapshot) = state.live_preview_store.get_owned(
-        &token,
-        user.id,
-        Some(session_id.as_str()),
-        now,
-    ) else {
+    let Some(snapshot) = state
+        .live_preview_store
+        .get_owned_shared(&token, user.id, Some(session_id.as_str()), now)
+        .await
+    else {
         return Ok(preview_forbidden_response(&request));
     };
 
@@ -696,13 +700,12 @@ pub async fn destroy_session(
 
     let removed_overlay = state
         .preview_store
-        .remove_owned(&token, user.id, Some(session_id.as_str()), now);
-    let removed_snapshot = state.live_preview_store.remove_owned(
-        &token,
-        user.id,
-        Some(session_id.as_str()),
-        now,
-    );
+        .remove_owned_shared(&token, user.id, Some(session_id.as_str()), now)
+        .await;
+    let removed_snapshot = state
+        .live_preview_store
+        .remove_owned_shared(&token, user.id, Some(session_id.as_str()), now)
+        .await;
 
     if !removed_overlay && !removed_snapshot {
         return Ok(preview_forbidden_json(
@@ -1034,6 +1037,17 @@ async fn render_and_store_snapshot(
     args: RenderSnapshotArgs<'_>,
 ) -> PreviewSnapshot {
     let started = Instant::now();
+    // Hydrate any newer snapshot rendered on a sibling replica before recording this render so
+    // `version` increments monotonically and `last_good_html` survives cross-replica errors.
+    state
+        .live_preview_store
+        .hydrate_from_shared_cache(
+            args.token_id,
+            args.owner_user.id,
+            args.owner_session_hash,
+            args.now,
+        )
+        .await;
     let entry_id_for_lookup = args.transient_entry.id.clone();
     let collection_handle = args.collection.to_owned();
     let site_handle = args.site.to_owned();
@@ -1052,7 +1066,7 @@ async fn render_and_store_snapshot(
         Ok(pair) => pair,
         Err(err) => {
             let render_us = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
-            return state.live_preview_store.record_error(
+            let snap = state.live_preview_store.record_error(
                 RecordPreviewError {
                     token_id: args.token_id.to_owned(),
                     owner_user_id: args.owner_user.id,
@@ -1081,6 +1095,8 @@ async fn render_and_store_snapshot(
                 },
                 args.now,
             );
+            state.live_preview_store.mirror_to_shared_cache(&snap).await;
+            return snap;
         }
     };
 
@@ -1115,7 +1131,7 @@ async fn render_and_store_snapshot(
         .cloned()
     else {
         let render_us = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
-        return state.live_preview_store.record_error(
+        let snap = state.live_preview_store.record_error(
             RecordPreviewError {
                 token_id: args.token_id.to_owned(),
                 owner_user_id: args.owner_user.id,
@@ -1140,6 +1156,8 @@ async fn render_and_store_snapshot(
             },
             args.now,
         );
+        state.live_preview_store.mirror_to_shared_cache(&snap).await;
+        return snap;
     };
 
     let route_match = RouteMatch::Entry {
@@ -1191,7 +1209,7 @@ async fn render_and_store_snapshot(
     .with_referenced_entries_collector(Arc::clone(&referenced_collector))
     .with_now(args.now);
 
-    match state
+    let snapshot = match state
         .templates
         .render_with_graph(&template_name, MiniJinjaValue::from_object(ctx), scope)
     {
@@ -1248,7 +1266,12 @@ async fn render_and_store_snapshot(
                 args.now,
             )
         }
-    }
+    };
+    state
+        .live_preview_store
+        .mirror_to_shared_cache(&snapshot)
+        .await;
+    snapshot
 }
 
 fn filter_referenced_entries_for_user(

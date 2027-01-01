@@ -1345,3 +1345,280 @@ async fn github_api_transport_pull_request_mode_and_rebase_then_pr_conflict_reco
 
     Ok(())
 }
+
+// =============================================================================
+// Wave 6 (T12.13) — Signed Inbound GitHub Content-Sync Webhook
+// =============================================================================
+
+fn sign_github_webhook_body(secret: &str, body: &[u8]) -> String {
+    use hmac::{Hmac, KeyInit as _, Mac as _};
+    use sha2::Sha256;
+    let mut mac = Hmac::<Sha256>::new_from_slice(secret.as_bytes()).unwrap();
+    mac.update(body);
+    format!("sha256={}", hex::encode(mac.finalize().into_bytes()))
+}
+
+#[laravel::test]
+async fn signed_github_content_sync_webhook_enforces_hmac_allowlist_and_reloads_store()
+-> laravel::Result<()> {
+    let synced_markdown = "---\nid: 01JWEBHK000000000000000001\nblueprint: article\ntitle: Synced From GitHub\nslug: webhook-sync\nstatus: published\n---\nFresh from GitHub push webhook.\n";
+    let synced_markdown_srv = synced_markdown.to_owned();
+
+    let (mock_url, recorded, server) = spawn_mock_github_api_server(std::sync::Arc::new(
+        move |req| match (req.method.as_str(), req.path.as_str()) {
+            (
+                "GET",
+                "/repos/acme/fieldnotes/contents/content/collections/articles/webhook-sync.md?ref=abc123def456",
+            ) => ("200 OK", synced_markdown_srv.clone()),
+            other => (
+                "404 Not Found",
+                format!(r#"{{"message":"unexpected {other:?}"}}"#),
+            ),
+        },
+    ))
+    .await;
+
+    let ws = build_gitless_api_workspace("direct", "rebase_or_fail");
+    // Ensure collection descriptor exists so ContentStore loads articles cleanly.
+    write_file(
+        ws.path(),
+        "content/collections/articles/collection.yaml",
+        "title: Articles\nroute: /articles/{slug}\ntemplate: default.html\ndefault_blueprint: article\n",
+    );
+
+    // 1. Disabled fail-closed (`403`) when `STOKE_GIT_WEBHOOK_SECRET` is unset.
+    let disabled_app = git_api_app(
+        ws.path(),
+        "sqlite::memory:",
+        &mock_url,
+        "github_pat_webhook_secret_1234",
+        "sync",
+    );
+    disabled_app
+        .command("migrate --force")
+        .await
+        .assert_successful();
+    let disabled_resp = disabled_app
+        .post("/api/v1/webhooks/github-content-sync")
+        .header("x-github-event", "push")
+        .header("x-hub-signature-256", "sha256=deadbeef")
+        .json(serde_json::json!({ "ref": "refs/heads/main", "commits": [] }))
+        .await;
+    assert_eq!(disabled_resp.status(), 403);
+
+    // 2. Configure `STOKE_GIT_WEBHOOK_SECRET` in workspace `.env`.
+    let webhook_secret = "whsec_stoke_cloud_sync_super_secret_2027";
+    write_file(
+        ws.path(),
+        ".env",
+        &format!("STOKE_GIT_WEBHOOK_SECRET={webhook_secret}\n"),
+    );
+
+    let app = git_api_app(
+        ws.path(),
+        "sqlite::memory:",
+        &mock_url,
+        "github_pat_webhook_secret_1234",
+        "sync",
+    );
+    app.command("migrate --force").await.assert_successful();
+
+    let push_body = serde_json::to_vec(&serde_json::json!({
+        "ref": "refs/heads/main",
+        "after": "abc123def456",
+        "repository": { "full_name": "acme/fieldnotes" },
+        "commits": [
+            {
+                "added": [
+                    "content/collections/articles/webhook-sync.md",
+                    ".env",
+                    "../escape.md",
+                    "storage/stoke.sqlite"
+                ],
+                "modified": [],
+                "removed": []
+            }
+        ]
+    }))
+    .unwrap();
+
+    // Missing signature -> 401 Unauthorized.
+    let no_sig = app
+        .post("/api/v1/webhooks/github-content-sync")
+        .header("x-github-event", "push")
+        .header("content-type", "application/json")
+        .body(push_body.clone())
+        .await;
+    assert_eq!(no_sig.status(), 401);
+
+    // Invalid signature -> 403 Forbidden.
+    let bad_sig = app
+        .post("/api/v1/webhooks/github-content-sync")
+        .header("x-github-event", "push")
+        .header("content-type", "application/json")
+        .header(
+            "x-hub-signature-256",
+            sign_github_webhook_body("wrong-secret", &push_body),
+        )
+        .body(push_body.clone())
+        .await;
+    assert_eq!(bad_sig.status(), 403);
+
+    // Wrong branch -> ignored cleanly (`200 OK`, `ignored: true`).
+    let wrong_branch_body = serde_json::to_vec(&serde_json::json!({
+        "ref": "refs/heads/feature-branch",
+        "after": "abc123def456",
+        "repository": { "full_name": "acme/fieldnotes" },
+        "commits": [{ "added": ["content/collections/articles/webhook-sync.md"], "modified": [], "removed": [] }]
+    }))
+    .unwrap();
+    let wrong_branch = app
+        .post("/api/v1/webhooks/github-content-sync")
+        .header("x-github-event", "push")
+        .header("content-type", "application/json")
+        .header(
+            "x-hub-signature-256",
+            sign_github_webhook_body(webhook_secret, &wrong_branch_body),
+        )
+        .body(wrong_branch_body)
+        .await;
+    wrong_branch.assert_ok();
+    assert_eq!(wrong_branch.json()["ignored"], true);
+    assert!(!ws.path().join("content/collections/articles/webhook-sync.md").exists());
+
+    // Wrong repository -> 403 Forbidden.
+    let wrong_repo_body = serde_json::to_vec(&serde_json::json!({
+        "ref": "refs/heads/main",
+        "after": "abc123def456",
+        "repository": { "full_name": "evil/hijack" },
+        "commits": []
+    }))
+    .unwrap();
+    let wrong_repo = app
+        .post("/api/v1/webhooks/github-content-sync")
+        .header("x-github-event", "push")
+        .header("content-type", "application/json")
+        .header(
+            "x-hub-signature-256",
+            sign_github_webhook_body(webhook_secret, &wrong_repo_body),
+        )
+        .body(wrong_repo_body)
+        .await;
+    assert_eq!(wrong_repo.status(), 403);
+
+    // Missing repository field when `git.repository` is configured -> fail closed 403 Forbidden.
+    let missing_repo_body = serde_json::to_vec(&serde_json::json!({
+        "ref": "refs/heads/main",
+        "after": "abc123def456",
+        "commits": []
+    }))
+    .unwrap();
+    let missing_repo = app
+        .post("/api/v1/webhooks/github-content-sync")
+        .header("x-github-event", "push")
+        .header("content-type", "application/json")
+        .header(
+            "x-hub-signature-256",
+            sign_github_webhook_body(webhook_secret, &missing_repo_body),
+        )
+        .body(missing_repo_body)
+        .await;
+    assert_eq!(missing_repo.status(), 403);
+
+    // Valid signed push on `refs/heads/main` -> fetches ONLY allowlisted path, ignores `.env` /
+    // `../escape.md` / `storage/stoke.sqlite`, writes atomically, and reloads `ContentStore`!
+    let ok_push = app
+        .post("/api/v1/webhooks/github-content-sync")
+        .header("x-github-event", "push")
+        .header("content-type", "application/json")
+        .header(
+            "x-hub-signature-256",
+            sign_github_webhook_body(webhook_secret, &push_body),
+        )
+        .body(push_body)
+        .await;
+    ok_push.assert_ok();
+    let ok_json: serde_json::Value = ok_push.json();
+    assert_eq!(ok_json["ok"], true);
+    assert_eq!(ok_json["reloaded"], true);
+    assert_eq!(
+        ok_json["updatedFiles"],
+        serde_json::json!(["content/collections/articles/webhook-sync.md"])
+    );
+    let skipped = ok_json["skippedFiles"].as_array().unwrap();
+    assert!(skipped.iter().any(|v| v == ".env"));
+    assert!(skipped.iter().any(|v| v == "../escape.md"));
+    assert!(skipped.iter().any(|v| v == "storage/stoke.sqlite"));
+
+    // Verify zero HTTP requests were ever made to GitHub for non-allowlisted paths!
+    let reqs = recorded.lock().unwrap().clone();
+    assert_eq!(reqs.len(), 1);
+    assert!(reqs[0].path.contains("webhook-sync.md"));
+
+    // Verify `ContentStore` immediately serves the synced entry in memory!
+    app.scope(async || {
+        let state = laravel::resolve::<AppState>().await?;
+        let graph = state.content_store.load();
+        let entry = graph
+            .entries_by_id
+            .get("01JWEBHK000000000000000001")
+            .expect("webhook-synced entry must be loaded into ContentStore");
+        assert_eq!(entry.slug, "webhook-sync");
+        assert_eq!(
+            entry.data.get("title"),
+            Some(&stoke_core::schema::FieldValue::String(
+                "Synced From GitHub".to_owned()
+            ))
+        );
+        Ok::<_, laravel::Error>(())
+    })
+    .await?;
+
+    // Valid signed push removing the file -> deletes atomically and removes from `ContentStore`!
+    let delete_body = serde_json::to_vec(&serde_json::json!({
+        "ref": "refs/heads/main",
+        "after": "def999888777",
+        "repository": { "full_name": "acme/fieldnotes" },
+        "commits": [
+            {
+                "added": [],
+                "modified": [],
+                "removed": ["content/collections/articles/webhook-sync.md", ".env"]
+            }
+        ]
+    }))
+    .unwrap();
+    let del_push = app
+        .post("/api/v1/webhooks/github-content-sync")
+        .header("x-github-event", "push")
+        .header("content-type", "application/json")
+        .header(
+            "x-hub-signature-256",
+            sign_github_webhook_body(webhook_secret, &delete_body),
+        )
+        .body(delete_body)
+        .await;
+    del_push.assert_ok();
+    assert_eq!(
+        del_push.json()["deletedFiles"],
+        serde_json::json!(["content/collections/articles/webhook-sync.md"])
+    );
+    // `.env` was NOT deleted!
+    assert!(ws.path().join(".env").is_file());
+    assert!(!ws.path().join("content/collections/articles/webhook-sync.md").exists());
+    app.scope(async || {
+        let state = laravel::resolve::<AppState>().await?;
+        assert!(
+            !state
+                .content_store
+                .load()
+                .entries_by_id
+                .contains_key("01JWEBHK000000000000000001")
+        );
+        Ok::<_, laravel::Error>(())
+    })
+    .await?;
+
+    server.abort();
+    Ok(())
+}

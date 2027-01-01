@@ -541,7 +541,7 @@ async fn resolve_request_context(
 
     // 1. Signed transient in-memory overlay token (`<token_id>.<exp>.<sig_hex>`).
     if let Some(token_id) = verify_preview_overlay_token(state.signing_key(), token, now) {
-        if let Some(overlay) = state.preview_store.get(token_id, now)
+        if let Some(overlay) = state.preview_store.get_shared(token_id, now).await
             && let Some(resolved_overlay) =
                 try_resolve_overlay(state, base_graph, cascade_req, &overlay, now).await
         {

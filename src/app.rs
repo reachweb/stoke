@@ -507,6 +507,65 @@ impl ServiceProvider for StokeCoreProvider {
                         tracing::warn!(error = %err, "failed to start MiniJinja TemplateWatcher");
                     }
                 }
+
+                // Optional boot-time GitHub API content refresh (`STOKE_GIT_SYNC_ON_BOOT=true`)
+                // for multi-replica ephemeral containers (`T12.13`).
+                if std::env::var(crate::http::handlers::webhooks_inbound::ENV_GIT_SYNC_ON_BOOT)
+                    .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true"))
+                {
+                    let boot_state = (*state).clone();
+                    let boot_git_cfg = boot_state.content_store.config().git.clone();
+                    if boot_git_cfg.enabled
+                        && stoke_git::resolve_effective_transport(
+                            boot_state.root(),
+                            &boot_git_cfg,
+                        ) == stoke_git::EffectiveGitTransport::GithubApi
+                        && let Ok(automation) = app.resolve::<GitAutomationService>().await
+                    {
+                        let boot_automation = (*automation).clone();
+                        laravel::task::spawn(async move {
+                            let live_cfg = boot_state.content_store.config();
+                            let media_prefix = stoke_git::resolve_allowed_media_prefix(
+                                boot_state.root(),
+                                &live_cfg,
+                            );
+                            let opts = boot_automation
+                                .build_remote_options(&boot_state.root_dir, live_cfg.git.clone());
+                            match stoke_git::sync_allowlisted_tree_from_github(
+                                &opts,
+                                boot_state.root(),
+                                media_prefix.as_deref(),
+                            )
+                            .await
+                            {
+                                Ok(report) if !report.updated_files.is_empty() => {
+                                    tracing::info!(
+                                        target: "stoke::git::boot_sync",
+                                        updated = report.updated_files.len(),
+                                        "boot GitHub content refresh updated workspace files; reloading ContentStore"
+                                    );
+                                    let _ = boot_state.content_store.reload_full().await;
+                                    let _ = boot_state.templates.reload();
+                                    boot_state.html_cache.clear();
+                                    boot_state.html_cache.bump_distributed_epoch().await;
+                                }
+                                Ok(_) => {
+                                    tracing::debug!(
+                                        target: "stoke::git::boot_sync",
+                                        "boot GitHub content refresh found workspace already up to date"
+                                    );
+                                }
+                                Err(err) => {
+                                    tracing::warn!(
+                                        target: "stoke::git::boot_sync",
+                                        error_code = err.error_code(),
+                                        "boot GitHub content refresh failed (continuing with baked container content)"
+                                    );
+                                }
+                            }
+                        });
+                    }
+                }
             }
 
             if let Ok(dispatcher) = app.resolve::<WebhookDispatcher>().await

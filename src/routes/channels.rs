@@ -162,12 +162,11 @@ async fn authorize_preview(
     }
 
     let session_id = session.id();
-    let Some(overlay) = state.preview_store.authorize_owner(
-        &token,
-        user.id,
-        Some(session_id.as_str()),
-        Utc::now(),
-    ) else {
+    let Some(overlay) = state
+        .preview_store
+        .authorize_owner_shared(&token, user.id, Some(session_id.as_str()), Utc::now())
+        .await
+    else {
         return Ok(false);
     };
 

@@ -17,10 +17,28 @@ use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
 
 use chrono::{DateTime, Duration, Utc};
-use serde::Serialize;
+use laravel::context::Context;
+use laravel::time::ToSpan as _;
+use serde::{Deserialize, Serialize};
 use subtle::ConstantTimeEq;
 
 use crate::state::{hash_preview_session_id, is_valid_preview_channel_token};
+
+/// Cache key prefix for shared-cache Live Preview snapshots across web replicas (`T12.12`).
+pub const SHARED_PREVIEW_CACHE_PREFIX: &str = "stoke:preview:";
+
+/// Returns `true` when an active Laravel context is configured with a cross-replica shared
+/// cache store (`redis` or `database`).
+#[must_use]
+pub fn is_shared_cache_store() -> bool {
+    if Context::current().is_none() {
+        return false;
+    }
+    matches!(
+        laravel::config().cache.default.as_str(),
+        "redis" | "database"
+    )
+}
 
 /// Default sliding TTL for an active Control Panel Live Preview session (30 minutes).
 pub const DEFAULT_PREVIEW_TTL: Duration = Duration::minutes(30);
@@ -32,7 +50,7 @@ pub const MAX_PREVIEW_SNAPSHOTS: usize = 512;
 pub const MAX_PREVIEW_HTML_BYTES: usize = 4 * 1024 * 1024;
 
 /// Blueprint validation warning or non-blocking diagnostic surfaced alongside Live Preview.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PreviewWarning {
     /// Dot-separated field path (e.g. `"data.title"`, `"data.blocks.0.heading"`).
@@ -44,7 +62,7 @@ pub struct PreviewWarning {
 }
 
 /// Structured template/render error displayed in `frame:7fnm3b0owy` without losing the stale preview.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PreviewRenderError {
     /// Workspace-relative template path (e.g. `"templates/articles/show.html"`).
@@ -60,7 +78,7 @@ pub struct PreviewRenderError {
 /// Server-verified metadata for another entry referenced during a Live Preview render
 /// (via `collection()`, `entry_by_id()`, `entries` relations, or `stoke_entry()`), enabling
 /// click-through editing in a Control Panel `SlideoutDrawer`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PreviewReferencedEntry {
     pub id: String,
@@ -403,6 +421,249 @@ impl PreviewStore {
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         guard.clear();
+    }
+
+    /// Mirrors `snapshot` into the shared `laravel::cache` store (`stoke:preview:{token_id}`)
+    /// when `CACHE_STORE` is shared (`redis` or `database`) so another web replica can serve the
+    /// Live Preview iframe seamlessly (`T12.12`).
+    pub async fn mirror_to_shared_cache(&self, snapshot: &PreviewSnapshot) {
+        if !is_shared_cache_store() || !is_valid_preview_channel_token(&snapshot.token_id) {
+            return;
+        }
+        let ttl_secs = (snapshot.expires_at - Utc::now())
+            .num_seconds()
+            .clamp(1, DEFAULT_PREVIEW_TTL.num_seconds().max(60));
+        let key = format!("{SHARED_PREVIEW_CACHE_PREFIX}{}", snapshot.token_id);
+        let wire = CachedPreviewSnapshot::from_snapshot(snapshot);
+        if let Err(err) = laravel::cache::put(&key, &wire, ttl_secs.seconds()).await {
+            tracing::debug!(
+                target: "stoke::cp::preview",
+                error = %err,
+                "failed to mirror preview snapshot to shared cache"
+            );
+        }
+    }
+
+    /// Hydrates a newer snapshot from shared cache into local memory before recording a follow-up
+    /// render or error on a sibling replica, preserving strictly monotonic `version` numbers and
+    /// `last_good_html` across pods (`T12.12`).
+    pub async fn hydrate_from_shared_cache(
+        &self,
+        token_id: &str,
+        owner_user_id: i64,
+        owner_session_hash: Option<[u8; 32]>,
+        now: DateTime<Utc>,
+    ) {
+        if !is_shared_cache_store() || !is_valid_preview_channel_token(token_id) {
+            return;
+        }
+        let key = format!("{SHARED_PREVIEW_CACHE_PREFIX}{token_id}");
+        let Ok(Some(wire)) = laravel::cache::get::<CachedPreviewSnapshot>(&key).await else {
+            return;
+        };
+        let remote = wire.into_snapshot();
+        if remote.expires_at <= now || remote.owner_user_id != owner_user_id {
+            return;
+        }
+        if let Some(expected_hash) = remote.owner_session_hash {
+            let Some(actual_hash) = owner_session_hash else {
+                return;
+            };
+            if !bool::from(actual_hash.ct_eq(&expected_hash)) {
+                return;
+            }
+        }
+        let mut guard = self
+            .snapshots
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        prune_and_bound(&mut guard, token_id, self.max_entries, now);
+        let should_update = guard.get(token_id).is_none_or(|cur| {
+            remote.version > cur.version
+                || (remote.version == cur.version && remote.updated_at > cur.updated_at)
+        });
+        if should_update {
+            guard.insert(token_id.to_owned(), remote);
+        }
+    }
+
+    /// Looks up a non-expired [`PreviewSnapshot`] owned by `(user_id, session_id)`, transparently
+    /// hydrating from `laravel::cache` when `CACHE_STORE` is shared across replicas (`T12.12`).
+    ///
+    /// Preserves fail-closed `owner_user_id` and constant-time `owner_session_hash` checks on
+    /// both local and shared-cache hits, and evicts stale local snapshots if the shared cache
+    /// definitively reports the session was revoked (`Ok(None)`).
+    pub async fn get_owned_shared(
+        &self,
+        token_id: &str,
+        user_id: i64,
+        session_id: Option<&str>,
+        now: DateTime<Utc>,
+    ) -> Option<PreviewSnapshot> {
+        if !is_valid_preview_channel_token(token_id) {
+            return None;
+        }
+        let local = self.get_owned(token_id, user_id, session_id, now);
+        if !is_shared_cache_store() {
+            return local;
+        }
+
+        let key = format!("{SHARED_PREVIEW_CACHE_PREFIX}{token_id}");
+        let chosen = match laravel::cache::get::<CachedPreviewSnapshot>(&key).await {
+            Ok(Some(wire)) => {
+                let snap = wire.into_snapshot();
+                if snap.expires_at <= now || !snap.matches_owner(user_id, session_id) {
+                    return None;
+                }
+                match local {
+                    Some(l)
+                        if l.version > snap.version
+                            || (l.version == snap.version && l.updated_at > snap.updated_at) =>
+                    {
+                        Some(l)
+                    }
+                    _ => Some(snap),
+                }
+            }
+            Ok(None) => {
+                // Shared cache definitively has no entry (expired or revoked on a sibling replica):
+                // evict any stale local copy fail-closed.
+                if local.is_some() {
+                    let _ = self.remove_owned(token_id, user_id, session_id, now);
+                }
+                return None;
+            }
+            Err(_) => {
+                // Transient shared cache error: degrade gracefully to local RAM copy if present.
+                local
+            }
+        };
+
+        if let Some(ref snap) = chosen {
+            let mut guard = self
+                .snapshots
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            prune_and_bound(&mut guard, token_id, self.max_entries, now);
+            let should_update = guard
+                .get(token_id)
+                .is_none_or(|cur| snap.version > cur.version || snap.updated_at > cur.updated_at);
+            if should_update {
+                guard.insert(token_id.to_owned(), snap.clone());
+            }
+        }
+
+        chosen
+    }
+
+    /// Removes a snapshot owned by `(user_id, session_id)` from local memory AND shared cache
+    /// (verifying ownership fail-closed BEFORE forgetting the shared cache entry).
+    pub async fn remove_owned_shared(
+        &self,
+        token_id: &str,
+        user_id: i64,
+        session_id: Option<&str>,
+        now: DateTime<Utc>,
+    ) -> bool {
+        if !is_valid_preview_channel_token(token_id) {
+            return false;
+        }
+        let removed_local = self.remove_owned(token_id, user_id, session_id, now);
+        if !is_shared_cache_store() {
+            return removed_local;
+        }
+
+        let key = format!("{SHARED_PREVIEW_CACHE_PREFIX}{token_id}");
+        if removed_local {
+            let _ = laravel::cache::forget(&key).await;
+            return true;
+        }
+
+        let owned_remotely = laravel::cache::get::<CachedPreviewSnapshot>(&key)
+            .await
+            .ok()
+            .flatten()
+            .map(CachedPreviewSnapshot::into_snapshot)
+            .is_some_and(|snap| snap.expires_at > now && snap.matches_owner(user_id, session_id));
+        if owned_remotely {
+            let _ = laravel::cache::forget(&key).await;
+            return true;
+        }
+
+        false
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct CachedPreviewSnapshot {
+    token_id: String,
+    owner_user_id: i64,
+    owner_session_hash: Option<[u8; 32]>,
+    collection: String,
+    entry_id: Option<String>,
+    site: String,
+    uri: Option<String>,
+    version: u64,
+    html: Option<String>,
+    last_good_version: u64,
+    last_good_at: Option<DateTime<Utc>>,
+    render_us: u64,
+    layout_signature: String,
+    warnings: Vec<PreviewWarning>,
+    render_error: Option<PreviewRenderError>,
+    is_unsaved_overlay: bool,
+    referenced_entries: Vec<PreviewReferencedEntry>,
+    updated_at: DateTime<Utc>,
+    expires_at: DateTime<Utc>,
+}
+
+impl CachedPreviewSnapshot {
+    fn from_snapshot(snap: &PreviewSnapshot) -> Self {
+        Self {
+            token_id: snap.token_id.clone(),
+            owner_user_id: snap.owner_user_id,
+            owner_session_hash: snap.owner_session_hash,
+            collection: snap.collection.clone(),
+            entry_id: snap.entry_id.clone(),
+            site: snap.site.clone(),
+            uri: snap.uri.clone(),
+            version: snap.version,
+            html: snap.html.as_deref().cloned(),
+            last_good_version: snap.last_good_version,
+            last_good_at: snap.last_good_at,
+            render_us: snap.render_us,
+            layout_signature: snap.layout_signature.clone(),
+            warnings: snap.warnings.clone(),
+            render_error: snap.render_error.clone(),
+            is_unsaved_overlay: snap.is_unsaved_overlay,
+            referenced_entries: snap.referenced_entries.clone(),
+            updated_at: snap.updated_at,
+            expires_at: snap.expires_at,
+        }
+    }
+
+    fn into_snapshot(self) -> PreviewSnapshot {
+        PreviewSnapshot {
+            token_id: self.token_id,
+            owner_user_id: self.owner_user_id,
+            owner_session_hash: self.owner_session_hash,
+            collection: self.collection,
+            entry_id: self.entry_id,
+            site: self.site,
+            uri: self.uri,
+            version: self.version,
+            html: self.html.map(Arc::new),
+            last_good_version: self.last_good_version,
+            last_good_at: self.last_good_at,
+            render_us: self.render_us,
+            layout_signature: self.layout_signature,
+            warnings: self.warnings,
+            render_error: self.render_error,
+            is_unsaved_overlay: self.is_unsaved_overlay,
+            referenced_entries: self.referenced_entries,
+            updated_at: self.updated_at,
+            expires_at: self.expires_at,
+        }
     }
 }
 

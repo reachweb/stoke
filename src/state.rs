@@ -263,6 +263,147 @@ impl PreviewOverlayStore {
         Some(overlay.clone())
     }
 
+    /// Mirrors `overlay` to `laravel::cache` (`stoke:preview_overlay:{token_id}`) when a shared
+    /// cache store (`redis` or `database`) is configured (`T12.12`).
+    pub async fn mirror_to_shared_cache(&self, overlay: &PreviewOverlay) {
+        use laravel::time::ToSpan as _;
+        if !crate::services::preview_store::is_shared_cache_store()
+            || !is_valid_preview_channel_token(&overlay.token_id)
+        {
+            return;
+        }
+        let ttl_secs = (overlay.expires_at - Utc::now()).num_seconds().clamp(1, 3600);
+        let key = format!("stoke:preview_overlay:{}", overlay.token_id);
+        let wire = CachedPreviewOverlay::from_overlay(overlay);
+        let _ = laravel::cache::put(&key, &wire, ttl_secs.seconds()).await;
+    }
+
+    /// Looks up a non-expired [`PreviewOverlay`] by `token_id`, consulting the shared cache
+    /// when configured so cross-replica revocations (`Ok(None)`) take effect immediately.
+    pub async fn get_shared(&self, token_id: &str, now: DateTime<Utc>) -> Option<PreviewOverlay> {
+        if !crate::services::preview_store::is_shared_cache_store() {
+            return self.get(token_id, now);
+        }
+        if !is_valid_preview_channel_token(token_id) {
+            return self.get(token_id, now);
+        }
+        let key = format!("stoke:preview_overlay:{token_id}");
+        match laravel::cache::get::<CachedPreviewOverlay>(&key).await {
+            Ok(Some(wire)) => {
+                let remote = wire.into_overlay();
+                if remote.expires_at <= now {
+                    let _ = self.remove(token_id);
+                    return None;
+                }
+                self.insert(remote.clone());
+                Some(remote)
+            }
+            Ok(None) => {
+                let _ = self.remove(token_id);
+                None
+            }
+            Err(_) => self.get(token_id, now),
+        }
+    }
+
+    /// Authorizes `(user_id, session_id)` against local memory or shared cache (`T12.12`),
+    /// enforcing constant-time `owner_session_hash` and `owner_user_id` verification fail-closed
+    /// and respecting cross-replica revocations (`Ok(None)`).
+    pub async fn authorize_owner_shared(
+        &self,
+        token_id: &str,
+        user_id: i64,
+        session_id: Option<&str>,
+        now: DateTime<Utc>,
+    ) -> Option<PreviewOverlay> {
+        if !is_valid_preview_channel_token(token_id) {
+            return None;
+        }
+        if !crate::services::preview_store::is_shared_cache_store() {
+            return self.authorize_owner(token_id, user_id, session_id, now);
+        }
+        let key = format!("stoke:preview_overlay:{token_id}");
+        match laravel::cache::get::<CachedPreviewOverlay>(&key).await {
+            Ok(Some(wire)) => {
+                let remote = wire.into_overlay();
+                if remote.expires_at <= now || remote.owner_user_id != Some(user_id) {
+                    return None;
+                }
+                if let Some(expected_hash) = remote.owner_session_hash {
+                    let actual_sid = session_id.map(str::trim).filter(|s| !s.is_empty())?;
+                    let actual_hash = hash_preview_session_id(actual_sid);
+                    if !bool::from(actual_hash.ct_eq(&expected_hash)) {
+                        return None;
+                    }
+                }
+                self.insert(remote.clone());
+                Some(remote)
+            }
+            Ok(None) => {
+                let _ = self.remove_owned(token_id, user_id, session_id, now);
+                None
+            }
+            Err(_) => self.authorize_owner(token_id, user_id, session_id, now),
+        }
+    }
+
+    /// Updates a CP preview session in memory (hydrating from shared cache first if another
+    /// replica minted the token) and mirrors the updated overlay back to shared cache.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn update_cp_session_shared(
+        &self,
+        token_id: &str,
+        user_id: i64,
+        session_id: Option<&str>,
+        entry: Option<Arc<Entry>>,
+        uri: Option<String>,
+        ttl: chrono::Duration,
+        now: DateTime<Utc>,
+    ) -> Option<PreviewOverlay> {
+        if self.authorize_owner(token_id, user_id, session_id, now).is_none() {
+            let _ = self
+                .authorize_owner_shared(token_id, user_id, session_id, now)
+                .await?;
+        }
+        let updated =
+            self.update_cp_session(token_id, user_id, session_id, entry, uri, ttl, now)?;
+        self.mirror_to_shared_cache(&updated).await;
+        Some(updated)
+    }
+
+    /// Removes an owned preview overlay from both local memory and shared cache (verifying
+    /// ownership fail-closed BEFORE forgetting shared cache).
+    pub async fn remove_owned_shared(
+        &self,
+        token_id: &str,
+        user_id: i64,
+        session_id: Option<&str>,
+        now: DateTime<Utc>,
+    ) -> bool {
+        if !is_valid_preview_channel_token(token_id) {
+            return false;
+        }
+        let removed_local = self.remove_owned(token_id, user_id, session_id, now);
+        if !crate::services::preview_store::is_shared_cache_store() {
+            return removed_local;
+        }
+        let key = format!("stoke:preview_overlay:{token_id}");
+        if removed_local {
+            let _ = laravel::cache::forget(&key).await;
+            return true;
+        }
+        if self
+            .authorize_owner_shared(token_id, user_id, session_id, now)
+            .await
+            .is_some()
+        {
+            let _ = self.remove(token_id);
+            let _ = laravel::cache::forget(&key).await;
+            return true;
+        }
+        false
+    }
+
     /// Removes a CP preview session only if owned by `(user_id, session_id)`.
     pub fn remove_owned(
         &self,
@@ -305,6 +446,46 @@ impl PreviewOverlayStore {
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         guard.clear();
+    }
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+struct CachedPreviewOverlay {
+    token_id: String,
+    owner_user_id: Option<i64>,
+    owner_session_hash: Option<[u8; 32]>,
+    collection: Option<String>,
+    site: Option<String>,
+    uri: Option<String>,
+    entry: Option<Entry>,
+    expires_at: DateTime<Utc>,
+}
+
+impl CachedPreviewOverlay {
+    fn from_overlay(overlay: &PreviewOverlay) -> Self {
+        Self {
+            token_id: overlay.token_id.clone(),
+            owner_user_id: overlay.owner_user_id,
+            owner_session_hash: overlay.owner_session_hash,
+            collection: overlay.collection.clone(),
+            site: overlay.site.clone(),
+            uri: overlay.uri.clone(),
+            entry: overlay.entry.as_deref().cloned(),
+            expires_at: overlay.expires_at,
+        }
+    }
+
+    fn into_overlay(self) -> PreviewOverlay {
+        PreviewOverlay {
+            token_id: self.token_id,
+            owner_user_id: self.owner_user_id,
+            owner_session_hash: self.owner_session_hash,
+            collection: self.collection,
+            site: self.site,
+            uri: self.uri,
+            entry: self.entry.map(Arc::new),
+            expires_at: self.expires_at,
+        }
     }
 }
 

@@ -21,10 +21,11 @@ pub use github::{
     MAX_API_BLOB_BYTES, PullRequestRequest, PullRequestResult,
 };
 pub use github_api_sync::{
-    ApiFileChange, ApiFileMutation, ApiSyncRequest, EffectiveGitTransport,
-    compute_git_blob_sha1_hex, list_commits_api, parse_github_repo_slug,
-    resolve_committer_identity_api, resolve_effective_transport, summary_api, sync_via_github_api,
-    test_remote_connection_api,
+    ApiFileChange, ApiFileMutation, ApiSyncRequest, EffectiveGitTransport, MAX_BOOT_SYNC_FILES,
+    MAX_WEBHOOK_SYNC_PATHS, RemoteFileSyncReport, compute_git_blob_sha1_hex,
+    fetch_changed_allowlisted_files_from_github, list_commits_api, parse_github_repo_slug,
+    resolve_committer_identity_api, resolve_effective_transport, summary_api,
+    sync_allowlisted_tree_from_github, sync_via_github_api, test_remote_connection_api,
 };
 pub use remote::{
     FetchResult, GitRemoteError, GitRemoteOptions, PushOutcome, REMOTE_GIT_COMMAND_TIMEOUT,
