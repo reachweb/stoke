@@ -46,7 +46,7 @@ Make Stoke CMS deployable as a **clean, reliable, zero-footgun One-Click Install
 
 | Wave | Scope | Tasks | Status |
 | :--- | :--- | :---: | :---: |
-| **Wave 1** | Laravel Cloud Zero-Config Boot (Postgres, `LaravelCloudDisk`, IPv6/Proxy, FTS5 lazy boot) | `T12.1`–`T12.2` | `0 / 2` |
+| **Wave 1** | Laravel Cloud Zero-Config Boot (Postgres, `LaravelCloudDisk`, IPv6/Proxy, FTS5 lazy boot) | `T12.1`–`T12.2` | `2 / 2` |
 | **Wave 2** | Object-Storage Private Form Uploads (`StokeDisk`) & `FormUploadService` Cleanup | `T12.3`–`T12.4` | `0 / 2` |
 | **Wave 3** | Pure-HTTPS GitHub Git Data API Transport & Stateless Mutation Durability | `T12.5`–`T12.7` | `0 / 3` |
 | **Wave 4** | Single-Container Supervised Worker (`stoke serve --worker`) & Supervisor Cleanup | `T12.8`–`T12.9` | `0 / 2` |
@@ -121,7 +121,7 @@ flowchart LR
 
 ### Wave 1 — Laravel Cloud Zero-Config Boot, `LaravelCloudDisk`, Postgres Bridge & IPv6/Proxy Alignment
 
-#### - [ ] `T12.1` — Extract Cloud/Env Config Bridge (`src/compat/cloud.rs`), Auto-Wire `LaravelCloudDisk` & Postgres Split Env Vars, and Enable Optional Cloud Cargo Features
+#### - [x] `T12.1` — Extract Cloud/Env Config Bridge (`src/compat/cloud.rs`), Auto-Wire `LaravelCloudDisk` & Postgres Split Env Vars, and Enable Optional Cloud Cargo Features
 - **Depends on:** None
 - **Files:**
   - `Cargo.toml`
@@ -168,7 +168,7 @@ flowchart LR
     4. Fail-closed: pointing `STOKE_FORMS_UPLOAD_DISK` at a public disk fails validation at boot; `LARAVEL_CLOUD=1` with only a public bucket never leaks private form uploads into the public bucket.
     5. Local default sites without Cloud env vars behave 100% identically to `v0.4.4`.
 
-#### - [ ] `T12.2` — Align `config.app.laravel_cloud` Proxy/Host Trust, IPv6 Bind Diagnostics & Lazy FTS5 Boot
+#### - [x] `T12.2` — Align `config.app.laravel_cloud` Proxy/Host Trust, IPv6 Bind Diagnostics & Lazy FTS5 Boot
 - **Depends on:** `T12.1`
 - **Files:**
   - `src/app.rs`
