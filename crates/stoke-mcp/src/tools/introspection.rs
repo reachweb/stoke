@@ -21,6 +21,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use stoke_core::augment::Augmenter;
+use stoke_core::lockfile::StokeLockfile;
 use stoke_core::models::{Entry, SortDirection};
 use stoke_core::query::EntryQuery;
 use stoke_core::schema::{
@@ -458,18 +459,56 @@ pub(crate) fn build_site_map_json(
     let mut fieldsets: Vec<String> = graph.fieldsets.keys().cloned().collect();
     fieldsets.sort();
 
-    json!({
-        "brand": graph.config.brand.name,
-        "sites": sites,
-        "collections": collections,
-        "taxonomies": taxonomies,
-        "globals": globals,
-        "navigations": navigations,
-        "forms": forms,
-        "templates": template_list,
-        "blocks": blocks,
-        "fieldsets": fieldsets,
-    })
+    let mut payload = serde_json::Map::new();
+    payload.insert("brand".to_owned(), json!(graph.config.brand.name));
+    payload.insert("stoke_version".to_owned(), json!(stoke_core::VERSION));
+
+    if store.root().is_dir() {
+        match StokeLockfile::load_from_workspace(store.root()) {
+            Ok(Some(lock)) => {
+                payload.insert("site_version".to_owned(), json!(lock.stoke.version));
+                if let Some(constraint) = lock.stoke.constraint {
+                    payload.insert("stoke_constraint".to_owned(), json!(constraint));
+                }
+                if !lock.addons.is_empty() {
+                    let addons: Value = lock
+                        .addons
+                        .iter()
+                        .map(|(handle, addon)| {
+                            let mut entry = serde_json::Map::new();
+                            entry.insert("version".to_owned(), json!(addon.version));
+                            entry.insert("source_type".to_owned(), json!(addon.source.kind));
+                            if let Some(ref req) = addon.stoke {
+                                entry.insert("stoke".to_owned(), json!(req));
+                            }
+                            if !addon.enabled {
+                                entry.insert("enabled".to_owned(), json!(false));
+                            }
+                            (handle.clone(), Value::Object(entry))
+                        })
+                        .collect::<serde_json::Map<String, Value>>()
+                        .into();
+                    payload.insert("addons".to_owned(), addons);
+                }
+            }
+            Ok(None) => {}
+            Err(err) => {
+                payload.insert("lockfile_error".to_owned(), json!(err.safe_summary()));
+            }
+        }
+    }
+
+    payload.insert("sites".to_owned(), json!(sites));
+    payload.insert("collections".to_owned(), json!(collections));
+    payload.insert("taxonomies".to_owned(), json!(taxonomies));
+    payload.insert("globals".to_owned(), json!(globals));
+    payload.insert("navigations".to_owned(), json!(navigations));
+    payload.insert("forms".to_owned(), json!(forms));
+    payload.insert("templates".to_owned(), json!(template_list));
+    payload.insert("blocks".to_owned(), json!(blocks));
+    payload.insert("fieldsets".to_owned(), json!(fieldsets));
+
+    Value::Object(payload)
 }
 
 fn entry_display_title(graph: &ContentGraph, entry: &Entry) -> String {

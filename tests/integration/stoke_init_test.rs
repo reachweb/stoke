@@ -93,6 +93,7 @@ async fn stoke_init_all_three_presets_pass_strict_validate_with_zero_errors_and_
             ".gitignore",
             ".mcp.json",
             "herd.yml",
+            "stoke.lock",
             "AGENTS.md",
             "CLAUDE.md",
         ];
@@ -1410,7 +1411,14 @@ async fn stoke_new_compiled_binary_runs_outside_workspace_with_relative_path_and
     );
     let blog_dir = scratch.path().join("my-blog");
     assert!(blog_dir.join("config/stoke.yaml").is_file());
+    assert!(blog_dir.join("stoke.lock").is_file());
     assert!(blog_dir.join("storage/stoke.sqlite").is_file());
+    let blog_lock = stoke_core::lockfile::StokeLockfile::load_from_workspace(&blog_dir)
+        .expect("load stoke.lock")
+        .expect("stoke new creates stoke.lock");
+    assert_eq!(blog_lock.lockfile_version, 1);
+    assert_eq!(blog_lock.stoke.version, env!("CARGO_PKG_VERSION"));
+    assert!(blog_lock.addons.is_empty());
     let stoke_yaml = fs::read_to_string(blog_dir.join("config/stoke.yaml")).unwrap();
     assert!(
         stoke_yaml.contains("My Blog"),

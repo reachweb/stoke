@@ -18,6 +18,9 @@ use laravel::time::ToSpan;
 use serde::{Deserialize, Serialize};
 use stoke_core::config::StokeConfig;
 use stoke_core::fs::SafePath;
+use stoke_core::lockfile::{
+    AddonCompatibilityIssue, LOCKFILE_FILENAME, LockfileVersionComparison, StokeLockfile,
+};
 use stoke_core::scaffold::ScaffoldReport;
 use stoke_core::scaffold::skills::sync_skills;
 use stoke_core::scaffold::upgrade::{EditableScaffoldReport, inspect_or_sync_editable_scaffold};
@@ -32,7 +35,7 @@ use crate::console::upgrade::binary::{
     check_or_update_binary, reexec_site_upgrade,
 };
 use crate::console::upgrade::checks::{
-    AdvisorySeverity, UpgradeAdvisory, run_compatibility_checks,
+    AdvisorySeverity, UpgradeAdvisory, run_compatibility_checks, run_lockfile_compatibility_checks,
 };
 use crate::console::upgrade::migrations::{
     MigrationsReport, MigrationsStatus, run_database_upgrade,
@@ -109,6 +112,41 @@ impl SkillsUpgradeReport {
     }
 }
 
+/// Status of the `stoke.lock` synchronization phase inside [`UpgradeReport`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LockfileUpgradeStatus {
+    /// `stoke.lock` already existed and matched the running Stoke version (zero bytes written).
+    UpToDate,
+    /// `stoke.lock` was created for a workspace that did not have one yet.
+    Created,
+    /// `stoke.lock` `stoke.version` was updated to the running Stoke version (preserving addons).
+    Updated,
+    /// Dry-run / `--check`: `stoke.lock` does not exist and would be created.
+    WouldCreate,
+    /// Dry-run / `--check`: `stoke.lock` pins an older Stoke version and would be updated.
+    WouldUpdate,
+}
+
+/// Summary of the `stoke.lock` synchronization phase inside [`UpgradeReport`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LockfileUpgradeReport {
+    /// Outcome status.
+    pub status: LockfileUpgradeStatus,
+    /// Lockfile format version (currently `1`).
+    pub lockfile_version: u32,
+    /// Previously locked Stoke version in `stoke.lock` (`None` when newly created).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previous_version: Option<String>,
+    /// Target Stoke version recorded in `stoke.lock`.
+    pub target_version: String,
+    /// Number of locked addons preserved in `stoke.lock`.
+    pub addon_count: usize,
+    /// Enabled locked addons whose `stoke` requirement is incompatible with `target_version`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub incompatible_addons: Vec<AddonCompatibilityIssue>,
+}
+
 /// Complete structured report emitted by `stoke upgrade --json`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UpgradeReport {
@@ -120,7 +158,7 @@ pub struct UpgradeReport {
     pub dry_run: bool,
     /// Whether `--check` (CI drift check) mode was active.
     pub check: bool,
-    /// `true` when updates (binary, migrations, skills, or requested scaffold sync) are pending.
+    /// `true` when updates (binary, migrations, skills, lockfile, or requested scaffold sync) are pending.
     pub updates_available: bool,
     /// Optional top-level error message when the command aborted early.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -142,6 +180,9 @@ pub struct UpgradeReport {
     /// Embedded Agent Skills sync summary (omitted when `--binary-only`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub skills: Option<SkillsUpgradeReport>,
+    /// Workspace `stoke.lock` synchronization summary (omitted when `--binary-only`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lockfile: Option<LockfileUpgradeReport>,
     /// Editable starter scaffold drift / sync summary (omitted when `--binary-only`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scaffold: Option<EditableScaffoldReport>,
@@ -398,6 +439,7 @@ impl UpgradeCommand {
                 backup: None,
                 migrations: None,
                 skills: None,
+                lockfile: None,
                 scaffold: None,
                 advisories: Vec::new(),
                 search: None,
@@ -661,6 +703,43 @@ async fn execute_site_upgrade(
         }
     };
 
+    // 2b. Preflight `stoke.lock` BEFORE touching DB or files so corrupt lockfiles, unsupported
+    // future lockfile versions, or sites pinned to a newer Stoke binary fail fast and closed.
+    let existing_lockfile = match StokeLockfile::load_from_workspace(&target_root) {
+        Ok(lock) => lock,
+        Err(err) => {
+            return emit_error_report(
+                console,
+                &cmd,
+                started,
+                Some(binary_report),
+                &format!("failed to read {LOCKFILE_FILENAME}: {err}"),
+            );
+        }
+    };
+    let effective_lock_target: String = if dry_run
+        && binary_report.status == BinaryUpgradeStatus::UpdateAvailable
+        && let Some(ref planned_binary) = binary_report.target_version
+    {
+        planned_binary.clone()
+    } else {
+        target_version.to_owned()
+    };
+    if let Some(ref lock) = existing_lockfile
+        && let Ok(LockfileVersionComparison::SiteNewer { site, binary }) =
+            lock.compare_stoke_version(&effective_lock_target)
+    {
+        return emit_error_report(
+            console,
+            &cmd,
+            started,
+            Some(binary_report),
+            &format!(
+                "{LOCKFILE_FILENAME} pins Stoke v{site}, which is newer than the installed binary v{binary}. Run `stoke upgrade` (without `--site-only`) or `stoke upgrade --binary-only --version v{site}` first."
+            ),
+        );
+    }
+
     // 3. Pre-migration SQLite backup + operational DB migrations.
     let db_outcome = match run_database_upgrade(
         &target_root,
@@ -711,8 +790,12 @@ async fn execute_site_upgrade(
         }
     };
 
-    // 6. Read-only compatibility, CP override, `.env`, and hygiene checks.
-    let advisories = run_compatibility_checks(&target_root, &stoke_config, git_status.is_repo);
+    // 6. Read-only compatibility, CP override, `.env`, lockfile, and hygiene checks.
+    let mut advisories = run_compatibility_checks(&target_root, &stoke_config, git_status.is_repo);
+    advisories.extend(run_lockfile_compatibility_checks(
+        existing_lockfile.as_ref(),
+        &effective_lock_target,
+    ));
 
     // 7. Rebuild FTS5 (and optional `--semantic`) search index.
     let search_report = match run_search_upgrade(&target_root, &cmd, dry_run, console).await {
@@ -722,16 +805,42 @@ async fn execute_site_upgrade(
         }
     };
 
-    // 8. Final workspace validation (`stoke validate`).
+    // 8. Synchronize `stoke.lock` AFTER migrations, skills, scaffold, and search reindex succeed
+    // (creating if missing, or advancing `stoke.version` while preserving `addons`,
+    // `stoke.constraint`, and forward-compatible `extra` fields verbatim).
+    let lockfile_report = match sync_workspace_lockfile(
+        &target_root,
+        existing_lockfile.as_ref(),
+        &effective_lock_target,
+        dry_run,
+    ) {
+        Ok(report) => report,
+        Err(err) => {
+            return emit_error_report(
+                console,
+                &cmd,
+                started,
+                Some(binary_report),
+                &format!("failed to update {LOCKFILE_FILENAME}: {err}"),
+            );
+        }
+    };
+
+    // 9. Final workspace validation (`stoke validate`).
     let validation_report = if cmd.skip_validate {
         None
     } else {
         Some(run_workspace_validation(&target_root, cmd.strict, cmd.skip_links).await)
     };
 
+    let lockfile_pending = matches!(
+        lockfile_report.status,
+        LockfileUpgradeStatus::WouldCreate | LockfileUpgradeStatus::WouldUpdate
+    );
     let updates_available = binary_report.status == BinaryUpgradeStatus::UpdateAvailable
         || db_outcome.migrations.status == MigrationsStatus::Pending
         || (dry_run && skills_report.has_changes())
+        || (dry_run && lockfile_pending)
         || (dry_run && cmd.sync_scaffold && scaffold_report.has_drift());
 
     let validation_ok = validation_report.as_ref().is_none_or(|v| v.valid);
@@ -754,6 +863,7 @@ async fn execute_site_upgrade(
         backup: Some(db_outcome.backup),
         migrations: Some(db_outcome.migrations),
         skills: Some(skills_report),
+        lockfile: Some(lockfile_report),
         scaffold: Some(scaffold_report),
         advisories,
         search: Some(search_report),
@@ -762,6 +872,65 @@ async fn execute_site_upgrade(
     };
 
     emit_final_report(console, &report, cmd.json)
+}
+
+fn sync_workspace_lockfile(
+    target_root: &Path,
+    existing: Option<&StokeLockfile>,
+    target_version: &str,
+    dry_run: bool,
+) -> Result<LockfileUpgradeReport, String> {
+    let (desired, previous_version, needs_write) = match existing {
+        Some(prev) => {
+            if prev.stoke.version == target_version {
+                (prev.clone(), Some(prev.stoke.version.clone()), false)
+            } else {
+                let updated = prev
+                    .with_stoke_version(target_version)
+                    .map_err(|err| err.to_string())?;
+                (updated, Some(prev.stoke.version.clone()), true)
+            }
+        }
+        None => {
+            let fresh =
+                StokeLockfile::for_version(target_version).map_err(|err| err.to_string())?;
+            (fresh, None, true)
+        }
+    };
+
+    let incompatible_addons = desired
+        .incompatible_addons_for(target_version)
+        .map_err(|err| err.to_string())?;
+    let addon_count = desired.addons.len();
+    let lockfile_version = desired.lockfile_version;
+
+    let status = if !needs_write {
+        LockfileUpgradeStatus::UpToDate
+    } else if dry_run {
+        if existing.is_none() {
+            LockfileUpgradeStatus::WouldCreate
+        } else {
+            LockfileUpgradeStatus::WouldUpdate
+        }
+    } else {
+        desired
+            .write_to_workspace(target_root)
+            .map_err(|err| err.to_string())?;
+        if existing.is_none() {
+            LockfileUpgradeStatus::Created
+        } else {
+            LockfileUpgradeStatus::Updated
+        }
+    };
+
+    Ok(LockfileUpgradeReport {
+        status,
+        lockfile_version,
+        previous_version,
+        target_version: target_version.to_owned(),
+        addon_count,
+        incompatible_addons,
+    })
 }
 
 async fn run_search_upgrade(
@@ -842,6 +1011,7 @@ fn verify_stoke_workspace_dir(root: &Path) -> Result<(), String> {
     }
 
     let looks_like_site = root.join("config/stoke.yaml").is_file()
+        || root.join(LOCKFILE_FILENAME).is_file()
         || root.join("content").is_dir()
         || root.join("blueprints").is_dir()
         || root.join("fieldsets").is_dir()
@@ -911,6 +1081,7 @@ fn emit_error_report(
             backup: None,
             migrations: None,
             skills: None,
+            lockfile: None,
             scaffold: None,
             advisories: Vec::new(),
             search: None,
@@ -1087,6 +1258,49 @@ fn render_human_report(console: &mut Console, report: &UpgradeReport) {
                 "  Skills:     up to date ({} unchanged)",
                 skills.unchanged.len()
             ));
+        }
+    }
+
+    // Lockfile (`stoke.lock`)
+    if let Some(ref lock) = report.lockfile {
+        let addon_suffix = match lock.addon_count {
+            0 => String::new(),
+            1 => ", 1 addon locked".to_owned(),
+            n => format!(", {n} addons locked"),
+        };
+        match lock.status {
+            LockfileUpgradeStatus::UpToDate => {
+                console.line(format!(
+                    "  Lockfile:   up to date (v{}{addon_suffix})",
+                    lock.target_version
+                ));
+            }
+            LockfileUpgradeStatus::Created => {
+                console.info(format!(
+                    "  Lockfile:   created {LOCKFILE_FILENAME} (v{}{addon_suffix})",
+                    lock.target_version
+                ));
+            }
+            LockfileUpgradeStatus::Updated => {
+                console.info(format!(
+                    "  Lockfile:   updated v{} -> v{}{addon_suffix}",
+                    lock.previous_version.as_deref().unwrap_or("?"),
+                    lock.target_version
+                ));
+            }
+            LockfileUpgradeStatus::WouldCreate => {
+                console.warn(format!(
+                    "  Lockfile:   would create {LOCKFILE_FILENAME} (v{}{addon_suffix})",
+                    lock.target_version
+                ));
+            }
+            LockfileUpgradeStatus::WouldUpdate => {
+                console.warn(format!(
+                    "  Lockfile:   would update v{} -> v{}{addon_suffix}",
+                    lock.previous_version.as_deref().unwrap_or("?"),
+                    lock.target_version
+                ));
+            }
         }
     }
 

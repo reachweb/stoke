@@ -6692,6 +6692,7 @@ dependencies = [
  "pulldown-cmark",
  "regex",
  "rusqlite",
+ "semver",
  "serde",
  "serde-saphyr",
  "serde_json",

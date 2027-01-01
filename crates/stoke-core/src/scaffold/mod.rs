@@ -19,6 +19,7 @@ use thiserror::Error;
 use crate::fs::{
     AtomicWriteError, SafePath, SafePathError, atomic_write_string, atomic_write_string_private,
 };
+use crate::lockfile::{LOCKFILE_FILENAME, StokeLockfile};
 use crate::scaffold::skills::sync_skills;
 use crate::scaffold::templates::{build_starter_files, render_local_env};
 
@@ -311,6 +312,44 @@ pub fn init_workspace(
 
     let skills_report = sync_skills(root, options.force, false)?;
     report.extend(skills_report);
+
+    // Create or refresh `stoke.lock` pinning the workspace's Stoke version while preserving
+    // any locked addons, version constraints, and forward-compatible extension fields.
+    let lock_safe = resolve_non_symlink_scaffold_path(root, LOCKFILE_FILENAME)?;
+    let lock_path = lock_safe.as_path();
+    let default_lock_yaml = StokeLockfile::for_current_version()
+        .to_yaml()
+        .map_err(|err| ScaffoldError::Io {
+            path: lock_path.to_path_buf(),
+            source: std::io::Error::other(format!("failed to render stoke.lock: {err}")),
+        })?;
+    if lock_path.exists() {
+        if options.force {
+            let existing =
+                std::fs::read_to_string(lock_path).map_err(|source| ScaffoldError::Io {
+                    path: lock_path.to_path_buf(),
+                    source,
+                })?;
+            let target_yaml = match StokeLockfile::parse_yaml(&existing)
+                .and_then(|parsed| parsed.with_stoke_version(crate::VERSION))
+                .and_then(|updated| updated.to_yaml())
+            {
+                Ok(merged) => merged,
+                Err(_) => default_lock_yaml,
+            };
+            if existing == target_yaml {
+                report.unchanged.push(LOCKFILE_FILENAME.to_owned());
+            } else {
+                atomic_write_string(lock_path, &target_yaml)?;
+                report.overwritten.push(LOCKFILE_FILENAME.to_owned());
+            }
+        } else {
+            report.skipped.push(LOCKFILE_FILENAME.to_owned());
+        }
+    } else {
+        atomic_write_string(lock_path, &default_lock_yaml)?;
+        report.created.push(LOCKFILE_FILENAME.to_owned());
+    }
 
     // Create a local `.env` with a fresh CSPRNG `APP_KEY` and SQLite defaults so
     // `stoke migrate --force` and `stoke serve` work immediately after `stoke init`.

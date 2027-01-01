@@ -272,6 +272,12 @@ impl ProjectValidator {
         // 1. YAML & frontmatter syntax checks across workspace files on disk.
         diagnostics.extend(Self::validate_yaml_files(root));
 
+        // 1b. Workspace `stoke.lock` schema, version sync, and addon compatibility checks (if present).
+        diagnostics.extend(stoke_core::lockfile::validate_workspace_lockfile(
+            root,
+            stoke_core::VERSION,
+        ));
+
         // 2. Graph, Blueprint, referential, asset, navigation, and unused-field checks.
         validate_content_graph(graph, asset_checker, &mut diagnostics);
 

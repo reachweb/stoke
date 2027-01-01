@@ -1170,6 +1170,7 @@ export default defineConfig({
       'AGENTS.md',
       'CLAUDE.md',
       'herd.yml',
+      'stoke.lock',
       'public/build/**',
       'dist/**',
       'storage/**',
@@ -1753,6 +1754,7 @@ fn render_agents_md(
 | Path | Role |
 | :--- | :--- |
 | `config/stoke.yaml` | Brand, sites, media presets, storage, git, cache, and MCP security settings. |
+| `stoke.lock` | Pinned Stoke CMS version and locked addons (commit to Git). |
 | `blueprints/` | YAML 1.2 schemas for collections, taxonomies, and globals (compiled to JSON Schema 2020-12). |
 | `fieldsets/` | Reusable field groups imported via `import:` (e.g. `fieldsets/seo.yaml`). |
 | `blocks/` | Global Replicator and Aesop block schemas (e.g. `blocks/hero.yaml`). |
@@ -1768,7 +1770,8 @@ fn render_agents_md(
 - `stoke build --static --clean --out dist` — Export static HTML, SEO feeds, `/img/*` derivatives, and `public/` assets.
 - `stoke mcp` (or `--draft-only` / `--read-only`) — Start the embedded `stdio` MCP server (`.mcp.json`).
 - `stoke token:create --name "<agent>" --scopes "mcp:read,mcp:write" --draft-only` — Mint a scoped HTTP `/mcp` PAT.
-- `stoke upgrade [--dry-run] [--site-only] [--sync-scaffold]` — Upgrade the `stoke` binary and site workspace (migrations, Agent Skills, search index, validation).
+- `stoke version [--json] [--check]` — Show installed binary version, site `stoke.lock` version, and locked addons.
+- `stoke upgrade [--dry-run] [--site-only] [--sync-scaffold]` — Upgrade the `stoke` binary and site workspace (migrations, Agent Skills, `stoke.lock`, search index, validation).
 - `stoke skills:sync` — Refresh `.agents/skills/stoke-*/SKILL.md` after upgrading Stoke.
 
 ## Mandatory MCP Workflow

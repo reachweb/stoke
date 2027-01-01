@@ -12,6 +12,7 @@ Stoke is a compiled Rust flat-file CMS built on `laravel-rust`. Content, schemas
 | Layer | Location | Format | Managed By |
 | :--- | :--- | :--- | :--- |
 | Brand, sites, media, MCP config | `config/stoke.yaml` | YAML 1.2 | Human / Git |
+| Pinned Stoke & addon versions | `stoke.lock` | YAML 1.2 | `stoke init` / `stoke upgrade` / Git |
 | Blueprints, fieldsets, blocks | `blueprints/`, `fieldsets/`, `blocks/` | YAML 1.2 | MCP (`create_blueprint`) / Git |
 | Collections, entries, terms, globals, navs, forms | `content/` | Markdown + YAML 1.2 | MCP / CP / Git |
 | Public server-rendered templates | `templates/` | MiniJinja HTML | MCP (`scaffold_template`) / Git |
@@ -27,6 +28,7 @@ Stoke is a compiled Rust flat-file CMS built on `laravel-rust`. Content, schemas
 ├── CLAUDE.md                        # Thin @AGENTS.md bridge + safety invariants
 ├── .mcp.json                        # Portable stdio MCP client config (`stoke mcp`)
 ├── .agents/skills/stoke-*/SKILL.md  # Progressive-disclosure domain skills
+├── stoke.lock                       # Pinned Stoke version & locked addons (commit to Git)
 ├── config/stoke.yaml                # Brand, sites, storage, media presets, git, cache, mcp
 ├── blueprints/
 │   ├── collections/<col>/<bp>.yaml  # Collection entry schemas
@@ -167,7 +169,8 @@ ai:
 | `stoke new [name] [--site-name "..."] [--preset minimal\|editorial\|agency] [--frontend vite\|none] [--no-admin] [--admin-name "..."] [--admin-email "..."] [--admin-password "..."]` | Interactively create a new Stoke project in `[name]` (creating it if missing, using it if empty, aborting if non-empty): prompts for website name, explains and selects a preset, optionally creates an initial super-admin account, writes `.env`, runs SQLite migrations, and validates the site. |
 | `stoke init [--name "..."] [--preset minimal\|editorial\|agency] [--frontend vite\|none] [--force] [--path <dir>]` | Scaffold starter config, blueprints, content, templates, Vite+ + Tailwind v4 (or static CSS) frontend, `.mcp.json`, `AGENTS.md`, `CLAUDE.md`, and skills in place, then auto-run `stoke validate`. |
 | `stoke dev [--host 127.0.0.1] [--port 8000] [--reverb] [--worker] [--no-frontend]` | Run `stoke serve`, the site frontend dev server (`vp dev` / `npm run dev`), and optionally local Reverb (`--reverb`) and a queue worker (`--worker`: `--queue=default,workflows,webhooks,mail,ai,git`) concurrently with prefixed logs and clean Ctrl-C shutdown. |
-| `stoke validate [--strict] [--json] [--skip-links] [--path <dir>]` | Validate YAML syntax, Blueprints, content, templates, partials, relations, assets, static `public/` assets, and rendered links/alt text. Exits `0` on pass, `1` on failure. |
+| `stoke validate [--strict] [--json] [--skip-links] [--path <dir>]` | Validate YAML syntax, `stoke.lock`, Blueprints, content, templates, partials, relations, assets, static `public/` assets, and rendered links/alt text. Exits `0` on pass, `1` on failure. |
+| `stoke version [--check] [--json] [--path <dir>]` | Show the installed `stoke` binary version alongside the site's `stoke.lock` version, optional `stoke.constraint`, and locked addons (`--check` exits `1` on mismatch, missing/invalid lockfile, or incompatible addons). |
 | `stoke build --static [--out <dir>] [--clean] [--base-url <url>] [--html-style directory\|file] [--include-all-assets] [--path <dir>] [--json]` | Export all published routes, `/sitemap.xml`, `/robots.txt`, `/rss/*.xml`, per-site `404.html`, pre-rendered `/img/*` derivatives, and `public/` static assets into a static deployable bundle. |
 | `stoke assets:sync [--folder <dir>] [--dry-run] [--force] [--prune] [--path <dir>] [--json]` | Generate or refresh `.meta/*.yaml` sidecar metadata (intrinsic raster/SVG dimensions, MIME type, bytes, BLAKE3 hash) for hand-copied or updated media assets while preserving editorial fields (`alt`, `caption`, `credit`, `focal_point`, `custom`). |
 | `stoke mcp [--read-only] [--draft-only] [--allow-submissions] [--path <dir>]` | Start the embedded `rmcp` server over `stdio` (all logs routed strictly to `stderr`; `stdout` carries only JSON-RPC; pass `--allow-submissions` to opt into `mcp:submissions`). |
@@ -187,7 +190,7 @@ ai:
 | `stoke git:sync [--commit-only \| --push-only] [--path <dir>] [--json]` | Commit pending allowlisted content changes and push to the configured remote (or open/update a Pull Request in `pull_request` mode) without ever force-pushing. |
 | `stoke git:push [--remote <name>] [--branch <name>] [--path <dir>] [--json]` | Push committed local `HEAD` to the configured remote/branch (strictly push-only, zero force-push, non-destructive `rebase --abort` on conflict). |
 | `stoke maintenance:prune [--autosaves-days <n>] [--webhooks-days <n>] [--audit-days <n>] [--ai-conversations-days <n>] [--git-syncs-days <n>] [--chunk-size <n>] [--dry-run] [--json]` | Prune aged `draft_autosaves`, `webhook_deliveries`, `audit_logs`, `agent_conversations`, and `git_sync_runs` via keyset `chunk_by_id` (scheduled daily via `with_schedule`; isolated lock). |
-| `stoke upgrade [--site-only \| --binary-only] [--version <vX.Y.Z>] [--prerelease] [--dry-run \| --check] [--sync-scaffold] [--no-backup] [--skip-migrations] [--skip-reindex] [--semantic] [--skip-validate] [--strict] [--skip-links] [--path <dir>] [--json]` | Upgrade the `stoke` binary from GitHub Releases (verifying `SHA256SUMS.txt` and `--version` smoke check) and upgrade the site workspace in place (Git dirty warning, SQLite `VACUUM INTO` backup, DB migrations, Agent Skills sync, editable scaffold drift check/sync, CP override & `.env` advisories, FTS5/semantic reindex, and `stoke validate`). |
+| `stoke upgrade [--site-only \| --binary-only] [--version <vX.Y.Z>] [--prerelease] [--dry-run \| --check] [--sync-scaffold] [--no-backup] [--skip-migrations] [--skip-reindex] [--semantic] [--skip-validate] [--strict] [--skip-links] [--path <dir>] [--json]` | Upgrade the `stoke` binary from GitHub Releases (verifying `SHA256SUMS.txt` and `--version` smoke check) and upgrade the site workspace in place (Git dirty warning, `stoke.lock` preflight/sync, SQLite `VACUUM INTO` backup, DB migrations, Agent Skills sync, editable scaffold drift check/sync, CP override & `.env` advisories, FTS5/semantic reindex, and `stoke validate`). |
 | `stoke skills:sync [--check] [--no-overwrite] [--force] [--path <dir>]` | Refresh the 6 Stoke-managed `.agents/skills/stoke-*/SKILL.md` files from the binary after upgrades. |
 
 ## Embedded MCP Server (Tools, Resources, Prompts & Security)

@@ -9,6 +9,7 @@ use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 use stoke_core::config::StokeConfig;
+use stoke_core::lockfile::StokeLockfile;
 
 use crate::console::workspace_db::parse_dotenv_file;
 use crate::embedded_cp;
@@ -291,6 +292,77 @@ fn check_gitignore_hygiene(root: &Path, is_git_repo: bool, out: &mut Vec<Upgrade
             hint: "Add `/storage/backups/` to `.gitignore` so pre-migration SQLite backups written by `stoke upgrade` are never committed to Git.".to_owned(),
         });
     }
+
+    let ignores_lockfile = contents.lines().any(|line| {
+        let trimmed = line.trim();
+        matches!(
+            trimmed,
+            "stoke.lock" | "/stoke.lock" | "**/stoke.lock" | "*.lock" | "/*.lock" | "**/*.lock"
+        )
+    });
+    let unignores_lockfile = contents.lines().any(|line| {
+        let trimmed = line.trim();
+        matches!(trimmed, "!stoke.lock" | "!/stoke.lock")
+    });
+    if ignores_lockfile && !unignores_lockfile {
+        out.push(UpgradeAdvisory {
+            severity: AdvisorySeverity::Warning,
+            code: "lockfile_gitignored".to_owned(),
+            path: Some(".gitignore".to_owned()),
+            message: "`stoke.lock` is excluded by `.gitignore`.".to_owned(),
+            hint: "Remove `stoke.lock` from `.gitignore` (or add `!stoke.lock`) so every environment commits and tracks the site's Stoke version and locked addons.".to_owned(),
+        });
+    }
+}
+
+/// Evaluates `stoke.lock` version constraints and locked addon compatibility against
+/// `target_version`, returning non-blocking advisories for `stoke upgrade`.
+#[must_use]
+pub fn run_lockfile_compatibility_checks(
+    lockfile: Option<&StokeLockfile>,
+    target_version: &str,
+) -> Vec<UpgradeAdvisory> {
+    let Some(lock) = lockfile else {
+        return Vec::new();
+    };
+
+    let mut out = Vec::new();
+
+    if let Some(ref constraint) = lock.stoke.constraint
+        && lock
+            .satisfies_stoke_constraint(target_version)
+            .is_ok_and(|ok| !ok)
+    {
+        out.push(UpgradeAdvisory {
+            severity: AdvisorySeverity::Warning,
+            code: "lockfile_constraint_mismatch".to_owned(),
+            path: Some("stoke.lock".to_owned()),
+            message: format!(
+                "Stoke v{target_version} does not satisfy `stoke.constraint` ('{constraint}') in `stoke.lock`."
+            ),
+            hint: "Update `stoke.constraint` in `stoke.lock` if this upgrade is intentional, or install a matching Stoke release.".to_owned(),
+        });
+    }
+
+    if let Ok(issues) = lock.incompatible_addons_for(target_version) {
+        for issue in issues {
+            out.push(UpgradeAdvisory {
+                severity: AdvisorySeverity::Warning,
+                code: "addon_stoke_version_incompatible".to_owned(),
+                path: Some("stoke.lock".to_owned()),
+                message: format!(
+                    "Locked addon '{}' v{} requires Stoke {}, which is incompatible with Stoke v{}.",
+                    issue.addon, issue.addon_version, issue.required_stoke, issue.target_stoke
+                ),
+                hint: format!(
+                    "Update addon '{}' to a release supporting Stoke v{} before deploying.",
+                    issue.addon, issue.target_stoke
+                ),
+            });
+        }
+    }
+
+    out
 }
 
 fn check_compose_worker_queues(root: &Path, out: &mut Vec<UpgradeAdvisory>) {
