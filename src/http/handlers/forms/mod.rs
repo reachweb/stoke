@@ -241,7 +241,7 @@ impl<const FORCE_JSON: bool> FromRequest<()> for FormSubmissionRequest<FORCE_JSO
             StatusCode::INTERNAL_SERVER_ERROR.into_response().into_http()
         })?;
 
-        run_precognitive_validation(&handle, &state, request, FORCE_JSON)
+        run_precognitive_validation(&handle, &state, request)
             .await
             .map_err(Response::into_http)?;
 
@@ -258,7 +258,6 @@ async fn run_precognitive_validation(
     handle: &str,
     state: &AppState,
     request: Request,
-    force_json: bool,
 ) -> Result<(), Response> {
     let validate_only: Option<Vec<String>> = request
         .headers()
@@ -303,7 +302,7 @@ async fn run_precognitive_validation(
         ));
     };
 
-    if let Err(reason) = validate_stateless_origin(&request, &graph, &host, force_json) {
+    if let Err(reason) = validate_stateless_origin(&request, &graph, &host) {
         return Err(error_response(
             true,
             true,
@@ -511,7 +510,7 @@ async fn handle_submission(
     };
 
     // 1. Stateless Origin / Fetch-Metadata CSRF verification (`R11.1 §3.2`).
-    if let Err(reason) = validate_stateless_origin(&request, &graph, &host, force_json) {
+    if let Err(reason) = validate_stateless_origin(&request, &graph, &host) {
         return error_response(
             wants_json,
             false,

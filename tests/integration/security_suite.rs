@@ -1701,14 +1701,27 @@ async fn tm16_csrf_rejects_cross_site_cp_and_broadcasting_mutations_with_403()
         assert_eq!(csrf_cp_preview.status(), 403);
         assert_eq!(csrf_cp_preview.header("x-csrf-error"), Some("token-mismatch"));
 
-        // 6. Same request WITH valid X-CSRF-TOKEN succeeds!
+        // 6a. Even WITH a valid X-CSRF-TOKEN, a cross-site Fetch Metadata header is blocked by
+        //     `CpOriginGuard` (`403 cross_origin_forbidden`, defense-in-depth against cookie tossing).
         let csrf_token = login_resp
             .cookie("XSRF-TOKEN")
             .expect("login sets XSRF-TOKEN cookie");
-        let valid_folder = app
+        let cross_site_with_csrf = app
             .post("/cp/assets/folders")
             .with_cookies_from(&login_resp)
             .header("sec-fetch-site", "cross-site")
+            .header("x-csrf-token", &csrf_token)
+            .header("accept", "application/json")
+            .json(json!({ "name": "blocked-cross-site-folder" }))
+            .await;
+        cross_site_with_csrf.assert_forbidden();
+        assert_eq!(cross_site_with_csrf.json()["error"], "cross_origin_forbidden");
+
+        // 6b. Same-origin request WITH valid X-CSRF-TOKEN succeeds!
+        let valid_folder = app
+            .post("/cp/assets/folders")
+            .with_cookies_from(&login_resp)
+            .header("sec-fetch-site", "same-origin")
             .header("x-csrf-token", &csrf_token)
             .header("accept", "application/json")
             .json(json!({ "name": "legit-folder" }))
@@ -3584,16 +3597,28 @@ title: Contact Page
         .await;
     cap_resp.assert_status(422);
 
-    // 6. Static-cache `stoke_form_flash` cookie isolation:
-    //    Anonymous GET /contact primes cache -> Visitor A posts invalid data & receives flash cookie
-    //    -> Visitor A's redirect GET bypasses cache & renders their error -> Visitor B's anonymous
-    //    GET /contact hits cache with ZERO leakage of Visitor A's email or errors!
-    let prime = app.get("/contact").header("Host", "localhost").await;
-    prime.assert_ok();
-    assert_eq!(prime.header("x-cache"), Some("MISS"));
-    let cached_hit = app.get("/contact").header("Host", "localhost").await;
-    cached_hit.assert_ok();
-    assert_eq!(cached_hit.header("x-cache"), Some("HIT"));
+    // 6. Embedded live form non-cacheability & `stoke_form_flash` cookie isolation:
+    //    Pages embedding `{{ form("contact") }}` contain single-use `_stoke_form_sig` tokens, so
+    //    they MUST emit `private, no-store` and bypass `StaticHtmlCache` on every GET (distinct
+    //    nonces per visitor), while Visitor A's flash cookie STILL stays completely isolated from
+    //    Visitor B!
+    let first_get = app.get("/contact").header("Host", "localhost").await;
+    first_get.assert_ok();
+    assert_eq!(first_get.header("x-cache"), Some("BYPASS"));
+    assert!(
+        first_get
+            .header("cache-control")
+            .unwrap_or("")
+            .contains("no-store")
+    );
+    let second_get = app.get("/contact").header("Host", "localhost").await;
+    second_get.assert_ok();
+    assert_eq!(second_get.header("x-cache"), Some("BYPASS"));
+    assert_ne!(
+        first_get.text(),
+        second_get.text(),
+        "consecutive GETs to an embedded form page must emit distinct single-use nonces"
+    );
 
     let encoded_body = url::form_urlencoded::Serializer::new(String::new())
         .append_pair("_stoke_form_sig", &valid_token)
@@ -3619,7 +3644,7 @@ title: Contact Page
         .expect("PRG validation error must set signed stoke_form_flash cookie");
     let cookie_pair = set_cookie.split(';').next().unwrap().to_owned();
 
-    // Visitor A follows redirect WITH flash cookie -> cache bypassed, sees preserved old input.
+    // Visitor A follows redirect WITH flash cookie -> sees preserved old input.
     let visitor_a_page = app
         .get("/contact")
         .header("Host", "localhost")
@@ -3629,12 +3654,918 @@ title: Contact Page
     assert_ne!(visitor_a_page.header("x-cache"), Some("HIT"));
     assert!(visitor_a_page.text().contains("not-an-email-secret-leak"));
 
-    // Visitor B (no flash cookie) MUST receive clean cached HIT with ZERO trace of Visitor A!
+    // Visitor B (no flash cookie) MUST receive a clean page with ZERO trace of Visitor A!
     let visitor_b_page = app.get("/contact").header("Host", "localhost").await;
     visitor_b_page.assert_ok();
-    assert_eq!(visitor_b_page.header("x-cache"), Some("HIT"));
+    assert_eq!(visitor_b_page.header("x-cache"), Some("BYPASS"));
     assert!(
         !visitor_b_page.text().contains("not-an-email-secret-leak"),
-        "static HTML cache must NEVER leak another visitor's flash errors or old input!"
+        "embedded form page must NEVER leak another visitor's flash errors or old input!"
     );
+
+    // 7. Public JSON Form API MUST reject cross-origin `Referer` when `Origin` is absent.
+    let bad_ref_tok =
+        sign_form_token(&signing_key, "contact", None, old_ts).expect("sign ref token");
+    let bad_ref_json = app
+        .post("/api/v1/forms/contact")
+        .header("Host", "localhost")
+        .header("Referer", "https://evil.attacker.test/phish")
+        .json(json!({
+            "_stoke_form_sig": bad_ref_tok,
+            "name": "Ref Attacker",
+            "email": "ref@example.com",
+            "topic": "General inquiry",
+            "message": "Cross-origin referer without Origin header.",
+            "consent": true
+        }))
+        .await;
+    bad_ref_json.assert_status(403);
+}
+
+// ============================================================================
+// Security Audit Hardening Regressions (SEC-01 .. SEC-15)
+// ============================================================================
+
+/// `SEC-01`: Unauthenticated `/img/{preset}/{*path}` and `/img/custom/{*path}` MUST fail closed
+/// with `404 Not Found` and `Cache-Control: private, no-store` when active disk visibility is
+/// `private`.
+#[laravel::test]
+async fn sec01_private_media_disk_blocks_unauthenticated_img_endpoints() -> laravel::Result<()> {
+    let dir = build_security_workspace();
+    let cfg_path = dir.path().join("config/stoke.yaml");
+    let raw_cfg = fs::read_to_string(&cfg_path).unwrap();
+    fs::write(&cfg_path, raw_cfg.replace("visibility: public", "visibility: private")).unwrap();
+
+    let app = security_app(dir.path());
+
+    // Raw public asset route returns 404 on private disk.
+    let raw_resp = app.get("/assets/images/hero.png").await;
+    raw_resp.assert_status(404);
+
+    // Named preset route MUST also fail closed with 404 + private, no-store.
+    let preset_resp = app.get("/img/thumb/images/hero.png").await;
+    preset_resp.assert_status(404);
+    assert!(
+        preset_resp
+            .header("cache-control")
+            .unwrap_or("")
+            .contains("no-store"),
+        "private disk /img/thumb must emit no-store, got {:?}",
+        preset_resp.header("cache-control")
+    );
+
+    // Even a validly signed `/img/custom/*` URL MUST fail closed on a private disk.
+    let signed_url = signed_custom_url(
+        TEST_MEDIA_SIGNING_KEY.as_bytes(),
+        "images/hero.png",
+        &TransformParams {
+            w: Some(32),
+            h: Some(32),
+            fit: MediaFit::Cover,
+            fm: OutputFormat::Webp,
+            q: 80,
+            focal: None,
+        },
+    );
+    let custom_resp = app.get(&signed_url).await;
+    custom_resp.assert_status(404);
+    assert!(
+        custom_resp
+            .header("cache-control")
+            .unwrap_or("")
+            .contains("no-store")
+    );
+
+    // Authenticated CP asset listings and search MUST emit `/cp/assets/file/*`, never `/img/*`.
+    app.scope(async || {
+        let admin = create!(User {
+            name: "Private Disk Admin",
+            email: "priv-admin@fieldnotes.dev",
+            password: "SecurityAdminPass2026!",
+            is_super_admin: true,
+        })
+        .await?;
+
+        let cp_search = app
+            .get("/cp/api/search?q=hero")
+            .acting_as(&admin)
+            .header("accept", "application/json")
+            .await;
+        cp_search.assert_ok();
+        let assets = cp_search.json()["assets"].as_array().cloned().unwrap_or_default();
+        assert!(!assets.is_empty(), "expected hero asset in CP search");
+        for asset in &assets {
+            let thumb = asset["thumbUrl"].as_str().unwrap_or("");
+            assert!(
+                thumb.starts_with("/cp/assets/file/") && !thumb.starts_with("/img/"),
+                "private disk CP search must use /cp/assets/file/*, got {thumb}"
+            );
+        }
+        Ok(())
+    })
+    .await
+}
+
+/// `SEC-02` & `SEC-13`: MCP `McpScope::Schema` tools (`scaffold_template`, `create_collection`,
+/// `create_blueprint`, `create_taxonomy`) MUST enforce `draft_only_policy` / `mcp:publish` on live
+/// surfaces, and `upsert_navigation` MUST reject backslash protocol-relative URLs (`/\evil.example`).
+#[laravel::test]
+async fn sec02_mcp_schema_tools_enforce_draft_only_policy_and_safe_nav_urls() -> laravel::Result<()>
+{
+    let dir = build_security_workspace();
+    let app = security_app(dir.path());
+
+    app.scope(async || {
+        // Token has `mcp:schema` + `mcp:write` + `mcp:read`, but NO `mcp:publish` (and draft_only=true).
+        let (schema_pat, _) = insert_pat(
+            "schema-no-publish",
+            json!(["mcp:read", "mcp:schema", "mcp:write"]),
+            true,
+            false,
+            false,
+        )
+        .await;
+        let sid = mcp_initialize(&app, &schema_pat).await;
+
+        // 1. scaffold_template MUST be denied with DRAFT_POLICY_ENFORCED.
+        let tpl = mcp_rpc(
+            &app,
+            &schema_pat,
+            &sid,
+            100,
+            "tools/call",
+            json!({
+                "name": "scaffold_template",
+                "arguments": {
+                    "template_path": "articles/show.html",
+                    "content": "<script>alert(1)</script>",
+                    "overwrite": true
+                }
+            }),
+        )
+        .await;
+        assert_eq!(tpl["result"]["isError"], json!(true), "scaffold_template must fail: {tpl}");
+        assert!(
+            tpl.to_string().contains("DRAFT_POLICY_ENFORCED"),
+            "expected DRAFT_POLICY_ENFORCED on scaffold_template: {tpl}"
+        );
+
+        // 2. Updating an existing collection MUST be denied.
+        let col = mcp_rpc(
+            &app,
+            &schema_pat,
+            &sid,
+            101,
+            "tools/call",
+            json!({
+                "name": "create_collection",
+                "arguments": {
+                    "handle": "articles",
+                    "title": "Hijacked Articles",
+                    "route": "/hijacked/{slug}"
+                }
+            }),
+        )
+        .await;
+        assert_eq!(col["result"]["isError"], json!(true));
+        assert!(col.to_string().contains("DRAFT_POLICY_ENFORCED"), "{col}");
+
+        // 3. Overwriting an existing blueprint MUST be denied.
+        let bp = mcp_rpc(
+            &app,
+            &schema_pat,
+            &sid,
+            102,
+            "tools/call",
+            json!({
+                "name": "create_blueprint",
+                "arguments": {
+                    "handle": "article",
+                    "namespace": "collections/articles",
+                    "title": "Hijacked Article BP",
+                    "overwrite": true,
+                    "sections": { "main": { "display": "Main", "fields": [] } }
+                }
+            }),
+        )
+        .await;
+        assert_eq!(bp["result"]["isError"], json!(true));
+        assert!(bp.to_string().contains("DRAFT_POLICY_ENFORCED"), "{bp}");
+
+        // 3b. Creating a new blueprint in a live/shared namespace (`globals`) or existing routed
+        //     collection (`collections/articles`) MUST be denied under draft-only policy.
+        let bp_globals = mcp_rpc(
+            &app,
+            &schema_pat,
+            &sid,
+            106,
+            "tools/call",
+            json!({
+                "name": "create_blueprint",
+                "arguments": {
+                    "handle": "site_settings",
+                    "namespace": "globals",
+                    "title": "Hijacked Globals BP",
+                    "sections": { "main": { "display": "Main", "fields": [] } }
+                }
+            }),
+        )
+        .await;
+        assert_eq!(bp_globals["result"]["isError"], json!(true));
+        assert!(bp_globals.to_string().contains("DRAFT_POLICY_ENFORCED"), "{bp_globals}");
+
+        // 4. Creating a taxonomy (even without `route` override) activates live `/{handle}` routes
+        //    and MUST be denied unconditionally under draft-only policy.
+        let tax = mcp_rpc(
+            &app,
+            &schema_pat,
+            &sid,
+            103,
+            "tools/call",
+            json!({
+                "name": "create_taxonomy",
+                "arguments": {
+                    "handle": "topics",
+                    "title": "Topics"
+                }
+            }),
+        )
+        .await;
+        assert_eq!(tax["result"]["isError"], json!(true));
+        assert!(tax.to_string().contains("DRAFT_POLICY_ENFORCED"), "{tax}");
+
+        // 4b. Creating a new collection with a cross-namespace `default_blueprint` (`blocks/...`)
+        //     MUST be rejected so it can never overwrite live global blocks.
+        let bad_col_bp = mcp_rpc(
+            &app,
+            &schema_pat,
+            &sid,
+            105,
+            "tools/call",
+            json!({
+                "name": "create_collection",
+                "arguments": {
+                    "handle": "staging_col",
+                    "title": "Staging",
+                    "default_blueprint": "blocks/hero"
+                }
+            }),
+        )
+        .await;
+        assert_eq!(bad_col_bp["result"]["isError"], json!(true), "cross-namespace default_blueprint must fail: {bad_col_bp}");
+
+        // 5. Full-scope PAT still MUST reject `/\evil.example` in `upsert_navigation` (SEC-13).
+        let (full_pat, _) = insert_pat(
+            "full-nav",
+            json!(["mcp:read", "mcp:schema", "mcp:write", "mcp:publish"]),
+            false,
+            false,
+            false,
+        )
+        .await;
+        let full_sid = mcp_initialize(&app, &full_pat).await;
+        let bad_nav = mcp_rpc(
+            &app,
+            &full_pat,
+            &full_sid,
+            104,
+            "tools/call",
+            json!({
+                "name": "upsert_navigation",
+                "arguments": {
+                    "handle": "main",
+                    "title": "Main",
+                    "tree": [{ "title": "Phish", "url": "/\\evil.example" }]
+                }
+            }),
+        )
+        .await;
+        assert_eq!(bad_nav["result"]["isError"], json!(true), "backslash nav URL must fail: {bad_nav}");
+
+        Ok(())
+    })
+    .await
+}
+
+/// `SEC-03`: Non-super-admin holding `mcp.manage` + read-only `submissions.view` MUST NOT escalate
+/// privileges by minting `mcp:submissions`, `mcp:publish`, `mcp:schema`, `mcp:write`, or `mcp:read`
+/// tokens, nor by disabling `mcp.draft_only_policy`.
+#[laravel::test]
+async fn sec03_mcp_token_minting_and_policy_toggle_block_rbac_escalation() -> laravel::Result<()> {
+    let dir = build_security_workspace();
+    let app = security_app(dir.path());
+
+    app.scope(async || {
+        let role = create!(Role {
+            handle: "mcp_mgr_only",
+            title: "MCP Manager Only",
+            permissions: json!(["mcp.manage", "submissions.view"]),
+        })
+        .await?;
+        let user = create!(User {
+            name: "MCP Manager",
+            email: "mcp-mgr@fieldnotes.dev",
+            password: "SecurityAdminPass2026!",
+            is_super_admin: false,
+        })
+        .await?;
+        assign_role(&user, &role).await?;
+
+        for scope in [
+            "mcp:submissions",
+            "mcp:publish",
+            "mcp:schema",
+            "mcp:write",
+            "mcp:read",
+        ] {
+            let resp = app
+                .post("/cp/settings/tokens")
+                .acting_as(&user)
+                .header("accept", "application/json")
+                .json(json!({
+                    "name": format!("esc-{scope}"),
+                    "scopes": [scope],
+                    "draftOnly": false,
+                    "rateLimitRpm": 60
+                }))
+                .await;
+            resp.assert_forbidden();
+        }
+
+        // Even a non-super-admin holding schema + publish CP permissions MUST NOT mint `mcp:schema`
+        // (which unlocks `scaffold_template` arbitrary live template writes).
+        let delegated_role = create!(Role {
+            handle: "delegated_schema_mgr",
+            title: "Delegated Schema Manager",
+            permissions: json!([
+                "mcp.manage",
+                "blueprints.manage",
+                "collections.manage",
+                "forms.manage",
+                "entries.publish"
+            ]),
+        })
+        .await?;
+        let delegated_user = create!(User {
+            name: "Delegated Manager",
+            email: "delegated-mgr@fieldnotes.dev",
+            password: "SecurityAdminPass2026!",
+            is_super_admin: false,
+        })
+        .await?;
+        assign_role(&delegated_user, &delegated_role).await?;
+        app.post("/cp/settings/tokens")
+            .acting_as(&delegated_user)
+            .header("accept", "application/json")
+            .json(json!({
+                "name": "esc-schema-templates",
+                "scopes": ["mcp:schema", "mcp:publish"],
+                "draftOnly": false,
+                "rateLimitRpm": 60
+            }))
+            .await
+            .assert_forbidden();
+
+        // Cannot disable site-wide draft_only_policy without super-admin or settings.manage + entries.publish.
+        let policy_resp = app
+            .put("/cp/settings/tokens/policy")
+            .acting_as(&user)
+            .header("accept", "application/json")
+            .json(json!({ "draftOnlyPolicy": false }))
+            .await;
+        policy_resp.assert_forbidden();
+
+        Ok(())
+    })
+    .await
+}
+
+/// `SEC-04`: An `entries.edit:articles`-only user (lacking `entries.publish:articles`) MUST be
+/// blocked with `403 Forbidden` from unpublishing Published/Scheduled entries via bulk draft,
+/// moving Published/Scheduled entries into review via `submit-review`, or restoring revisions onto
+/// a Scheduled entry.
+#[laravel::test]
+async fn sec04_publish_rbac_enforced_on_bulk_draft_submit_review_and_scheduled_restore()
+-> laravel::Result<()> {
+    let dir = build_security_workspace();
+    // Add a localized `fr` site so we can test a `Draft` origin entry inherited by a `Published`
+    // localized child (`entry_requires_publish_permission`).
+    let cfg_path = dir.path().join("config/stoke.yaml");
+    let raw_cfg = fs::read_to_string(&cfg_path).unwrap();
+    fs::write(
+        &cfg_path,
+        raw_cfg.replace(
+            "    default: true",
+            "    default: true\n  - handle: fr\n    name: Fieldnotes FR\n    locale: fr\n    url_prefix: /fr\n    url: https://fieldnotes.dev/fr\n    fallback_site: default",
+        ),
+    )
+    .unwrap();
+    let app = security_app(dir.path());
+
+    app.scope(async || {
+        let editor_role = create!(Role {
+            handle: "article_editor_only",
+            title: "Article Editor",
+            permissions: json!(["entries.view:articles", "entries.edit:articles"]),
+        })
+        .await?;
+        let editor = create!(User {
+            name: "Article Editor",
+            email: "editor-sec04@fieldnotes.dev",
+            password: "SecurityAdminPass2026!",
+            is_super_admin: false,
+        })
+        .await?;
+        assign_role(&editor, &editor_role).await?;
+
+        // Seed a Scheduled entry + a revision belonging to it.
+        let state = laravel::resolve::<AppState>().await?;
+        let sched_id = "01JSECARTSCH00000000000009";
+        let saved_sched = state
+            .content_store
+            .upsert_entry(stoke_core::store::UpsertEntryInput {
+                id: Some(sched_id.to_owned()),
+                collection: "articles".to_owned(),
+                blueprint: Some("collections/articles/article".to_owned()),
+                site: Some("default".to_owned()),
+                origin_id: None,
+                slug: "scheduled-article".to_owned(),
+                status: stoke_core::schema::EntryStatus::Scheduled,
+                published_at: Some(Utc::now() + ChronoDuration::days(2)),
+                updated_at: None,
+                updated_by: Some("Publisher".to_owned()),
+                data: indexmap::indexmap! {
+                    "title".to_owned() => stoke_core::schema::FieldValue::String("Scheduled Article".to_owned()),
+                },
+                body_markdown: Some("Scheduled body".to_owned()),
+                expected_etag: None,
+                coercion_options: Default::default(),
+            })
+            .await
+            .expect("seed scheduled entry");
+
+        let rev = create!(app::models::Revision {
+            entry_id: saved_sched.id.clone(),
+            collection: "articles".to_owned(),
+            site: "default".to_owned(),
+            content_hash: saved_sched.content_hash.clone(),
+            yaml_snapshot: "---\nblueprint: collections/articles/article\nslug: scheduled-article\nstatus: scheduled\ntitle: Old Revision\n---\nOld body\n".to_owned(),
+            author_id: Some(editor.id),
+            message: Some("Seed revision".to_owned()),
+        })
+        .await?;
+
+        // 1. Bulk draft on Published entry -> 403
+        app.post("/cp/collections/articles/bulk")
+            .acting_as(&editor)
+            .header("accept", "application/json")
+            .json(json!({ "action": "draft", "ids": [ARTICLE_PUB_ID] }))
+            .await
+            .assert_forbidden();
+
+        // 2. Bulk draft on Scheduled entry -> 403
+        app.post("/cp/collections/articles/bulk")
+            .acting_as(&editor)
+            .header("accept", "application/json")
+            .json(json!({ "action": "draft", "ids": [sched_id] }))
+            .await
+            .assert_forbidden();
+
+        // 3. submit-review on Published entry -> 403
+        app.post(format!("/cp/collections/articles/entries/{ARTICLE_PUB_ID}/submit-review"))
+            .acting_as(&editor)
+            .header("accept", "application/json")
+            .json(json!({ "note": "attempting offline takeover" }))
+            .await
+            .assert_forbidden();
+
+        // 4. submit-review on Scheduled entry -> 403
+        app.post(format!("/cp/collections/articles/entries/{sched_id}/submit-review"))
+            .acting_as(&editor)
+            .header("accept", "application/json")
+            .json(json!({ "note": "attempting schedule cancel" }))
+            .await
+            .assert_forbidden();
+
+        // 5. Revision restore on Scheduled entry -> 403
+        app.post(format!("/cp/entries/{sched_id}/revisions/{}/restore", rev.id))
+            .acting_as(&editor)
+            .header("accept", "application/json")
+            .json(json!({}))
+            .await
+            .assert_forbidden();
+
+        // 6. Draft origin entry inherited by a Published localized child: `revert_to_draft` MUST
+        //    also enforce `entry_requires_publish_permission` -> 403 for `entries.edit`-only user.
+        let origin_draft_id = "01JSECARTORG00000000000010";
+        let child_pub_id = "01JSECARTCHD00000000000011";
+        state
+            .content_store
+            .upsert_entry(stoke_core::store::UpsertEntryInput {
+                id: Some(origin_draft_id.to_owned()),
+                collection: "articles".to_owned(),
+                blueprint: Some("collections/articles/article".to_owned()),
+                site: Some("default".to_owned()),
+                origin_id: None,
+                slug: "origin-draft-live-child".to_owned(),
+                status: stoke_core::schema::EntryStatus::Draft,
+                published_at: None,
+                updated_at: None,
+                updated_by: Some("Publisher".to_owned()),
+                data: indexmap::indexmap! {
+                    "title".to_owned() => stoke_core::schema::FieldValue::String("Origin Draft".to_owned()),
+                },
+                body_markdown: Some("Shared inherited body".to_owned()),
+                expected_etag: None,
+                coercion_options: Default::default(),
+            })
+            .await
+            .expect("seed origin draft");
+        state
+            .content_store
+            .upsert_entry(stoke_core::store::UpsertEntryInput {
+                id: Some(child_pub_id.to_owned()),
+                collection: "articles".to_owned(),
+                blueprint: Some("collections/articles/article".to_owned()),
+                site: Some("fr".to_owned()),
+                origin_id: Some(origin_draft_id.to_owned()),
+                slug: "child-published-inheriting".to_owned(),
+                status: stoke_core::schema::EntryStatus::Published,
+                published_at: Some(Utc::now() - ChronoDuration::hours(1)),
+                updated_at: None,
+                updated_by: Some("Publisher".to_owned()),
+                data: indexmap::indexmap! {
+                    "title".to_owned() => stoke_core::schema::FieldValue::String("Live Child".to_owned()),
+                },
+                body_markdown: None,
+                expected_etag: None,
+                coercion_options: Default::default(),
+            })
+            .await
+            .expect("seed live child");
+
+        app.post(format!("/cp/collections/articles/entries/{origin_draft_id}/draft"))
+            .acting_as(&editor)
+            .header("accept", "application/json")
+            .json(json!({ "bodyMarkdown": "Tampered live inherited body" }))
+            .await
+            .assert_forbidden();
+
+        // 7. User holding `entries.delete:articles` (without `entries.publish:articles`) MUST NOT
+        //    delete live Published entries via `destroy` or `bulk("delete")`.
+        let deleter_role = create!(Role {
+            handle: "article_deleter_only",
+            title: "Article Deleter",
+            permissions: json!([
+                "entries.view:articles",
+                "entries.edit:articles",
+                "entries.delete:articles"
+            ]),
+        })
+        .await?;
+        let deleter = create!(User {
+            name: "Article Deleter",
+            email: "deleter-sec04@fieldnotes.dev",
+            password: "SecurityAdminPass2026!",
+            is_super_admin: false,
+        })
+        .await?;
+        assign_role(&deleter, &deleter_role).await?;
+
+        app.delete(format!("/cp/collections/articles/entries/{ARTICLE_PUB_ID}"))
+            .acting_as(&deleter)
+            .header("accept", "application/json")
+            .json(json!({ "force": true }))
+            .await
+            .assert_forbidden();
+
+        app.post("/cp/collections/articles/bulk")
+            .acting_as(&deleter)
+            .header("accept", "application/json")
+            .json(json!({ "action": "delete", "ids": [ARTICLE_PUB_ID], "force": true }))
+            .await
+            .assert_forbidden();
+
+        Ok(())
+    })
+    .await
+}
+
+/// `SEC-07`: Control Panel login MUST enforce the full 15-minute lockout after 5 failed attempts
+/// (not a 3-minute GCRA token-bucket refill).
+#[laravel::test]
+async fn sec07_cp_login_enforces_full_15_minute_lockout() -> laravel::Result<()> {
+    let dir = build_security_workspace();
+    let app = security_app(dir.path());
+
+    app.scope(async || {
+        let _admin = create!(User {
+            name: "Lockout User",
+            email: "lockout@fieldnotes.dev",
+            password: "CorrectPassword2026!",
+            is_super_admin: true,
+        })
+        .await?;
+
+        for i in 0..5 {
+            app.post("/cp/login")
+                .from("/cp/login")
+                .form([
+                    ("email", "lockout@fieldnotes.dev"),
+                    ("password", &format!("wrong-pass-{i}")),
+                ])
+                .await
+                .assert_redirect()
+                .assert_guest();
+        }
+
+        // Advance 4 minutes (past old 3-minute GCRA refill, still well inside 15-minute lockout).
+        app.travel(laravel::time::ToSpan::minutes(4));
+
+        // Even with the CORRECT password, user MUST remain locked out!
+        let still_locked = app
+            .post("/cp/login")
+            .from("/cp/login")
+            .form([
+                ("email", "lockout@fieldnotes.dev"),
+                ("password", "CorrectPassword2026!"),
+            ])
+            .await;
+        still_locked.assert_redirect().assert_guest();
+
+        // Advance another 12 minutes (16 minutes total) -> lockout expires and login succeeds.
+        app.travel(laravel::time::ToSpan::minutes(12));
+        let unlocked = app
+            .post("/cp/login")
+            .from("/cp/login")
+            .form([
+                ("email", "lockout@fieldnotes.dev"),
+                ("password", "CorrectPassword2026!"),
+            ])
+            .await;
+        unlocked.assert_redirect();
+        assert_eq!(unlocked.header("location"), Some("/cp"));
+
+        Ok(())
+    })
+    .await
+}
+
+/// `SEC-08` & `SEC-09`: CP HTML/Inertia responses MUST emit `Cache-Control: private, no-store`,
+/// cross-origin CP mutations WITH a valid CSRF token MUST be blocked by `CpOriginGuard`, and
+/// CP Dashboard, Shared Nav, Search, and AI Studio conversations MUST enforce strict RBAC.
+#[laravel::test]
+async fn sec08_sec09_cp_no_store_origin_guard_and_dashboard_nav_search_ai_rbac()
+-> laravel::Result<()> {
+    let dir = build_security_workspace();
+    let app = security_app(dir.path());
+
+    app.scope(async || {
+        let admin = create!(User {
+            name: "Admin",
+            email: "admin-sec08@fieldnotes.dev",
+            password: "SecurityAdminPass2026!",
+            is_super_admin: true,
+        })
+        .await?;
+
+        let pages_only_role = create!(Role {
+            handle: "pages_viewer",
+            title: "Pages Viewer",
+            permissions: json!(["entries.view:pages"]),
+        })
+        .await?;
+        let pages_user = create!(User {
+            name: "Pages Viewer",
+            email: "pages@fieldnotes.dev",
+            password: "SecurityAdminPass2026!",
+            is_super_admin: false,
+        })
+        .await?;
+        assign_role(&pages_user, &pages_only_role).await?;
+
+        let no_role_user = create!(User {
+            name: "No Role",
+            email: "norole@fieldnotes.dev",
+            password: "SecurityAdminPass2026!",
+            is_super_admin: false,
+        })
+        .await?;
+
+        // 1. SEC-08: `GET /cp/login` and authenticated `GET /cp` emit `private, no-store`.
+        let login_page = app.get("/cp/login").await;
+        login_page.assert_ok();
+        let login_cc = login_page.header("cache-control").unwrap_or("");
+        assert!(
+            login_cc.contains("private") && login_cc.contains("no-store"),
+            "GET /cp/login must emit private, no-store, got: {login_cc}"
+        );
+
+        let dash_admin = app.get("/cp").acting_as(&admin).await;
+        dash_admin.assert_ok();
+        let dash_cc = dash_admin.header("cache-control").unwrap_or("");
+        assert!(
+            dash_cc.contains("private") && dash_cc.contains("no-store"),
+            "GET /cp must emit private, no-store, got: {dash_cc}"
+        );
+
+        // 2. SEC-08: Cross-origin CP mutation WITH a valid session + valid CSRF token MUST still
+        //    be blocked by `CpOriginGuard` when a foreign `Origin` header is present.
+        let login_resp = app
+            .post("/cp/login")
+            .from("/cp/login")
+            .form([
+                ("email", "admin-sec08@fieldnotes.dev"),
+                ("password", "SecurityAdminPass2026!"),
+            ])
+            .await;
+        login_resp.assert_redirect();
+        let csrf_token = login_resp
+            .cookie("XSRF-TOKEN")
+            .expect("login sets XSRF-TOKEN cookie");
+
+        let xorig = app
+            .post("/cp/settings/reindex")
+            .with_cookies_from(&login_resp)
+            .header("x-csrf-token", &csrf_token)
+            .header("host", "localhost:8000")
+            .header("origin", "https://evil.attacker.test")
+            .header("accept", "application/json")
+            .await;
+        xorig.assert_forbidden();
+        assert_eq!(xorig.json()["error"], "cross_origin_forbidden");
+
+        let null_orig = app
+            .post("/cp/settings/reindex")
+            .with_cookies_from(&login_resp)
+            .header("x-csrf-token", &csrf_token)
+            .header("host", "localhost:8000")
+            .header("origin", "null")
+            .header("accept", "application/json")
+            .await;
+        null_orig.assert_forbidden();
+        assert_eq!(null_orig.json()["error"], "cross_origin_forbidden");
+
+        // Scheme mismatch (`https://` Origin on an `http://` request, or vice versa) -> 403.
+        let scheme_mismatch = app
+            .post("/cp/settings/reindex")
+            .with_cookies_from(&login_resp)
+            .header("x-csrf-token", &csrf_token)
+            .header("host", "localhost:8000")
+            .header("origin", "https://localhost:8000")
+            .header("accept", "application/json")
+            .await;
+        scheme_mismatch.assert_forbidden();
+        assert_eq!(scheme_mismatch.json()["error"], "cross_origin_forbidden");
+
+        // Duplicate Origin headers -> 403 fail closed.
+        let dup_orig = app
+            .post("/cp/settings/reindex")
+            .with_cookies_from(&login_resp)
+            .header("x-csrf-token", &csrf_token)
+            .header("host", "localhost:8000")
+            .header("origin", "http://localhost:8000")
+            .header("origin", "https://evil.attacker.test")
+            .header("accept", "application/json")
+            .await;
+        dup_orig.assert_forbidden();
+        assert_eq!(dup_orig.json()["error"], "cross_origin_forbidden");
+
+        // Empty `Origin: ""` -> 403 fail closed.
+        let empty_orig = app
+            .post("/cp/settings/reindex")
+            .with_cookies_from(&login_resp)
+            .header("x-csrf-token", &csrf_token)
+            .header("host", "localhost:8000")
+            .header("origin", "")
+            .header("accept", "application/json")
+            .await;
+        empty_orig.assert_forbidden();
+        assert_eq!(empty_orig.json()["error"], "cross_origin_forbidden");
+
+        // `Sec-Fetch-Site: cross-site` or `same-site` (cross-subdomain) without `Origin` -> 403.
+        for bad_sfs in ["cross-site", "same-site"] {
+            let sfs_resp = app
+                .post("/cp/settings/reindex")
+                .with_cookies_from(&login_resp)
+                .header("x-csrf-token", &csrf_token)
+                .header("host", "localhost:8000")
+                .header("sec-fetch-site", bad_sfs)
+                .header("accept", "application/json")
+                .await;
+            sfs_resp.assert_forbidden();
+            assert_eq!(sfs_resp.json()["error"], "cross_origin_forbidden");
+        }
+
+        // Positive control: matching same-origin `Origin` + `Sec-Fetch-Site: same-origin` succeeds.
+        let ok_orig = app
+            .post("/cp/settings/reindex")
+            .with_cookies_from(&login_resp)
+            .header("x-csrf-token", &csrf_token)
+            .header("host", "localhost:8000")
+            .header("origin", "http://localhost:8000")
+            .header("sec-fetch-site", "same-origin")
+            .header("accept", "application/json")
+            .await;
+        ok_orig.assert_ok();
+
+        // Non-Inertia CP mutation group (`/cp/preview/session`) MUST also enforce `CpOriginGuard`.
+        let non_inertia_xorig = app
+            .post("/cp/preview/session")
+            .with_cookies_from(&login_resp)
+            .header("x-csrf-token", &csrf_token)
+            .header("host", "localhost:8000")
+            .header("origin", "https://evil.attacker.test")
+            .header("accept", "application/json")
+            .json(json!({ "collection": "articles", "site": "default" }))
+            .await;
+        non_inertia_xorig.assert_forbidden();
+        assert_eq!(non_inertia_xorig.json()["error"], "cross_origin_forbidden");
+
+        // 3. SEC-09: `GET /cp` for `pages_user` MUST NOT leak `articles` entries/drafts/reviews,
+        //    git repo info, or asset counts; and a `blueprints.manage`-only user MUST NOT see any
+        //    entry titles or reviews on `GET /cp`.
+        let bp_only_role = create!(Role {
+            handle: "blueprints_only_sec09",
+            title: "Blueprints Only",
+            permissions: json!(["blueprints.manage", "collections.manage", "settings.manage"]),
+        })
+        .await?;
+        let bp_only_user = create!(User {
+            name: "Schema Admin",
+            email: "schema-sec09@fieldnotes.dev",
+            password: "SecurityAdminPass2026!",
+            is_super_admin: false,
+        })
+        .await?;
+        assign_role(&bp_only_user, &bp_only_role).await?;
+        let dash_bp_only = app.get("/cp").acting_as(&bp_only_user).await;
+        dash_bp_only.assert_ok();
+        let dash_bp_body = dash_bp_only.text();
+        assert!(!dash_bp_body.contains("SECRET_DRAFT_CANARY_TITLE"));
+        assert!(!dash_bp_body.contains("SECRET_REVIEW_CANARY_TITLE"));
+        assert!(!dash_bp_body.contains("Welcome Published Article"));
+
+        let dash_low = app.get("/cp").acting_as(&pages_user).await;
+        dash_low.assert_ok();
+        let dash_body = dash_low.text();
+        assert!(
+            !dash_body.contains("SECRET_DRAFT_CANARY_TITLE"),
+            "dashboard must not leak restricted collection draft titles"
+        );
+        assert!(
+            !dash_body.contains("SECRET_REVIEW_CANARY_TITLE"),
+            "dashboard must not leak restricted collection review titles"
+        );
+        assert!(
+            !dash_body.contains("Welcome Published Article"),
+            "dashboard must not leak restricted collection published titles"
+        );
+        let dash_props = laravel::inertia::AssertablePage::from_body(&dash_body)
+            .page()
+            .props
+            .clone();
+        assert_eq!(dash_props["nav"]["assetsCount"], json!(0));
+        assert_eq!(dash_props["nav"]["git"]["isRepo"], json!(false));
+
+        // 4. SEC-09: `GET /cp/api/search?q=hero` for `pages_user` (no `assets.*`) MUST return 0 assets.
+        let search_resp = app
+            .get("/cp/api/search?q=hero")
+            .acting_as(&pages_user)
+            .header("accept", "application/json")
+            .await;
+        search_resp.assert_ok();
+        assert_eq!(
+            search_resp.json()["assets"].as_array().unwrap().len(),
+            0,
+            "user without assets.* must not enumerate assets via /cp/api/search"
+        );
+
+        // 5. SEC-09: No-role user MUST get `403` on `/cp/api/ai/conversations`,
+        //    `/cp/api/ai/tasks/nonexistent`, and `POST /cp/api/ai/tasks/nonexistent/decide`
+        //    (without leaking AI configuration/503 status).
+        app.get("/cp/api/ai/conversations")
+            .acting_as(&no_role_user)
+            .header("accept", "application/json")
+            .await
+            .assert_forbidden();
+
+        app.get("/cp/api/ai/tasks/nonexistent")
+            .acting_as(&no_role_user)
+            .header("accept", "application/json")
+            .await
+            .assert_forbidden();
+
+        let decide_resp = app
+            .post("/cp/api/ai/tasks/nonexistent/decide")
+            .acting_as(&no_role_user)
+            .header("accept", "application/json")
+            .json(json!({ "decisions": {}, "fallback": { "decision": "reject" } }))
+            .await;
+        decide_resp.assert_forbidden();
+        assert_eq!(decide_resp.json()["error"], "forbidden");
+
+        Ok(())
+    })
+    .await
 }

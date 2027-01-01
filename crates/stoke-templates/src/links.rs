@@ -518,7 +518,7 @@ impl LinkChecker {
                         .is_some_and(|rel| asset_checker.asset_exists(rel))
                         || resolved_public_uri
                             .as_deref()
-                            .is_some_and(&cached_public_exists);
+                            .is_some_and(cached_public_exists);
 
                     if !exists {
                         let reason = match resolved_asset.as_deref() {

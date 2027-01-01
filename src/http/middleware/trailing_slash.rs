@@ -7,6 +7,7 @@
 //!   while `/en/` and `/support/` pass through to `KernelLayer` and render `200 OK` with zero loop.
 
 use std::net::{IpAddr, SocketAddr};
+use std::str::FromStr;
 use std::sync::Arc;
 
 use laravel::axum::Router;
@@ -20,7 +21,9 @@ use laravel::config::app::Environment;
 use stoke_core::fs::SafePath;
 use stoke_core::store::graph::{apply_trailing_slash, normalize_uri};
 
+use crate::http::middleware::reverb_hardening::TrustedProxyEntry;
 use crate::http::middleware::security_headers::StokeSecurityHeaders;
+use crate::http::origin::parse_authority;
 use crate::state::AppState;
 
 const HEADER_X_FORWARDED_HOST: HeaderName = HeaderName::from_static("x-forwarded-host");
@@ -30,10 +33,8 @@ struct TrailingSlashLayerState {
     app_state: Arc<AppState>,
     /// Allowed host patterns enforced in non-local/non-testing environments (mirrors `TrustHosts`).
     trusted_hosts: Option<Vec<String>>,
-    /// Whether `STOKE_TRUSTED_PROXIES=*` trusts forwarded headers from any peer.
-    trust_all_proxies: bool,
-    /// Specific trusted proxy IPs parsed from `STOKE_TRUSTED_PROXIES`.
-    trusted_proxy_ips: Vec<IpAddr>,
+    /// Parsed trusted proxy IP/CIDR/wildcard entries mirroring `TrustProxies` & `ReverbHardeningMiddleware`.
+    trusted_proxies: Vec<TrustedProxyEntry>,
     /// Whether `X-Forwarded-Host` is honored from trusted proxies.
     trust_forwarded_host: bool,
 }
@@ -48,21 +49,29 @@ impl TrailingSlashLayerState {
             if let Ok(parsed) = url::Url::parse(&cfg.app.url)
                 && let Some(host) = parsed.host_str()
             {
-                let lower = host.to_ascii_lowercase();
-                if !hosts.contains(&lower) {
+                let lower = host
+                    .trim_start_matches('[')
+                    .trim_end_matches(']')
+                    .to_ascii_lowercase();
+                if !lower.is_empty() && !hosts.contains(&lower) {
                     hosts.push(lower.clone());
                 }
-                let wildcard = format!("*.{lower}");
-                if !hosts.contains(&wildcard) {
-                    hosts.push(wildcard);
+                if !lower.is_empty() && IpAddr::from_str(&lower).is_err() {
+                    let wildcard = format!("*.{lower}");
+                    if !hosts.contains(&wildcard) {
+                        hosts.push(wildcard);
+                    }
                 }
             }
             for site in &app_state.config.sites {
                 if let Ok(parsed) = url::Url::parse(&site.url)
                     && let Some(host) = parsed.host_str()
                 {
-                    let lower = host.to_ascii_lowercase();
-                    if !hosts.contains(&lower) {
+                    let lower = host
+                        .trim_start_matches('[')
+                        .trim_end_matches(']')
+                        .to_ascii_lowercase();
+                    if !lower.is_empty() && !hosts.contains(&lower) {
                         hosts.push(lower);
                     }
                 }
@@ -70,53 +79,77 @@ impl TrailingSlashLayerState {
             (!hosts.is_empty()).then_some(hosts)
         });
 
-        let raw_proxies = std::env::var("STOKE_TRUSTED_PROXIES").unwrap_or_default();
-        let mut trust_all_proxies = false;
-        let mut trusted_proxy_ips = Vec::new();
-        for tok in raw_proxies.split(',').map(str::trim).filter(|s| !s.is_empty()) {
-            if tok == "*" {
-                trust_all_proxies = true;
-            } else if let Ok(ip) = tok.parse::<IpAddr>() {
-                trusted_proxy_ips.push(ip);
-            }
-        }
-        let raw_headers = std::env::var("STOKE_TRUSTED_PROXIES_HEADERS").unwrap_or_default();
-        let trust_forwarded_host = (trust_all_proxies || !trusted_proxy_ips.is_empty())
-            && (raw_headers.trim().is_empty()
-                || raw_headers.split(',').any(|h| {
-                    let t = h.trim();
-                    t.eq_ignore_ascii_case("x-forwarded-host")
-                        || t.eq_ignore_ascii_case("all")
-                        || t == "*"
-                }));
+        let boot_settings = app_state.trusted_proxy_settings();
+        let proxy_tokens: Vec<String> = if !boot_settings.proxies.is_empty() {
+            boot_settings.proxies.clone()
+        } else {
+            std::env::var("STOKE_TRUSTED_PROXIES")
+                .unwrap_or_default()
+                .split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .collect()
+        };
+        let trusted_proxies: Vec<TrustedProxyEntry> = proxy_tokens
+            .iter()
+            .filter_map(|tok| TrustedProxyEntry::parse(tok))
+            .collect();
+
+        let header_tokens: Vec<String> = if !boot_settings.forwarded_headers.is_empty() {
+            boot_settings.forwarded_headers.clone()
+        } else {
+            std::env::var("STOKE_TRUSTED_FORWARDED_HEADERS")
+                .unwrap_or_default()
+                .split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .collect()
+        };
+        let trust_forwarded_host = !trusted_proxies.is_empty()
+            && (header_tokens.is_empty()
+                || header_tokens
+                    .iter()
+                    .any(|h| h.eq_ignore_ascii_case("x-forwarded-host")));
 
         Self {
             app_state,
             trusted_hosts,
-            trust_all_proxies,
-            trusted_proxy_ips,
+            trusted_proxies,
             trust_forwarded_host,
         }
     }
 
     fn peer_is_trusted_proxy(&self, request: &AxumRequest) -> bool {
-        if !self.trust_forwarded_host {
+        if !self.trust_forwarded_host || self.trusted_proxies.is_empty() {
             return false;
         }
-        if self.trust_all_proxies {
+        if self
+            .trusted_proxies
+            .iter()
+            .any(|entry| matches!(entry, TrustedProxyEntry::All))
+        {
             return true;
         }
         request
             .extensions()
             .get::<ConnectInfo<SocketAddr>>()
-            .is_some_and(|ci| self.trusted_proxy_ips.contains(&ci.0.ip()))
+            .is_some_and(|ci| {
+                let canonical = ci.0.ip().to_canonical();
+                self.trusted_proxies
+                    .iter()
+                    .any(|entry| entry.contains(canonical))
+            })
     }
 
     fn host_is_trusted(&self, host_with_optional_port: &str) -> bool {
         let Some(ref allowed) = self.trusted_hosts else {
             return true;
         };
-        let host = strip_port(host_with_optional_port).to_ascii_lowercase();
+        let Some((host, _port)) = parse_authority(host_with_optional_port) else {
+            return false;
+        };
         if host.is_empty() {
             return false;
         }
@@ -275,17 +308,21 @@ async fn redirect_non_canonical_trailing_slash(
 
 fn extract_effective_host(request: &AxumRequest, layer_state: &TrailingSlashLayerState) -> String {
     if layer_state.peer_is_trusted_proxy(request)
-        && let Some(xfh) = request
+        // Inspect strictly the rightmost header line and rightmost comma-separated token appended
+        // by the closest trusted proxy — never fall back leftward to client-supplied values.
+        && let Some(last_header) = request
             .headers()
-            .get(&HEADER_X_FORWARDED_HOST)
+            .get_all(&HEADER_X_FORWARDED_HOST)
+            .iter()
+            .next_back()
             .and_then(|v| v.to_str().ok())
-        && let Some(first) = xfh
-            .split(',')
-            .next()
-            .map(str::trim)
-            .filter(|s| !s.is_empty() && !s.chars().any(|c| c.is_control() || c.is_whitespace()))
+        && let Some(rightmost) = last_header.rsplit(',').next().map(str::trim)
+        && !rightmost.is_empty()
+        && !rightmost
+            .chars()
+            .any(|c| c.is_control() || c.is_whitespace())
     {
-        return first.to_owned();
+        return rightmost.to_owned();
     }
     request
         .headers()
@@ -293,22 +330,9 @@ fn extract_effective_host(request: &AxumRequest, layer_state: &TrailingSlashLaye
         .and_then(|v| v.to_str().ok())
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .or_else(|| request.uri().host())
+        .or_else(|| request.uri().authority().map(|a| a.as_str()))
         .unwrap_or("localhost")
         .to_owned()
-}
-
-fn strip_port(host: &str) -> &str {
-    let trimmed = host.trim();
-    if let Some(rest) = trimmed.strip_prefix('[') {
-        rest.split_once(']').map_or(trimmed, |(inner, _)| inner)
-    } else if let Some((h, port)) = trimmed.rsplit_once(':')
-        && port.chars().all(|c| c.is_ascii_digit())
-    {
-        h
-    } else {
-        trimmed
-    }
 }
 
 fn matches_normalized_prefix(normalized_path: &str, prefix: &str) -> bool {
@@ -413,5 +437,100 @@ mod tests {
         assert!(is_reserved_or_non_cms_path("/img/thumb/", "/cp", "/mcp", Some("/assets")));
         assert!(!is_reserved_or_non_cms_path("/en/", "/cp", "/mcp", Some("/assets")));
         assert!(!is_reserved_or_non_cms_path("/support/", "/cp", "/mcp", Some("/assets")));
+    }
+
+    #[test]
+    fn trusted_proxy_header_allowlist_cidrs_ipv6_mapped_and_rightmost_xfh() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let cfg = stoke_core::config::StokeConfig::default();
+
+        // 1. Disallowing `x-forwarded-host` via TrustedProxySettings ignores X-Forwarded-Host.
+        let state_no_xfh = Arc::new(
+            AppState::try_from_config_with_options(
+                dir.path().to_path_buf(),
+                cfg.clone(),
+                Arc::from(&b"test-key-32-bytes-for-unit-tests"[..]),
+                crate::state::AppStateOptions::default().with_trusted_proxies(
+                    crate::state::TrustedProxySettings {
+                        proxies: vec!["10.0.0.0/8".to_owned()],
+                        forwarded_headers: vec![
+                            "x-forwarded-for".to_owned(),
+                            "x-forwarded-proto".to_owned(),
+                        ],
+                    },
+                ),
+            )
+            .unwrap(),
+        );
+        let layer_no_xfh = TrailingSlashLayerState::from_state(state_no_xfh, None);
+        assert!(!layer_no_xfh.trust_forwarded_host);
+
+        let mut req_no_xfh = AxumRequest::builder()
+            .uri("/about/")
+            .header(HOST, "fieldnotes.dev")
+            .header(&HEADER_X_FORWARDED_HOST, "spoofed.example")
+            .body(laravel::axum::body::Body::empty())
+            .unwrap();
+        req_no_xfh
+            .extensions_mut()
+            .insert(ConnectInfo(SocketAddr::from(([10, 1, 2, 3], 44321))));
+        assert_eq!(extract_effective_host(&req_no_xfh, &layer_no_xfh), "fieldnotes.dev");
+
+        // 2. Allowing `x-forwarded-host` matches CIDR and IPv4-mapped IPv6 peers, and selects the
+        //    rightmost proxy-appended X-Forwarded-Host value (ignoring leftmost client spoof).
+        let state_with_xfh = Arc::new(
+            AppState::try_from_config_with_options(
+                dir.path().to_path_buf(),
+                cfg,
+                Arc::from(&b"test-key-32-bytes-for-unit-tests"[..]),
+                crate::state::AppStateOptions::default().with_trusted_proxies(
+                    crate::state::TrustedProxySettings {
+                        proxies: vec!["10.0.0.0/8".to_owned()],
+                        forwarded_headers: vec!["x-forwarded-host".to_owned()],
+                    },
+                ),
+            )
+            .unwrap(),
+        );
+        let layer_with_xfh = TrailingSlashLayerState::from_state(state_with_xfh, None);
+        assert!(layer_with_xfh.trust_forwarded_host);
+
+        let mut req_mapped_v6 = AxumRequest::builder()
+            .uri("/about/")
+            .header(HOST, "internal.local")
+            .header(&HEADER_X_FORWARDED_HOST, "evil.example, fieldnotes.dev")
+            .body(laravel::axum::body::Body::empty())
+            .unwrap();
+        let mapped_v6: IpAddr = "::ffff:10.9.8.7".parse().unwrap();
+        req_mapped_v6
+            .extensions_mut()
+            .insert(ConnectInfo(SocketAddr::new(mapped_v6, 51234)));
+        assert_eq!(
+            extract_effective_host(&req_mapped_v6, &layer_with_xfh),
+            "fieldnotes.dev"
+        );
+
+        // 3. Trailing blank X-Forwarded-Host token must NOT fall back leftward to client spoof.
+        let mut req_trailing_blank = AxumRequest::builder()
+            .uri("/about/")
+            .header(HOST, "fieldnotes.dev")
+            .header(&HEADER_X_FORWARDED_HOST, "evil.example, ")
+            .body(laravel::axum::body::Body::empty())
+            .unwrap();
+        req_trailing_blank
+            .extensions_mut()
+            .insert(ConnectInfo(SocketAddr::new(mapped_v6, 51234)));
+        assert_eq!(
+            extract_effective_host(&req_trailing_blank, &layer_with_xfh),
+            "fieldnotes.dev"
+        );
+
+        // 4. `host_is_trusted` rejects bracketed host spoofing and empty-port syntax.
+        let mut strict_layer = layer_with_xfh.clone();
+        strict_layer.trusted_hosts = Some(vec!["fieldnotes.dev".to_owned()]);
+        assert!(strict_layer.host_is_trusted("fieldnotes.dev"));
+        assert!(strict_layer.host_is_trusted("fieldnotes.dev:443"));
+        assert!(!strict_layer.host_is_trusted("[fieldnotes.dev]evil.com"));
+        assert!(!strict_layer.host_is_trusted("fieldnotes.dev:"));
     }
 }

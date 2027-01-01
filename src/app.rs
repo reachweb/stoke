@@ -57,19 +57,15 @@ use crate::services::semantic_search::{
 use crate::services::webhooks::{
     WebhookDispatcher, WebhookDispatcherConfig, WebhooksConfig, register_webhook_job_listeners,
 };
-use crate::state::{AppState, AppStateOptions, resolve_media_signing_key_from_config};
+use crate::state::{
+    AppState, AppStateOptions, TrustedProxySettings, resolve_media_signing_key_from_config,
+};
 
 /// Service provider that resolves the media HMAC signing key AFTER `laravel-rust` loads `.env`
 /// (ensuring `STOKE_MEDIA_SIGNING_KEY` and `APP_KEY` from `.env` are honored and failing closed
 /// outside `local`/`testing` environments) and propagates [`AppState`] initialization errors
 /// cleanly through [`ServiceProvider::boot`] instead of panicking.
 type ConfigEnvSnapshot = Arc<std::collections::HashMap<String, Option<String>>>;
-
-#[derive(Debug, Clone, Default)]
-struct TrustedProxySettings {
-    proxies: Vec<String>,
-    forwarded_headers: Vec<String>,
-}
 
 struct StokeCoreProvider {
     root_dir: PathBuf,
@@ -554,13 +550,19 @@ impl ServiceProvider for StokeCoreProvider {
         // trusted proxies) failed to load; otherwise config-tolerant commands like `stoke validate`
         // would resolve the default `AppState` and silently exit 0 on broken configuration.
         if self.init_error.get().is_none() {
+            let trusted_proxies = self
+                .resolved_trusted_proxies
+                .get()
+                .cloned()
+                .unwrap_or_default();
             match AppState::try_from_config_with_options(
                 self.root_dir.clone(),
                 active_stoke_config,
                 signing_key,
                 AppStateOptions::default()
                     .with_vite_hmr(allow_vite_hmr)
-                    .with_asset_url(asset_url),
+                    .with_asset_url(asset_url)
+                    .with_trusted_proxies(trusted_proxies),
             ) {
                 Ok(state) => {
                     if let Some(env_snapshot) = self.resolved_config_env.get().cloned() {

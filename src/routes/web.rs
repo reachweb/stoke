@@ -24,6 +24,7 @@ use crate::http::middleware::inertia::{CpEncryptHistory, HandleInertiaRequests};
 use crate::http::middleware::require_permission::{
     CpAuthenticate, CpRedirectIfAuthenticated, RequirePermission,
 };
+use crate::http::middleware::security_headers::CpOriginGuard;
 
 /// Register stateless public site routes (zero session, zero CSRF, zero Inertia JS).
 ///
@@ -103,6 +104,7 @@ pub fn cp_routes_with_upload_limit(
         // SQL/Git/asset queries while preserving `JsonErrorEnvelope::cp()`, `CpAuthenticate`,
         // session/CSRF middleware, and exact RBAC `RequirePermission` guards.
         route
+            .middleware(CpOriginGuard)
             .middleware(JsonErrorEnvelope::cp())
             .middleware(CpAuthenticate)
             .group(|route| {
@@ -232,6 +234,7 @@ pub fn cp_routes_with_upload_limit(
             });
 
         route
+            .middleware(CpOriginGuard)
             .middleware(JsonErrorEnvelope::cp())
             .middleware(inertia::middleware(HandleInertiaRequests))
             .middleware(CpEncryptHistory)

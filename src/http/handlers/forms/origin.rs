@@ -28,17 +28,39 @@ pub fn is_https_request(request: &Request) -> bool {
             .starts_with("https://")
 }
 
+fn extract_single_header_strict<'a>(
+    request: &'a Request,
+    name: &laravel::axum::http::HeaderName,
+    label: &str,
+) -> Result<Option<&'a str>, String> {
+    let mut values = request.headers().get_all(name).iter();
+    let Some(first) = values.next() else {
+        return Ok(None);
+    };
+    if values.next().is_some() {
+        return Err(format!("Duplicate {label} headers are not permitted."));
+    }
+    let text = first
+        .to_str()
+        .map(str::trim)
+        .map_err(|_| format!("Invalid non-UTF-8 {label} header."))?;
+    if text.is_empty() {
+        return Err(format!("Empty {label} header is not permitted."));
+    }
+    Ok(Some(text))
+}
+
 /// Validates stateless Origin / `Sec-Fetch-Site` / `Referer` rules on public form POSTs.
 ///
 /// - Binds allowed scheme and default port strictly to `request.is_secure()` (`https:443` or
 ///   `http:80`) when no explicit port is in `Host` (no `AllowedPort::Any` or HTTP downgrade).
-/// - Fails closed on unparseable or hostless `Referer` when `Origin` is absent.
+/// - Fails closed on duplicate, empty, or non-UTF-8 `Origin`/`Referer` headers and on
+///   unparseable or hostless `Referer` when `Origin` is absent.
 /// - Does NOT conflate `mcp.allowed_origins` with public form CSRF trust.
 pub(crate) fn validate_stateless_origin(
     request: &Request,
     graph: &ContentGraph,
     request_host: &str,
-    is_api_route: bool,
 ) -> Result<(), String> {
     let config = laravel::config();
     let include_loopback = matches!(config.app.env, Environment::Local | Environment::Testing);
@@ -92,12 +114,7 @@ pub(crate) fn validate_stateless_origin(
         }
     }
 
-    let origin_header = request
-        .headers()
-        .get(ORIGIN)
-        .and_then(|v| v.to_str().ok())
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
+    let origin_header = extract_single_header_strict(request, &ORIGIN, "Origin")?;
 
     // Check `Sec-Fetch-Site` when present.
     if let Some(sfs) = request
@@ -125,15 +142,9 @@ pub(crate) fn validate_stateless_origin(
         return Ok(());
     }
 
-    // If `Origin` is absent on browser form posts (not JSON API), check `Referer` fail-closed.
-    if !is_api_route
-        && let Some(raw_ref) = request
-            .headers()
-            .get(REFERER)
-            .and_then(|v| v.to_str().ok())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-    {
+    // If `Origin` is absent (e.g. legacy browser or cross-origin Referer-only client), check
+    // `Referer` fail-closed on BOTH browser form posts and JSON API routes.
+    if let Some(raw_ref) = extract_single_header_strict(request, &REFERER, "Referer")? {
         let Ok(parsed_url) = url::Url::parse(raw_ref) else {
             return Err("Invalid Referer header.".to_owned());
         };

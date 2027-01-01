@@ -219,8 +219,13 @@ struct MessageIdConvPayloadRow {
 /// authenticated Control Panel user, using batched SQL aggregation to eliminate N+1 queries.
 pub async fn list_conversations(
     Authenticated(user): Authenticated<User>,
+    state: Inject<AppState>,
     request: Request,
 ) -> laravel::Result<Response> {
+    if let Err(resp) = ensure_ai_studio_access(&user, &state).await {
+        return Ok(resp);
+    }
+
     let (page, per_page) = parse_pagination(&request);
     let (participant_type, participant_id) = (&user).participant_identity();
 
@@ -306,6 +311,10 @@ pub async fn show_conversation(
     session: Session,
     request: Request,
 ) -> laravel::Result<Response> {
+    if let Err(resp) = ensure_ai_studio_access(&user, &state).await {
+        return Ok(resp);
+    }
+
     let Some(conv) = load_owned_conversation(&id, &user).await? else {
         return Ok(cp_json_error(
             StatusCode::NOT_FOUND,
@@ -436,7 +445,12 @@ pub async fn show_conversation(
 pub async fn delete_conversation(
     Params(id): Params<String>,
     Authenticated(user): Authenticated<User>,
+    state: Inject<AppState>,
 ) -> laravel::Result<Response> {
+    if let Err(resp) = ensure_ai_studio_access(&user, &state).await {
+        return Ok(resp);
+    }
+
     let Some(conv) = load_owned_conversation(&id, &user).await? else {
         return Ok(cp_json_error(
             StatusCode::NOT_FOUND,
@@ -963,7 +977,12 @@ pub async fn start_task(
 pub async fn show_task(
     Params(task_id): Params<String>,
     Authenticated(user): Authenticated<User>,
+    state: Inject<AppState>,
 ) -> laravel::Result<Response> {
+    if let Err(resp) = ensure_ai_studio_access(&user, &state).await {
+        return Ok(resp);
+    }
+
     let Some((run_id, run_summary)) = load_authorized_task_run(&task_id, &user).await? else {
         return Ok(cp_json_error(
             StatusCode::NOT_FOUND,
@@ -1028,6 +1047,10 @@ pub async fn decide_task(
     state: Inject<AppState>,
     mut request: Request,
 ) -> laravel::Result<Response> {
+    if let Err(resp) = ensure_ai_studio_access(&user, &state).await {
+        return Ok(resp);
+    }
+
     let app_cfg = laravel::config();
     let live_config = state.content_store.config();
     let effective_ai = match resolve_live_ai_config(app_cfg.section::<Ai>(), &live_config) {
@@ -1901,7 +1924,10 @@ async fn ensure_ai_studio_access(user: &User, state: &AppState) -> Result<(), Re
     let graph = state.content_store.load();
     let allowed = probe_session.has_any_content_view_access(&graph)
         || probe_session.can_view_assets()
-        || probe_session.can_any(&["ai.view", "ai.manage", "blueprints.manage"], None);
+        || probe_session.can_any(
+            &["ai.view", "ai.manage", "blueprints.manage", "settings.manage"],
+            None,
+        );
     if !allowed {
         return Err(cp_json_error(
             StatusCode::FORBIDDEN,

@@ -28,16 +28,37 @@ pub struct MediaTransformState {
     /// Image transformation & content-addressed cache service.
     pub transformer: Arc<ImageTransformer>,
     signing_key: Arc<[u8]>,
+    /// Whether the active media disk has `visibility: public`. When `false` (`visibility: private`),
+    /// unauthenticated `/img/*` endpoints fail closed with `404 Not Found` and `private, no-store`.
+    is_public_disk: bool,
 }
 
 impl MediaTransformState {
-    /// Creates a new [`MediaTransformState`] holding the image transformer and HMAC signing key.
+    /// Creates a new [`MediaTransformState`] holding the image transformer and HMAC signing key
+    /// (defaulting to public disk visibility for unit tests / standalone fixtures).
     #[must_use]
     pub fn new(transformer: Arc<ImageTransformer>, signing_key: impl AsRef<[u8]>) -> Self {
+        Self::with_public_visibility(transformer, signing_key, true)
+    }
+
+    /// Creates a new [`MediaTransformState`] with explicit disk visibility enforcement.
+    #[must_use]
+    pub fn with_public_visibility(
+        transformer: Arc<ImageTransformer>,
+        signing_key: impl AsRef<[u8]>,
+        is_public_disk: bool,
+    ) -> Self {
         Self {
             transformer,
             signing_key: Arc::from(signing_key.as_ref()),
+            is_public_disk,
         }
+    }
+
+    /// Returns whether the active media disk is configured with `visibility: public`.
+    #[must_use]
+    pub const fn is_public_disk(&self) -> bool {
+        self.is_public_disk
     }
 
     /// Returns the raw HMAC-SHA256 signing key bytes.
@@ -61,6 +82,13 @@ pub async fn serve_image(
     state: Inject<MediaTransformState>,
     request: Request,
 ) -> Response {
+    // Fail closed when the active media disk has `visibility: private` so unauthenticated callers
+    // cannot retrieve transformed derivatives of private assets, probe via `If-None-Match`, or
+    // poison shared CDN caches.
+    if !state.is_public_disk() {
+        return error_response(StatusCode::NOT_FOUND, "asset not found");
+    }
+
     let outcome = if preset == "custom" {
         let raw_query = request.uri().query().unwrap_or("");
         let decoded_pairs = match decode_query_pairs(raw_query) {
@@ -218,6 +246,10 @@ fn error_response(status: StatusCode, message: &str) -> Response {
     headers.insert(
         CONTENT_TYPE,
         HeaderValue::from_static("text/plain; charset=utf-8"),
+    );
+    headers.insert(
+        CACHE_CONTROL,
+        HeaderValue::from_static("private, no-store"),
     );
     headers.insert(X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
     resp

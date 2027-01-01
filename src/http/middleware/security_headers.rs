@@ -35,8 +35,9 @@ use laravel::config::Config;
 use laravel::config::app::Environment;
 use laravel::config::broadcasting::{Broadcasting, ConnectionConfig};
 use laravel::http::header::{
-    CACHE_CONTROL, CONTENT_LENGTH, CONTENT_SECURITY_POLICY, CONTENT_TYPE, HeaderMap, HeaderName,
-    HeaderValue, REFERRER_POLICY, X_CONTENT_TYPE_OPTIONS, X_FRAME_OPTIONS,
+    CACHE_CONTROL, CONTENT_LENGTH, CONTENT_SECURITY_POLICY, CONTENT_TYPE, HOST, HeaderMap,
+    HeaderName, HeaderValue, ORIGIN, PRAGMA, REFERRER_POLICY, X_CONTENT_TYPE_OPTIONS,
+    X_FRAME_OPTIONS,
 };
 use laravel::http::{IntoResponse, Method, Middleware, Next, Request, Response, StatusCode};
 use laravel::view;
@@ -44,7 +45,9 @@ use stoke_core::config::StorageConfig;
 use url::Url;
 
 use crate::http::handlers::cp::assets::has_hidden_path_segment;
+use crate::http::handlers::forms::is_https_request;
 use crate::http::handlers::http_utils::percent_decode_utf8;
+use crate::http::origin::{ParsedOrigin, parse_authority, parse_origin_header};
 
 /// Sandbox CSP applied to any `image/svg+xml` response that does not already carry a stricter
 /// `Content-Security-Policy` (protecting SVGs served via `ServeDir` / legacy `public/assets`
@@ -348,6 +351,20 @@ impl Middleware for StokeSecurityHeaders {
         let mut response = next.run(request).await;
         Self::apply_baseline_headers(response.headers_mut());
 
+        // Prevent shared proxies, CDNs, or browser caches from storing authenticated Control Panel
+        // HTML/Inertia responses unless a handler explicitly set its own `Cache-Control` (such as
+        // `/cp/favicon.svg` or `/cp/assets/file/*`).
+        if is_cp && !response.headers().contains_key(CACHE_CONTROL) {
+            response.headers_mut().insert(
+                CACHE_CONTROL,
+                HeaderValue::from_static("private, no-store, max-age=0"),
+            );
+            response
+                .headers_mut()
+                .entry(PRAGMA)
+                .or_insert(HeaderValue::from_static("no-cache"));
+        }
+
         if !response.headers().contains_key(CONTENT_SECURITY_POLICY) {
             if let Some(ref nonce) = nonce
                 && is_html_response(response.headers())
@@ -366,6 +383,137 @@ impl Middleware for StokeSecurityHeaders {
 
         Ok(response)
     }
+}
+
+/// Defense-in-depth same-origin & `Sec-Fetch-Site` middleware for state-changing Control Panel
+/// mutations (`POST`, `PUT`, `PATCH`, `DELETE`).
+///
+/// Mounted inside `routing.web` AFTER `PreventRequestForgery` so invalid/missing CSRF tokens
+/// continue returning `403` + `X-CSRF-Error: token-mismatch`, while cross-origin requests that
+/// somehow carry a valid CSRF token (e.g., subdomain cookie tossing) are still blocked.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct CpOriginGuard;
+
+impl Middleware for CpOriginGuard {
+    async fn handle(&self, request: Request, next: Next) -> laravel::Result<Response> {
+        if !matches!(
+            *request.method(),
+            Method::GET | Method::HEAD | Method::OPTIONS
+        ) && !cp_mutation_origin_is_same_site(&request)
+        {
+            let mut resp = (
+                StatusCode::FORBIDDEN,
+                r#"{"error":"cross_origin_forbidden","message":"Cross-origin Control Panel mutations are not permitted."}"#,
+            )
+                .into_response();
+            let headers = resp.headers_mut();
+            headers.insert(
+                CONTENT_TYPE,
+                HeaderValue::from_static("application/json; charset=utf-8"),
+            );
+            headers.insert(
+                CACHE_CONTROL,
+                HeaderValue::from_static("private, no-store, max-age=0"),
+            );
+            headers.insert(PRAGMA, HeaderValue::from_static("no-cache"));
+            StokeSecurityHeaders::apply_baseline_headers(headers);
+            return Ok(resp);
+        }
+        Ok(next.run(request).await)
+    }
+}
+
+fn cp_mutation_origin_is_same_site(request: &Request) -> bool {
+    // 1. Validate `Sec-Fetch-Site` fail-closed when present: reject duplicates, non-UTF-8, and
+    //    any cross-site or cross-subdomain (`same-site`) mutation.
+    let sec_fetch_site_hdr = HeaderName::from_static("sec-fetch-site");
+    let mut sfs_values = request.headers().get_all(&sec_fetch_site_hdr).iter();
+    if let Some(first_sfs) = sfs_values.next() {
+        if sfs_values.next().is_some() {
+            return false;
+        }
+        let Ok(sfs_str) = first_sfs.to_str() else {
+            return false;
+        };
+        if !sfs_str.trim().eq_ignore_ascii_case("same-origin") {
+            return false;
+        }
+    }
+
+    // 2. Validate raw `Origin` headers fail-closed: reject duplicate, non-UTF-8, or empty values.
+    let mut origin_values = request.headers().get_all(ORIGIN).iter();
+    let Some(first_origin) = origin_values.next() else {
+        return true;
+    };
+    if origin_values.next().is_some() {
+        return false;
+    }
+    let Ok(raw_origin) = first_origin.to_str().map(str::trim) else {
+        return false;
+    };
+    if raw_origin.is_empty() {
+        return false;
+    }
+
+    let Some(ParsedOrigin::Tuple {
+        host: origin_host,
+        effective_port: origin_port,
+        scheme: origin_scheme,
+    }) = parse_origin_header(raw_origin, false)
+    else {
+        return false;
+    };
+
+    // Match against `APP_URL` directly (handles HTTP/2 / missing Host / reverse proxies).
+    if let Ok(parsed_app) = Url::parse(&laravel::config().app.url)
+        && let Some(app_host_raw) = parsed_app.host_str()
+    {
+        let app_host_clean = app_host_raw.trim_start_matches('[').trim_end_matches(']');
+        let app_scheme = parsed_app.scheme();
+        let app_default = if app_scheme.eq_ignore_ascii_case("https") {
+            443
+        } else {
+            80
+        };
+        let app_port = parsed_app.port().unwrap_or(app_default);
+        let app_host_canon = app_host_clean
+            .parse::<std::net::Ipv6Addr>()
+            .map(|ip| ip.to_string())
+            .unwrap_or_else(|_| app_host_clean.to_ascii_lowercase());
+        if origin_host.eq_ignore_ascii_case(&app_host_canon)
+            && origin_port == app_port
+            && origin_scheme.eq_ignore_ascii_case(app_scheme)
+        {
+            return true;
+        }
+    }
+
+    // Also match strictly against the request's effective `(scheme, canonical host, port)`,
+    // preserving non-default ports on HTTP/2 requests via `uri().authority()`.
+    let host_raw = request
+        .headers()
+        .get(HOST)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| request.uri().authority().map(|a| a.as_str()));
+
+    if let Some(raw_host) = host_raw
+        && let Some((req_host, req_port)) = parse_authority(raw_host)
+    {
+        let req_https = is_https_request(request);
+        let req_scheme = if req_https { "https" } else { "http" };
+        let req_default_port = if req_https { 443 } else { 80 };
+        let effective_req_port = req_port.unwrap_or(req_default_port);
+        if origin_scheme.eq_ignore_ascii_case(req_scheme)
+            && origin_host.eq_ignore_ascii_case(&req_host)
+            && origin_port == effective_req_port
+        {
+            return true;
+        }
+    }
+
+    false
 }
 
 fn normalize_cp_prefix(raw: &str) -> String {

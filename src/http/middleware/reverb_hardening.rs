@@ -66,14 +66,14 @@ pub struct ReverbHardeningEnv {
 
 /// Parsed IP/CIDR trusted proxy matcher mirroring `laravel-rust`'s `TrustProxies`.
 #[derive(Debug, Clone, PartialEq, Eq)]
-enum TrustedProxyEntry {
+pub(crate) enum TrustedProxyEntry {
     All,
     V4 { network: u32, mask: u32 },
     V6 { network: u128, mask: u128 },
 }
 
 impl TrustedProxyEntry {
-    fn parse(raw: &str) -> Option<Self> {
+    pub(crate) fn parse(raw: &str) -> Option<Self> {
         let trimmed = raw.trim();
         if trimmed == "*" {
             return Some(Self::All);
@@ -119,7 +119,7 @@ impl TrustedProxyEntry {
         }
     }
 
-    fn contains(&self, ip: IpAddr) -> bool {
+    pub(crate) fn contains(&self, ip: IpAddr) -> bool {
         match (self, ip.to_canonical()) {
             (Self::All, _) => true,
             (Self::V4 { network, mask }, IpAddr::V4(v4)) => (u32::from(v4) & mask) == *network,
