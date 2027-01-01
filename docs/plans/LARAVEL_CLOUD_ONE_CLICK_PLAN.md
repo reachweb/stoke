@@ -49,7 +49,7 @@ Make Stoke CMS deployable as a **clean, reliable, zero-footgun One-Click Install
 | **Wave 1** | Laravel Cloud Zero-Config Boot (Postgres, `LaravelCloudDisk`, IPv6/Proxy, FTS5 lazy boot) | `T12.1`–`T12.2` | `2 / 2` |
 | **Wave 2** | Object-Storage Private Form Uploads (`StokeDisk`) & `FormUploadService` Cleanup | `T12.3`–`T12.4` | `2 / 2` |
 | **Wave 3** | Pure-HTTPS GitHub Git Data API Transport & Stateless Mutation Durability | `T12.5`–`T12.7` | `3 / 3` |
-| **Wave 4** | Single-Container Supervised Worker (`stoke serve --worker`) & Supervisor Cleanup | `T12.8`–`T12.9` | `0 / 2` |
+| **Wave 4** | Single-Container Supervised Worker (`stoke serve --worker`) & Supervisor Cleanup | `T12.8`–`T12.9` | `2 / 2` |
 | **Wave 5** | CP Git Transport Settings, One-Click Starter Template, Binary Installer & Docs | `T12.10`–`T12.11` | `0 / 2` |
 | **Wave 6** *(Scale-Out)* | Multi-Replica Shared Cache (`PreviewStore` / HTML Cache Epochs) & GitHub Sync Webhook | `T12.12`–`T12.13` | `0 / 2` |
 
@@ -377,7 +377,7 @@ flowchart LR
 
 ### Wave 4 — Single-Container Supervised Worker (`stoke serve --worker`) & Supervisor Cleanup
 
-#### - [ ] `T12.8` — Extract Shared Child-Process Supervisor (`src/console/supervisor.rs`) & Refactor `stoke dev`
+#### - [x] `T12.8` — Extract Shared Child-Process Supervisor (`src/console/supervisor.rs`) & Refactor `stoke dev`
 - **Depends on:** None (can run in parallel with Wave 2/3, logically ordered as Wave 4)
 - **Files:**
   - `src/console/supervisor.rs` *(new)*
@@ -392,7 +392,7 @@ flowchart LR
   - Unit tests in `src/console/supervisor.rs` verifying crash backoff restart, rapid-startup circuit breaker, and graceful `SIGTERM` shutdown within deadline.
   - Existing `stoke dev` tests pass unchanged.
 
-#### - [ ] `T12.9` — Add `stoke serve --worker` (`STOKE_EMBEDDED_WORKER`) & Embedded Scheduler Support
+#### - [x] `T12.9` — Add `stoke serve --worker` (`STOKE_EMBEDDED_WORKER`) & Embedded Scheduler Support
 - **Depends on:** `T12.2`, `T12.8`
 - **Files:**
   - `src/console/serve.rs`
