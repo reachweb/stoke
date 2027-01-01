@@ -173,18 +173,131 @@ pub fn resolve_raw_asset_url_with_prefix(asset_path: &str, url_prefix: &str) -> 
     format!("{prefix_with_slash}/{encoded_path}")
 }
 
-/// Returns `true` when `url` is a safe root-relative (`/assets/...`, never `//...`) or
-/// `http(s)://` URL free of whitespace and control characters.
+/// Returns `true` when `url` is a safe root-relative (`/assets/...`, never `//...`, `/\...`,
+/// `..` segments, or `,`) or valid `http(s)://` URL free of whitespace and control characters.
 #[must_use]
 pub(crate) fn is_safe_raw_asset_url(url: &str) -> bool {
     let trimmed = url.trim();
     if trimmed.is_empty()
         || trimmed.starts_with("//")
+        || trimmed.contains('\\')
+        || trimmed.contains(',')
         || trimmed.chars().any(|c| c.is_control() || c.is_whitespace())
     {
         return false;
     }
-    trimmed.starts_with('/') || trimmed.starts_with("http://") || trimmed.starts_with("https://")
+    let path_only = trimmed.split(['?', '#']).next().unwrap_or(trimmed);
+    if trimmed.starts_with('/') {
+        return !path_only.split('/').any(|seg| seg == "..");
+    }
+    if let Some(valid) = crate::seo::validate_http_url(trimmed) {
+        let after_scheme = valid
+            .split_once("://")
+            .map_or("", |(_, rest)| rest);
+        let path_part = after_scheme
+            .find('/')
+            .map_or("", |idx| &after_scheme[idx..])
+            .split(['?', '#'])
+            .next()
+            .unwrap_or("");
+        return !path_part.split('/').any(|seg| seg == "..");
+    }
+    false
+}
+
+/// Estimates output `(width, height)` for an image transform request mirroring
+/// `stoke_media::transform::compute_geometry` across `cover`, `crop`, `contain`, and `inside`.
+///
+/// Used by both `picture()` and `LinkChecker` so AVIF pixel-limit checks agree with the runtime
+/// encoder across aspect ratios and `fit` modes.
+#[must_use]
+pub(crate) fn estimate_avif_output_dims(
+    req_w: Option<u32>,
+    req_h: Option<u32>,
+    fit: Option<&str>,
+    src_dims: Option<(u32, u32)>,
+    constrained_aspect: Option<(u32, u32)>,
+) -> Option<(u32, u32)> {
+    let target_w = req_w.filter(|&w| w > 0);
+    let target_h = req_h.filter(|&h| h > 0);
+    let fit_mode = fit
+        .map(str::trim)
+        .unwrap_or("cover")
+        .to_ascii_lowercase();
+
+    match fit_mode.as_str() {
+        "crop" => {
+            if let Some((sw, sh)) = src_dims.filter(|&(w, h)| w > 0 && h > 0) {
+                let dw = target_w.unwrap_or(sw).clamp(1, sw);
+                let dh = target_h.unwrap_or(sh).clamp(1, sh);
+                return Some((dw, dh));
+            }
+            match (target_w, target_h) {
+                (Some(w), Some(h)) => Some((w, h)),
+                (Some(w), None) => Some((w, w)),
+                (None, Some(h)) => Some((h, h)),
+                (None, None) => None,
+            }
+        }
+        "contain" | "inside" => {
+            if let Some((sw, sh)) = src_dims.filter(|&(w, h)| w > 0 && h > 0) {
+                let sw_f = f64::from(sw);
+                let sh_f = f64::from(sh);
+                let scale_x = target_w.map_or(f64::INFINITY, |w| f64::from(w) / sw_f);
+                let scale_y = target_h.map_or(f64::INFINITY, |h| f64::from(h) / sh_f);
+                let mut scale = scale_x.min(scale_y);
+                if !scale.is_finite() {
+                    scale = 1.0;
+                }
+                if fit_mode == "inside" {
+                    scale = scale.min(1.0);
+                }
+                #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                let dw = (sw_f * scale).round().clamp(1.0, f64::from(u32::MAX)) as u32;
+                #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                let dh = (sh_f * scale).round().clamp(1.0, f64::from(u32::MAX)) as u32;
+                return Some((dw, dh));
+            }
+            match (target_w, target_h) {
+                (Some(w), Some(h)) => Some((w, h)),
+                (Some(w), None) => Some((w, w)),
+                (None, Some(h)) => Some((h, h)),
+                (None, None) => None,
+            }
+        }
+        _ => {
+            // `cover` (default)
+            let aspect = constrained_aspect
+                .filter(|&(w, h)| w > 0 && h > 0)
+                .or_else(|| src_dims.filter(|&(w, h)| w > 0 && h > 0));
+            match (target_w, target_h) {
+                (Some(w), Some(h)) => Some((w, h)),
+                (Some(w), None) => {
+                    if let Some((aw, ah)) = aspect {
+                        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                        let dh = ((f64::from(w) * f64::from(ah)) / f64::from(aw))
+                            .round()
+                            .clamp(1.0, f64::from(u32::MAX)) as u32;
+                        Some((w, dh))
+                    } else {
+                        Some((w, w))
+                    }
+                }
+                (None, Some(h)) => {
+                    if let Some((aw, ah)) = aspect {
+                        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                        let dw = ((f64::from(h) * f64::from(aw)) / f64::from(ah))
+                            .round()
+                            .clamp(1.0, f64::from(u32::MAX)) as u32;
+                        Some((dw, h))
+                    } else {
+                        Some((h, h))
+                    }
+                }
+                (None, None) => src_dims.filter(|&(w, h)| w > 0 && h > 0),
+            }
+        }
+    }
 }
 
 /// Returns `true` when an asset is an SVG (by verified `mime_type` or `.svg` extension).
@@ -611,14 +724,14 @@ fn filter_absolute_url(
             .and_then(|p| p.as_str().map(str::trim).map(str::to_owned))
             .or_else(current_render_scope_site_prefix);
         if let Some(prefix) = site_prefix {
-            let clean_prefix = prefix.trim().trim_end_matches('/');
-            if !clean_prefix.is_empty()
-                && clean_prefix != "/"
+            let clean_prefix = stoke_core::store::graph::normalize_uri(&prefix);
+            if clean_prefix != "/"
                 && (trimmed == clean_prefix
                     || trimmed
-                        .strip_prefix(clean_prefix)
-                        .is_some_and(|rest| rest.starts_with('/')))
-                && let Some(origin) = base_clean.strip_suffix(clean_prefix)
+                        .strip_prefix(clean_prefix.as_str())
+                        .is_some_and(|rest| rest.starts_with(['/', '?', '#'])))
+                && let Some(origin) = base_clean.strip_suffix(clean_prefix.as_str())
+                && origin.contains("://")
             {
                 base_clean = origin.trim_end_matches('/');
             }
@@ -668,12 +781,16 @@ fn filter_image(
         .and_then(|m| m.mime_type);
     if is_svg_asset(
         &asset_path,
-        extracted.mime_type.as_deref().or(sidecar_mime.as_deref()),
+        sidecar_mime.as_deref().or(extracted.mime_type.as_deref()),
     ) {
+        let resolved_raw = media_resolver.resolve_raw_url(&asset_path);
+        if sanitize_asset_path(&asset_path).is_none() {
+            return Ok(String::new());
+        }
         return Ok(extracted
             .url
-            .filter(|u| is_safe_raw_asset_url(u))
-            .unwrap_or_else(|| media_resolver.resolve_raw_url(&asset_path)));
+            .filter(|u| is_safe_raw_asset_url(u) && u.starts_with('/'))
+            .unwrap_or(resolved_raw));
     }
 
     let focal_point = focal_kw

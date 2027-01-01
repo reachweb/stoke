@@ -250,10 +250,11 @@ pub fn sanitize_svg_bytes(bytes: &[u8]) -> Result<Vec<u8>, MediaError> {
 pub fn inspect_svg_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
     const MAX_HEADER_SCAN_BYTES: usize = 32 * 1024;
     let slice = &bytes[..bytes.len().min(MAX_HEADER_SCAN_BYTES)];
-    let text = match std::str::from_utf8(slice) {
+    let raw_text = match std::str::from_utf8(slice) {
         Ok(s) => s,
         Err(err) => std::str::from_utf8(&slice[..err.valid_up_to()]).ok()?,
     };
+    let text = skip_svg_xml_prologue(raw_text);
     let lower = text.to_ascii_lowercase();
 
     let mut search_from = 0usize;
@@ -288,12 +289,63 @@ pub fn inspect_svg_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
     None
 }
 
+/// Skips leading UTF-8 BOM, whitespace, XML processing instructions (`<?...?>`),
+/// XML comments (`<!--...-->`), and `<!DOCTYPE ...>` declarations before the root `<svg>`.
+fn skip_svg_xml_prologue(input: &str) -> &str {
+    let mut rest = input.strip_prefix('\u{FEFF}').unwrap_or(input).trim_start();
+    loop {
+        if let Some(after_pi) = rest.strip_prefix("<?") {
+            let Some(end) = after_pi.find("?>") else {
+                break;
+            };
+            rest = after_pi[end + 2..].trim_start();
+            continue;
+        }
+        if let Some(after_comment) = rest.strip_prefix("<!--") {
+            let Some(end) = after_comment.find("-->") else {
+                break;
+            };
+            rest = after_comment[end + 3..].trim_start();
+            continue;
+        }
+        if rest
+            .get(..9)
+            .is_some_and(|head| head.eq_ignore_ascii_case("<!doctype"))
+        {
+            let bytes = rest.as_bytes();
+            let mut in_subset = false;
+            let mut found_end = None;
+            for (idx, &b) in bytes.iter().enumerate() {
+                match b {
+                    b'[' => in_subset = true,
+                    b']' => in_subset = false,
+                    b'>' if !in_subset => {
+                        found_end = Some(idx + 1);
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+            if let Some(end) = found_end {
+                rest = rest[end..].trim_start();
+                continue;
+            }
+            break;
+        }
+        break;
+    }
+    rest
+}
+
 fn extract_svg_attr<'a>(attrs: &'a str, target: &str) -> Option<&'a str> {
     let bytes = attrs.as_bytes();
     let mut i = 0usize;
     while i < bytes.len() {
-        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+        while i < bytes.len() && (bytes[i].is_ascii_whitespace() || bytes[i] == b'/') {
             i += 1;
+        }
+        if i >= bytes.len() {
+            break;
         }
         let name_start = i;
         while i < bytes.len()
@@ -308,6 +360,10 @@ fn extract_svg_attr<'a>(attrs: &'a str, target: &str) -> Option<&'a str> {
             i += 1;
         }
         if i >= bytes.len() || bytes[i] != b'=' {
+            // Guarantee forward progress even on stray `/` or `=` tokens in malformed SVG tags.
+            if i == name_start && i < bytes.len() {
+                i += 1;
+            }
             continue;
         }
         i += 1;
@@ -336,7 +392,7 @@ fn extract_svg_attr<'a>(attrs: &'a str, target: &str) -> Option<&'a str> {
             }
             &attrs[val_start..i]
         };
-        if name.eq_ignore_ascii_case(target) {
+        if !name.is_empty() && name.eq_ignore_ascii_case(target) {
             return Some(val.trim());
         }
     }
@@ -348,13 +404,27 @@ fn parse_svg_px_length(raw: &str) -> Option<f64> {
     if trimmed.is_empty() || trimmed.ends_with('%') {
         return None;
     }
-    let numeric = trimmed
-        .strip_suffix("px")
-        .or_else(|| trimmed.strip_suffix("PX"))
-        .unwrap_or(trimmed)
-        .trim();
-    let v: f64 = numeric.parse().ok()?;
-    (v.is_finite() && v > 0.0 && v <= 65_535.0).then_some(v)
+    let lower = trimmed.to_ascii_lowercase();
+    let (num_str, scale) = if let Some(s) = lower.strip_suffix("px") {
+        (s.trim(), 1.0)
+    } else if let Some(s) = lower.strip_suffix("pt") {
+        // CSS absolute unit: 1pt = 96/72 px
+        (s.trim(), 96.0 / 72.0)
+    } else if let Some(s) = lower.strip_suffix("pc") {
+        // 1pc = 16 px
+        (s.trim(), 16.0)
+    } else if let Some(s) = lower.strip_suffix("in") {
+        (s.trim(), 96.0)
+    } else if let Some(s) = lower.strip_suffix("cm") {
+        (s.trim(), 96.0 / 2.54)
+    } else if let Some(s) = lower.strip_suffix("mm") {
+        (s.trim(), 96.0 / 25.4)
+    } else {
+        (trimmed, 1.0)
+    };
+    let v: f64 = num_str.parse().ok()?;
+    let px = v * scale;
+    (px.is_finite() && px > 0.0 && px <= 65_535.0).then_some(px)
 }
 
 fn parse_svg_viewbox(raw: &str) -> Option<(f64, f64)> {
@@ -859,6 +929,32 @@ mod tests {
         assert!(
             matches!(err, MediaError::UnsafeSvg(_)),
             "expected UnsafeSvg error, got: {err:?}"
+        );
+    }
+
+    #[test]
+    fn inspect_svg_dimensions_handles_malformed_slashes_comments_and_css_units() {
+        // P0 regression: stray `/` outside quotes inside `<svg ...>` must terminate cleanly, never hang.
+        assert_eq!(
+            inspect_svg_dimensions(br#"<svg / viewBox="0 0 100 50"></svg>"#),
+            Some((100, 50))
+        );
+        assert_eq!(inspect_svg_dimensions(br#"<svg a/b></svg>"#), None);
+        assert_eq!(inspect_svg_dimensions(br#"<svg / / / width="40" height="20">"#), Some((40, 20)));
+
+        // Leading XML comments mentioning `<svg>` must not shadow the real root `<svg>`.
+        let commented = br#"<!-- Generated <svg width="999" height="999"> preview -->
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 120 48"><rect width="120" height="48"/></svg>"#;
+        assert_eq!(inspect_svg_dimensions(commented), Some((120, 48)));
+
+        // Mixed-case `Px` and CSS absolute units (`pt` at 96 DPI: 24pt = 32px).
+        assert_eq!(
+            inspect_svg_dimensions(br#"<svg width="100Px" height="50Px"></svg>"#),
+            Some((100, 50))
+        );
+        assert_eq!(
+            inspect_svg_dimensions(br#"<svg width="24pt" height="12pt"></svg>"#),
+            Some((32, 16))
         );
     }
 }

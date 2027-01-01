@@ -631,14 +631,126 @@ fn decode_ebml_uint(slice: &[u8]) -> Option<u64> {
     Some(val)
 }
 
+#[derive(Debug, Default)]
+struct IsoBmffTrackSummary {
+    saw_moov: bool,
+    has_audio: bool,
+    has_video: bool,
+    corrupt_moov: bool,
+}
+
+fn read_iso_box_header(slice: &[u8]) -> Option<(&[u8; 4], usize, usize)> {
+    if slice.len() < 8 {
+        return None;
+    }
+    let raw_size = u32::from_be_bytes([slice[0], slice[1], slice[2], slice[3]]);
+    let box_type: &[u8; 4] = slice[4..8].try_into().ok()?;
+    let (header_len, total_size) = match raw_size {
+        0 => (8usize, slice.len()),
+        1 => {
+            if slice.len() < 16 {
+                return None;
+            }
+            let ext_size = u64::from_be_bytes([
+                slice[8], slice[9], slice[10], slice[11], slice[12], slice[13], slice[14],
+                slice[15],
+            ]);
+            let total = usize::try_from(ext_size).ok()?;
+            if total < 16 {
+                return None;
+            }
+            (16usize, total)
+        }
+        n if n >= 8 => (8usize, n as usize),
+        _ => return None,
+    };
+    Some((box_type, header_len, total_size))
+}
+
+fn inspect_iso_bmff_moov(
+    moov_payload: &[u8],
+    summary: &mut IsoBmffTrackSummary,
+    boxes_visited: &mut usize,
+) {
+    const MAX_BOXES: usize = 4096;
+    let mut offset = 0usize;
+    while offset < moov_payload.len() {
+        *boxes_visited += 1;
+        if *boxes_visited > MAX_BOXES {
+            summary.corrupt_moov = true;
+            return;
+        }
+        let Some((box_type, hdr, total)) = read_iso_box_header(&moov_payload[offset..]) else {
+            summary.corrupt_moov = true;
+            return;
+        };
+        let Some(end) = offset.checked_add(total) else {
+            summary.corrupt_moov = true;
+            return;
+        };
+        if end > moov_payload.len() {
+            summary.corrupt_moov = true;
+            return;
+        }
+        let payload = &moov_payload[offset + hdr..end];
+        match box_type {
+            b"trak" | b"mdia" => inspect_iso_bmff_moov(payload, summary, boxes_visited),
+            b"hdlr" => {
+                // ISO/IEC 14496-12 §8.4.3 HandlerBox: version(1)+flags(3)+pre_defined(4)+handler_type(4)
+                if payload.len() >= 12 {
+                    match &payload[8..12] {
+                        b"soun" => summary.has_audio = true,
+                        b"vide" => summary.has_video = true,
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+        offset = end;
+    }
+}
+
+fn inspect_iso_bmff_tracks(bytes: &[u8]) -> IsoBmffTrackSummary {
+    const MAX_TOP_BOXES: usize = 512;
+    let mut summary = IsoBmffTrackSummary::default();
+    let mut offset = 0usize;
+    let mut boxes_visited = 0usize;
+    while offset < bytes.len() && boxes_visited < MAX_TOP_BOXES {
+        boxes_visited += 1;
+        let Some((box_type, hdr, total)) = read_iso_box_header(&bytes[offset..]) else {
+            break;
+        };
+        let Some(end) = offset.checked_add(total) else {
+            break;
+        };
+        if end > bytes.len() {
+            if box_type == b"moov" {
+                summary.saw_moov = true;
+                summary.corrupt_moov = true;
+            }
+            break;
+        }
+        if box_type == b"moov" {
+            summary.saw_moov = true;
+            let mut inner_visited = 0usize;
+            inspect_iso_bmff_moov(&bytes[offset + hdr..end], &mut summary, &mut inner_visited);
+        }
+        offset = end;
+    }
+    summary
+}
+
 fn detect_iso_bmff(bytes: &[u8], file_name: &str) -> Option<&'static str> {
+    const MAX_FTYP_SCAN_BYTES: usize = 128;
     if bytes.len() < 12 || &bytes[4..8] != b"ftyp" {
         return None;
     }
 
     let declared_size = u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as usize;
+    let ftyp_exceeds_cap = declared_size > MAX_FTYP_SCAN_BYTES;
     let box_end = if declared_size >= 12 {
-        declared_size.min(bytes.len()).min(128)
+        declared_size.min(bytes.len()).min(MAX_FTYP_SCAN_BYTES)
     } else {
         bytes.len().min(64)
     };
@@ -651,38 +763,67 @@ fn detect_iso_bmff(bytes: &[u8], file_name: &str) -> Option<&'static str> {
         offset += 4;
     }
 
-    if matches!(major, b"M4A " | b"M4B ") {
-        return Some("audio/mp4");
-    }
+    // Check image/video container brands before audio brands so `avif` or video codecs can never
+    // be disguised behind an `M4A ` brand or `.m4a` extension.
     if brands.iter().any(|b| matches!(*b, b"avif" | b"avis")) {
         return Some("image/avif");
     }
-    // FFmpeg / iOS / TTS `.m4a` files frequently use major brand `isom`/`mp42` with compatible
-    // brand `M4A ` (or only `isom`/`iso2`/`mp42`) and no video codec/container brands.
-    let has_video_brand = brands
-        .iter()
-        .any(|b| matches!(*b, b"M4V " | b"avc1" | b"hvc1" | b"hev1" | b"qt  "));
-    if brands.iter().any(|b| matches!(*b, b"M4A " | b"M4B ")) && !has_video_brand {
-        return Some("audio/mp4");
+
+    let has_video_brand = brands.iter().any(|b| {
+        matches!(
+            *b,
+            b"M4V "
+                | b"avc1"
+                | b"avc2"
+                | b"avc3"
+                | b"hvc1"
+                | b"hev1"
+                | b"av01"
+                | b"vp09"
+                | b"mp4v"
+                | b"qt  "
+                | b"dby1"
+                | b"dvhe"
+                | b"dvh1"
+        )
+    });
+
+    // Fail-closed track inspection: walk `moov -> trak -> mdia -> hdlr` boxes to detect video vs
+    // audio-only streams rather than trusting generic `isom`/`mp42` brands by extension alone.
+    let tracks = inspect_iso_bmff_tracks(bytes);
+    if tracks.has_video || has_video_brand {
+        return Some("video/mp4");
     }
+
+    let has_m4a_brand = brands.iter().any(|b| matches!(*b, b"M4A " | b"M4B "));
     let ext_is_m4a = Path::new(file_name)
         .extension()
         .and_then(|e| e.to_str())
         .is_some_and(|e| e.eq_ignore_ascii_case("m4a") || e.eq_ignore_ascii_case("m4b"));
-    if ext_is_m4a
-        && !has_video_brand
-        && brands
+    let is_mp4_family = has_m4a_brand
+        || brands
             .iter()
-            .any(|b| matches!(*b, b"isom" | b"mp41" | b"mp42" | b"iso2"))
-    {
-        return Some("audio/mp4");
+            .any(|b| matches!(*b, b"isom" | b"mp41" | b"mp42" | b"iso2"));
+
+    if !ftyp_exceeds_cap && is_mp4_family {
+        if tracks.saw_moov {
+            if !tracks.corrupt_moov
+                && tracks.has_audio
+                && !tracks.has_video
+                && (ext_is_m4a || has_m4a_brand)
+            {
+                return Some("audio/mp4");
+            }
+            return Some("video/mp4");
+        }
+        // Header-only buffer without `moov`: only trust explicit `M4A `/`M4B ` brands, never
+        // generic `isom`/`mp42` by filename extension alone.
+        if has_m4a_brand {
+            return Some("audio/mp4");
+        }
     }
-    if brands.iter().any(|b| {
-        matches!(
-            *b,
-            b"isom" | b"mp41" | b"mp42" | b"M4V " | b"qt  " | b"iso2" | b"avc1" | b"hvc1" | b"hev1"
-        )
-    }) {
+
+    if is_mp4_family {
         return Some("video/mp4");
     }
 
@@ -826,25 +967,85 @@ fn extension_matches_mime(ext: &str, mime: &str) -> bool {
 mod tests {
     use super::*;
 
-    #[test]
-    fn sniffs_isom_branded_m4a_as_audio_mp4() {
-        // ftyp box with major brand `isom` and compatible brands `isom`, `iso2`, `mp41` (no video brands).
-        let mut bytes = Vec::new();
-        bytes.extend_from_slice(&28u32.to_be_bytes());
-        bytes.extend_from_slice(b"ftyp");
-        bytes.extend_from_slice(b"isom");
-        bytes.extend_from_slice(&512u32.to_be_bytes());
-        bytes.extend_from_slice(b"isom");
-        bytes.extend_from_slice(b"iso2");
-        bytes.extend_from_slice(b"mp41");
+    fn iso_box(box_type: &[u8; 4], payload: &[u8]) -> Vec<u8> {
+        let total = (8 + payload.len()) as u32;
+        let mut out = Vec::with_capacity(total as usize);
+        out.extend_from_slice(&total.to_be_bytes());
+        out.extend_from_slice(box_type);
+        out.extend_from_slice(payload);
+        out
+    }
 
+    fn iso_moov_with_handlers(handlers: &[&[u8; 4]]) -> Vec<u8> {
+        let mut traks = Vec::new();
+        for handler in handlers {
+            let mut hdlr_payload = vec![0u8; 12];
+            hdlr_payload[8..12].copy_from_slice(*handler);
+            let hdlr = iso_box(b"hdlr", &hdlr_payload);
+            let mdia = iso_box(b"mdia", &hdlr);
+            let trak = iso_box(b"trak", &mdia);
+            traks.extend_from_slice(&trak);
+        }
+        iso_box(b"moov", &traks)
+    }
+
+    #[test]
+    fn sniffs_isom_branded_m4a_with_soun_track_as_audio_mp4_and_rejects_video_tracks() {
+        let mut ftyp_payload = Vec::new();
+        ftyp_payload.extend_from_slice(b"isom");
+        ftyp_payload.extend_from_slice(&512u32.to_be_bytes());
+        ftyp_payload.extend_from_slice(b"isom");
+        ftyp_payload.extend_from_slice(b"iso2");
+        ftyp_payload.extend_from_slice(b"mp41");
+        let ftyp = iso_box(b"ftyp", &ftyp_payload);
+
+        // Real audio-only `.m4a` with `isom` brand + `soun` track handler -> `audio/mp4`.
+        let mut audio_m4a = ftyp.clone();
+        audio_m4a.extend_from_slice(&iso_moov_with_handlers(&[b"soun"]));
+        assert_eq!(sniff_mime_type(&audio_m4a, "voice.m4a").unwrap(), "audio/mp4");
+        assert_eq!(sniff_mime_type(&audio_m4a, "clip.mp4").unwrap(), "video/mp4");
+
+        // Spoofed MP4 video (generic `isom` brand, `vide` + `soun` tracks) renamed to `.m4a` -> fail closed!
+        let mut spoofed_video = ftyp.clone();
+        spoofed_video.extend_from_slice(&iso_moov_with_handlers(&[b"vide", b"soun"]));
+        assert!(matches!(
+            sniff_mime_type(&spoofed_video, "clip.m4a"),
+            Err(MediaError::MimeMismatch { .. })
+        ));
         assert_eq!(
-            sniff_mime_type(&bytes, "voice.m4a").unwrap(),
-            "audio/mp4"
-        );
-        assert_eq!(
-            sniff_mime_type(&bytes, "clip.mp4").unwrap(),
+            sniff_mime_type(&spoofed_video, "clip.mp4").unwrap(),
             "video/mp4"
         );
+
+        // Header-only generic `isom` without `moov` fails closed to `video/mp4` (never trusts `.m4a` alone).
+        assert!(matches!(
+            sniff_mime_type(&ftyp, "fake.m4a"),
+            Err(MediaError::MimeMismatch { .. })
+        ));
+
+        // `M4A ` major brand with `avif` compatible brand must sniff as `image/avif`, not `audio/mp4`.
+        let mut disguised_avif = Vec::new();
+        disguised_avif.extend_from_slice(b"M4A ");
+        disguised_avif.extend_from_slice(&0u32.to_be_bytes());
+        disguised_avif.extend_from_slice(b"avif");
+        let avif_box = iso_box(b"ftyp", &disguised_avif);
+        assert!(matches!(
+            sniff_mime_type(&avif_box, "fake.m4a"),
+            Err(MediaError::MimeMismatch { detected, .. }) if detected == "image/avif"
+        ));
+
+        // Oversized padded `ftyp` (> 128 bytes) hiding `avc1` fails closed to `video/mp4`.
+        let mut padded_payload = Vec::new();
+        padded_payload.extend_from_slice(b"M4A ");
+        padded_payload.extend_from_slice(&0u32.to_be_bytes());
+        for _ in 0..32 {
+            padded_payload.extend_from_slice(b"isom");
+        }
+        padded_payload.extend_from_slice(b"avc1");
+        let padded_ftyp = iso_box(b"ftyp", &padded_payload);
+        assert!(matches!(
+            sniff_mime_type(&padded_ftyp, "padded.m4a"),
+            Err(MediaError::MimeMismatch { detected, .. }) if detected == "video/mp4"
+        ));
     }
 }

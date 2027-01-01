@@ -154,12 +154,17 @@ pub struct AssetMetaUpdate {
     /// Replace or clear the entire `alt` field (plain string or per-site map).
     #[serde(default)]
     pub alt: Option<Option<LocalizedText>>,
+    /// Atomically update or clear plain `alt` under `MediaService::write_lock` while preserving
+    /// sibling languages whenever the existing sidecar already stores a [`LocalizedText::Localized`]
+    /// map (updating only [`Self::alt_default_site`] / `"default"` in that case).
+    #[serde(default)]
+    pub alt_preserve_localized: Option<Option<String>>,
     /// Incrementally update or clear individual site keys in `alt` under `MediaService::write_lock`
     /// without clobbering sibling languages.
     #[serde(default)]
     pub alt_site_updates: IndexMap<String, Option<String>>,
     /// Default site handle used when promoting a single-string `alt` into a localized map during
-    /// [`Self::alt_site_updates`].
+    /// [`Self::alt_site_updates`] or updating a localized map via [`Self::alt_preserve_localized`].
     #[serde(default)]
     pub alt_default_site: Option<String>,
     /// Update or clear `caption`.
@@ -209,6 +214,21 @@ impl AssetMetaUpdate {
     ) -> Self {
         self.alt_site_updates
             .insert(site.into(), alt.map(Into::into));
+        if let Some(ds) = default_site {
+            self.alt_default_site = Some(ds.into());
+        }
+        self
+    }
+
+    /// Atomically sets or clears plain `alt` under `MediaService::write_lock` without clobbering
+    /// sibling languages when the existing sidecar already stores a per-site localized map.
+    #[must_use]
+    pub fn with_alt_preserving_localized(
+        mut self,
+        alt: Option<impl Into<String>>,
+        default_site: Option<impl Into<String>>,
+    ) -> Self {
+        self.alt_preserve_localized = Some(alt.map(Into::into));
         if let Some(ds) = default_site {
             self.alt_default_site = Some(ds.into());
         }
@@ -270,6 +290,13 @@ impl AssetMetaUpdate {
             Some(v) => v.clone(),
             None => meta.alt.clone(),
         };
+        if let Some(ref val) = self.alt_preserve_localized {
+            next_alt = LocalizedText::apply_preserving_localized(
+                next_alt,
+                val.clone(),
+                self.alt_default_site.as_deref(),
+            );
+        }
         for (site, val) in &self.alt_site_updates {
             next_alt = LocalizedText::apply_site_update(
                 next_alt,
@@ -326,6 +353,15 @@ impl AssetMetaUpdate {
                 )));
             }
         }
+        if let Some(ref default_site) = self.alt_default_site {
+            let trimmed = default_site.trim();
+            if !trimmed.is_empty() && !is_valid_alt_site_key(trimmed) {
+                return Err(MediaError::SidecarParse(format!(
+                    "invalid default site handle `{}` in localized `alt` update",
+                    default_site.escape_debug()
+                )));
+            }
+        }
         if let Some(ref custom) = self.custom {
             validate_custom_values(custom)?;
         }
@@ -335,6 +371,13 @@ impl AssetMetaUpdate {
 
         if let Some(alt) = self.alt {
             meta.alt = alt;
+        }
+        if let Some(val) = self.alt_preserve_localized {
+            meta.alt = LocalizedText::apply_preserving_localized(
+                meta.alt.take(),
+                val,
+                self.alt_default_site.as_deref(),
+            );
         }
         for (site, val) in self.alt_site_updates {
             meta.alt = LocalizedText::apply_site_update(

@@ -1142,6 +1142,12 @@ pub async fn update_asset_meta(
         return Err(tool_not_found(format!("Asset '{clean}' was not found.")));
     }
 
+    let default_site_handle = agent
+        .state
+        .content_store
+        .config()
+        .default_site()
+        .map(|s| s.handle.clone());
     let mut patch = AssetMetaUpdate::new();
     if let Some(raw_alt) = alt {
         let trimmed = raw_alt.trim();
@@ -1150,7 +1156,10 @@ pub async fn update_asset_meta(
                 "Alt text cannot exceed {MAX_META_TEXT_CHARS} characters."
             )));
         }
-        patch = patch.with_alt((!trimmed.is_empty()).then(|| trimmed.to_owned()));
+        patch = patch.with_alt_preserving_localized(
+            (!trimmed.is_empty()).then(|| trimmed.to_owned()),
+            default_site_handle,
+        );
     }
     if let Some(raw_caption) = caption {
         let trimmed = raw_caption.trim();

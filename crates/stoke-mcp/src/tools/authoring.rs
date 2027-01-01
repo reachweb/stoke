@@ -1255,9 +1255,9 @@ impl StokeMcpServer {
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                     .map(str::to_owned);
+                let cfg_for_meta = self.content_store().config();
                 if let Some(ref site_handle) = target_site {
-                    let cfg = self.content_store().config();
-                    if cfg.site(site_handle).is_none() {
+                    if cfg_for_meta.site(site_handle).is_none() {
                         return Err(McpToolError::blueprint_validation_failed(
                             format!("Unknown site '{site_handle}' for localized alt update."),
                             vec![McpErrorDetail {
@@ -1266,6 +1266,19 @@ impl StokeMcpServer {
                                 expected: "Configured site handle from config/stoke.yaml".to_owned(),
                                 actual: site_handle.clone(),
                                 fix_hint: "Pass a valid site handle from `get_site_config`.".to_owned(),
+                            }],
+                            None,
+                        ));
+                    }
+                    if alt_patch.is_none() && params.alt_by_site.is_none() {
+                        return Err(McpToolError::blueprint_validation_failed(
+                            "Parameter 'site' requires either 'alt' or 'clear_alt: true'.",
+                            vec![McpErrorDetail {
+                                field_path: "site".to_owned(),
+                                rule: "required_with".to_owned(),
+                                expected: "'site' paired with 'alt' or 'clear_alt: true'".to_owned(),
+                                actual: site_handle.clone(),
+                                fix_hint: "Pass 'alt' or 'clear_alt: true' alongside 'site', or omit 'site' when only updating caption/credit/focal_point.".to_owned(),
                             }],
                             None,
                         ));
@@ -1287,6 +1300,7 @@ impl StokeMcpServer {
                             ));
                         }
                         let mut clean_map = indexmap::IndexMap::with_capacity(raw_map.len());
+                        let mut seen_sites = std::collections::HashSet::with_capacity(raw_map.len());
                         for (k, v) in raw_map {
                             let site_k = k.trim();
                             if site_k.is_empty()
@@ -1303,6 +1317,32 @@ impl StokeMcpServer {
                                         expected: "Valid site handle matching [a-zA-Z0-9_-]+".to_owned(),
                                         actual: k,
                                         fix_hint: "Use configured site handles such as 'el' or 'en'.".to_owned(),
+                                    }],
+                                    None,
+                                ));
+                            }
+                            if cfg_for_meta.site(site_k).is_none() {
+                                return Err(McpToolError::blueprint_validation_failed(
+                                    format!("Unknown site '{site_k}' in 'alt_by_site'."),
+                                    vec![McpErrorDetail {
+                                        field_path: format!("alt_by_site.{site_k}"),
+                                        rule: "exists".to_owned(),
+                                        expected: "Configured site handle from config/stoke.yaml".to_owned(),
+                                        actual: site_k.to_owned(),
+                                        fix_hint: "Pass only configured site handles from `get_site_config`.".to_owned(),
+                                    }],
+                                    None,
+                                ));
+                            }
+                            if !seen_sites.insert(site_k.to_owned()) {
+                                return Err(McpToolError::blueprint_validation_failed(
+                                    format!("Duplicate site key '{site_k}' in 'alt_by_site'."),
+                                    vec![McpErrorDetail {
+                                        field_path: format!("alt_by_site.{site_k}"),
+                                        rule: "unique".to_owned(),
+                                        expected: "Unique trimmed site handles".to_owned(),
+                                        actual: k,
+                                        fix_hint: "Provide each site handle at most once in 'alt_by_site'.".to_owned(),
                                     }],
                                     None,
                                 ));
@@ -1339,6 +1379,19 @@ impl StokeMcpServer {
                             if !trimmed_v.is_empty() {
                                 clean_map.insert(site_k.to_owned(), trimmed_v.to_owned());
                             }
+                        }
+                        if clean_map.is_empty() {
+                            return Err(McpToolError::blueprint_validation_failed(
+                                "Parameter 'alt_by_site' must contain at least one non-empty site value (pass `clear_alt: true` to remove alt text).",
+                                vec![McpErrorDetail {
+                                    field_path: "alt_by_site".to_owned(),
+                                    rule: "min_items".to_owned(),
+                                    expected: "At least one non-empty localized alt value".to_owned(),
+                                    actual: "{}".to_owned(),
+                                    fix_hint: "Provide at least one site -> alt entry or set `clear_alt: true`.".to_owned(),
+                                }],
+                                None,
+                            ));
                         }
                         Some(clean_map)
                     } else {
@@ -1551,8 +1604,19 @@ impl StokeMcpServer {
                             default_site_handle,
                         );
                     }
-                } else {
-                    patch.alt = alt_patch.map(|opt| opt.map(stoke_media::LocalizedText::Single));
+                } else if let Some(plain_alt_opt) = alt_patch {
+                    match plain_alt_opt {
+                        Some(text) => {
+                            // Preserve sibling languages atomically under `MediaService::write_lock`
+                            // when the existing sidecar already uses a per-site localized alt map.
+                            patch = patch
+                                .with_alt_preserving_localized(Some(text), default_site_handle);
+                        }
+                        None => {
+                            // Explicit `clear_alt: true` without `site` clears the entire alt field.
+                            patch.alt = Some(None);
+                        }
+                    }
                 }
                 patch.caption = caption_patch;
                 patch.credit = credit_patch;

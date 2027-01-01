@@ -775,16 +775,41 @@ impl FieldDefinition {
         fieldsets: &HashMap<String, Arc<Fieldset>>,
         blocks: &HashMap<String, Arc<Blueprint>>,
     ) -> bool {
-        let mut visited_blocks = HashSet::new();
-        self.has_nested_localizable_inner(fieldsets, blocks, 0, &mut visited_blocks)
+        self.has_nested_localizable_with_resolved(fieldsets, blocks, None)
+    }
+
+    /// Same as [`Self::has_nested_localizable`], reusing pre-resolved block blueprints when
+    /// available (e.g. from `ContentGraph::resolved_blueprints`) and memoizing negative block
+    /// outcomes by depth to prevent exponential backtracking on cyclic or unrestricted block graphs.
+    #[must_use]
+    pub fn has_nested_localizable_with_resolved(
+        &self,
+        fieldsets: &HashMap<String, Arc<Fieldset>>,
+        blocks: &HashMap<String, Arc<Blueprint>>,
+        resolved_blueprints: Option<&HashMap<String, Arc<Vec<ResolvedField>>>>,
+    ) -> bool {
+        // Maps block handle -> shallowest depth at which it was proven to have NO nested
+        // localizable field within `MAX_NESTING_DEPTH`. Because reaching a localizable leaf along
+        // any walk of length < MAX_NESTING_DEPTH is equivalent to reaching it along a simple path
+        // of length < MAX_NESTING_DEPTH, memoizing `(block, min_failed_depth)` is exact and bounds
+        // traversal to O(blocks * MAX_NESTING_DEPTH).
+        let mut min_failed_depth: HashMap<String, usize> = HashMap::new();
+        self.has_nested_localizable_inner(
+            fieldsets,
+            blocks,
+            resolved_blueprints,
+            0,
+            &mut min_failed_depth,
+        )
     }
 
     fn has_nested_localizable_inner(
         &self,
         fieldsets: &HashMap<String, Arc<Fieldset>>,
         blocks: &HashMap<String, Arc<Blueprint>>,
+        resolved_blueprints: Option<&HashMap<String, Arc<Vec<ResolvedField>>>>,
         depth: usize,
-        visited_blocks: &mut HashSet<String>,
+        min_failed_depth: &mut HashMap<String, usize>,
     ) -> bool {
         if depth >= MAX_NESTING_DEPTH {
             return false;
@@ -798,8 +823,9 @@ impl FieldDefinition {
                         || child.has_nested_localizable_inner(
                             fieldsets,
                             blocks,
+                            resolved_blueprints,
                             depth + 1,
-                            visited_blocks,
+                            min_failed_depth,
                         )
                 }),
             FieldType::Replicator | FieldType::Aesop => {
@@ -815,30 +841,53 @@ impl FieldDefinition {
                     Err(_) => return false,
                 };
                 for handle in allowed {
+                    if min_failed_depth
+                        .get(&handle)
+                        .is_some_and(|&failed_at| failed_at <= depth)
+                    {
+                        continue;
+                    }
                     let Some(block_bp) = blocks.get(&handle) else {
                         continue;
                     };
-                    if !visited_blocks.insert(handle.clone()) {
-                        continue;
-                    }
-                    let found = block_bp
-                        .resolve_fields(fieldsets, blocks)
-                        .ok()
-                        .is_some_and(|fields| {
-                            fields.iter().any(|rf| {
-                                rf.field.localizable
-                                    || rf.field.has_nested_localizable_inner(
-                                        fieldsets,
-                                        blocks,
-                                        depth + 1,
-                                        visited_blocks,
-                                    )
-                            })
-                        });
-                    visited_blocks.remove(&handle);
+                    let cached_fields = resolved_blueprints
+                        .and_then(|map| map.get(&block_bp.key()))
+                        .cloned();
+                    let owned_fields;
+                    let fields_slice: &[ResolvedField] = if let Some(ref cached) = cached_fields {
+                        cached.as_slice()
+                    } else {
+                        match block_bp.resolve_fields(fieldsets, blocks) {
+                            Ok(fields) => {
+                                owned_fields = fields;
+                                owned_fields.as_slice()
+                            }
+                            Err(_) => {
+                                min_failed_depth
+                                    .entry(handle)
+                                    .and_modify(|d| *d = (*d).min(depth))
+                                    .or_insert(depth);
+                                continue;
+                            }
+                        }
+                    };
+                    let found = fields_slice.iter().any(|rf| {
+                        rf.field.localizable
+                            || rf.field.has_nested_localizable_inner(
+                                fieldsets,
+                                blocks,
+                                resolved_blueprints,
+                                depth + 1,
+                                min_failed_depth,
+                            )
+                    });
                     if found {
                         return true;
                     }
+                    min_failed_depth
+                        .entry(handle)
+                        .and_modify(|d| *d = (*d).min(depth))
+                        .or_insert(depth);
                 }
                 false
             }
@@ -4815,5 +4864,47 @@ sections:
             Blueprint::from_yaml_str(bad_items),
             Err(BlueprintError::InvalidFieldConfig { ref handle, .. }) if handle == "tags"
         ));
+    }
+
+    #[test]
+    fn has_nested_localizable_memoizes_unrestricted_cyclic_block_graphs() {
+        let mut blocks: HashMap<String, Arc<Blueprint>> = HashMap::new();
+        for idx in 0..12 {
+            let yaml = format!(
+                r#"
+handle: blk_{idx}
+namespace: blocks
+title: Block {idx}
+sections:
+  main:
+    display: Main
+    fields:
+      - handle: nested
+        display: Nested
+        type: replicator
+"#
+            );
+            let bp = Blueprint::from_yaml_str(&yaml).unwrap();
+            blocks.insert(format!("blk_{idx}"), Arc::new(bp));
+        }
+
+        let root_bp = Blueprint::from_yaml_str(
+            r#"
+handle: page
+title: Page
+sections:
+  main:
+    display: Main
+    fields:
+      - handle: sections
+        display: Sections
+        type: replicator
+"#,
+        )
+        .unwrap();
+        let resolved = root_bp.resolve_fields(&HashMap::new(), &blocks).unwrap();
+        let sections_field = &resolved[0].field;
+        // Without negative depth memoization, 12 unrestricted blocks would explore > 10^8 paths.
+        assert!(!sections_field.has_nested_localizable(&HashMap::new(), &blocks));
     }
 }

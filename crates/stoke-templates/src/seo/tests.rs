@@ -1786,3 +1786,136 @@ sites:
             .unwrap();
         assert!(var_html.contains("<title>Custom Missing — Syllaboom</title>"));
     }
+
+    #[tokio::test]
+    async fn structured_ancestor_seo_title_does_not_hijack_child_page_title() {
+        let dir = TempDir::new().unwrap();
+        write_file(
+            dir.path(),
+            "blueprints/collections/pages/page.yaml",
+            r#"
+handle: page
+namespace: collections/pages
+title: Page
+sections:
+  main:
+    display: Main
+    fields:
+      - handle: title
+        display: Title
+        type: text
+        required: true
+      - handle: seo_title
+        display: SEO Title
+        type: text
+"#,
+        );
+        write_file(
+            dir.path(),
+            "content/collections/pages/collection.yaml",
+            "title: Pages\nroute: /{parent_uri}/{slug}\nstructured: true\ndefault_blueprint: collections/pages/page\ntemplate: page.html\n",
+        );
+        write_file(
+            dir.path(),
+            "content/collections/pages/docs.md",
+            "---\nid: docs_root\nslug: docs\nstatus: published\ntitle: Docs\nseo_title: Docs Hub — Acme\n---\n",
+        );
+        write_file(
+            dir.path(),
+            "content/collections/pages/getting-started.md",
+            "---\nid: docs_child\nslug: getting-started\nstatus: published\ntitle: Getting Started\n---\n",
+        );
+        write_file(
+            dir.path(),
+            "content/trees/collections/pages.yaml",
+            "tree:\n  - entry: docs_root\n    children:\n      - entry: docs_child\n",
+        );
+        write_file(dir.path(), "templates/page.html", "{{ seo_head() }}");
+
+        let config = StokeConfig {
+            sites: vec![SiteConfig {
+                handle: "default".to_owned(),
+                name: "Acme".to_owned(),
+                locale: "en".to_owned(),
+                og_locale: None,
+                url_prefix: "/".to_owned(),
+                url: "https://acme.example".to_owned(),
+                default: true,
+                fallback_site: None,
+            }],
+            ..StokeConfig::default()
+        };
+        let graph = Arc::new(ContentGraph::build(dir.path(), config).await.unwrap());
+        let engine = TemplateEngine::with_config(
+            dir.path().join("templates"),
+            TemplateEngineConfig::default(),
+        )
+        .unwrap();
+        let now = fixed_now();
+
+        let child_match =
+            SiteRouter::resolve_at(&graph, "acme.example", "/docs/getting-started", false, now);
+        let cascade = DataCascade::assemble_with_options(
+            &stoke_core::augment::Augmenter::new(&graph),
+            &child_match,
+            &CascadeRequest::from_uri("acme.example", "/docs/getting-started"),
+            false,
+            now,
+        );
+        let html = engine
+            .render_with_graph(
+                "page.html",
+                cascade.to_minijinja_value(),
+                RenderScope::new(Arc::clone(&graph), "default", "/docs/getting-started")
+                    .with_now(now),
+            )
+            .unwrap();
+
+        assert!(
+            html.contains("<title>Getting Started — Acme</title>"),
+            "parent seo_title must not hijack child page title; got: {html}"
+        );
+        assert!(!html.contains("Docs Hub — Acme"), "got: {html}");
+    }
+
+    #[test]
+    fn seo_head_extra_json_ld_escapes_script_breakout_and_flattens_nested_graph() {
+        let dir = TempDir::new().unwrap();
+        write_file(
+            dir.path(),
+            "templates/page.html",
+            "{{ seo_head(json_ld={'@context': 'https://schema.org', '@graph': [{'@type': 'Product', 'name': '</script><img src=x onerror=alert(1)>'}]}) }}",
+        );
+        let engine = TemplateEngine::with_config(
+            dir.path().join("templates"),
+            TemplateEngineConfig::default(),
+        )
+        .unwrap();
+        let html = engine
+            .render_template(
+                "page.html",
+                minijinja::context! {
+                    site => minijinja::context! { handle => "en", name => "Acme", locale => "en", url => "https://acme.example", url_prefix => "/" },
+                },
+            )
+            .unwrap();
+
+        assert!(
+            !html.contains("</script><img"),
+            "raw </script> breakout must never appear inside JSON-LD: {html}"
+        );
+        assert!(html.contains("\\u003c/script\\u003e"), "got: {html}");
+        let start = html.find("<script type=\"application/ld+json\">").unwrap()
+            + "<script type=\"application/ld+json\">".len();
+        let end = html[start..].find("</script>").unwrap() + start;
+        let parsed: serde_json::Value = serde_json::from_str(&html[start..end]).unwrap();
+        let graph = parsed["@graph"].as_array().unwrap();
+        assert!(
+            graph.iter().any(|n| n.get("@type").and_then(|t| t.as_str()) == Some("Product")),
+            "nested @graph should be flattened into outer @graph: {parsed}"
+        );
+        assert!(
+            !graph.iter().any(|n| n.get("@graph").is_some()),
+            "must not emit nested @graph inside @graph: {parsed}"
+        );
+    }

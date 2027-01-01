@@ -89,6 +89,7 @@ const ANCESTOR_NON_INHERITED_KEYS: &[&str] = &[
     "id",
     "slug",
     "uri",
+    "local_uri",
     "title",
     "status",
     "blueprint",
@@ -98,6 +99,13 @@ const ANCESTOR_NON_INHERITED_KEYS: &[&str] = &[
     "updated_by",
     "content_hash",
     "template",
+    "seo_title",
+    "seo_description",
+    "seo_canonical",
+    "seo_image",
+    "seo_noindex",
+    "seo_schema_type",
+    "seo_json_ld",
 ];
 
 /// Sanitized HTTP request metadata passed into [`DataCascade::assemble`].
@@ -349,9 +357,9 @@ impl DataCascade {
                 {
                     variables.insert("layout".to_owned(), Value::String(layout));
                 }
-                let term_val = build_term_value(Some(graph), term);
+                let term_val = build_term_value(Some(graph), Some(&site.handle), term);
                 variables.insert("term".to_owned(), term_val);
-                promote_term_fields(&mut variables, graph, term);
+                promote_term_fields(&mut variables, graph, &site.handle, term);
             }
             RouteMatch::Custom { route, params, .. } => {
                 promote_json_map(&mut variables, &route.data.iter().map(|(k, v)| (k.clone(), v.clone())).collect());
@@ -892,15 +900,19 @@ fn build_taxonomy_value(tax: &TaxonomyConfig) -> Value {
     Value::Object(obj)
 }
 
-fn build_term_value(graph: Option<&ContentGraph>, term: &Term) -> Value {
+fn build_term_value(
+    graph: Option<&ContentGraph>,
+    active_site: Option<&str>,
+    term: &Term,
+) -> Value {
     let mut obj = Map::new();
     for (k, fv) in &term.data {
         obj.insert(k.clone(), field_value_to_json(fv));
     }
-    let public_uri = term.uri.as_deref().map(|u| match graph {
-        Some(g) => g.public_uri_for_site(&term.site, u),
-        None => u.to_owned(),
-    });
+    let public_uri = match graph {
+        Some(g) => Some(g.public_term_uri_for_site(active_site.unwrap_or(&term.site), term)),
+        None => term.uri.clone(),
+    };
     obj.insert("id".to_owned(), Value::String(term.id.clone()));
     obj.insert("taxonomy".to_owned(), Value::String(term.taxonomy.clone()));
     obj.insert("site".to_owned(), Value::String(term.site.clone()));
@@ -927,23 +939,57 @@ fn build_term_value(graph: Option<&ContentGraph>, term: &Term) -> Value {
     Value::Object(obj)
 }
 
-fn promote_term_fields(variables: &mut IndexMap<String, Value>, graph: &ContentGraph, term: &Term) {
+fn build_hydrated_term_value(graph: Option<&ContentGraph>, term: &Term) -> Value {
+    let mut obj = Map::new();
+    for (k, fv) in &term.data {
+        obj.insert(k.clone(), field_value_to_json(fv));
+    }
+    let raw_local_uri = graph
+        .and_then(|g| g.term(&term.id))
+        .and_then(|raw| raw.uri.clone());
+    let public_uri = term.uri.clone().or_else(|| {
+        graph.map(|g| g.public_term_uri_for_site(&term.site, term))
+    });
+    obj.insert("id".to_owned(), Value::String(term.id.clone()));
+    obj.insert("taxonomy".to_owned(), Value::String(term.taxonomy.clone()));
+    obj.insert("site".to_owned(), Value::String(term.site.clone()));
+    obj.insert("slug".to_owned(), Value::String(term.slug.clone()));
+    obj.insert("title".to_owned(), Value::String(term.title.clone()));
+    obj.insert(
+        "blueprint".to_owned(),
+        Value::String(term.blueprint.clone()),
+    );
+    obj.insert(
+        "uri".to_owned(),
+        public_uri.map_or(Value::Null, Value::String),
+    );
+    obj.insert(
+        "local_uri".to_owned(),
+        raw_local_uri.map_or(Value::Null, Value::String),
+    );
+    obj.insert(
+        "updated_at".to_owned(),
+        Value::String(term.updated_at.to_rfc3339()),
+    );
+    Value::Object(obj)
+}
+
+fn promote_term_fields(
+    variables: &mut IndexMap<String, Value>,
+    graph: &ContentGraph,
+    active_site: &str,
+    term: &Term,
+) {
     for (k, fv) in &term.data {
         if !is_protected_namespace_key(k) {
             promote_safe_field(variables, k, field_value_to_json(fv));
         }
     }
-    let public_uri = term
-        .uri
-        .as_deref()
-        .map(|u| graph.public_uri_for_site(&term.site, u));
+    let public_uri = graph.public_term_uri_for_site(active_site, term);
     variables.insert("id".to_owned(), Value::String(term.id.clone()));
     variables.insert("slug".to_owned(), Value::String(term.slug.clone()));
     variables.insert("title".to_owned(), Value::String(term.title.clone()));
-    variables.insert(
-        "uri".to_owned(),
-        public_uri.map_or(Value::Null, Value::String),
-    );
+    variables.insert("uri".to_owned(), Value::String(public_uri));
     variables.insert(
         "local_uri".to_owned(),
         term.uri
@@ -1307,7 +1353,7 @@ fn augmented_value_to_json_filtered(
                 serde_json::to_value(summary).unwrap_or(Value::Null)
             }
         }
-        AugmentedValue::Term(term) => build_term_value(visibility.map(|v| v.graph), term),
+        AugmentedValue::Term(term) => build_hydrated_term_value(visibility.map(|v| v.graph), term),
         AugmentedValue::Asset(asset) => serde_json::to_value(asset).unwrap_or(Value::Null),
         AugmentedValue::Link(link) => {
             if link.kind == "entry"

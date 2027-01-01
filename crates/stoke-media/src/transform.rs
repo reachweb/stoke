@@ -769,13 +769,14 @@ fn encode_avif(
     quality: u8,
     max_avif_pixels: u64,
 ) -> Result<Vec<u8>, TransformError> {
+    let effective_max = max_avif_pixels.clamp(1, stoke_core::config::HARD_MAX_AVIF_PIXELS);
     let (width, height) = pixels.dimensions();
     let area = u64::from(width).saturating_mul(u64::from(height));
-    if area > max_avif_pixels {
+    if area > effective_max {
         return Err(TransformError::AvifDimensionsExceeded {
             width,
             height,
-            max_pixels: max_avif_pixels,
+            max_pixels: effective_max,
         });
     }
 
@@ -1350,7 +1351,10 @@ impl ImageTransformer {
         let normalized_path = normalize_asset_rel_path(asset_path)?;
         params.validate(self.config.max_width, self.config.max_height)?;
 
-        let max_avif_pixels = self.config.max_avif_pixels.max(1);
+        let max_avif_pixels = self
+            .config
+            .max_avif_pixels
+            .clamp(1, stoke_core::config::HARD_MAX_AVIF_PIXELS);
         // Fail fast on obvious AVIF dimension overflows when Cover specifies exact width & height.
         if params.fm == OutputFormat::Avif
             && matches!(params.fit, MediaFit::Cover)
@@ -1660,7 +1664,9 @@ impl ImageTransformer {
             }
 
             // Reject AVIF requests exceeding configured `media.max_avif_pixels` BEFORE allocating resize/encode buffers.
-            let max_avif_pixels = config.max_avif_pixels.max(1);
+            let max_avif_pixels = config
+                .max_avif_pixels
+                .clamp(1, stoke_core::config::HARD_MAX_AVIF_PIXELS);
             if params_owned.fm == OutputFormat::Avif && out_area > max_avif_pixels {
                 return Err(TransformError::AvifDimensionsExceeded {
                     width: geom.dst_width,

@@ -208,6 +208,8 @@ export interface AiAltTextProposalDto {
     source?: 'mcp' | 'builtin_ai' | string | null;
     hasProposedAlt?: boolean;
     proposedAlt: string;
+    proposedAltBySite?: Record<string, string> | null;
+    proposedSite?: string | null;
     proposedCaption?: string | null;
     proposedCredit?: string | null;
     proposedFocalPoint?: [number, number] | null;

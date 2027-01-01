@@ -363,7 +363,12 @@ fn resolve_org_logo(
                 .and_then(|sv| get_string_attr(&sv, "logo"))
         })?;
 
-    if let Some(abs) = validate_http_url(&raw) {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || super::is_unsafe_url_scheme(trimmed) || trimmed.contains('\\') {
+        return None;
+    }
+
+    if let Some(abs) = validate_http_url(trimmed) {
         return Some(ResolvedOrgLogo {
             url: abs,
             width: None,
@@ -371,12 +376,33 @@ fn resolve_org_logo(
         });
     }
 
-    let raw_asset_url = media_resolver.resolve_raw_url(&raw);
+    // Preserve root-relative `public/` paths (e.g. `globals.site.logo: "/favicon.svg"`) that do
+    // not target the configured local asset prefix so static export never invents `/assets/favicon.svg`.
+    let asset_prefix = graph
+        .and_then(|g| g.config.storage.active_local_public_url_prefix())
+        .unwrap_or_else(|| "/assets".to_owned());
+    let prefix_with_slash = format!("{}/", asset_prefix.trim_end_matches('/'));
+    if trimmed.starts_with('/') && !trimmed.starts_with(&prefix_with_slash) {
+        if trimmed.split('/').any(|seg| seg == "..") {
+            return None;
+        }
+        let abs_url = join_site_asset_url(site, trimmed)?;
+        return Some(ResolvedOrgLogo {
+            url: abs_url,
+            width: None,
+            height: None,
+        });
+    }
+
+    let raw_asset_url = media_resolver.resolve_raw_url(trimmed);
     if raw_asset_url.is_empty() {
         return None;
     }
     let abs_url = join_site_asset_url(site, &raw_asset_url)?;
-    let meta = media_resolver.resolve_metadata(&raw);
+    let meta_key = trimmed
+        .strip_prefix(&prefix_with_slash)
+        .unwrap_or(trimmed);
+    let meta = media_resolver.resolve_metadata(meta_key);
     Some(ResolvedOrgLogo {
         url: abs_url,
         width: meta.as_ref().and_then(|m| m.width),

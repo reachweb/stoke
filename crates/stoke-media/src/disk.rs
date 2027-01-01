@@ -672,23 +672,30 @@ fn collect_files(
         if file_type.is_symlink() {
             continue;
         }
-        let name = entry.file_name().into_string().map_err(|raw| {
-            MediaError::Storage(format!(
-                "non-UTF-8 file name in storage directory: `{}`",
-                raw.to_string_lossy()
-            ))
-        })?;
+        let Ok(name) = entry.file_name().into_string() else {
+            warn!(
+                raw_name = %entry.file_name().to_string_lossy(),
+                "skipping non-UTF-8 entry in storage directory"
+            );
+            continue;
+        };
         if is_reserved_temp_name(&name) {
             continue;
         }
 
         let relative = if prefix.is_empty() {
-            name
+            name.clone()
         } else {
             format!("{prefix}/{name}")
         };
 
         if file_type.is_dir() {
+            // Skip hidden directories (e.g. `.git`, `.Trash`, `.drafts`) except sidecar `.meta`.
+            if name.starts_with('.')
+                && !name.eq_ignore_ascii_case(crate::metadata::SIDECAR_DIR_NAME)
+            {
+                continue;
+            }
             if recursive {
                 collect_files(&entry.path(), &relative, true, depth + 1, out)?;
             }
@@ -1082,6 +1089,11 @@ impl MediaService {
                 });
             }
             (Some(eff_w), Some(eff_h))
+        } else if detected_mime == "image/svg+xml" {
+            match inspect_svg_dimensions(&final_bytes) {
+                Some((w, h)) => (Some(w), Some(h)),
+                None => (None, None),
+            }
         } else {
             (None, None)
         };
@@ -1558,10 +1570,20 @@ impl MediaService {
         };
 
         let file_name = normalized.rsplit('/').next().unwrap_or(normalized);
-        let mime = sniff_mime_type(&bytes, file_name)
-            .ok()
-            .or_else(|| guess_content_type(normalized).map(str::to_owned))
-            .unwrap_or_else(|| "application/octet-stream".to_owned());
+        let mime = match sniff_mime_type(&bytes, file_name) {
+            Ok(detected) => detected,
+            // Only fall back to extension MIME inference for unrecognized benign binary/text files
+            // (e.g. `.woff2`, `.csv`, `.vtt`). Never swallow `MimeMismatch` or executable/HTML/PHP
+            // rejections, so spoofed payloads are skipped rather than stamped as safe images.
+            Err(MediaError::DisallowedMimeType { ref mime })
+                if mime == "application/octet-stream" =>
+            {
+                guess_content_type(normalized)
+                    .unwrap_or("application/octet-stream")
+                    .to_owned()
+            }
+            Err(err) => return Err(err),
+        };
 
         let (width, height) = if is_raster_image_mime(&mime) {
             crate::transform::inspect_oriented_raster_dimensions(&bytes)
@@ -1618,7 +1640,12 @@ impl MediaService {
                 continue;
             }
             if is_sidecar_path(&path) {
-                sidecar_paths.push(path);
+                // Ignore sidecars located under hidden directories (e.g. `.drafts/.meta/foo.yaml`).
+                let has_hidden_parent = asset_path_from_sidecar(&path)
+                    .is_none_or(|owner| has_hidden_path_segment(&owner));
+                if !has_hidden_parent {
+                    sidecar_paths.push(path);
+                }
                 continue;
             }
             if has_hidden_path_segment(&path) {
@@ -1653,10 +1680,12 @@ impl MediaService {
                 }
             };
 
+            let mut rebuilt_corrupt_sidecar = false;
             let existing = match load_meta_from_disk(self.disk.as_ref(), &normalized).await {
                 Ok(meta) => meta,
                 Err(err) => {
                     if options.force {
+                        rebuilt_corrupt_sidecar = true;
                         None
                     } else {
                         report.skipped.push(SyncSkippedAsset {
@@ -1670,15 +1699,43 @@ impl MediaService {
                 }
             };
 
-            let sidecar_path = sidecar_path_for(&normalized)?;
+            let sidecar_path = match sidecar_path_for(&normalized) {
+                Ok(p) => p,
+                Err(err) => {
+                    report.skipped.push(SyncSkippedAsset {
+                        path: normalized,
+                        reason: err.to_string(),
+                    });
+                    continue;
+                }
+            };
 
             match existing {
                 None => {
                     if !options.dry_run {
-                        let yaml = serialize_sidecar_yaml(&intrinsic)?;
-                        self.disk.put(&sidecar_path, yaml.into_bytes()).await?;
+                        let yaml = match serialize_sidecar_yaml(&intrinsic) {
+                            Ok(y) => y,
+                            Err(err) => {
+                                report.skipped.push(SyncSkippedAsset {
+                                    path: normalized,
+                                    reason: err.to_string(),
+                                });
+                                continue;
+                            }
+                        };
+                        if let Err(err) = self.disk.put(&sidecar_path, yaml.into_bytes()).await {
+                            report.skipped.push(SyncSkippedAsset {
+                                path: normalized,
+                                reason: err.to_string(),
+                            });
+                            continue;
+                        }
                     }
-                    report.created.push(normalized);
+                    if rebuilt_corrupt_sidecar {
+                        report.updated.push(normalized);
+                    } else {
+                        report.created.push(normalized);
+                    }
                 }
                 Some(prev) => {
                     let intrinsic_changed = prev.mime != intrinsic.mime
@@ -1706,8 +1763,23 @@ impl MediaService {
                         custom: prev.custom,
                     };
                     if !options.dry_run {
-                        let yaml = serialize_sidecar_yaml(&merged)?;
-                        self.disk.put(&sidecar_path, yaml.into_bytes()).await?;
+                        let yaml = match serialize_sidecar_yaml(&merged) {
+                            Ok(y) => y,
+                            Err(err) => {
+                                report.skipped.push(SyncSkippedAsset {
+                                    path: normalized,
+                                    reason: err.to_string(),
+                                });
+                                continue;
+                            }
+                        };
+                        if let Err(err) = self.disk.put(&sidecar_path, yaml.into_bytes()).await {
+                            report.skipped.push(SyncSkippedAsset {
+                                path: normalized,
+                                reason: err.to_string(),
+                            });
+                            continue;
+                        }
                     }
                     report.updated.push(normalized);
                 }
@@ -1725,9 +1797,25 @@ impl MediaService {
                 if asset_set.contains(&owner_path) {
                     continue;
                 }
-                if !self.disk.exists(&owner_path).await? {
-                    if !options.dry_run {
-                        self.disk.delete(&sidecar_path).await?;
+                let owner_exists = match self.disk.exists(&owner_path).await {
+                    Ok(exists) => exists,
+                    Err(err) => {
+                        report.skipped.push(SyncSkippedAsset {
+                            path: sidecar_path,
+                            reason: format!("could not check owner asset '{owner_path}': {err}"),
+                        });
+                        continue;
+                    }
+                };
+                if !owner_exists {
+                    if !options.dry_run
+                        && let Err(err) = self.disk.delete(&sidecar_path).await
+                    {
+                        report.skipped.push(SyncSkippedAsset {
+                            path: sidecar_path,
+                            reason: format!("failed to delete orphaned sidecar: {err}"),
+                        });
+                        continue;
                     }
                     report.pruned.push(sidecar_path);
                 }

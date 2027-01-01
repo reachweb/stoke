@@ -233,6 +233,11 @@ pub(crate) async fn sync_origin_entry_lineage(
         }
         if rf.field.localizable {
             localizable_handles.push(handle);
+        } else if graph.field_has_nested_localizable(&rf.field) {
+            // Partially-localizable container: track drift for nested localizable fields AND
+            // invalidate linked localization caches when non-localizable siblings change.
+            localizable_handles.push(handle.clone());
+            non_localizable_handles.push(handle);
         } else {
             non_localizable_handles.push(handle);
         }

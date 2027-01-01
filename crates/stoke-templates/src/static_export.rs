@@ -547,12 +547,7 @@ impl StaticExporter {
 
         for page in &rendered_pages {
             let extracted = extract_export_html_refs(&page.html);
-            for raw_url in extracted
-                .media_urls
-                .into_iter()
-                .chain(extracted.links)
-                .chain(extracted.data_urls)
-            {
+            for raw_url in extracted.media_urls {
                 classify_and_record_media_url(
                     &raw_url,
                     &page.uri,
@@ -560,6 +555,18 @@ impl StaticExporter {
                     &disk_url_prefixes,
                     &mut discovered_images,
                     &mut discovered_raw_assets,
+                    true,
+                )?;
+            }
+            for raw_url in extracted.links.into_iter().chain(extracted.data_urls) {
+                classify_and_record_media_url(
+                    &raw_url,
+                    &page.uri,
+                    &site_origins,
+                    &disk_url_prefixes,
+                    &mut discovered_images,
+                    &mut discovered_raw_assets,
+                    false,
                 )?;
             }
         }
@@ -685,14 +692,16 @@ impl StaticExporter {
             }
         }
 
-        // Sort rewrites longest-first so shorter substrings cannot partially clobber longer URLs.
+        // Precompute sorted custom-URL rewrite variants once outside the page loop so static
+        // export avoids O(pages * rewrites) sorting and string allocations.
         url_rewrites.sort_by(|a, b| b.0.len().cmp(&a.0.len()).then_with(|| a.0.cmp(&b.0)));
         url_rewrites.dedup();
+        let precomputed_rewrites = build_custom_url_rewrite_table(&url_rewrites);
 
         // 7. Rewrite custom image URLs and write all HTML pages atomically inside `out_dir`.
         for page in &mut rendered_pages {
-            if !url_rewrites.is_empty() {
-                page.html = apply_custom_url_rewrites(&page.html, &url_rewrites);
+            if !precomputed_rewrites.is_empty() && page.html.contains("custom") {
+                page.html = apply_precomputed_custom_url_rewrites(&page.html, &precomputed_rewrites);
             }
             let safe_dest = resolve_export_safe_path(&canonical_out_dir, &page.rel_path)?;
             let write_res =
@@ -1772,26 +1781,65 @@ impl ExportHtmlSink {
     }
 }
 
-fn collect_json_string_urls(val: &serde_json::Value, out: &mut Vec<String>) {
+fn is_json_ld_url_key(key: &str) -> bool {
+    matches!(
+        key,
+        "url"
+            | "contentUrl"
+            | "thumbnailUrl"
+            | "embedUrl"
+            | "image"
+            | "logo"
+            | "screenshot"
+            | "audio"
+            | "video"
+            | "associatedMedia"
+            | "encoding"
+            | "sameAs"
+            | "item"
+            | "target"
+            | "mainEntityOfPage"
+            | "downloadUrl"
+            | "installUrl"
+    )
+}
+
+fn is_candidate_opportunistic_url(trimmed: &str) -> bool {
+    !trimmed.is_empty()
+        && (trimmed.starts_with('/')
+            || trimmed.starts_with("http://")
+            || trimmed.starts_with("https://"))
+        && !trimmed
+            .chars()
+            .any(|c| c.is_ascii_whitespace() || c.is_control() || matches!(c, '{' | '}'))
+}
+
+fn collect_json_string_urls(
+    val: &serde_json::Value,
+    in_url_key: bool,
+    out: &mut Vec<String>,
+) {
     match val {
-        serde_json::Value::String(s) => {
+        serde_json::Value::String(s) if in_url_key => {
             let trimmed = s.trim();
-            if !trimmed.is_empty()
-                && (trimmed.starts_with('/')
-                    || trimmed.starts_with("http://")
-                    || trimmed.starts_with("https://"))
-            {
+            if is_candidate_opportunistic_url(trimmed) {
                 out.push(trimmed.to_owned());
             }
         }
         serde_json::Value::Array(items) => {
             for item in items {
-                collect_json_string_urls(item, out);
+                collect_json_string_urls(item, in_url_key, out);
             }
         }
         serde_json::Value::Object(map) => {
-            for v in map.values() {
-                collect_json_string_urls(v, out);
+            for (k, v) in map {
+                let child_is_url = is_json_ld_url_key(k);
+                // Recurse into nested objects/arrays unconditionally (e.g. `@graph`, `author`,
+                // `publisher`, `itemListElement`), but only harvest string leaves under URL keys.
+                if child_is_url || matches!(v, serde_json::Value::Object(_) | serde_json::Value::Array(_))
+                {
+                    collect_json_string_urls(v, child_is_url, out);
+                }
             }
         }
         _ => {}
@@ -1817,6 +1865,7 @@ impl TokenSink for ExportHtmlSink {
                     if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&raw_json) {
                         collect_json_string_urls(
                             &parsed,
+                            false,
                             &mut self.extracted.borrow_mut().data_urls,
                         );
                     }
@@ -1846,10 +1895,7 @@ impl TokenSink for ExportHtmlSink {
                             for candidate in parse_srcset_urls(val) {
                                 out.data_urls.push(candidate);
                             }
-                        } else if val.starts_with('/')
-                            || val.starts_with("http://")
-                            || val.starts_with("https://")
-                        {
+                        } else if is_candidate_opportunistic_url(val) {
                             out.data_urls.push(val.to_owned());
                         }
                     }
@@ -2149,6 +2195,7 @@ fn classify_and_record_media_url(
     disk_url_prefixes: &[String],
     discovered_images: &mut BTreeMap<DiscoveredImageKey, DiscoveredImageRef>,
     discovered_raw_assets: &mut BTreeMap<String, String>,
+    strict: bool,
 ) -> Result<(), StaticExportError> {
     let Some(local_path_and_query) =
         extract_local_path_and_query(raw_url, current_uri, site_origins)
@@ -2165,8 +2212,24 @@ fn classify_and_record_media_url(
     let raw_path = raw_path.split_once('#').map_or(raw_path, |(p, _)| p);
     let raw_query = raw_query.map(|q| q.split_once('#').map_or(q, |(before, _)| before));
 
+    // Always fail closed on explicit path traversal or control/backslash injection, even in
+    // opportunistic `<a href>` / `data-*` / JSON-LD candidates.
+    let has_hard_traversal_or_ctrl = raw_path.contains('\0')
+        || raw_path.contains('\\')
+        || raw_path.chars().any(char::is_control)
+        || raw_path.split('/').any(|seg| seg == "..");
+
     if let Some(rest) = raw_path.strip_prefix("/img/") {
+        if has_hard_traversal_or_ctrl {
+            return Err(StaticExportError::UnsafePath {
+                path: raw_url.to_owned(),
+                reason: "disallowed traversal or control character in /img/ URL".to_owned(),
+            });
+        }
         let Some((preset_raw, encoded_asset_path)) = rest.split_once('/') else {
+            if !strict {
+                return Ok(());
+            }
             return Err(StaticExportError::UnsafePath {
                 path: raw_url.to_owned(),
                 reason: "malformed /img/ URL (expected /img/{preset}/{path})".to_owned(),
@@ -2174,19 +2237,37 @@ fn classify_and_record_media_url(
         };
 
         if !is_safe_preset_token(preset_raw) {
+            if !strict {
+                return Ok(());
+            }
             return Err(StaticExportError::UnsafePath {
                 path: raw_url.to_owned(),
                 reason: format!("invalid image preset token '{preset_raw}'"),
             });
         }
 
-        let decoded_asset = percent_decode_utf8(encoded_asset_path).ok_or_else(|| {
-            StaticExportError::UnsafePath {
+        let Some(decoded_asset) = percent_decode_utf8(encoded_asset_path) else {
+            if !strict {
+                return Ok(());
+            }
+            return Err(StaticExportError::UnsafePath {
                 path: raw_url.to_owned(),
                 reason: "invalid percent-encoding in /img/ asset path".to_owned(),
+            });
+        };
+        let clean_asset = match validate_safe_asset_rel_path(&decoded_asset, raw_url) {
+            Ok(clean) => clean,
+            Err(err) => {
+                if strict
+                    || decoded_asset.split('/').any(|seg| seg == "..")
+                    || decoded_asset.contains('\0')
+                    || decoded_asset.contains('\\')
+                {
+                    return Err(err);
+                }
+                return Ok(());
             }
-        })?;
-        let clean_asset = validate_safe_asset_rel_path(&decoded_asset, raw_url)?;
+        };
 
         let request = if preset_raw == "custom" {
             let query_str = raw_query.unwrap_or("").to_owned();
@@ -2222,13 +2303,38 @@ fn classify_and_record_media_url(
         if let Some(encoded_asset_path) = raw_path.strip_prefix(&with_slash)
             && !encoded_asset_path.is_empty()
         {
-            let decoded_asset = percent_decode_utf8(encoded_asset_path).ok_or_else(|| {
-                StaticExportError::UnsafePath {
+            if has_hard_traversal_or_ctrl {
+                return Err(StaticExportError::UnsafePath {
+                    path: raw_url.to_owned(),
+                    reason: "disallowed traversal or control character in asset path".to_owned(),
+                });
+            }
+            // Directory-style links (e.g. `<a href="/assets/downloads/">`) are not raw asset files.
+            if !strict && encoded_asset_path.ends_with('/') {
+                return Ok(());
+            }
+            let Some(decoded_asset) = percent_decode_utf8(encoded_asset_path) else {
+                if !strict {
+                    return Ok(());
+                }
+                return Err(StaticExportError::UnsafePath {
                     path: raw_url.to_owned(),
                     reason: "invalid percent-encoding in asset path".to_owned(),
+                });
+            };
+            let clean_asset = match validate_safe_asset_rel_path(&decoded_asset, raw_url) {
+                Ok(clean) => clean,
+                Err(err) => {
+                    if strict
+                        || decoded_asset.split('/').any(|seg| seg == "..")
+                        || decoded_asset.contains('\0')
+                        || decoded_asset.contains('\\')
+                    {
+                        return Err(err);
+                    }
+                    return Ok(());
                 }
-            })?;
-            let clean_asset = validate_safe_asset_rel_path(&decoded_asset, raw_url)?;
+            };
             let out_rel = format!("{}/{clean_asset}", prefix.trim_start_matches('/'));
             discovered_raw_assets.insert(out_rel, clean_asset);
             return Ok(());
@@ -2374,23 +2480,67 @@ fn build_custom_static_rel_path(
     Ok(format!("img/custom/{dir_prefix}{stem}-{short_hash}.{clean_ext}"))
 }
 
-fn apply_custom_url_rewrites(html: &str, rewrites: &[(String, String)]) -> String {
-    let mut sorted: Vec<&(String, String)> = rewrites.iter().collect();
-    sorted.sort_by(|a, b| b.0.len().cmp(&a.0.len()).then_with(|| a.0.cmp(&b.0)));
-
-    let mut out = html.to_owned();
-    for (original, replacement) in sorted {
+fn build_custom_url_rewrite_table(rewrites: &[(String, String)]) -> Vec<(String, String)> {
+    let mut table: Vec<(String, String)> = Vec::with_capacity(rewrites.len() * 4);
+    for (original, replacement) in rewrites {
         for variant in custom_url_rewrite_variants(original) {
-            if out.contains(variant.as_str()) {
-                out = out.replace(variant.as_str(), replacement);
-            }
+            table.push((variant, replacement.clone()));
+        }
+    }
+    table.sort_by(|a, b| b.0.len().cmp(&a.0.len()).then_with(|| a.0.cmp(&b.0)));
+    table.dedup_by(|a, b| a.0 == b.0);
+    table
+}
+
+#[cfg(test)]
+fn apply_custom_url_rewrites(html: &str, rewrites: &[(String, String)]) -> String {
+    let table = build_custom_url_rewrite_table(rewrites);
+    apply_precomputed_custom_url_rewrites(html, &table)
+}
+
+fn apply_precomputed_custom_url_rewrites(html: &str, table: &[(String, String)]) -> String {
+    let mut out = html.to_owned();
+    for (variant, replacement) in table {
+        if out.contains(variant.as_str()) {
+            out = replace_url_delimited(&out, variant, replacement);
         }
     }
     out
 }
 
+/// Replaces occurrences of `needle` with `replacement` only when followed by a URL delimiter
+/// boundary (EOF, quote, whitespace, `,`, `<`, `>`, `#`, `)`, or JSON closing escape) so shorter
+/// URL prefixes cannot corrupt longer unrewritten URLs (e.g. `?w=10` inside `?w=100`).
+fn replace_url_delimited(input: &str, needle: &str, replacement: &str) -> String {
+    if needle.is_empty() {
+        return input.to_owned();
+    }
+    let mut out = String::with_capacity(input.len());
+    let mut cursor = 0usize;
+    while let Some(rel) = input[cursor..].find(needle) {
+        let match_start = cursor + rel;
+        let match_end = match_start + needle.len();
+        let next_char = input[match_end..].chars().next();
+        let is_boundary = match next_char {
+            None => true,
+            Some(c) => {
+                c.is_whitespace() || matches!(c, '"' | '\'' | ',' | '<' | '>' | '#' | ')' | '}')
+            }
+        };
+        out.push_str(&input[cursor..match_start]);
+        if is_boundary {
+            out.push_str(replacement);
+        } else {
+            out.push_str(needle);
+        }
+        cursor = match_end;
+    }
+    out.push_str(&input[cursor..]);
+    out
+}
+
 fn custom_url_rewrite_variants(original: &str) -> Vec<String> {
-    let mut variants = Vec::with_capacity(11);
+    let mut variants = Vec::with_capacity(13);
     let mut push_unique = |candidate: String| {
         if !variants.contains(&candidate) {
             variants.push(candidate);
@@ -2402,9 +2552,9 @@ fn custom_url_rewrite_variants(original: &str) -> Vec<String> {
     push_unique(amp.clone());
     push_unique(original.replace('&', "\\u0026"));
 
-    // Defense in depth: also rewrite HTML-entity-encoded slashes (`&#x2f;`, `&#X2F;`, `&#47;`)
-    // and JSON-escaped slashes (`\/`) if upstream markup produced entity-escaped URLs.
-    for slash_entity in ["&#x2f;", "&#X2F;", "&#47;"] {
+    // Defense in depth: also rewrite HTML-entity-encoded slashes (`&#x2f;`, `&#x2F;`, `&#X2F;`,
+    // `&#47;`) and JSON-escaped slashes (`\/`) if upstream markup produced entity-escaped URLs.
+    for slash_entity in ["&#x2f;", "&#x2F;", "&#X2F;", "&#47;"] {
         let encoded_raw = original.replace('/', slash_entity);
         let encoded_amp = amp.replace('/', slash_entity);
         push_unique(encoded_amp);
@@ -2560,10 +2710,26 @@ fn verify_exported_links(
                 .split_once('?')
                 .map_or(local_path_and_query.as_str(), |(p, _)| p);
             let clean_path = clean_path.split_once('#').map_or(clean_path, |(p, _)| p);
-            let targets_media = clean_path.starts_with("/img/")
-                || disk_url_prefixes
-                    .iter()
-                    .any(|prefix| clean_path.starts_with(&format!("{prefix}/")));
+            let targets_media = if let Some(rest) = clean_path.strip_prefix("/img/") {
+                rest.split_once('/')
+                    .is_some_and(|(preset_raw, asset_raw)| {
+                        is_safe_preset_token(preset_raw)
+                            && percent_decode_utf8(asset_raw)
+                                .is_some_and(|d| validate_safe_asset_rel_path(&d, clean_path).is_ok())
+                    })
+            } else {
+                disk_url_prefixes.iter().any(|prefix| {
+                    clean_path
+                        .strip_prefix(&format!("{prefix}/"))
+                        .is_some_and(|asset_raw| {
+                            !asset_raw.is_empty()
+                                && !asset_raw.ends_with('/')
+                                && percent_decode_utf8(asset_raw).is_some_and(|d| {
+                                    validate_safe_asset_rel_path(&d, clean_path).is_ok()
+                                })
+                        })
+                })
+            };
             if targets_media {
                 media_candidates.push(raw_data_url);
             }
@@ -3094,5 +3260,55 @@ sites:
             apply_custom_url_rewrites(html, &[(original.to_owned(), replacement.to_owned())]);
         assert_eq!(rewritten.matches(replacement).count(), 4, "got: {rewritten}");
         assert!(!rewritten.contains("s=abc123"), "got: {rewritten}");
+
+        // Boundary check: a shorter rewritten URL (`?w=10`) must NOT corrupt a longer unrewritten
+        // URL sharing that prefix (`?w=100`), and mixed-case `&#x2F;` is also rewritten.
+        let short_orig = "/img/custom/hero.png?w=10";
+        let short_rep = "/img/custom/hero-short.webp";
+        let mixed = r#"<img src="&#x2F;img&#x2F;custom&#x2F;hero.png?w=10"><img src="https://other.example/img/custom/hero.png?w=100">"#;
+        let out = apply_custom_url_rewrites(mixed, &[(short_orig.to_owned(), short_rep.to_owned())]);
+        assert!(out.contains(r#"src="/img/custom/hero-short.webp""#), "got: {out}");
+        assert!(
+            out.contains(r#"src="https://other.example/img/custom/hero.png?w=100""#),
+            "longer unrewritten URL was corrupted: {out}"
+        );
+    }
+
+    #[test]
+    fn json_ld_prose_and_trailing_slash_asset_links_do_not_abort_export_discovery() {
+        let mut discovered_images = BTreeMap::new();
+        let mut discovered_raw_assets = BTreeMap::new();
+        let origins = vec![Url::parse("https://example.com").unwrap()];
+        let prefixes = vec!["/assets".to_owned()];
+
+        let html = r#"
+            <a href="/assets/downloads/">Downloads folder</a>
+            <code data-example="/assets/.meta/hero.png.yaml">meta</code>
+            <script type="application/ld+json">
+            {
+              "@context": "https://schema.org",
+              "@graph": [{
+                "@type": "WebPage",
+                "description": "/img/{preset}/{path} resizes images and /assets/ stores files",
+                "image": { "@type": "ImageObject", "url": "https://example.com/assets/hero.png" }
+              }]
+            }
+            </script>
+        "#;
+        let extracted = extract_export_html_refs(html);
+        for url in extracted.links.into_iter().chain(extracted.data_urls) {
+            classify_and_record_media_url(
+                &url,
+                "/docs",
+                &origins,
+                &prefixes,
+                &mut discovered_images,
+                &mut discovered_raw_assets,
+                false,
+            )
+            .expect("prose description and trailing-slash directory link must not abort export");
+        }
+        assert!(discovered_raw_assets.contains_key("assets/hero.png"));
+        assert_eq!(discovered_raw_assets.len(), 1);
     }
 }

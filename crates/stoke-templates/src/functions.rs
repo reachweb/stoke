@@ -488,7 +488,7 @@ fn fn_taxonomy(_state: &State<'_, '_>, handle: &str) -> Result<Value, Error> {
         for term in terms_by_slug.values() {
             let entry_count = counts_by_slug.get(&term.slug).copied().unwrap_or(0);
 
-            let base_term = term_to_value(&scope.graph, term);
+            let base_term = term_to_value(&scope.graph, Some(&scope.site), term);
             let mut pairs: Vec<(String, Value)> = Vec::new();
             if let Ok(keys) = base_term.try_iter() {
                 for k in keys {
@@ -782,38 +782,85 @@ fn fn_picture(
     let loading_attr = loading.as_deref().unwrap_or("lazy");
     let decoding_attr = decoding.as_deref().unwrap_or("async");
 
-    // SVG assets cannot be raster-transformed to AVIF/WebP; emit a plain `<img>` pointing to
-    // the raw public asset URL instead of broken `/img/*` `<source>` elements.
+    // SVG assets cannot be raster-transformed to AVIF/WebP; emit a plain `<img>` (or `<picture>`
+    // when art-direction `sources` are provided) pointing to the raw public asset URL instead of
+    // broken `/img/*` `<source>` elements.
     if crate::filters::is_svg_asset(
         &asset_path,
-        extracted
-            .mime_type
-            .as_deref()
-            .or_else(|| resolved_meta.as_ref().and_then(|m| m.mime_type.as_deref())),
+        resolved_meta
+            .as_ref()
+            .and_then(|m| m.mime_type.as_deref())
+            .or(extracted.mime_type.as_deref()),
     ) {
+        if crate::filters::sanitize_asset_path(&asset_path).is_none() {
+            return Ok(Value::from_safe_string(String::new()));
+        }
         let raw_src = extracted
             .url
-            .filter(|u| is_safe_raw_asset_url(u))
+            .filter(|u| is_safe_raw_asset_url(u) && u.starts_with('/'))
             .unwrap_or_else(|| media_resolver.resolve_raw_url(&asset_path));
         if raw_src.is_empty() {
             return Ok(Value::from_safe_string(String::new()));
         }
+        let base_for_art = ImageTransformRequest {
+            width: w.or(width_kw).filter(|&v| v > 0),
+            height: h.or(height_kw).filter(|&v| v > 0),
+            preset,
+            fit,
+            format: None,
+            quality: q.or(quality_kw),
+            focal_point: focal_kw
+                .as_ref()
+                .and_then(parse_focal_point_value)
+                .or(extracted.focal_point),
+        };
+        let art_sources = parse_art_direction_sources(
+            sources_val.as_ref(),
+            &asset_path,
+            &base_for_art,
+            sizes.as_deref(),
+            media_resolver,
+        )?;
         let alt_text = alt_kw
             .or(extracted.alt)
             .or(sidecar_alt)
             .unwrap_or_default();
         let svg_w = w
             .or(width_kw)
-            .filter(|&v| v > 0)
             .or(extracted.width)
-            .or_else(|| resolved_meta.as_ref().and_then(|m| m.width));
+            .or_else(|| resolved_meta.as_ref().and_then(|m| m.width))
+            .filter(|&v| v > 0);
         let svg_h = h
             .or(height_kw)
-            .filter(|&v| v > 0)
             .or(extracted.height)
-            .or_else(|| resolved_meta.as_ref().and_then(|m| m.height));
+            .or_else(|| resolved_meta.as_ref().and_then(|m| m.height))
+            .filter(|&v| v > 0);
 
         let mut html = String::with_capacity(128);
+        if !art_sources.is_empty() {
+            html.push_str("<picture");
+            if let Some(pcls) = picture_class.as_deref().filter(|s| !s.trim().is_empty()) {
+                html.push_str(" class=\"");
+                push_escaped_attr(&mut html, pcls);
+                html.push('"');
+            }
+            html.push('>');
+            for src_tag in &art_sources {
+                html.push_str("<source media=\"");
+                push_escaped_attr(&mut html, &src_tag.media);
+                html.push_str("\" type=\"");
+                push_escaped_attr(&mut html, src_tag.mime_type);
+                html.push_str("\" srcset=\"");
+                push_escaped_attr(&mut html, &src_tag.srcset);
+                html.push('"');
+                if let Some(sz) = src_tag.sizes.as_deref() {
+                    html.push_str(" sizes=\"");
+                    push_escaped_attr(&mut html, sz);
+                    html.push('"');
+                }
+                html.push('>');
+            }
+        }
         html.push_str("<img src=\"");
         push_escaped_attr(&mut html, &raw_src);
         html.push_str("\" alt=\"");
@@ -845,6 +892,9 @@ fn fn_picture(
         html.push_str("\" decoding=\"");
         push_escaped_attr(&mut html, decoding_attr);
         html.push_str("\">");
+        if !art_sources.is_empty() {
+            html.push_str("</picture>");
+        }
         return Ok(Value::from_safe_string(html));
     }
 
@@ -1014,7 +1064,9 @@ fn fn_picture(
         html.push_str("<source type=\"image/avif\" srcset=\"");
         push_escaped_attr(&mut html, &avif_srcset);
         html.push('"');
-        if let Some(sizes_attr) = sizes.as_deref() {
+        if !widths.is_empty()
+            && let Some(sizes_attr) = sizes.as_deref()
+        {
             html.push_str(" sizes=\"");
             push_escaped_attr(&mut html, sizes_attr);
             html.push('"');
@@ -1027,7 +1079,9 @@ fn fn_picture(
         html.push_str("<source type=\"image/webp\" srcset=\"");
         push_escaped_attr(&mut html, &webp_srcset);
         html.push('"');
-        if let Some(sizes_attr) = sizes.as_deref() {
+        if !widths.is_empty()
+            && let Some(sizes_attr) = sizes.as_deref()
+        {
             html.push_str(" sizes=\"");
             push_escaped_attr(&mut html, sizes_attr);
             html.push('"');
@@ -1044,11 +1098,11 @@ fn fn_picture(
         html.push_str(" srcset=\"");
         push_escaped_attr(&mut html, srcset);
         html.push('"');
-    }
-    if let Some(sizes_attr) = sizes.as_deref() {
-        html.push_str(" sizes=\"");
-        push_escaped_attr(&mut html, sizes_attr);
-        html.push('"');
+        if let Some(sizes_attr) = sizes.as_deref() {
+            html.push_str(" sizes=\"");
+            push_escaped_attr(&mut html, sizes_attr);
+            html.push('"');
+        }
     }
 
     html.push_str(" alt=\"");
@@ -1195,7 +1249,9 @@ fn avif_request_within_pixel_limit(
     src_dims: Option<(u32, u32)>,
     resolver: &dyn MediaUrlResolver,
 ) -> bool {
-    let max_pixels = resolver.max_avif_pixels().max(1);
+    let max_pixels = resolver
+        .max_avif_pixels()
+        .clamp(1, stoke_core::config::HARD_MAX_AVIF_PIXELS);
     let preset_dims = req
         .preset
         .as_deref()
@@ -1203,34 +1259,23 @@ fn avif_request_within_pixel_limit(
     let eff_w = req.width.or_else(|| preset_dims.and_then(|(pw, _)| pw));
     let eff_h = req.height.or_else(|| preset_dims.and_then(|(_, ph)| ph));
 
-    let (est_w, est_h) = match (eff_w, eff_h) {
-        (Some(w), Some(h)) => (w, h),
-        (Some(w), None) => {
-            if let Some((tw, th)) = target_aspect.or(src_dims)
-                && tw > 0
-                && th > 0
-            {
-                (w, scale_proportional_dim(w, th, tw))
-            } else {
-                // Unknown source aspect ratio: conservatively estimate square area so
-                // widths > sqrt(max_avif_pixels) don't fail export at runtime.
-                (w, w)
-            }
-        }
-        (None, Some(h)) => {
-            if let Some((tw, th)) = target_aspect.or(src_dims)
-                && tw > 0
-                && th > 0
-            {
-                (scale_proportional_dim(h, tw, th), h)
-            } else {
-                (h, h)
-            }
-        }
-        (None, None) => match src_dims {
-            Some((sw, sh)) => (sw, sh),
-            None => return true,
-        },
+    // Only use `target_aspect` when explicit height or a named preset constrains the aspect ratio;
+    // otherwise use exact `src_dims` so intermediate `fallback_width` rounding cannot underestimate
+    // output dimensions and emit an AVIF URL that fails runtime/export encoding.
+    let constrained_aspect = if req.height.is_some() || req.preset.is_some() {
+        target_aspect
+    } else {
+        None
+    };
+
+    let Some((est_w, est_h)) = crate::filters::estimate_avif_output_dims(
+        eff_w,
+        eff_h,
+        req.fit.as_deref(),
+        src_dims,
+        constrained_aspect,
+    ) else {
+        return true;
     };
 
     u64::from(est_w).saturating_mul(u64::from(est_h)) <= max_pixels
@@ -1348,22 +1393,25 @@ fn parse_art_direction_sources(
         };
 
         let resolved_meta = media_resolver.resolve_metadata(&src_path);
-        let src_mime = extracted_opt
+        let src_mime = resolved_meta
             .as_ref()
-            .and_then(|e| e.mime_type.as_deref())
-            .or_else(|| resolved_meta.as_ref().and_then(|m| m.mime_type.as_deref()));
+            .and_then(|m| m.mime_type.as_deref())
+            .or_else(|| extracted_opt.as_ref().and_then(|e| e.mime_type.as_deref()));
 
         if crate::filters::is_svg_asset(&src_path, src_mime) {
+            if crate::filters::sanitize_asset_path(&src_path).is_none() {
+                continue;
+            }
             let raw_url = extracted_opt
                 .as_ref()
                 .and_then(|e| e.url.clone())
-                .filter(|u| is_safe_raw_asset_url(u))
+                .filter(|u| is_safe_raw_asset_url(u) && u.starts_with('/'))
                 .unwrap_or_else(|| media_resolver.resolve_raw_url(&src_path));
             if !raw_url.is_empty() {
                 out.push(ArtDirectionSourceTag {
                     media,
                     mime_type: "image/svg+xml",
-                    srcset: raw_url,
+                    srcset: raw_url.replace(',', "%2C"),
                     sizes: None,
                 });
             }
@@ -1457,6 +1505,7 @@ fn parse_art_direction_sources(
             focal_point: focal,
         };
 
+        let source_sizes = (!widths.is_empty()).then_some(sizes).flatten();
         let avif_srcset = build_srcset(
             &src_path,
             &req,
@@ -1471,7 +1520,7 @@ fn parse_art_direction_sources(
                 media: media.clone(),
                 mime_type: "image/avif",
                 srcset: avif_srcset,
-                sizes: sizes.clone(),
+                sizes: source_sizes.clone(),
             });
         }
         let webp_srcset = build_srcset(
@@ -1488,7 +1537,7 @@ fn parse_art_direction_sources(
                 media,
                 mime_type: "image/webp",
                 srcset: webp_srcset,
-                sizes,
+                sizes: source_sizes,
             });
         }
     }

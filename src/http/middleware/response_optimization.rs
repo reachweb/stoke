@@ -14,21 +14,29 @@
 //!    Panel routes (BREACH defense).
 
 use std::io::Write as _;
+use std::sync::Arc;
 
 use flate2::Compression;
 use flate2::write::GzEncoder;
 use laravel::axum::body::{Body, HttpBody as _, to_bytes};
 use laravel::http::header::{
-    ACCEPT_ENCODING, ACCEPT_RANGES, CACHE_CONTROL, CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_TYPE,
-    ETAG, HeaderMap, HeaderValue, SET_COOKIE, VARY,
+    ACCEPT_ENCODING, ACCEPT_RANGES, AUTHORIZATION, CACHE_CONTROL, CONTENT_ENCODING, CONTENT_LENGTH,
+    CONTENT_TYPE, ETAG, HeaderMap, HeaderValue, SET_COOKIE, VARY,
 };
 use laravel::http::{Method, Middleware, Next, Request, Response, StatusCode};
+use tokio::sync::Semaphore;
 
 /// Minimum uncompressed response body size (bytes) worth gzip-compressing.
 const MIN_COMPRESS_BYTES: usize = 256;
 
-/// Maximum uncompressed response body size (bytes) buffered for on-the-fly gzip compression (16 MiB).
-const MAX_COMPRESS_BYTES: usize = 16 * 1024 * 1024;
+/// Maximum uncompressed response body size (bytes) buffered for on-the-fly gzip compression (2 MiB).
+const MAX_COMPRESS_BYTES: usize = 2 * 1024 * 1024;
+
+/// Payload size above which synchronous `flate2` compression is offloaded to `spawn_blocking`.
+const BLOCKING_COMPRESS_THRESHOLD: usize = 16 * 1024;
+
+/// Maximum number of concurrent buffered gzip compressions allowed in flight (caps peak memory).
+const MAX_CONCURRENT_COMPRESSIONS: usize = 16;
 
 /// Cache policy for Vite content-hashed build bundles under `/build/assets/*`.
 pub const PUBLIC_BUILD_CACHE_CONTROL: &str = "public, max-age=31536000, immutable";
@@ -45,6 +53,7 @@ pub const PUBLIC_STATIC_CACHE_CONTROL: &str = "public, max-age=3600";
 pub struct ResponseOptimizationMiddleware {
     cp_prefix: String,
     mcp_http_path: String,
+    compression_slots: Arc<Semaphore>,
 }
 
 impl ResponseOptimizationMiddleware {
@@ -61,19 +70,24 @@ impl ResponseOptimizationMiddleware {
         Self {
             cp_prefix: normalize_prefix(cp_prefix.as_ref()),
             mcp_http_path: normalize_prefix(mcp_http_path.as_ref()),
+            compression_slots: Arc::new(Semaphore::new(MAX_CONCURRENT_COMPRESSIONS)),
         }
     }
 
-    fn is_excluded_path(&self, path: &str) -> bool {
-        path_matches_prefix(path, &self.cp_prefix)
-            || path_matches_prefix(path, &self.mcp_http_path)
-            || path_matches_prefix(path, "/mcp")
-            || path_matches_prefix(path, "/broadcasting")
-            || path_matches_prefix(path, "/up")
+    fn is_excluded_path(&self, raw_path: &str) -> bool {
+        let path = stoke_core::store::graph::normalize_uri(raw_path);
+        path_matches_prefix(&path, &self.cp_prefix)
+            || path_matches_prefix(&path, &self.mcp_http_path)
+            || path_matches_prefix(&path, "/mcp")
+            || path_matches_prefix(&path, "/broadcasting")
+            || path_matches_prefix(&path, "/forms")
+            || path_matches_prefix(&path, "/f")
+            || path_matches_prefix(&path, "/up")
     }
 
-    fn is_static_cache_excluded_path(&self, path: &str) -> bool {
-        self.is_excluded_path(path) || path_matches_prefix(path, "/api")
+    fn is_static_cache_excluded_path(&self, raw_path: &str) -> bool {
+        let path = stoke_core::store::graph::normalize_uri(raw_path);
+        self.is_excluded_path(&path) || path_matches_prefix(&path, "/api")
     }
 }
 
@@ -81,6 +95,7 @@ impl Middleware for ResponseOptimizationMiddleware {
     async fn handle(&self, request: Request, next: Next) -> laravel::Result<Response> {
         let method = request.method().clone();
         let req_path = request.uri().path().to_owned();
+        let has_authorization = request.headers().contains_key(AUTHORIZATION);
         let accepts_gzip = accept_encoding_headers_allow_gzip(
             request
                 .headers()
@@ -93,6 +108,7 @@ impl Middleware for ResponseOptimizationMiddleware {
 
         // 1. Apply non-clobbering default `Cache-Control` for static `public/` files (`ServeDir`).
         if matches!(method, Method::GET | Method::HEAD)
+            && !has_authorization
             && response.status() == StatusCode::OK
             && !self.is_static_cache_excluded_path(&req_path)
             && !response.headers().contains_key(CACHE_CONTROL)
@@ -104,8 +120,21 @@ impl Middleware for ResponseOptimizationMiddleware {
                 .insert(CACHE_CONTROL, HeaderValue::from_static(policy));
         }
 
-        // 2. Evaluate eligibility for gzip compression (never buffer SSE, range, or CP/private responses).
+        // 2. Emit `Vary: Accept-Encoding` on eligible `304 Not Modified` responses so shared caches
+        //    keep revalidated entries consistent with compressed `200 OK` representations (RFC 9110 §15.4.5).
+        if matches!(method, Method::GET | Method::HEAD)
+            && !has_authorization
+            && !self.is_excluded_path(&req_path)
+            && response.status() == StatusCode::NOT_MODIFIED
+            && is_headers_cacheable_for_vary(response.headers())
+        {
+            append_vary_accept_encoding(response.headers_mut());
+            return Ok(response);
+        }
+
+        // 3. Evaluate eligibility for gzip compression (never buffer SSE, range, auth, or CP/private responses).
         if !matches!(method, Method::GET | Method::HEAD)
+            || has_authorization
             || self.is_excluded_path(&req_path)
             || !is_response_eligible_for_compression(response.status(), response.headers())
         {
@@ -135,6 +164,11 @@ impl Middleware for ResponseOptimizationMiddleware {
             return Ok(response);
         }
 
+        // Bound concurrent buffered compressions; pass through uncompressed under saturation.
+        let Ok(_permit) = Arc::clone(&self.compression_slots).try_acquire_owned() else {
+            return Ok(response);
+        };
+
         let (mut parts, body) = response.into_http().into_parts();
         let Ok(raw_bytes) = to_bytes(body, MAX_COMPRESS_BYTES).await else {
             // Fail closed on stream error / size-hint mismatch rather than emitting a truncated
@@ -156,7 +190,16 @@ impl Middleware for ResponseOptimizationMiddleware {
             ));
         }
 
-        let compressed = match gzip_compress(&raw_bytes) {
+        let compress_res = if raw_bytes.len() >= BLOCKING_COMPRESS_THRESHOLD {
+            let owned = raw_bytes.clone();
+            tokio::task::spawn_blocking(move || gzip_compress(&owned))
+                .await
+                .unwrap_or_else(|_| Err(std::io::Error::other("gzip worker panicked")))
+        } else {
+            gzip_compress(&raw_bytes)
+        };
+
+        let compressed = match compress_res {
             Ok(buf) if buf.len() < raw_bytes.len() => buf,
             _ => {
                 return Ok(Response::from_http(
@@ -256,10 +299,7 @@ pub fn default_public_cache_control(path: &str, headers: &HeaderMap) -> Option<&
     None
 }
 
-fn is_response_eligible_for_compression(status: StatusCode, headers: &HeaderMap) -> bool {
-    if !matches!(status, StatusCode::OK | StatusCode::NOT_FOUND) {
-        return false;
-    }
+fn is_headers_cacheable_for_vary(headers: &HeaderMap) -> bool {
     if headers.contains_key(CONTENT_ENCODING) || headers.contains_key(SET_COOKIE) {
         return false;
     }
@@ -273,6 +313,16 @@ fn is_response_eligible_for_compression(status: StatusCode, headers: &HeaderMap)
                 return false;
             }
         }
+    }
+    true
+}
+
+fn is_response_eligible_for_compression(status: StatusCode, headers: &HeaderMap) -> bool {
+    if !matches!(status, StatusCode::OK | StatusCode::NOT_FOUND) {
+        return false;
+    }
+    if !is_headers_cacheable_for_vary(headers) {
+        return false;
     }
     let Some(media_type) = extract_media_type(headers) else {
         return false;
@@ -315,6 +365,7 @@ pub fn accept_encoding_headers_allow_gzip<'a>(
     values: impl IntoIterator<Item = &'a str>,
 ) -> bool {
     let mut explicit_gzip: Option<f32> = None;
+    let mut explicit_x_gzip: Option<f32> = None;
     let mut wildcard_q: Option<f32> = None;
 
     for header_value in values {
@@ -327,26 +378,36 @@ pub fn accept_encoding_headers_allow_gzip<'a>(
                 continue;
             }
             let mut q = 1.0_f32;
+            let mut invalid_q = false;
             for param in segments {
                 let trimmed = param.trim();
                 if let Some((k, v)) = trimmed.split_once('=')
                     && k.trim().eq_ignore_ascii_case("q")
-                    && let Ok(parsed) = v.trim().parse::<f32>()
-                    && parsed.is_finite()
-                    && (0.0..=1.0).contains(&parsed)
                 {
-                    q = parsed;
+                    match v.trim().parse::<f32>() {
+                        Ok(parsed) if parsed.is_finite() && (0.0..=1.0).contains(&parsed) => {
+                            q = parsed;
+                        }
+                        _ => {
+                            invalid_q = true;
+                        }
+                    }
                 }
             }
-            if coding.eq_ignore_ascii_case("gzip") || coding.eq_ignore_ascii_case("x-gzip") {
+            if invalid_q {
+                continue;
+            }
+            if coding.eq_ignore_ascii_case("gzip") {
                 explicit_gzip = Some(q);
+            } else if coding.eq_ignore_ascii_case("x-gzip") {
+                explicit_x_gzip = Some(q);
             } else if coding == "*" {
                 wildcard_q = Some(q);
             }
         }
     }
 
-    match explicit_gzip {
+    match explicit_gzip.or(explicit_x_gzip) {
         Some(q) => q > 0.0,
         None => wildcard_q.is_some_and(|q| q > 0.0),
     }
@@ -369,8 +430,14 @@ fn append_vary_accept_encoding(headers: &mut HeaderMap) {
     if already_present {
         return;
     }
-    if let Some(existing) = headers.get(VARY).and_then(|v| v.to_str().ok()) {
-        let combined = format!("{}, Accept-Encoding", existing.trim());
+    let existing_values: Vec<String> = headers
+        .get_all(VARY)
+        .iter()
+        .filter_map(|v| v.to_str().ok().map(|s| s.trim().to_owned()))
+        .filter(|s| !s.is_empty())
+        .collect();
+    if !existing_values.is_empty() {
+        let combined = format!("{}, Accept-Encoding", existing_values.join(", "));
         if let Ok(val) = HeaderValue::from_str(&combined) {
             headers.insert(VARY, val);
         }

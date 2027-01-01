@@ -824,7 +824,9 @@ impl LazyEntry {
         allowed_taxonomies: &[String],
     ) -> Value {
         if let Some(term) = self.resolve_related_term(slug_or_id, allowed_taxonomies) {
-            term_to_value(&self.graph, &term)
+            let active_site = with_optional_render_scope(|scope| scope.site.clone())
+                .unwrap_or_else(|| self.entry.site.clone());
+            term_to_value(&self.graph, Some(&active_site), &term)
         } else {
             Value::from(slug_or_id)
         }
@@ -996,6 +998,13 @@ impl Object for LazyEntry {
                     )
                 })
                 .unwrap_or_else(|| (self.entry.site.clone(), false, chrono::Utc::now()));
+                let cache_key =
+                    format!("__translations:{active_site}:{include_drafts}:{}", now.timestamp());
+                if let Ok(guard) = self.field_cache.read()
+                    && let Some(cached) = guard.get(&cache_key)
+                {
+                    return Some(cached.clone());
+                }
                 let items: Vec<Value> = crate::seo::hreflang::collect_entry_translations(
                     &self.graph,
                     &self.entry,
@@ -1007,7 +1016,11 @@ impl Object for LazyEntry {
                 .into_iter()
                 .map(crate::seo::hreflang::ResolvedTranslation::into_minijinja_value)
                 .collect();
-                Some(Value::from(items))
+                let val = Value::from(items);
+                if let Ok(mut guard) = self.field_cache.write() {
+                    guard.insert(cache_key, val.clone());
+                }
+                Some(val)
             }
             "title" => Some(match self.graph.resolve_entry_field(&self.entry, "title") {
                 FieldValue::String(s) if !s.is_empty() => Value::from(s),
@@ -1606,15 +1619,19 @@ fn rendered_markdown_to_value(md: &RenderedMarkdown) -> Value {
     ])
 }
 
-pub(crate) fn term_to_value(graph: &ContentGraph, term: &Term) -> Value {
+pub(crate) fn term_to_value(
+    graph: &ContentGraph,
+    active_site: Option<&str>,
+    term: &Term,
+) -> Value {
     let mut pairs: Vec<(String, Value)> = Vec::with_capacity(term.data.len() + 9);
     for (k, fv) in &term.data {
         pairs.push((k.clone(), raw_field_value_to_minijinja(fv)));
     }
-    let public_uri = term
-        .uri
-        .as_deref()
-        .map(|u| graph.public_uri_for_site(&term.site, u));
+    let public_uri = Some(graph.public_term_uri_for_site(
+        active_site.unwrap_or(&term.site),
+        term,
+    ));
     pairs.push(("id".to_owned(), Value::from(term.id.as_str())));
     pairs.push(("taxonomy".to_owned(), Value::from(term.taxonomy.as_str())));
     pairs.push(("site".to_owned(), Value::from(term.site.as_str())));

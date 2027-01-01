@@ -19,7 +19,7 @@ use stoke_templates::{
     StaticHtmlStyle, StaticImageRenderer, StaticImageRequest,
 };
 
-use crate::console::workspace_db::{parse_dotenv_file, resolve_workspace_asset_url};
+use crate::console::workspace_db::resolve_workspace_asset_url;
 use crate::state::{AppState, AppStateOptions, generate_ephemeral_signing_key};
 
 /// Structured output emitted by `stoke build --static --json`.
@@ -254,7 +254,6 @@ pub async fn run_static_build_with_options(
     // Use configured signing key when available, else a per-build ephemeral key shared exclusively
     // between this build's template resolver and image renderer (signatures are stripped when
     // custom URLs are rewritten to query-free static filenames).
-    let dotenv = parse_dotenv_file(&workspace_root.join(".env"));
     let asset_url = resolve_workspace_asset_url(&dotenv);
     let signing_key = resolve_build_signing_key();
     let state = match AppState::try_from_config_with_options(
@@ -563,16 +562,19 @@ impl StaticImageRenderer for MediaImageRenderer {
         &'a self,
     ) -> stoke_templates::static_export::BoxFuture<'a, Result<Vec<String>, String>> {
         Box::pin(async move {
-            let items = self
+            let files = self
                 .transformer
                 .media_service()
-                .list_folder("", true)
+                .disk()
+                .list_files("", true)
                 .await
                 .map_err(|err| err.to_string())?;
-            Ok(items
+            Ok(files
                 .into_iter()
-                .map(|item| item.path)
-                .filter(|path| !path.split('/').any(|seg| seg.starts_with('.')))
+                .filter(|path| {
+                    !stoke_media::is_sidecar_path(path)
+                        && !path.split('/').any(|seg| seg.starts_with('.'))
+                })
                 .collect())
         })
     }

@@ -185,6 +185,10 @@ pub struct AiAltTextProposalDto {
     pub source: Option<String>,
     pub has_proposed_alt: bool,
     pub proposed_alt: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proposed_alt_by_site: Option<indexmap::IndexMap<String, String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proposed_site: Option<String>,
     pub proposed_caption: Option<String>,
     pub proposed_credit: Option<String>,
     pub proposed_focal_point: Option<[f32; 2]>,

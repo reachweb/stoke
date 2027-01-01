@@ -439,7 +439,7 @@ export function AssetDetailsPanel({
                         rows={2}
                         className="min-h-[64px] resize-y text-[13px] leading-5"
                     />
-                    {asset.isImage && !alt.trim() && (
+                    {asset.isImage && !alt.trim() && asset.missingAlt && (
                         <p className="flex items-center gap-1 text-[11px] text-draft">
                             <AlertTriangle className="h-3 w-3 shrink-0" aria-hidden="true" />
                             <span>Recommended for accessibility &amp; SEO</span>

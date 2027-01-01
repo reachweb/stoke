@@ -561,12 +561,6 @@ impl LinkChecker {
                 links_checked += 1;
 
                 let exists = public_static_file_exists(&public_dir, &resolved_uri)
-                    || extract_local_asset_path_from_src(
-                        &resolved_uri,
-                        &route.uri,
-                        &disk_url_prefixes,
-                    )
-                    .is_some_and(|rel| asset_checker.asset_exists(&rel))
                     || extract_asset_path_from_uri(&resolved_uri, &disk_url_prefixes)
                         .is_some_and(|rel| asset_checker.asset_exists(&rel));
 
@@ -972,10 +966,16 @@ impl TokenSink for HtmlLinkSink {
                 "img" => {
                     let mut src: Option<String> = None;
                     let mut has_alt = false;
+                    let mut srcset_urls: Vec<String> = Vec::new();
                     for attr in &tag.attrs {
                         match &*attr.name.local {
                             "src" if src.is_none() => {
                                 src = Some(attr.value.to_string());
+                            }
+                            "srcset" => {
+                                srcset_urls.extend(crate::static_export::parse_srcset_urls(
+                                    &attr.value,
+                                ));
                             }
                             "alt" => {
                                 has_alt = true;
@@ -983,10 +983,14 @@ impl TokenSink for HtmlLinkSink {
                             _ => {}
                         }
                     }
-                    self.extracted
-                        .borrow_mut()
-                        .images
-                        .push(HtmlImageTag { src, has_alt });
+                    let mut out = self.extracted.borrow_mut();
+                    out.images.push(HtmlImageTag { src, has_alt });
+                    for candidate in srcset_urls {
+                        out.public_assets.push(HtmlPublicAssetTag {
+                            tag: "img",
+                            url: candidate,
+                        });
+                    }
                 }
                 "source" => {
                     let mut out = self.extracted.borrow_mut();
@@ -1134,32 +1138,55 @@ fn check_avif_transform_url_limit(
 ) -> Option<ValidationDiagnostic> {
     let media = &graph.config.media;
     let trimmed = raw_url.trim();
-    let idx = trimmed.find("/img/")?;
-    let path_and_query = &trimmed[idx..];
+    // Anchor `/img/` at the parsed path start (never matching mid-path `/assets/img/...`).
+    let path_and_query: String = if trimmed.starts_with("http://")
+        || trimmed.starts_with("https://")
+        || trimmed.starts_with("//")
+    {
+        let parsed = if trimmed.starts_with("//") {
+            Url::parse(&format!("https:{trimmed}")).ok()?
+        } else {
+            Url::parse(trimmed).ok()?
+        };
+        match parsed.query() {
+            Some(q) => format!("{}?{q}", parsed.path()),
+            None => parsed.path().to_owned(),
+        }
+    } else {
+        trimmed.to_owned()
+    };
+    if !path_and_query.starts_with("/img/") {
+        return None;
+    }
     let (raw_path, raw_query) = match path_and_query.split_once('?') {
         Some((p, q)) => (p, Some(q.split_once('#').map_or(q, |(before, _)| before))),
         None => (
             path_and_query
                 .split_once('#')
-                .map_or(path_and_query, |(p, _)| p),
+                .map_or(path_and_query.as_str(), |(p, _)| p),
             None,
         ),
     };
     let rest = raw_path.strip_prefix("/img/")?;
-    let (preset_or_custom, asset_rel) = rest.split_once('/')?;
-    let max_pixels = media.max_avif_pixels.max(1);
+    let (preset_or_custom, raw_asset_rel) = rest.split_once('/')?;
+    let asset_rel = percent_decode_utf8(raw_asset_rel)?;
+    let max_pixels = media
+        .max_avif_pixels
+        .clamp(1, stoke_core::config::HARD_MAX_AVIF_PIXELS);
 
-    let (w_opt, h_opt) = if preset_or_custom == "custom" {
+    let (w_opt, h_opt, fit_opt) = if preset_or_custom == "custom" {
         let query = raw_query?;
         let mut fm: Option<&str> = None;
         let mut w: Option<u32> = None;
         let mut h: Option<u32> = None;
+        let mut fit: Option<&str> = None;
         for pair in query.split('&') {
             if let Some((k, v)) = pair.split_once('=') {
                 match k {
                     "fm" => fm = Some(v),
-                    "w" => w = v.parse::<u32>().ok(),
-                    "h" => h = v.parse::<u32>().ok(),
+                    "w" => w = v.parse::<u32>().ok().filter(|&v| v > 0),
+                    "h" => h = v.parse::<u32>().ok().filter(|&v| v > 0),
+                    "fit" => fit = Some(v),
                     _ => {}
                 }
             }
@@ -1167,7 +1194,7 @@ fn check_avif_transform_url_limit(
         if !fm.is_some_and(|f| f.eq_ignore_ascii_case("avif")) {
             return None;
         }
-        (w, h)
+        (w, h, fit)
     } else {
         let preset = media.presets.get(preset_or_custom)?;
         if !preset
@@ -1177,38 +1204,30 @@ fn check_avif_transform_url_limit(
         {
             return None;
         }
-        (preset.width, preset.height)
+        let fit_str = match preset.fit {
+            stoke_core::config::MediaFit::Cover => "cover",
+            stoke_core::config::MediaFit::Contain => "contain",
+            stoke_core::config::MediaFit::Crop => "crop",
+            stoke_core::config::MediaFit::Inside => "inside",
+        };
+        (
+            preset.width.filter(|&v| v > 0),
+            preset.height.filter(|&v| v > 0),
+            Some(fit_str),
+        )
     };
 
-    let sidecar_dims = || -> Option<(u32, u32)> {
+    let sidecar_dims = {
         let asset_ref = Augmenter::new(graph)
-            .resolve_asset(&graph.config.storage.default_disk, asset_rel);
+            .resolve_asset(&graph.config.storage.default_disk, &asset_rel);
         match (asset_ref.width, asset_ref.height) {
             (Some(sw), Some(sh)) if sw > 0 && sh > 0 => Some((sw, sh)),
             _ => None,
         }
     };
 
-    let (w, h) = match (w_opt, h_opt) {
-        (Some(w), Some(h)) => (w, h),
-        (Some(w), None) => {
-            let (sw, sh) = sidecar_dims()?;
-            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-            let est_h = ((f64::from(w) * f64::from(sh)) / f64::from(sw))
-                .round()
-                .clamp(1.0, f64::from(u32::MAX)) as u32;
-            (w, est_h)
-        }
-        (None, Some(h)) => {
-            let (sw, sh) = sidecar_dims()?;
-            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-            let est_w = ((f64::from(h) * f64::from(sw)) / f64::from(sh))
-                .round()
-                .clamp(1.0, f64::from(u32::MAX)) as u32;
-            (est_w, h)
-        }
-        (None, None) => sidecar_dims()?,
-    };
+    let (w, h) =
+        crate::filters::estimate_avif_output_dims(w_opt, h_opt, fit_opt, sidecar_dims, None)?;
 
     let area = u64::from(w).saturating_mul(u64::from(h));
     if area <= max_pixels {
@@ -1436,7 +1455,10 @@ fn resolve_internal_img_src(src: &str, site_origin: Option<&Url>) -> Option<Stri
         };
         let site_url = site_origin?;
         if same_origin(&parsed, site_url) {
-            return Some(parsed.path().to_owned());
+            return Some(match parsed.query() {
+                Some(q) => format!("{}?{q}", parsed.path()),
+                None => parsed.path().to_owned(),
+            });
         }
         return None;
     }

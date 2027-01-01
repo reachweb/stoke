@@ -642,7 +642,18 @@ impl MediaUrlResolver for SignedMediaUrlResolver {
     }
 
     fn resolve_metadata(&self, asset_path: &str) -> Option<ResolvedImageMeta> {
-        let clean = sanitize_asset_rel_path(asset_path)?;
+        let stripped = {
+            let trimmed = asset_path.trim();
+            let prefix_with_slash = format!("{}/", self.raw_url_prefix.trim_end_matches('/'));
+            if prefix_with_slash != "/" {
+                trimmed
+                    .strip_prefix(prefix_with_slash.as_str())
+                    .unwrap_or(trimmed)
+            } else {
+                trimmed
+            }
+        };
+        let clean = sanitize_asset_rel_path(stripped)?;
         let sidecar_rel = sidecar_path_for(&clean).ok()?;
 
         // Prefer `Disk::path()` as an optional local fast path when `Some(path)`, falling back
@@ -699,7 +710,9 @@ impl MediaUrlResolver for SignedMediaUrlResolver {
     }
 
     fn max_avif_pixels(&self) -> u64 {
-        self.media_config.max_avif_pixels
+        self.media_config
+            .max_avif_pixels
+            .clamp(1, stoke_core::config::HARD_MAX_AVIF_PIXELS)
     }
 }
 

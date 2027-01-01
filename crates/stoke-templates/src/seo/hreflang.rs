@@ -321,7 +321,16 @@ pub(crate) fn collect_entry_translations(
     let target_cluster = cluster_root_key(graph, entry);
     let mut by_site: HashMap<&str, &Arc<Entry>> = HashMap::new();
 
-    for candidate in graph.entries_by_id.values() {
+    // `origin_id` clusters cannot cross collections, so scanning only `entry.collection` avoids
+    // full-graph O(N) traversals on multi-collection workspaces.
+    let candidates: Box<dyn Iterator<Item = &Arc<Entry>> + '_> =
+        if let Some(col_ids) = graph.entries_by_collection.get(&entry.collection) {
+            Box::new(col_ids.iter().filter_map(|id| graph.entries_by_id.get(id)))
+        } else {
+            Box::new(graph.entries_by_id.values())
+        };
+
+    for candidate in candidates {
         if cluster_root_key(graph, candidate) != target_cluster {
             continue;
         }
@@ -401,14 +410,10 @@ pub(crate) fn collect_term_translations(
     for site in &graph.config.sites {
         let allowed = tax.sites.is_empty() || tax.sites.iter().any(|s| s == &site.handle);
         let matched_term = if allowed {
-            let chain = graph.resolve_site_fallback_chain(&site.handle);
-            chain.iter().find_map(|candidate_site| {
-                graph.terms_by_id.values().find(|t| {
-                    t.taxonomy == taxonomy_handle
-                        && t.site == *candidate_site
-                        && t.slug == term_slug
-                })
-            })
+            // Only link sites that define this term directly (matching `StaticExporter` routes)
+            // using O(1) deterministic `term_by_slug`; sites without a local term fall back to
+            // `site_home_fallback` when `fallback_home` is enabled.
+            graph.term_by_slug(taxonomy_handle, &site.handle, term_slug)
         } else {
             None
         };
@@ -497,7 +502,14 @@ pub(crate) fn collect_taxonomy_index_translations(
     let Some(tax) = graph.taxonomies.get(taxonomy_handle) else {
         return Vec::new();
     };
-    let local_uri = format!("/{taxonomy_handle}");
+    let local_uri = tax
+        .route
+        .as_deref()
+        .and_then(|pattern| {
+            let expanded = pattern.replace("{taxonomy}", &tax.handle);
+            super::static_prefix_before_placeholder(&expanded)
+        })
+        .unwrap_or_else(|| format!("/{taxonomy_handle}"));
 
     let mut out = Vec::with_capacity(graph.config.sites.len());
     for site in &graph.config.sites {

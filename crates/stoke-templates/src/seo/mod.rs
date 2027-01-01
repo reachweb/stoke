@@ -146,7 +146,10 @@ pub(crate) fn site_origin(site: &SiteConfig) -> String {
 }
 
 /// Joins a site's canonical URL + `url_prefix` + site-local path into an absolute URL without
-/// double slashes or double prefixes, applying `trailing_slash` policy.
+/// double slashes, applying `trailing_slash` policy.
+///
+/// Expects `raw_local_path` to be a site-local path (e.g. `"/"`, `"/support"`, or `"/en/lessons"`
+/// on an `en` site whose `url_prefix` is `"/en"` -> `https://example.com/en/en/lessons`).
 pub(crate) fn join_site_page_url_with_mode(
     site: &SiteConfig,
     raw_local_path: &str,
@@ -154,16 +157,7 @@ pub(crate) fn join_site_page_url_with_mode(
 ) -> String {
     let origin = site_origin(site);
     let local_path = normalize_request_path(raw_local_path);
-    let prefix = normalize_uri(&site.url_prefix);
-
-    let full_path = if prefix == "/"
-        || local_path == prefix
-        || local_path.starts_with(&format!("{prefix}/"))
-    {
-        local_path
-    } else {
-        prefix_site_url(&prefix, &local_path)
-    };
+    let full_path = stoke_core::store::graph::prefix_site_url_path(&site.url_prefix, &local_path);
     let formatted_path = stoke_core::store::graph::apply_trailing_slash(&full_path, trailing_slash);
 
     if origin.is_empty() {
@@ -206,7 +200,11 @@ pub(crate) fn join_site_asset_url(site: &SiteConfig, raw_url: &str) -> Option<St
 /// Validates a user-authored link URL (e.g. `author.url`): accepts absolute `http(s)://` URLs or
 /// root-relative `/...` site paths, rejecting protocol-relative (`//...`) and dangerous schemes
 /// (`javascript:`, `data:`, `vbscript:`, `mailto:`, etc.).
-pub(crate) fn validate_safe_page_or_http_url(site: &SiteConfig, raw: &str) -> Option<String> {
+pub(crate) fn validate_safe_page_or_http_url(
+    site: &SiteConfig,
+    raw: &str,
+    trailing_slash: stoke_core::config::TrailingSlashMode,
+) -> Option<String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
         return None;
@@ -214,8 +212,26 @@ pub(crate) fn validate_safe_page_or_http_url(site: &SiteConfig, raw: &str) -> Op
     if let Some(abs) = validate_http_url(trimmed) {
         return Some(abs);
     }
-    if trimmed.starts_with('/') && !trimmed.starts_with("//") {
-        return Some(join_site_page_url(site, trimmed));
+    if trimmed.starts_with('/') && !trimmed.starts_with("//") && !trimmed.contains('\\') {
+        let origin = site_origin(site);
+        let prefix = normalize_uri(&site.url_prefix);
+        let norm = normalize_request_path(trimmed);
+        let full_path = if prefix != "/"
+            && (norm == prefix
+                || norm
+                    .strip_prefix(prefix.as_str())
+                    .is_some_and(|rest| rest.starts_with('/')))
+        {
+            norm
+        } else {
+            prefix_site_url(&prefix, &norm)
+        };
+        let formatted = stoke_core::store::graph::apply_trailing_slash(&full_path, trailing_slash);
+        return Some(if origin.is_empty() {
+            formatted
+        } else {
+            format!("{origin}{formatted}")
+        });
     }
     None
 }

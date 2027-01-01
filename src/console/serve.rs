@@ -15,7 +15,7 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
-use crate::http::middleware::trailing_slash::wrap_public_router;
+use crate::http::middleware::trailing_slash::wrap_public_router_with_config;
 use crate::state::AppState;
 
 /// Serve the application.
@@ -117,7 +117,7 @@ impl ServeCommand {
         app.boot().await?;
         let state_inject = app.resolve::<AppState>().await;
         let state: Arc<AppState> = Arc::new((*state_inject).clone());
-        let router = wrap_public_router(app.clone().into_router(), state);
+        let router = wrap_public_router_with_config(app.clone().into_router(), state, app.config());
 
         let tcp_listener = TcpListener::bind((host.as_str(), port))
             .await
@@ -132,6 +132,9 @@ impl ServeCommand {
             "Server running at `http://{address}`. Press Ctrl+C to stop."
         ));
 
+        // `tap_io` wraps `LimitedListener` in Axum's `TapIo`, which provides the blanket
+        // `Connected<IncomingStream<'_, TapIo<L, _>>> for SocketAddr` impl required by
+        // `into_make_service_with_connect_info::<SocketAddr>()`.
         let listener = LimitedListener::new(tcp_listener, max_connections).tap_io(|_| {});
         let (stopping_tx, stopping_rx) = tokio::sync::oneshot::channel::<()>();
 

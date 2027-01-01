@@ -2524,3 +2524,63 @@ sites:
     assert_eq!(font.header("cache-control"), Some("public, max-age=604800"));
     assert!(font.header("content-encoding").is_none());
 }
+
+#[tokio::test]
+async fn content_api_blocks_secondary_site_global_inheriting_private_flag() {
+    let dir = TempDir::new().expect("temp dir");
+    let root = dir.path();
+
+    write_fixture(
+        root,
+        "config/stoke.yaml",
+        r#"
+sites:
+  - handle: el
+    name: Greek
+    locale: el
+    url_prefix: /
+    url: https://example.com
+    default: true
+  - handle: en
+    name: English
+    locale: en
+    url_prefix: /en
+    url: https://example.com
+    fallback_site: el
+"#,
+    );
+    write_fixture(
+        root,
+        "content/globals/el/integrations.yaml",
+        "title: Integrations\nprivate: true\napi_secret: super-secret-key\nlabel: Ενσωματώσεις\n",
+    );
+    write_fixture(
+        root,
+        "content/globals/en/integrations.yaml",
+        "title: Integrations\nlabel: Integrations\n",
+    );
+
+    let app = app::app::configure_with_root(root)
+        .for_testing(root)
+        .with_envs([
+            ("APP_ENV", "testing"),
+            ("APP_KEY", "base64:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="),
+            ("DB_CONNECTION", "sqlite"),
+            ("DATABASE_URL", "sqlite::memory:"),
+            ("SESSION_DRIVER", "cookie"),
+            ("CACHE_STORE", "memory"),
+            ("BROADCAST_CONNECTION", "discard"),
+        ])
+        .create();
+
+    let el_resp = app.get("/api/v1/content/globals/integrations?site=el").await;
+    el_resp.assert_not_found();
+
+    let en_resp = app.get("/api/v1/content/globals/integrations?site=en").await;
+    en_resp.assert_not_found();
+    assert!(
+        !en_resp.text().contains("super-secret-key"),
+        "secondary-site global must not leak secrets from private fallback global: {}",
+        en_resp.text()
+    );
+}

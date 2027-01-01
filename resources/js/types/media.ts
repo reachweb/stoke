@@ -45,6 +45,7 @@ export interface AssetItemDto {
     height?: number | null;
     dimensions?: string | null;
     alt?: string | null;
+    altBySite?: Record<string, string> | null;
     caption?: string | null;
     credit?: string | null;
     missingAlt: boolean;

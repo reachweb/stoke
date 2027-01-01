@@ -453,6 +453,10 @@ fn proposal_has_non_alt_patch(payload: &Value) -> bool {
         .or_else(|| payload.get("alt_by_site"))
         .and_then(Value::as_object)
         .is_some_and(|m| !m.is_empty());
+    let has_site = payload
+        .get("site")
+        .and_then(Value::as_str)
+        .is_some_and(|s| !s.trim().is_empty());
     let has_caption = payload
         .get("caption")
         .and_then(Value::as_str)
@@ -478,6 +482,7 @@ fn proposal_has_non_alt_patch(payload: &Value) -> bool {
         .and_then(Value::as_bool)
         .unwrap_or(false);
     has_alt_by_site
+        || has_site
         || has_caption
         || has_credit
         || has_focal_point
@@ -488,6 +493,7 @@ fn proposal_has_non_alt_patch(payload: &Value) -> bool {
 
 fn prevalidate_alt_text_input(
     proposal: &AiProposal,
+    config: &stoke_core::config::StokeConfig,
     override_alt: Option<String>,
     override_caption: Option<String>,
 ) -> Result<ValidatedAltTextProposal, Response> {
@@ -581,17 +587,34 @@ fn prevalidate_alt_text_input(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_owned);
+    if let Some(ref site_handle) = site
+        && (site_handle.len() > 64
+            || !site_handle
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+            || config.site(site_handle).is_none())
+    {
+        return Err(json_no_store_strict(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            json!({
+                "ok": false,
+                "error": "invalid_site",
+                "message": format!("Unknown or invalid site handle '{site_handle}'."),
+            }),
+        ));
+    }
     let payload_has_alt_by_site = payload
         .get("altBySite")
         .or_else(|| payload.get("alt_by_site"))
         .and_then(Value::as_object)
         .is_some_and(|m| !m.is_empty());
-    let alt_by_site = if let Some(obj) = payload
+    let mut alt_by_site = if let Some(obj) = payload
         .get("altBySite")
         .or_else(|| payload.get("alt_by_site"))
         .and_then(Value::as_object)
     {
         let mut map = indexmap::IndexMap::with_capacity(obj.len());
+        let mut seen_sites = HashSet::with_capacity(obj.len());
         for (k, v) in obj {
             let trimmed_k = k.trim();
             if trimmed_k.is_empty()
@@ -606,6 +629,26 @@ fn prevalidate_alt_text_input(
                         "ok": false,
                         "error": "invalid_alt",
                         "message": format!("Invalid site handle '{k}' in localized alt map."),
+                    }),
+                ));
+            }
+            if config.site(trimmed_k).is_none() {
+                return Err(json_no_store_strict(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    json!({
+                        "ok": false,
+                        "error": "invalid_alt",
+                        "message": format!("Unknown site handle '{trimmed_k}' in localized alt map."),
+                    }),
+                ));
+            }
+            if !seen_sites.insert(trimmed_k.to_owned()) {
+                return Err(json_no_store_strict(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    json!({
+                        "ok": false,
+                        "error": "invalid_alt",
+                        "message": format!("Duplicate site handle '{trimmed_k}' in localized alt map."),
                     }),
                 ));
             }
@@ -640,11 +683,17 @@ fn prevalidate_alt_text_input(
         None
     };
 
-    // When a proposal carries `altBySite`, keep the localized map intact unless the reviewer
-    // supplied a distinct non-empty plain override (the UI echoes fallback `proposedAlt` when
-    // approving caption/credit or localized-alt proposals).
+    // When a proposal carries `altBySite`, leave the localized map intact if the reviewer left
+    // the single-line input blank; if the reviewer typed a non-empty override, honor it cleanly
+    // instead of silently discarding their edit.
     let effective_override_alt = if payload_has_alt_by_site {
-        None
+        match override_alt {
+            Some(ref s) if !s.trim().is_empty() => {
+                alt_by_site = None;
+                override_alt
+            }
+            _ => None,
+        }
     } else {
         override_alt
     };
@@ -770,22 +819,15 @@ async fn apply_validated_alt_text(
             patch = patch.with_alt_for_site(site_handle, site_alt_opt, default_site_handle);
         }
     } else if let Some(alt_opt) = validated.alt {
-        let existing_is_localized = state
-            .media_service
-            .get_meta(&validated.norm_path)
-            .await
-            .ok()
-            .flatten()
-            .and_then(|m| m.alt_by_site().cloned())
-            .is_some();
-        if existing_is_localized {
-            // Preserve sibling languages when approving a single-language alt on a localized sidecar.
-            let target_site = default_site_handle
-                .clone()
-                .unwrap_or_else(|| "default".to_owned());
-            patch = patch.with_alt_for_site(target_site, alt_opt, default_site_handle);
-        } else {
-            patch.alt = Some(alt_opt.map(stoke_media::LocalizedText::Single));
+        match alt_opt {
+            Some(text) => {
+                // Atomically preserve sibling languages under `MediaService::write_lock`.
+                patch = patch.with_alt_preserving_localized(Some(text), default_site_handle);
+            }
+            None => {
+                // Explicit clear_alt without `site` clears the entire alt field.
+                patch.alt = Some(None);
+            }
         }
     }
     patch.caption = validated.caption;
@@ -862,6 +904,8 @@ pub(crate) async fn load_pending_ai_proposals(
             source: Option<String>,
             has_proposed_alt: bool,
             proposed_alt: String,
+            proposed_alt_by_site: Option<indexmap::IndexMap<String, String>>,
+            proposed_site: Option<String>,
             proposed_caption: Option<String>,
             proposed_credit: Option<String>,
             proposed_focal_point: Option<[f32; 2]>,
@@ -895,6 +939,29 @@ pub(crate) async fn load_pending_ai_proposals(
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                     .map(str::to_owned);
+                let proposed_site = payload
+                    .get("site")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned);
+                let proposed_alt_by_site = payload
+                    .get("altBySite")
+                    .or_else(|| payload.get("alt_by_site"))
+                    .and_then(Value::as_object)
+                    .map(|obj| {
+                        let mut map = indexmap::IndexMap::with_capacity(obj.len());
+                        for (k, v) in obj {
+                            let tk = k.trim();
+                            if !tk.is_empty()
+                                && let Some(s) = v.as_str().map(str::trim).filter(|s| !s.is_empty())
+                            {
+                                map.insert(tk.to_owned(), s.to_owned());
+                            }
+                        }
+                        map
+                    })
+                    .filter(|m| !m.is_empty());
                 let proposed_caption = payload
                     .get("caption")
                     .and_then(Value::as_str)
@@ -937,7 +1004,7 @@ pub(crate) async fn load_pending_ai_proposals(
                 let has_proposed_alt = proposed_alt_opt.is_some();
                 let proposed_alt = match proposed_alt_opt {
                     Some(alt) => alt,
-                    None if clear_alt => String::new(),
+                    None if clear_alt || proposed_alt_by_site.is_some() => String::new(),
                     None => meta
                         .as_ref()
                         .and_then(|m| m.alt_text().map(str::to_owned))
@@ -960,6 +1027,8 @@ pub(crate) async fn load_pending_ai_proposals(
                     source,
                     has_proposed_alt,
                     proposed_alt,
+                    proposed_alt_by_site,
+                    proposed_site,
                     proposed_caption,
                     proposed_credit,
                     proposed_focal_point,
@@ -1029,6 +1098,8 @@ pub(crate) async fn load_pending_ai_proposals(
                 source: item.source,
                 has_proposed_alt: item.has_proposed_alt,
                 proposed_alt: item.proposed_alt,
+                proposed_alt_by_site: item.proposed_alt_by_site,
+                proposed_site: item.proposed_site,
                 proposed_caption: item.proposed_caption,
                 proposed_credit: item.proposed_credit,
                 proposed_focal_point: item.proposed_focal_point,
@@ -1309,7 +1380,12 @@ pub async fn approve_proposal(
     // Pre-validate BOTH `alt_text` and `seo_metadata` inputs and target existence BEFORE claiming
     // the SQL row so bad input or missing files never transition the row to `approved`.
     let prevalidated_alt = if proposal.kind == "alt_text" {
-        let validated = match prevalidate_alt_text_input(&proposal, body.alt, body.caption) {
+        let validated = match prevalidate_alt_text_input(
+            &proposal,
+            &graph_snapshot.config,
+            body.alt,
+            body.caption,
+        ) {
             Ok(v) => v,
             Err(resp) => return Ok(resp),
         };
@@ -1848,7 +1924,9 @@ pub async fn approve_all_proposals(
             continue;
         }
         let override_alt = payload.overrides.get(&prop_id.to_string()).cloned();
-        let Ok(validated) = prevalidate_alt_text_input(&prop, override_alt, None) else {
+        let active_cfg = state.content_store.config();
+        let Ok(validated) = prevalidate_alt_text_input(&prop, &active_cfg, override_alt, None)
+        else {
             failed_count += 1;
             continue;
         };

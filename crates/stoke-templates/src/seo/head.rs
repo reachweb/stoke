@@ -1273,10 +1273,18 @@ fn extract_author_from_value(
             }
         }
         let name = get_string_attr(val, "name").or_else(|| get_string_attr(val, "title"))?;
+        let ts = graph.map_or(stoke_core::config::TrailingSlashMode::Never, |g| {
+            g.config.trailing_slash
+        });
         let url = get_string_attr(val, "url")
-            .and_then(|u| validate_safe_page_or_http_url(site, &u))
+            .and_then(|u| validate_safe_page_or_http_url(site, &u, ts))
             .or_else(|| {
-                get_string_attr(val, "uri").and_then(|u| validate_safe_page_or_http_url(site, &u))
+                get_string_attr(val, "local_uri")
+                    .map(|u| join_site_page_url_with_mode(site, &u, ts))
+            })
+            .or_else(|| {
+                get_string_attr(val, "uri")
+                    .and_then(|u| validate_safe_page_or_http_url(site, &u, ts))
             });
         return Some(AuthorInfo { name, url });
     }
@@ -1303,11 +1311,14 @@ fn extract_author_from_field_value(
                     FieldValue::String(s) => non_empty_trimmed(Some(s.as_str())).map(str::to_owned),
                     _ => None,
                 })?;
+            let ts = graph.map_or(stoke_core::config::TrailingSlashMode::Never, |g| {
+                g.config.trailing_slash
+            });
             let url = map
                 .get("url")
                 .or_else(|| map.get("uri"))
                 .and_then(|v| match v {
-                    FieldValue::String(s) => validate_safe_page_or_http_url(site, s),
+                    FieldValue::String(s) => validate_safe_page_or_http_url(site, s, ts),
                     _ => None,
                 });
             Some(AuthorInfo { name, url })
@@ -1363,17 +1374,66 @@ fn parse_extra_json_ld_nodes(
             format!("seo_head() 'json_ld' could not be serialized to JSON: {err}"),
         )
     })?;
-    let strip_context = |mut obj: serde_json::Map<String, serde_json::Value>| -> serde_json::Value {
+    let push_object_nodes = |mut obj: serde_json::Map<String, serde_json::Value>,
+                             out: &mut Vec<serde_json::Value>|
+     -> Result<(), Error> {
         obj.remove("@context");
-        serde_json::Value::Object(obj)
-    };
-    match json {
-        serde_json::Value::Object(map) => Ok(vec![strip_context(map)]),
-        serde_json::Value::Array(items) => {
-            let mut nodes = Vec::with_capacity(items.len());
+        if obj.is_empty() {
+            return Err(Error::new(
+                minijinja::ErrorKind::InvalidOperation,
+                "seo_head() 'json_ld' object must not be empty",
+            ));
+        }
+        // Flatten standard `{ "@context": "...", "@graph": [ ... ] }` wrappers directly into `@graph`.
+        if obj.len() == 1 && obj.contains_key("@graph") {
+            let graph_val = obj.remove("@graph");
+            let Some(serde_json::Value::Array(items)) = graph_val else {
+                return Err(Error::new(
+                    minijinja::ErrorKind::InvalidOperation,
+                    "seo_head() 'json_ld' '@graph' must be an array of JSON-LD objects",
+                ));
+            };
+            if items.is_empty() {
+                return Err(Error::new(
+                    minijinja::ErrorKind::InvalidOperation,
+                    "seo_head() 'json_ld' '@graph' must contain at least one object",
+                ));
+            }
             for item in items {
                 match item {
-                    serde_json::Value::Object(map) => nodes.push(strip_context(map)),
+                    serde_json::Value::Object(mut inner) => {
+                        inner.remove("@context");
+                        if inner.is_empty() {
+                            return Err(Error::new(
+                                minijinja::ErrorKind::InvalidOperation,
+                                "every element in seo_head() 'json_ld' '@graph' must be a non-empty object",
+                            ));
+                        }
+                        out.push(serde_json::Value::Object(inner));
+                    }
+                    _ => {
+                        return Err(Error::new(
+                            minijinja::ErrorKind::InvalidOperation,
+                            "every element in seo_head() 'json_ld' '@graph' must be an object/map",
+                        ));
+                    }
+                }
+            }
+            return Ok(());
+        }
+        out.push(serde_json::Value::Object(obj));
+        Ok(())
+    };
+    let mut nodes = Vec::new();
+    match json {
+        serde_json::Value::Object(map) => {
+            push_object_nodes(map, &mut nodes)?;
+            Ok(nodes)
+        }
+        serde_json::Value::Array(items) => {
+            for item in items {
+                match item {
+                    serde_json::Value::Object(map) => push_object_nodes(map, &mut nodes)?,
                     _ => {
                         return Err(Error::new(
                             minijinja::ErrorKind::InvalidOperation,

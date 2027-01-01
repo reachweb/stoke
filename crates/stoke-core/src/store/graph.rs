@@ -734,7 +734,11 @@ impl ContentGraph {
     /// least one nested `localizable: true` field.
     #[must_use]
     pub fn field_has_nested_localizable(&self, field: &FieldDefinition) -> bool {
-        field.has_nested_localizable(&self.fieldsets, &self.blocks)
+        field.has_nested_localizable_with_resolved(
+            &self.fieldsets,
+            &self.blocks,
+            Some(&self.resolved_blueprints),
+        )
     }
 
     /// Returns `true` when `field` is directly `localizable: true` OR contains nested
@@ -747,7 +751,9 @@ impl ContentGraph {
     /// Strips non-localizable overrides from `val` for a localized entry save.
     ///
     /// Returns `None` when the field has no localizable overrides left and should be omitted from
-    /// the localized entry's frontmatter.
+    /// the localized entry's frontmatter. Undeclared keys inside partially-localizable containers
+    /// are preserved so downstream `unknown_field` validation rejects typos rather than silently
+    /// discarding user edits.
     #[must_use]
     pub fn strip_non_localizable_override(
         &self,
@@ -763,23 +769,31 @@ impl ContentGraph {
         val: &FieldValue,
         depth: usize,
     ) -> Option<FieldValue> {
-        if field.localizable || field.handle == "slug" {
+        if field.localizable || (depth == 0 && field.handle == "slug") {
             return Some(val.clone());
         }
-        if depth >= 8 || !self.field_has_nested_localizable(field) {
+        if depth >= MAX_NESTING_DEPTH || !self.field_has_nested_localizable(field) {
             return None;
         }
 
         match (field.field_type, val) {
             (FieldType::Group, FieldValue::Map(map)) => {
                 let children = field.resolve_group_children(&self.fieldsets, &self.blocks);
+                let child_map: HashMap<&str, &FieldDefinition> = children
+                    .iter()
+                    .map(|c| (c.handle.as_str(), c))
+                    .collect();
                 let mut out = IndexMap::new();
-                for child in &children {
-                    if let Some(child_val) = map.get(&child.handle)
-                        && let Some(kept) =
+                for (k, child_val) in map {
+                    if let Some(child) = child_map.get(k.as_str()) {
+                        if let Some(kept) =
                             self.strip_non_localizable_override_inner(child, child_val, depth + 1)
-                    {
-                        out.insert(child.handle.clone(), kept);
+                        {
+                            out.insert(k.clone(), kept);
+                        }
+                    } else {
+                        // Preserve undeclared keys so `unknown_field` validation rejects typos.
+                        out.insert(k.clone(), child_val.clone());
                     }
                 }
                 if out.is_empty() {
@@ -799,7 +813,9 @@ impl ContentGraph {
                     kept_blocks.push(crate::schema::ReplicatorBlock {
                         id: block.id.clone(),
                         block_type: block.block_type.clone(),
-                        enabled: block.enabled,
+                        // `enabled` is non-localizable (always taken from origin at runtime);
+                        // normalize to `true` so local `enabled: false` isn't silently stored.
+                        enabled: true,
                         values: stripped_values,
                     });
                 }
@@ -815,8 +831,8 @@ impl ContentGraph {
                     if let crate::schema::AesopNode::Set {
                         id,
                         block_type,
-                        enabled,
                         values,
+                        ..
                     } = node
                         && let Some(stripped_values) =
                             self.strip_block_non_localizable(block_type, values, depth + 1)
@@ -824,7 +840,7 @@ impl ContentGraph {
                         kept_nodes.push(crate::schema::AesopNode::Set {
                             id: id.clone(),
                             block_type: block_type.clone(),
-                            enabled: *enabled,
+                            enabled: true,
                             values: stripped_values,
                         });
                     }
@@ -845,15 +861,24 @@ impl ContentGraph {
         values: &IndexMap<String, FieldValue>,
         depth: usize,
     ) -> Option<IndexMap<String, FieldValue>> {
-        let block_bp = self.blocks.get(block_type)?;
+        let Some(block_bp) = self.blocks.get(block_type) else {
+            return (!values.is_empty()).then(|| values.clone());
+        };
         let resolved = self.resolved_fields_for_blueprint(block_bp)?;
+        let field_map: HashMap<&str, &FieldDefinition> = resolved
+            .iter()
+            .map(|rf| (rf.field.handle.as_str(), &rf.field))
+            .collect();
         let mut out = IndexMap::new();
-        for rf in resolved.iter() {
-            if let Some(child_val) = values.get(&rf.field.handle)
-                && let Some(kept) =
-                    self.strip_non_localizable_override_inner(&rf.field, child_val, depth)
-            {
-                out.insert(rf.field.handle.clone(), kept);
+        for (k, child_val) in values {
+            if let Some(def) = field_map.get(k.as_str()) {
+                if let Some(kept) = self.strip_non_localizable_override_inner(def, child_val, depth)
+                {
+                    out.insert(k.clone(), kept);
+                }
+            } else {
+                // Preserve undeclared keys so `unknown_field` validation rejects typos.
+                out.insert(k.clone(), child_val.clone());
             }
         }
         if out.is_empty() { None } else { Some(out) }
@@ -890,6 +915,15 @@ impl ContentGraph {
         entry: &Entry,
         field: &FieldDefinition,
     ) -> FieldValue {
+        self.resolve_partially_localizable_field_with_options(entry, field, false)
+    }
+
+    fn resolve_partially_localizable_field_with_options(
+        &self,
+        entry: &Entry,
+        field: &FieldDefinition,
+        preserve_unknown_locals: bool,
+    ) -> FieldValue {
         let chain = self.collect_lineage_chain(entry);
         let Some((&root, local_chain)) = chain.split_last() else {
             return field.default.clone().unwrap_or(FieldValue::Null);
@@ -899,8 +933,14 @@ impl ContentGraph {
             .iter()
             .map(|e| e.data.get(&field.handle))
             .collect();
-        self.merge_partially_localizable_value(field, root_val, &local_vals, 0)
-            .unwrap_or_else(|| field.default.clone().unwrap_or(FieldValue::Null))
+        self.merge_partially_localizable_value(
+            field,
+            root_val,
+            &local_vals,
+            0,
+            preserve_unknown_locals,
+        )
+        .unwrap_or_else(|| field.default.clone().unwrap_or(FieldValue::Null))
     }
 
     fn merge_partially_localizable_value(
@@ -909,6 +949,7 @@ impl ContentGraph {
         root_val: Option<&FieldValue>,
         local_vals: &[Option<&FieldValue>],
         depth: usize,
+        preserve_unknown_locals: bool,
     ) -> Option<FieldValue> {
         if field.localizable {
             if let Some(val) = local_vals.iter().flatten().next() {
@@ -916,7 +957,7 @@ impl ContentGraph {
             }
             return root_val.cloned().or_else(|| field.default.clone());
         }
-        if depth >= 8 || !self.field_has_nested_localizable(field) {
+        if depth >= MAX_NESTING_DEPTH || !self.field_has_nested_localizable(field) {
             return root_val.cloned().or_else(|| field.default.clone());
         }
 
@@ -939,6 +980,7 @@ impl ContentGraph {
                 }
 
                 let children = field.resolve_group_children(&self.fieldsets, &self.blocks);
+                let declared: HashSet<&str> = children.iter().map(|c| c.handle.as_str()).collect();
                 let mut merged = IndexMap::new();
                 for child in &children {
                     let child_root = root_map.and_then(|m| m.get(&child.handle));
@@ -951,6 +993,7 @@ impl ContentGraph {
                         child_root,
                         &child_locals,
                         depth + 1,
+                        preserve_unknown_locals,
                     ) {
                         merged.insert(child.handle.clone(), v);
                     }
@@ -959,6 +1002,17 @@ impl ContentGraph {
                 if let Some(rmap) = root_map {
                     for (k, v) in rmap {
                         if !merged.contains_key(k) {
+                            merged.insert(k.clone(), v.clone());
+                        }
+                    }
+                }
+                // During validation, preserve undeclared local keys on the leaf entry so
+                // `unknown_field` validation rejects typos inside partially-localizable groups.
+                if preserve_unknown_locals
+                    && let Some(Some(leaf_map)) = local_maps.first()
+                {
+                    for (k, v) in *leaf_map {
+                        if !declared.contains(k.as_str()) && !merged.contains_key(k) {
                             merged.insert(k.clone(), v.clone());
                         }
                     }
@@ -999,6 +1053,7 @@ impl ContentGraph {
                         &root_block.values,
                         &matching_local_blocks,
                         depth + 1,
+                        preserve_unknown_locals,
                     );
                     merged_blocks.push(crate::schema::ReplicatorBlock {
                         id: root_block.id.clone(),
@@ -1056,6 +1111,7 @@ impl ContentGraph {
                                 root_values,
                                 &matching_local_blocks,
                                 depth + 1,
+                                preserve_unknown_locals,
                             );
                             merged_nodes.push(crate::schema::AesopNode::Set {
                                 id: root_id.clone(),
@@ -1079,6 +1135,7 @@ impl ContentGraph {
         root_values: &IndexMap<String, FieldValue>,
         local_block_values: &[Option<&IndexMap<String, FieldValue>>],
         depth: usize,
+        preserve_unknown_locals: bool,
     ) -> IndexMap<String, FieldValue> {
         let Some(block_bp) = self.blocks.get(block_type) else {
             return root_values.clone();
@@ -1087,6 +1144,7 @@ impl ContentGraph {
             return root_values.clone();
         };
 
+        let declared: HashSet<&str> = resolved.iter().map(|rf| rf.field.handle.as_str()).collect();
         let mut merged = IndexMap::with_capacity(root_values.len().max(resolved.len()));
         for rf in resolved.iter() {
             let child_root = root_values.get(&rf.field.handle);
@@ -1099,6 +1157,7 @@ impl ContentGraph {
                 child_root,
                 &child_locals,
                 depth,
+                preserve_unknown_locals,
             ) {
                 merged.insert(rf.field.handle.clone(), v);
             }
@@ -1108,15 +1167,24 @@ impl ContentGraph {
                 merged.insert(k.clone(), v.clone());
             }
         }
+        if preserve_unknown_locals
+            && let Some(Some(leaf_map)) = local_block_values.first()
+        {
+            for (k, v) in *leaf_map {
+                if !declared.contains(k.as_str()) && !merged.contains_key(k) {
+                    merged.insert(k.clone(), v.clone());
+                }
+            }
+        }
         merged
     }
 
     /// Returns deeply merged global field data for `(site, handle)` across
     /// [`Self::global_fallback_chain`], or `None` when no site in the chain defines `handle`.
     ///
-    /// Nested `FieldValue::Map` (`group`) values are recursively merged so secondary-site globals
-    /// inherit untouched sibling keys from fallback sites consistently across validation,
-    /// templates, Control Panel editing, and the Content API.
+    /// Uses Blueprint field metadata (when registered) so `FieldType::Group` maps deep-merge
+    /// sibling keys while atomic map fields such as `FieldType::Link` (and `localizable: true`
+    /// groups) replace cleanly without leaking stale fallback keys.
     #[must_use]
     pub fn merged_global_data(
         &self,
@@ -1124,12 +1192,18 @@ impl ContentGraph {
         handle: &str,
     ) -> Option<IndexMap<String, FieldValue>> {
         let chain = self.global_fallback_chain(site);
+        let bp_fields = self.resolved_global_field_defs(handle);
         let mut merged = IndexMap::new();
         let mut found = false;
         for candidate_site in chain.iter().rev() {
             if let Some(g) = self.globals.get(&(candidate_site.clone(), handle.to_owned())) {
                 found = true;
-                merge_global_field_maps(&mut merged, &g.data);
+                self.merge_global_field_maps_with_schema(
+                    &mut merged,
+                    &g.data,
+                    bp_fields.as_deref(),
+                    0,
+                );
             }
         }
         found.then_some(merged)
@@ -1154,9 +1228,9 @@ impl ContentGraph {
     /// Builds an effective merged global data map for `global` by layering inherited values from
     /// [`ContentGraph::global_fallback_chain`] beneath `global.data`.
     ///
-    /// For nested `group` maps present on both a fallback global and `global.data`, child keys are
-    /// merged so secondary sites can override individual localizable group fields without repeating
-    /// inherited required sibling fields.
+    /// Uses Blueprint field metadata so non-localizable `FieldType::Group` maps merge sibling keys
+    /// while atomic map fields such as `FieldType::Link` (and `localizable: true` groups) replace
+    /// cleanly without leaking incompatible keys from fallback sites.
     #[must_use]
     pub fn build_effective_global_data(
         &self,
@@ -1167,17 +1241,85 @@ impl ContentGraph {
             return global.data.clone();
         }
 
+        let bp_fields = self
+            .blueprint_for_global(global)
+            .and_then(|bp| self.resolved_fields_for_blueprint(bp))
+            .map(|rfs| rfs.iter().map(|rf| rf.field.clone()).collect::<Vec<_>>());
         let mut merged: IndexMap<String, FieldValue> = IndexMap::new();
         for fallback_site in chain[1..].iter().rev() {
             if let Some(fallback_global) = self
                 .globals
                 .get(&(fallback_site.clone(), global.handle.clone()))
             {
-                merge_global_field_maps(&mut merged, &fallback_global.data);
+                self.merge_global_field_maps_with_schema(
+                    &mut merged,
+                    &fallback_global.data,
+                    bp_fields.as_deref(),
+                    0,
+                );
             }
         }
-        merge_global_field_maps(&mut merged, &global.data);
+        self.merge_global_field_maps_with_schema(
+            &mut merged,
+            &global.data,
+            bp_fields.as_deref(),
+            0,
+        );
         merged
+    }
+
+    fn resolved_global_field_defs(&self, handle: &str) -> Option<Vec<FieldDefinition>> {
+        let bp_key = format!("globals/{handle}");
+        let bp = self
+            .blueprints
+            .get(&bp_key)
+            .or_else(|| {
+                self.globals
+                    .iter()
+                    .find(|((_, h), _)| h == handle)
+                    .and_then(|(_, g)| self.blueprint_for_global(g))
+            })?;
+        self.resolved_fields_for_blueprint(bp)
+            .map(|rfs| rfs.iter().map(|rf| rf.field.clone()).collect())
+    }
+
+    fn merge_global_field_maps_with_schema(
+        &self,
+        base: &mut IndexMap<String, FieldValue>,
+        overlay: &IndexMap<String, FieldValue>,
+        fields: Option<&[FieldDefinition]>,
+        depth: usize,
+    ) {
+        for (key, val) in overlay {
+            let field_def = fields.and_then(|fs| fs.iter().find(|f| f.handle == *key));
+            let should_merge_group = depth < MAX_NESTING_DEPTH
+                && match (base.get(key), val, field_def) {
+                    (Some(FieldValue::Map(_)), FieldValue::Map(_), Some(def)) => {
+                        def.field_type == FieldType::Group && !def.localizable
+                    }
+                    (Some(FieldValue::Map(base_map)), FieldValue::Map(overlay_map), None) => {
+                        // Zero-blueprint fallback: never merge `Link`-like `{ kind: ... }` maps.
+                        !base_map.contains_key("kind") && !overlay_map.contains_key("kind")
+                    }
+                    _ => false,
+                };
+
+            if should_merge_group
+                && let (Some(FieldValue::Map(base_map)), FieldValue::Map(overlay_map)) =
+                    (base.get_mut(key), val)
+            {
+                let child_defs =
+                    field_def.map(|def| def.resolve_group_children(&self.fieldsets, &self.blocks));
+                self.merge_global_field_maps_with_schema(
+                    base_map,
+                    overlay_map,
+                    child_defs.as_deref(),
+                    depth + 1,
+                );
+            } else {
+                base.insert(key.clone(), val.clone());
+            }
+        }
     }
 
     /// Walks `SiteConfig.fallback_site` starting at `site` with cycle protection.
@@ -2289,7 +2431,7 @@ impl ContentGraph {
                         self.validate_nested_localizable_overrides(
                             entry,
                             root.data.get(&rf.field.handle),
-                            direct_origin_id,
+                            &root.id,
                             &file,
                             &rf.field,
                             val,
@@ -2329,7 +2471,7 @@ impl ContentGraph {
         &self,
         entry: &Entry,
         root_val: Option<&FieldValue>,
-        direct_origin_id: &str,
+        root_origin_id: &str,
         file: &str,
         field: &FieldDefinition,
         local_val: &FieldValue,
@@ -2337,7 +2479,7 @@ impl ContentGraph {
         depth: usize,
         issues: &mut Vec<ValidationDiagnostic>,
     ) {
-        if depth >= 8 {
+        if depth >= MAX_NESTING_DEPTH {
             return;
         }
         match (field.field_type, local_val) {
@@ -2355,7 +2497,7 @@ impl ContentGraph {
                             self.validate_nested_localizable_overrides(
                                 entry,
                                 root_map.and_then(|m| m.get(&child.handle)),
-                                direct_origin_id,
+                                root_origin_id,
                                 file,
                                 &child,
                                 cv,
@@ -2375,7 +2517,7 @@ impl ContentGraph {
                                 actual: summarize_field_value(cv),
                                 message: format!(
                                     "Localized entry '{}' sets non-localizable nested field '{}' locally; it is ignored at runtime in favor of origin '{}'.",
-                                    entry.id, child_path, direct_origin_id
+                                    entry.id, child_path, root_origin_id
                                 ),
                                 fix_hint: format!(
                                     "Remove '{}' from localized entry '{}' or mark it localizable: true in the blueprint.",
@@ -2391,6 +2533,7 @@ impl ContentGraph {
                     Some(FieldValue::Replicator(b)) => b.as_slice(),
                     _ => &[],
                 };
+                let mut seen_ids: HashSet<(&str, &str)> = HashSet::new();
                 for (idx, lb) in local_blocks.iter().enumerate() {
                     let matched_root = root_blocks
                         .iter()
@@ -2405,20 +2548,59 @@ impl ContentGraph {
                             rule: "orphaned_block_localization".to_owned(),
                             expected: format!(
                                 "Block id matching an origin block in '{}'",
-                                direct_origin_id
+                                root_origin_id
                             ),
                             actual: format!("id={} (type={})", lb.id, lb.block_type),
                             message: format!(
                                 "Localized entry '{}' contains block '{}' (type '{}') that does not exist on origin '{}'; it is ignored at runtime.",
-                                entry.id, lb.id, lb.block_type, direct_origin_id
+                                entry.id, lb.id, lb.block_type, root_origin_id
                             ),
                             fix_hint: format!(
                                 "Match block ids with origin '{}', remove the orphaned block, or mark '{}' localizable: true to manage blocks independently per site.",
-                                direct_origin_id, field.handle
+                                root_origin_id, field.handle
                             ),
                         });
                         continue;
                     };
+                    if !seen_ids.insert((lb.id.as_str(), lb.block_type.as_str())) {
+                        issues.push(ValidationDiagnostic {
+                            severity: DiagnosticSeverity::Warning,
+                            category: DiagnosticCategory::Lineage,
+                            file: file.to_owned(),
+                            field_path: Some(block_path.clone()),
+                            rule: "duplicate_block_localization".to_owned(),
+                            expected: format!("Unique localized override per origin block id '{}'", lb.id),
+                            actual: format!("duplicate id={} (type={})", lb.id, lb.block_type),
+                            message: format!(
+                                "Localized entry '{}' declares duplicate override for block '{}' (type '{}'); only the first entry is applied at runtime.",
+                                entry.id, lb.id, lb.block_type
+                            ),
+                            fix_hint: format!(
+                                "Remove the duplicate block '{}' entry from '{}'.",
+                                lb.id, field_path
+                            ),
+                        });
+                        continue;
+                    }
+                    if lb.enabled != rb.enabled {
+                        issues.push(ValidationDiagnostic {
+                            severity: DiagnosticSeverity::Warning,
+                            category: DiagnosticCategory::Lineage,
+                            file: file.to_owned(),
+                            field_path: Some(format!("{block_path}.enabled")),
+                            rule: "non_localizable_override".to_owned(),
+                            expected: format!("enabled={} (inherited from origin '{}')", rb.enabled, root_origin_id),
+                            actual: format!("enabled={}", lb.enabled),
+                            message: format!(
+                                "Localized entry '{}' overrides block '{}.enabled' locally; block visibility is inherited from origin '{}'.",
+                                entry.id, block_path, root_origin_id
+                            ),
+                            fix_hint: format!(
+                                "Remove 'enabled' from localized block '{}' or mark '{}' localizable: true.",
+                                lb.id, field.handle
+                            ),
+                        });
+                    }
                     if let Some(block_bp) = self.blocks.get(&lb.block_type)
                         && let Some(resolved) = self.resolved_fields_for_blueprint(block_bp)
                     {
@@ -2431,7 +2613,7 @@ impl ContentGraph {
                                     self.validate_nested_localizable_overrides(
                                         entry,
                                         rb.values.get(&rf.field.handle),
-                                        direct_origin_id,
+                                        root_origin_id,
                                         file,
                                         &rf.field,
                                         bv,
@@ -2451,7 +2633,7 @@ impl ContentGraph {
                                         actual: summarize_field_value(bv),
                                         message: format!(
                                             "Localized entry '{}' sets non-localizable block field '{}' locally; it is ignored at runtime in favor of origin '{}'.",
-                                            entry.id, bv_path, direct_origin_id
+                                            entry.id, bv_path, root_origin_id
                                         ),
                                         fix_hint: format!(
                                             "Remove '{}' from localized entry '{}' or mark it localizable: true in blocks/{}.yaml.",
@@ -2469,27 +2651,48 @@ impl ContentGraph {
                     Some(FieldValue::Aesop(n)) => n.as_slice(),
                     _ => &[],
                 };
+                let mut seen_ids: HashSet<(&str, &str)> = HashSet::new();
                 for (idx, ln) in local_nodes.iter().enumerate() {
+                    let block_path = format!("{field_path}[{idx}]");
                     let AesopNode::Set {
                         id,
                         block_type,
+                        enabled,
                         values,
-                        ..
                     } = ln
                     else {
+                        issues.push(ValidationDiagnostic {
+                            severity: DiagnosticSeverity::Warning,
+                            category: DiagnosticCategory::Lineage,
+                            file: file.to_owned(),
+                            field_path: Some(block_path),
+                            rule: "non_localizable_override".to_owned(),
+                            expected: format!(
+                                "Omitted on localized entry (prose nodes are inherited from origin '{}')",
+                                root_origin_id
+                            ),
+                            actual: "prose".to_owned(),
+                            message: format!(
+                                "Localized entry '{}' contains a local Aesop prose node in non-localizable field '{}'; it is ignored at runtime in favor of origin '{}'.",
+                                entry.id, field.handle, root_origin_id
+                            ),
+                            fix_hint: format!(
+                                "Remove local prose nodes from '{}' or mark '{}' localizable: true in the blueprint.",
+                                entry.id, field.handle
+                            ),
+                        });
                         continue;
                     };
                     let matched_root = root_nodes.iter().find_map(|rn| match rn {
                         AesopNode::Set {
                             id: r_id,
                             block_type: r_bt,
+                            enabled: r_enabled,
                             values: r_vals,
-                            ..
-                        } if r_id == id && r_bt == block_type => Some(r_vals),
+                        } if r_id == id && r_bt == block_type => Some((*r_enabled, r_vals)),
                         _ => None,
                     });
-                    let block_path = format!("{field_path}[{idx}]");
-                    let Some(rb_values) = matched_root else {
+                    let Some((r_enabled, rb_values)) = matched_root else {
                         issues.push(ValidationDiagnostic {
                             severity: DiagnosticSeverity::Warning,
                             category: DiagnosticCategory::Lineage,
@@ -2498,20 +2701,58 @@ impl ContentGraph {
                             rule: "orphaned_block_localization".to_owned(),
                             expected: format!(
                                 "Block id matching an origin block in '{}'",
-                                direct_origin_id
+                                root_origin_id
                             ),
                             actual: format!("id={id} (type={block_type})"),
                             message: format!(
                                 "Localized entry '{}' contains block '{}' (type '{}') that does not exist on origin '{}'; it is ignored at runtime.",
-                                entry.id, id, block_type, direct_origin_id
+                                entry.id, id, block_type, root_origin_id
                             ),
                             fix_hint: format!(
                                 "Match block ids with origin '{}', remove the orphaned block, or mark '{}' localizable: true to manage blocks independently per site.",
-                                direct_origin_id, field.handle
+                                root_origin_id, field.handle
                             ),
                         });
                         continue;
                     };
+                    if !seen_ids.insert((id.as_str(), block_type.as_str())) {
+                        issues.push(ValidationDiagnostic {
+                            severity: DiagnosticSeverity::Warning,
+                            category: DiagnosticCategory::Lineage,
+                            file: file.to_owned(),
+                            field_path: Some(block_path.clone()),
+                            rule: "duplicate_block_localization".to_owned(),
+                            expected: format!("Unique localized override per origin block id '{id}'"),
+                            actual: format!("duplicate id={id} (type={block_type})"),
+                            message: format!(
+                                "Localized entry '{}' declares duplicate override for block '{id}' (type '{block_type}'); only the first entry is applied at runtime.",
+                                entry.id
+                            ),
+                            fix_hint: format!(
+                                "Remove the duplicate block '{id}' entry from '{field_path}'."
+                            ),
+                        });
+                        continue;
+                    }
+                    if *enabled != r_enabled {
+                        issues.push(ValidationDiagnostic {
+                            severity: DiagnosticSeverity::Warning,
+                            category: DiagnosticCategory::Lineage,
+                            file: file.to_owned(),
+                            field_path: Some(format!("{block_path}.enabled")),
+                            rule: "non_localizable_override".to_owned(),
+                            expected: format!("enabled={r_enabled} (inherited from origin '{root_origin_id}')"),
+                            actual: format!("enabled={enabled}"),
+                            message: format!(
+                                "Localized entry '{}' overrides block '{block_path}.enabled' locally; block visibility is inherited from origin '{root_origin_id}'.",
+                                entry.id
+                            ),
+                            fix_hint: format!(
+                                "Remove 'enabled' from localized block '{id}' or mark '{}' localizable: true.",
+                                field.handle
+                            ),
+                        });
+                    }
                     if let Some(block_bp) = self.blocks.get(block_type)
                         && let Some(resolved) = self.resolved_fields_for_blueprint(block_bp)
                     {
@@ -2524,7 +2765,7 @@ impl ContentGraph {
                                     self.validate_nested_localizable_overrides(
                                         entry,
                                         rb_values.get(&rf.field.handle),
-                                        direct_origin_id,
+                                        root_origin_id,
                                         file,
                                         &rf.field,
                                         bv,
@@ -2544,7 +2785,7 @@ impl ContentGraph {
                                         actual: summarize_field_value(bv),
                                         message: format!(
                                             "Localized entry '{}' sets non-localizable block field '{}' locally; it is ignored at runtime in favor of origin '{}'.",
-                                            entry.id, bv_path, direct_origin_id
+                                            entry.id, bv_path, root_origin_id
                                         ),
                                         fix_hint: format!(
                                             "Remove '{}' from localized entry '{}' or mark it localizable: true in blocks/{}.yaml.",
@@ -2630,7 +2871,13 @@ impl ContentGraph {
                     .unwrap_or_else(|| FieldValue::String(entry.slug.clone()));
                 merged.insert("slug".to_owned(), slug_val);
             } else if !rf.field.localizable {
-                let resolved_val = self.resolve_entry_field(entry, &rf.field.handle);
+                let resolved_val = if entry.origin_id.is_some()
+                    && self.field_has_nested_localizable(&rf.field)
+                {
+                    self.resolve_partially_localizable_field_with_options(entry, &rf.field, true)
+                } else {
+                    self.resolve_entry_field(entry, &rf.field.handle)
+                };
                 if !matches!(resolved_val, FieldValue::Null) {
                     merged.insert(rf.field.handle.clone(), resolved_val);
                 }
@@ -3225,89 +3472,107 @@ fn read_sorted_dir_names(dir: &Path) -> Result<Option<Vec<String>>, StoreError> 
 // Route Normalization, Asset Sidecar, & Field Extraction Helpers
 // =============================================================================
 
-/// Merges `overlay` onto `base`, recursively merging nested `FieldValue::Map` objects so
-/// secondary-site global sets can override individual group keys while inheriting sibling keys.
-fn merge_global_field_maps(
-    base: &mut IndexMap<String, FieldValue>,
-    overlay: &IndexMap<String, FieldValue>,
-) {
-    for (key, val) in overlay {
-        match (base.get_mut(key), val) {
-            (Some(FieldValue::Map(base_map)), FieldValue::Map(overlay_map)) => {
-                merge_global_field_maps(base_map, overlay_map);
-            }
-            _ => {
-                base.insert(key.clone(), val.clone());
-            }
-        }
+/// Returns `true` when `ext` (without leading `.`) is a recognized static/downloadable file
+/// extension rather than a dotted page slug segment (e.g. `v1.2.0` -> `0`, `dr.smith` -> `smith`).
+fn is_known_static_file_extension(ext: &str) -> bool {
+    if crate::media::infer_mime_from_ext(ext).is_some() {
+        return true;
     }
+    matches!(
+        ext.to_ascii_lowercase().as_str(),
+        "rss"
+            | "atom"
+            | "map"
+            | "webmanifest"
+            | "wasm"
+            | "gz"
+            | "br"
+            | "tar"
+            | "tgz"
+            | "yaml"
+            | "yml"
+            | "toml"
+            | "tsv"
+            | "ics"
+            | "vcf"
+            | "doc"
+            | "docx"
+            | "xls"
+            | "xlsx"
+            | "ppt"
+            | "pptx"
+            | "rtf"
+            | "epub"
+            | "cjs"
+            | "eot"
+            | "srt"
+    )
 }
 
-/// Applies [`crate::config::TrailingSlashMode`] to a normalized URI path.
+/// Applies [`crate::config::TrailingSlashMode`] to a normalized URI path (preserving any `?query`
+/// or `#fragment` suffix).
 ///
-/// Root `"/"` always stays `"/"`, and file paths whose final segment carries a file extension
-/// (e.g. `"/sitemap.xml"`, `"/404.html"`, `"/assets/file.pdf"`) never gain a trailing slash.
+/// Root `"/"` always stays `"/"`, and file paths whose final segment carries a known file
+/// extension (e.g. `"/sitemap.xml"`, `"/404.html"`, `"/assets/file.pdf"`) never gain a trailing
+/// slash, while dotted page slugs (e.g. `"/releases/v1.2.0"`) follow the configured policy.
 #[must_use]
 pub fn apply_trailing_slash(path: &str, mode: crate::config::TrailingSlashMode) -> String {
-    let normalized = normalize_uri(path);
+    let split_idx = path.find(['?', '#']).unwrap_or(path.len());
+    let (raw_path, suffix) = path.split_at(split_idx);
+    let normalized = normalize_uri(raw_path);
     if mode == crate::config::TrailingSlashMode::Never || normalized == "/" {
-        return normalized;
+        return if suffix.is_empty() {
+            normalized
+        } else {
+            format!("{normalized}{suffix}")
+        };
     }
     let last_segment = normalized.rsplit('/').next().unwrap_or("");
     if last_segment
         .rsplit_once('.')
-        .is_some_and(|(stem, ext)| !stem.is_empty() && !ext.is_empty())
+        .is_some_and(|(stem, ext)| !stem.is_empty() && is_known_static_file_extension(ext))
     {
-        return normalized;
+        return if suffix.is_empty() {
+            normalized
+        } else {
+            format!("{normalized}{suffix}")
+        };
     }
-    format!("{normalized}/")
+    if suffix.is_empty() {
+        format!("{normalized}/")
+    } else {
+        format!("{normalized}/{suffix}")
+    }
 }
 
-/// Prepends a site's `url_prefix` (e.g. `"/en"`) to a site-local URI (e.g. `"/"` or `"/support"`).
-///
-/// Idempotent: if `local_uri` already starts with the normalized `url_prefix` segment boundary,
-/// returns the normalized path without double-prefixing.
+/// Prepends a site's normalized `url_prefix` (e.g. `"/en"`) to a site-local URI (e.g. `"/"` or
+/// `"/support"`, or `"/en/lessons"` -> `"/en/en/lessons"`).
 #[must_use]
 pub fn prefix_site_url_path(url_prefix: &str, local_uri: &str) -> String {
     let normalized = normalize_uri(local_uri);
-    let prefix = url_prefix.trim().trim_end_matches('/');
-    if prefix.is_empty() || prefix == "/" {
+    let prefix = normalize_uri(url_prefix);
+    if prefix == "/" {
         return normalized;
     }
-    let prefix_with_slash = if prefix.starts_with('/') {
-        prefix.to_owned()
-    } else {
-        format!("/{prefix}")
-    };
     if normalized == "/" {
-        prefix_with_slash
-    } else if normalized == prefix_with_slash
-        || normalized
-            .strip_prefix(prefix_with_slash.as_str())
-            .is_some_and(|rest| rest.starts_with('/'))
-    {
-        normalized
+        prefix
     } else {
-        format!("{prefix_with_slash}{normalized}")
+        format!("{prefix}{normalized}")
     }
 }
 
-/// Strips a site's `url_prefix` from a public URI path, returning the normalized site-local URI.
+/// Strips a site's normalized `url_prefix` from a public URI path, returning the normalized
+/// site-local URI.
 #[must_use]
 pub fn strip_site_url_prefix(url_prefix: &str, path: &str) -> String {
     let normalized = normalize_uri(path);
-    let prefix = url_prefix.trim().trim_end_matches('/');
-    if prefix.is_empty() || prefix == "/" {
+    let prefix = normalize_uri(url_prefix);
+    if prefix == "/" {
         return normalized;
     }
-    let prefix_with_slash = if prefix.starts_with('/') {
-        prefix.to_owned()
-    } else {
-        format!("/{prefix}")
-    };
-    if normalized == prefix_with_slash {
+    if normalized == prefix {
         "/".to_owned()
-    } else if let Some(rest) = normalized.strip_prefix(prefix_with_slash.as_str())
+    } else if let Some(rest) = normalized.strip_prefix(prefix.as_str())
         && rest.starts_with('/')
     {
         rest.to_owned()

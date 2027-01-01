@@ -484,7 +484,13 @@ pub async fn show_global(
         );
     };
 
-    if is_global_private(global, &graph) {
+    // Fail closed if ANY global set in the fallback chain is marked private (e.g. default site
+    // sets `private: true` / `public: false` and a secondary site overrides a benign label).
+    let any_chain_private = fallback_chain
+        .iter()
+        .filter_map(|candidate_site| graph.globals.get(&(candidate_site.clone(), handle.clone())))
+        .any(|g| is_global_private(g, &graph));
+    if any_chain_private {
         return api_error_response(
             StatusCode::NOT_FOUND,
             "global_not_found",
@@ -495,6 +501,13 @@ pub async fn show_global(
     let mut effective_global = (**global).clone();
     if let Some(merged_data) = graph.merged_global_data(&site, &handle) {
         effective_global.data = merged_data;
+    }
+    if is_global_private(&effective_global, &graph) {
+        return api_error_response(
+            StatusCode::NOT_FOUND,
+            "global_not_found",
+            format!("Global set '{handle}' was not found."),
+        );
     }
     let values = augment_global_values(&effective_global, &graph, now);
 

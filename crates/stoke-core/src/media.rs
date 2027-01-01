@@ -93,14 +93,14 @@ impl LocalizedText {
         }
     }
 
-    /// Returns `true` if any value (single or localized) matches `needle` case-insensitively.
+    /// Returns `true` if any value (single or localized) matches `needle` case-insensitively
+    /// (supporting Unicode case folding for non-ASCII locales such as Greek/Cyrillic).
     #[must_use]
     pub fn contains_ascii_case_insensitive(&self, needle_lower: &str) -> bool {
+        let needle = needle_lower.to_lowercase();
         match self {
-            Self::Single(s) => s.to_ascii_lowercase().contains(needle_lower),
-            Self::Localized(map) => map
-                .values()
-                .any(|v| v.to_ascii_lowercase().contains(needle_lower)),
+            Self::Single(s) => s.to_lowercase().contains(&needle),
+            Self::Localized(map) => map.values().any(|v| v.to_lowercase().contains(&needle)),
         }
     }
 
@@ -124,31 +124,41 @@ impl LocalizedText {
 
     /// Updates or removes a single `site` entry in place.
     ///
-    /// If `current` is `Some(Single(prev))` and `site` differs from `default_site`, promotes
-    /// `prev` into a [`Self::Localized`] map under `default_site` (or `"default"`) so the existing
-    /// language's text is never lost. Returns `None` when the resulting value is empty.
+    /// - If `current` is `Some(Single(_))` and `site` matches `default_site` (or `"default"`),
+    ///   keeps the [`Self::Single`] representation so single-language sidecars stay zero-byte diff.
+    /// - If `current` is `Some(Single(prev))` and `site` differs from `default_site`, promotes
+    ///   `prev` into a [`Self::Localized`] map under `default_site` (or `"default"`) so the
+    ///   existing language's text is never lost.
+    /// - Ignores empty/whitespace `site` keys and returns `None` when the resulting value is empty.
     pub fn apply_site_update(
         current: Option<Self>,
         site: &str,
         value: Option<String>,
         default_site: Option<&str>,
     ) -> Option<Self> {
+        let trimmed_site = site.trim();
+        if trimmed_site.is_empty() {
+            return current;
+        }
         let cleaned = value.and_then(|v| {
             let trimmed = v.trim();
             (!trimmed.is_empty()).then(|| trimmed.to_owned())
         });
+        let existing_key = default_site
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("default");
 
         let mut map = match current {
             None => IndexMap::new(),
             Some(Self::Localized(m)) => m,
             Some(Self::Single(prev)) => {
+                if trimmed_site == existing_key {
+                    return cleaned.map(Self::Single);
+                }
                 let mut m = IndexMap::new();
                 let trimmed_prev = prev.trim();
                 if !trimmed_prev.is_empty() {
-                    let existing_key = default_site
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .unwrap_or("default");
                     m.insert(existing_key.to_owned(), trimmed_prev.to_owned());
                 }
                 m
@@ -157,10 +167,10 @@ impl LocalizedText {
 
         match cleaned {
             Some(text) => {
-                map.insert(site.to_owned(), text);
+                map.insert(trimmed_site.to_owned(), text);
             }
             None => {
-                map.shift_remove(site);
+                map.shift_remove(trimmed_site);
             }
         }
 
@@ -168,6 +178,32 @@ impl LocalizedText {
             None
         } else {
             Some(Self::Localized(map))
+        }
+    }
+
+    /// Updates plain `alt` text without clobbering sibling languages:
+    /// - When `current` is already [`Self::Localized`], updates only `default_site` (or `"default"`)
+    ///   and preserves all other site entries.
+    /// - Otherwise sets or clears [`Self::Single`], preserving zero-byte Git diffs on single-site
+    ///   sidecars.
+    pub fn apply_preserving_localized(
+        current: Option<Self>,
+        value: Option<String>,
+        default_site: Option<&str>,
+    ) -> Option<Self> {
+        let cleaned = value.and_then(|v| {
+            let trimmed = v.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_owned())
+        });
+        match current {
+            Some(Self::Localized(map)) => {
+                let target_site = default_site
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("default");
+                Self::apply_site_update(Some(Self::Localized(map)), target_site, cleaned, default_site)
+            }
+            None | Some(Self::Single(_)) => cleaned.map(Self::Single),
         }
     }
 }
@@ -321,7 +357,7 @@ mod tests {
 
         // Promoting single -> localized preserves existing default site text
         let promoted = LocalizedText::apply_site_update(
-            single.alt,
+            single.alt.clone(),
             "en",
             Some("English sunrise".to_owned()),
             Some("el"),
@@ -329,5 +365,27 @@ mod tests {
         .unwrap();
         assert_eq!(promoted.resolve_exact("el"), Some("Sunrise over harbor"));
         assert_eq!(promoted.resolve_exact("en"), Some("English sunrise"));
+
+        // Updating default site on Single keeps Single representation (zero-byte Git diff)
+        let kept_single = LocalizedText::apply_site_update(
+            single.alt.clone(),
+            "el",
+            Some("Sunrise over harbor".to_owned()),
+            Some("el"),
+        );
+        assert_eq!(kept_single, single.alt);
+
+        // `apply_preserving_localized` updates only default site when localized, preserving siblings
+        let preserved = LocalizedText::apply_preserving_localized(
+            Some(promoted),
+            Some("Updated Greek".to_owned()),
+            Some("el"),
+        )
+        .unwrap();
+        assert_eq!(preserved.resolve_exact("el"), Some("Updated Greek"));
+        assert_eq!(preserved.resolve_exact("en"), Some("English sunrise"));
+
+        // Unicode case-insensitive search matches Greek uppercase/lowercase
+        assert!(multi.alt.as_ref().unwrap().contains_ascii_case_insensitive("ανατολή"));
     }
 }

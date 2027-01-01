@@ -3194,6 +3194,7 @@ pub async fn update_meta(
 
     if let Some(raw_map) = payload.alt_by_site {
         let mut clean_map = indexmap::IndexMap::with_capacity(raw_map.len());
+        let mut seen_sites = std::collections::HashSet::with_capacity(raw_map.len());
         for (site_k, raw_v) in raw_map {
             let trimmed_k = site_k.trim();
             if trimmed_k.is_empty()
@@ -3206,6 +3207,26 @@ pub async fn update_meta(
                     &[FieldError::new(
                         "altBySite",
                         format!("Invalid site key '{site_k}'."),
+                    )],
+                    None,
+                )
+                .into());
+            }
+            if config.site(trimmed_k).is_none() {
+                return Err(to_invalid_input(
+                    &[FieldError::new(
+                        "altBySite",
+                        format!("Unknown site handle '{trimmed_k}'."),
+                    )],
+                    None,
+                )
+                .into());
+            }
+            if !seen_sites.insert(trimmed_k.to_owned()) {
+                return Err(to_invalid_input(
+                    &[FieldError::new(
+                        "altBySite",
+                        format!("Duplicate site handle '{trimmed_k}' in localized alt map."),
                     )],
                     None,
                 )
@@ -3241,32 +3262,19 @@ pub async fn update_meta(
             )
             .into());
         }
-        let existing_is_localized = state
-            .media_service
-            .get_meta(clean_path)
-            .await
-            .ok()
-            .flatten()
-            .and_then(|m| m.alt_by_site().cloned())
-            .is_some();
         if let Some(site_handle) = target_site {
             patch = patch.with_alt_for_site(
                 site_handle,
                 (!trimmed.is_empty()).then(|| trimmed.to_owned()),
                 default_site_handle,
             );
-        } else if existing_is_localized {
-            // Preserve sibling languages when CP edits a localized sidecar without specifying `site`.
-            let fallback_site = default_site_handle
-                .clone()
-                .unwrap_or_else(|| "default".to_owned());
-            patch = patch.with_alt_for_site(
-                fallback_site,
+        } else {
+            // Atomically preserve sibling languages under `MediaService::write_lock` when the
+            // existing sidecar already stores a localized map (no pre-lock TOCTOU race).
+            patch = patch.with_alt_preserving_localized(
                 (!trimmed.is_empty()).then(|| trimmed.to_owned()),
                 default_site_handle,
             );
-        } else {
-            patch = patch.with_alt((!trimmed.is_empty()).then(|| trimmed.to_owned()));
         }
     }
 

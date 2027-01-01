@@ -829,7 +829,9 @@ impl<'a> Augmenter<'a> {
         site: &str,
     ) -> AugmentedValue {
         if let Some(term) = self.resolve_related_term(slug_or_id, allowed_taxonomies, site) {
-            AugmentedValue::Term(Box::new((*term).clone()))
+            let mut hydrated = (*term).clone();
+            hydrated.uri = Some(self.graph.public_term_uri_for_site(site, &term));
+            AugmentedValue::Term(Box::new(hydrated))
         } else {
             AugmentedValue::String(slug_or_id.to_owned())
         }
