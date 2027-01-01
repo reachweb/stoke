@@ -29,6 +29,7 @@ use stoke_templates::{
 use subtle::ConstantTimeEq;
 use tokio::sync::OnceCell;
 
+use crate::compat::cloud::{MediaStorageTarget, ResolvedStorageTopology};
 use crate::compat::storage::{LaravelStorageDisk, LocalFsDisk, StokeDisk, into_media_disk};
 use crate::http::handlers::media::MediaTransformState;
 use crate::http::middleware::html_cache::StaticHtmlCache;
@@ -1611,6 +1612,8 @@ pub struct AppState {
     search_index: Arc<OnceCell<Arc<SqliteFts5Search>>>,
     /// Validated trusted proxy / forwarded-header settings resolved from `.env` + environment.
     trusted_proxies: Arc<TrustedProxySettings>,
+    /// Unified boot-time storage topology (`LaravelCloudDisk`, `S3Disk`, or `LocalFsDisk`).
+    pub storage_topology: Arc<ResolvedStorageTopology>,
 }
 
 /// Lightweight on-disk metadata fingerprint used to cache BLAKE3 ETags for local media files
@@ -1685,6 +1688,8 @@ pub struct AppStateOptions {
     /// Validated `.env`-backed trusted proxy configuration (`STOKE_TRUSTED_PROXIES` /
     /// `STOKE_TRUSTED_FORWARDED_HEADERS`) shared with outer HTTP layers.
     pub trusted_proxies: TrustedProxySettings,
+    /// Optional resolved storage topology computed during `StokeCoreProvider::config`.
+    pub storage_topology: Option<ResolvedStorageTopology>,
 }
 
 impl AppStateOptions {
@@ -1706,6 +1711,13 @@ impl AppStateOptions {
     #[must_use]
     pub fn with_trusted_proxies(mut self, settings: TrustedProxySettings) -> Self {
         self.trusted_proxies = settings;
+        self
+    }
+
+    /// Sets the unified boot-time storage topology (`LaravelCloudDisk` / `S3Disk` / `LocalFsDisk`).
+    #[must_use]
+    pub fn with_storage_topology(mut self, topology: ResolvedStorageTopology) -> Self {
+        self.storage_topology = Some(topology);
         self
     }
 }
@@ -1783,32 +1795,41 @@ impl AppState {
 
         let cache_dir = root_dir.join(&config.storage.image_cache_dir);
         let storage_fallback_context = Arc::new(OnceLock::new());
-        let active_disk_settings = config.storage.disks.get(&config.storage.default_disk);
-        let stoke_disk: Arc<dyn StokeDisk> =
-            if let Some(local_root_rel) = config.storage.active_local_asset_root() {
-                let asset_root = if Path::new(local_root_rel).is_absolute() {
-                    PathBuf::from(local_root_rel)
+        let storage_topology = Arc::new(
+            options
+                .storage_topology
+                .unwrap_or_else(|| ResolvedStorageTopology::from_stoke_config_only(&config)),
+        );
+        let active_media_disk_name = storage_topology.media.disk_name().to_owned();
+        let stoke_disk: Arc<dyn StokeDisk> = match &storage_topology.media {
+            MediaStorageTarget::Local {
+                root_rel,
+                url_prefix,
+                ..
+            } => {
+                let asset_root = if Path::new(root_rel).is_absolute() {
+                    PathBuf::from(root_rel)
                 } else {
-                    root_dir.join(local_root_rel)
+                    root_dir.join(root_rel)
                 };
-                let url_prefix = active_disk_settings
-                    .and_then(|d| d.url.clone())
-                    .unwrap_or_else(|| "/assets".to_owned());
-                Arc::new(LocalFsDisk::new(&asset_root).with_url_prefix(url_prefix))
-            } else {
-                // Non-local disks (e.g. `driver: s3`) resolve lazily through Laravel's configured
-                // storage manager (`LaravelStorageDisk` -> `StokeDiskMediaAdapter`), with a fallback
-                // `Context` cell populated at boot for spawned MCP tasks.
+                Arc::new(LocalFsDisk::new(&asset_root).with_url_prefix(url_prefix.clone()))
+            }
+            MediaStorageTarget::Remote { disk_name, .. } => {
+                // Non-local disks (`LaravelCloudDisk` or `S3Disk`) resolve lazily through
+                // Laravel's configured storage manager (`LaravelStorageDisk` ->
+                // `StokeDiskMediaAdapter`), with a fallback `Context` cell populated at boot
+                // for spawned MCP / background tasks.
                 Arc::new(LaravelStorageDisk::with_fallback_context(
-                    &config.storage.default_disk,
+                    disk_name.clone(),
                     Arc::clone(&storage_fallback_context),
                 ))
-            };
+            }
+        };
 
         let disk = into_media_disk(stoke_disk);
         let media_service = Arc::new(
             MediaService::new(
-                config.storage.default_disk.clone(),
+                active_media_disk_name,
                 Arc::clone(&disk),
                 config.media.clone(),
             )
@@ -1819,35 +1840,19 @@ impl AppState {
             cache_dir,
             config.media.clone(),
         ));
-        let is_public_disk = config
-            .storage
-            .disks
-            .get(&config.storage.default_disk)
-            .is_none_or(|d| d.visibility.eq_ignore_ascii_case("public"));
         let media_transform_state = MediaTransformState::with_public_visibility(
             Arc::clone(&image_transformer),
             signing_key.as_ref(),
-            is_public_disk,
+            storage_topology.media_is_public,
         );
 
-        let raw_url_prefix = config
-            .storage
-            .active_local_public_url_prefix()
-            .or_else(|| {
-                config
-                    .storage
-                    .disks
-                    .get(&config.storage.default_disk)
-                    .and_then(|d| d.url.clone())
-            })
-            .unwrap_or_else(|| "/assets".to_owned());
         let media_resolver = Arc::new(
             SignedMediaUrlResolver::with_disk(
                 disk,
                 Arc::new(config.media.clone()),
                 Arc::clone(&signing_key),
             )
-            .with_raw_url_prefix(raw_url_prefix),
+            .with_raw_url_prefix(storage_topology.raw_url_prefix.clone()),
         );
         let template_config = TemplateEngineConfig::default()
             .with_media_resolver(Arc::clone(&media_resolver) as Arc<dyn MediaUrlResolver>)
@@ -1907,6 +1912,7 @@ impl AppState {
             storage_fallback_context,
             search_index,
             trusted_proxies,
+            storage_topology,
         })
     }
 
@@ -1916,22 +1922,26 @@ impl AppState {
         &self.trusted_proxies
     }
 
-    /// Returns `true` when the active default media disk uses a non-local storage driver (e.g. S3).
+    /// Returns `true` when the active default media disk uses a non-local storage driver
+    /// (Laravel Cloud Object Storage or S3).
     #[must_use]
     pub fn uses_remote_storage(&self) -> bool {
-        self.config
-            .storage
-            .disks
-            .get(&self.config.storage.default_disk)
-            .is_some_and(|disk| disk.driver != "local")
+        self.storage_topology.media_is_remote
+    }
+
+    /// Returns `true` when either media assets or private form uploads use remote object storage.
+    #[must_use]
+    pub fn uses_any_remote_storage(&self) -> bool {
+        self.storage_topology.media_is_remote || self.storage_topology.private_uploads_is_remote
     }
 
     /// Attaches a booted [`laravel::context::Context`] fallback for non-local storage adapters
-    /// (such as S3) invoked from spawned tasks that do not inherit task-local request context.
+    /// (such as Laravel Cloud R2 or S3) invoked from spawned tasks that do not inherit task-local
+    /// request context.
     ///
-    /// No-op on local disks so `AppState` never retains an unnecessary `Context` reference.
+    /// No-op on purely local workspaces so `AppState` never retains an unnecessary `Context` ref.
     pub fn attach_storage_context(&self, ctx: laravel::context::Context) {
-        if self.uses_remote_storage() {
+        if self.uses_any_remote_storage() {
             let _ = self.storage_fallback_context.set(ctx);
         }
     }

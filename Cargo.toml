@@ -44,8 +44,10 @@ laravel-rust = { version = "0.7.0", default-features = false, features = [
     "minijinja",
     "database-sqlite",
     "database-postgres",
+    "redis",
     "reverb",
     "s3",
+    "sqs",
 ] }
 lettre = { version = "0.11", default-features = false, features = ["smtp-transport", "pool", "hostname", "tokio1", "tokio1-rustls", "aws-lc-rs", "webpki-roots"] }
 minijinja = { version = "2.24", features = ["preserve_order", "json", "loader", "loop_controls", "urlencode", "fuel"] }
@@ -100,6 +102,10 @@ path = "src/main.rs"
 [[test]]
 name = "framework_smoke"
 path = "tests/integration/framework_smoke.rs"
+
+[[test]]
+name = "cloud_boot"
+path = "tests/integration/cloud_boot.rs"
 
 [[test]]
 name = "ai_foundation"

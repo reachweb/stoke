@@ -2,12 +2,10 @@ use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::str::FromStr as _;
 use std::sync::{Arc, OnceLock};
-use std::time::Duration;
 
 use laravel::Application;
 use laravel::config::app::Environment;
-use laravel::config::database::{ConnectionConfig as DbConnectionConfig, Source as DbSource};
-use laravel::config::filesystems::S3Disk;
+use laravel::config::database::Source as DbSource;
 use laravel::config::{Config, Env};
 use laravel::container::{Container, Registrar};
 use laravel::foundation::{ApplicationBuilder, ServiceProvider};
@@ -25,6 +23,10 @@ use stoke_templates::TemplateWatcher;
 
 use crate::compat::ai::{
     AiEnvBaseline, configure_laravel_ai_from_stoke, sanitize_unregistered_ai_defaults,
+};
+use crate::compat::cloud::{
+    ResolvedStorageTopology, ensure_postgres_connection_from_db_vars,
+    ensure_sqlite_connection_from_db_database, sync_stoke_disks_to_laravel_filesystems,
 };
 use crate::compat::mail::{configure_stoke_mail, register_stoke_mail_drivers};
 use crate::console::PruneRetentionConfig;
@@ -80,6 +82,7 @@ struct StokeCoreProvider {
     resolved_reverb_public_url: Arc<OnceLock<Option<String>>>,
     resolved_reverb_hardening_env: Arc<OnceLock<ReverbHardeningEnv>>,
     resolved_trusted_proxies: Arc<OnceLock<TrustedProxySettings>>,
+    resolved_storage_topology: Arc<OnceLock<ResolvedStorageTopology>>,
     resolved_prune_retention: Arc<OnceLock<PruneRetentionConfig>>,
     sqlite_parent_dir: Arc<OnceLock<PathBuf>>,
     content_watcher: OnceLock<ContentWatcher>,
@@ -88,214 +91,41 @@ struct StokeCoreProvider {
     ai_init_error: Arc<OnceLock<String>>,
 }
 
+struct StokeProviderSharedCells {
+    resolved_stoke_config: Arc<OnceLock<StokeConfig>>,
+    resolved_reverb_public_url: Arc<OnceLock<Option<String>>>,
+    resolved_reverb_hardening_env: Arc<OnceLock<ReverbHardeningEnv>>,
+    resolved_trusted_proxies: Arc<OnceLock<TrustedProxySettings>>,
+    resolved_storage_topology: Arc<OnceLock<ResolvedStorageTopology>>,
+    init_error: Arc<OnceLock<String>>,
+}
+
 impl StokeCoreProvider {
     fn new(
         root_dir: PathBuf,
         stoke_config: StokeConfig,
-        resolved_stoke_config: Arc<OnceLock<StokeConfig>>,
-        resolved_reverb_public_url: Arc<OnceLock<Option<String>>>,
-        resolved_reverb_hardening_env: Arc<OnceLock<ReverbHardeningEnv>>,
-        resolved_trusted_proxies: Arc<OnceLock<TrustedProxySettings>>,
-        init_error: Arc<OnceLock<String>>,
+        shared: StokeProviderSharedCells,
     ) -> Self {
         Self {
             root_dir,
             stoke_config,
-            resolved_stoke_config,
+            resolved_stoke_config: shared.resolved_stoke_config,
             resolved_config_env: Arc::new(OnceLock::new()),
             resolved_ai_env_baseline: Arc::new(OnceLock::new()),
             resolved_key: Arc::new(OnceLock::new()),
             resolved_mcp_env: Arc::new(OnceLock::new()),
             resolved_is_local_env: Arc::new(OnceLock::new()),
             resolved_asset_url: Arc::new(OnceLock::new()),
-            resolved_reverb_public_url,
-            resolved_reverb_hardening_env,
-            resolved_trusted_proxies,
+            resolved_reverb_public_url: shared.resolved_reverb_public_url,
+            resolved_reverb_hardening_env: shared.resolved_reverb_hardening_env,
+            resolved_trusted_proxies: shared.resolved_trusted_proxies,
+            resolved_storage_topology: shared.resolved_storage_topology,
             resolved_prune_retention: Arc::new(OnceLock::new()),
             sqlite_parent_dir: Arc::new(OnceLock::new()),
             content_watcher: OnceLock::new(),
             template_watcher: OnceLock::new(),
-            init_error,
+            init_error: shared.init_error,
             ai_init_error: Arc::new(OnceLock::new()),
-        }
-    }
-}
-
-fn is_private_in_memory_sqlite(source: &DbSource) -> bool {
-    match source {
-        DbSource::Sqlite(opts) => opts.in_memory && !opts.shared_cache,
-        DbSource::Url(raw) => {
-            let trimmed = raw.trim();
-            let lower = trimmed.to_ascii_lowercase();
-            let (base, query) = lower.split_once('?').unwrap_or((lower.as_str(), ""));
-            let query_pairs: Vec<&str> = query.split('&').map(str::trim).collect();
-            let is_memory = matches!(
-                base,
-                "sqlite::memory:" | "sqlite://:memory:" | "sqlite:file::memory:" | ":memory:"
-            ) || (base.starts_with("sqlite:") && query_pairs.contains(&"mode=memory"));
-            let shared_cache = query_pairs.contains(&"cache=shared");
-            is_memory && !shared_cache
-        }
-        _ => false,
-    }
-}
-
-fn clamp_private_in_memory_sqlite_pools(config: &mut Config) {
-    for conn in config.database.connections.values_mut() {
-        if is_private_in_memory_sqlite(&conn.source) && conn.max_connections > 1 {
-            conn.max_connections = 1;
-        }
-    }
-}
-
-/// Bridges Laravel-style `DB_CONNECTION=sqlite` + `DB_DATABASE=storage/stoke.sqlite` `.env`
-/// configuration into `laravel-rust`'s `Config::database` when `DATABASE_URL` is not explicitly set,
-/// and clamps `max_connections = 1` on private in-memory SQLite pools so concurrent checkouts
-/// never open a second empty database.
-fn ensure_sqlite_connection_from_db_database(
-    config: &mut Config,
-    env: &Env,
-    root_dir: &Path,
-) -> Option<PathBuf> {
-    clamp_private_in_memory_sqlite_pools(config);
-
-    if config.database.default != "sqlite" || config.database.connections.contains_key("sqlite") {
-        return None;
-    }
-
-    let db_database = env
-        .get::<String>("DB_DATABASE")
-        .map(|s| s.trim().to_owned())
-        .filter(|s| !s.is_empty())?;
-
-    if db_database == ":memory:" {
-        let mut conn = DbConnectionConfig::new("sqlite::memory:");
-        conn.max_connections = 1;
-        config.database.add_connection("sqlite", conn);
-        return None;
-    }
-
-    if db_database.starts_with("sqlite:") {
-        config
-            .database
-            .add_connection("sqlite", DbConnectionConfig::new(db_database));
-        clamp_private_in_memory_sqlite_pools(config);
-        return None;
-    }
-
-    let resolved = if Path::new(&db_database).is_absolute() {
-        PathBuf::from(&db_database)
-    } else {
-        root_dir.join(&db_database)
-    };
-    let parent_dir = resolved.parent().map(Path::to_path_buf);
-    let url = if db_database.contains('?') {
-        format!("sqlite://{}", resolved.display())
-    } else {
-        format!("sqlite://{}?mode=rwc", resolved.display())
-    };
-    config
-        .database
-        .add_connection("sqlite", DbConnectionConfig::new(url));
-    parent_dir
-}
-
-fn trim_non_empty(value: Option<&str>) -> Option<String> {
-    value
-        .map(str::trim)
-        .filter(|v| !v.is_empty())
-        .map(str::to_owned)
-}
-
-/// Registers any S3 disks declared in `config/stoke.yaml` into `laravel-rust`'s
-/// `Config::filesystems`, delegating ambient `AWS_*` defaults and credentials to
-/// [`S3Disk::from_env`] and overlaying per-disk settings (`bucket`, `region`, `prefix`,
-/// `endpoint`, `path_style`, `public_url`, `connect_timeout`, `timeout`,
-/// `server_side_encryption`, `kms_key_id`, `bucket_key_enabled`, `storage_class`).
-pub(crate) fn sync_stoke_disks_to_laravel_filesystems(
-    config: &mut Config,
-    env: &Env,
-    stoke_config: &StokeConfig,
-) {
-    let mut env_base = S3Disk::from_env(env);
-    env_base.region =
-        trim_non_empty(Some(&env_base.region)).unwrap_or_else(|| "us-east-1".to_owned());
-    env_base.prefix = env_base.prefix.trim().to_owned();
-    env_base.endpoint = trim_non_empty(env_base.endpoint.as_deref());
-    env_base.public_url = trim_non_empty(env_base.public_url.as_deref());
-    if let Some(creds) = env_base.credentials.as_mut() {
-        if creds.access_key.trim().is_empty() || creds.secret_key.trim().is_empty() {
-            env_base.credentials = None;
-        } else {
-            creds.session_token = trim_non_empty(creds.session_token.as_deref());
-        }
-    }
-
-    let env_connect_timeout_ms = env
-        .get::<u64>("AWS_CONNECT_TIMEOUT_MS")
-        .or_else(|| env.get::<u64>("STOKE_S3_CONNECT_TIMEOUT_MS"))
-        .filter(|&ms| ms > 0);
-    let env_timeout_ms = env
-        .get::<u64>("AWS_TIMEOUT_MS")
-        .or_else(|| env.get::<u64>("STOKE_S3_TIMEOUT_MS"))
-        .filter(|&ms| ms > 0);
-
-    for (disk_name, settings) in &stoke_config.storage.disks {
-        if settings.driver != "s3" {
-            continue;
-        }
-        let Some(bucket) = trim_non_empty(settings.bucket.as_deref()) else {
-            continue;
-        };
-
-        let mut s3 = env_base.clone();
-        s3.bucket = bucket;
-        if let Some(region) = trim_non_empty(settings.region.as_deref()) {
-            s3.region = region;
-        }
-        if let Some(prefix) = trim_non_empty(settings.prefix.as_deref()) {
-            s3 = s3.prefix(prefix);
-        }
-        if let Some(endpoint) = trim_non_empty(settings.endpoint.as_deref()) {
-            s3 = s3.endpoint(endpoint);
-        }
-        if settings.path_style {
-            s3 = s3.path_style();
-        }
-        if let Some(public_url) = trim_non_empty(settings.url.as_deref()) {
-            s3 = s3.public_url(public_url);
-        }
-
-        const MAX_S3_TIMEOUT_MS: u64 = 3_600_000;
-
-        if let Some(ms) = settings
-            .connect_timeout_ms
-            .or(env_connect_timeout_ms)
-            .filter(|&ms| ms > 0)
-        {
-            s3.connect_timeout = Some(Duration::from_millis(ms.min(MAX_S3_TIMEOUT_MS)).into());
-        }
-
-        if let Some(ms) = settings.timeout_ms.or(env_timeout_ms).filter(|&ms| ms > 0) {
-            s3.timeout = Some(Duration::from_millis(ms.min(MAX_S3_TIMEOUT_MS)).into());
-        }
-
-        if let Some(sse) = trim_non_empty(settings.server_side_encryption.as_deref()) {
-            s3.server_side_encryption = Some(sse);
-        }
-        if let Some(kms) = trim_non_empty(settings.kms_key_id.as_deref()) {
-            s3.kms_key_id = Some(kms);
-        }
-        if settings.bucket_key_enabled {
-            s3.bucket_key_enabled = true;
-        }
-        if let Some(storage_class) = trim_non_empty(settings.storage_class.as_deref()) {
-            s3.storage_class = Some(storage_class);
-        }
-
-        config.filesystems.add_disk(disk_name.clone(), s3);
-        if disk_name == &stoke_config.storage.default_disk {
-            config.filesystems.default = disk_name.clone();
         }
     }
 }
@@ -325,6 +155,9 @@ impl ServiceProvider for StokeCoreProvider {
             ensure_sqlite_connection_from_db_database(config, env, &self.root_dir)
         {
             let _ = self.sqlite_parent_dir.set(parent_dir);
+        }
+        if let Err(err) = ensure_postgres_connection_from_db_vars(config, env) {
+            let _ = self.init_error.set(err);
         }
         // Offline keyless commands (e.g. `stoke build --static`, `stoke skills:sync`) use
         // `#[command(isolated)]` cache locks. When `.env` sets `CACHE_STORE=database` on a fresh
@@ -373,6 +206,16 @@ impl ServiceProvider for StokeCoreProvider {
                     let _ = self.resolved_config_env.set(Arc::new(map));
                 }
                 sync_stoke_disks_to_laravel_filesystems(config, env, &resolved_cfg);
+                match ResolvedStorageTopology::resolve(config, env, &resolved_cfg) {
+                    Ok(topology) => {
+                        let _ = self.resolved_storage_topology.set(topology);
+                    }
+                    Err(err) => {
+                        let _ = self
+                            .init_error
+                            .set(format!("invalid Stoke storage configuration: {err}"));
+                    }
+                }
                 match configure_laravel_ai_from_stoke(config, env, &resolved_cfg) {
                     Ok(baseline) => {
                         let _ = self.resolved_ai_env_baseline.set(baseline);
@@ -555,14 +398,18 @@ impl ServiceProvider for StokeCoreProvider {
                 .get()
                 .cloned()
                 .unwrap_or_default();
+            let mut app_state_options = AppStateOptions::default()
+                .with_vite_hmr(allow_vite_hmr)
+                .with_asset_url(asset_url)
+                .with_trusted_proxies(trusted_proxies);
+            if let Some(topology) = self.resolved_storage_topology.get().cloned() {
+                app_state_options = app_state_options.with_storage_topology(topology);
+            }
             match AppState::try_from_config_with_options(
                 self.root_dir.clone(),
                 active_stoke_config,
                 signing_key,
-                AppStateOptions::default()
-                    .with_vite_hmr(allow_vite_hmr)
-                    .with_asset_url(asset_url)
-                    .with_trusted_proxies(trusted_proxies),
+                app_state_options,
             ) {
                 Ok(state) => {
                     if let Some(env_snapshot) = self.resolved_config_env.get().cloned() {
@@ -625,17 +472,23 @@ impl ServiceProvider for StokeCoreProvider {
             .into());
         }
         if let Ok(state) = app.resolve::<AppState>().await {
+            if state.uses_any_remote_storage()
+                && let Some(ctx) = laravel::context::Context::current()
+            {
+                state.attach_storage_context(ctx);
+            }
+
             let _html_cache_task = spawn_store_invalidation_listener(
                 Arc::clone(&state.html_cache),
                 &state.content_store,
             );
 
-            if let Err(err) = state.search_index().await {
-                tracing::warn!(error = %err, "failed to pre-warm Control Panel FTS5 search index at boot");
-            }
-
             let is_serve = crate::console::is_serve_invocation(std::env::args_os());
             if is_serve {
+                if let Err(err) = state.search_index().await {
+                    tracing::warn!(error = %err, "failed to pre-warm Control Panel FTS5 search index at boot");
+                }
+
                 warn_if_operational_tables_missing().await;
 
                 match ContentWatcher::start(Arc::clone(&state.content_store)) {
@@ -843,6 +696,9 @@ pub fn configure_with_root(root_dir: impl Into<PathBuf>) -> ApplicationBuilder {
     let reverb_env_for_middleware = Arc::clone(&resolved_reverb_hardening_env);
     let resolved_trusted_proxies: Arc<OnceLock<TrustedProxySettings>> = Arc::new(OnceLock::new());
     let trusted_proxies_for_middleware = Arc::clone(&resolved_trusted_proxies);
+    let resolved_storage_topology: Arc<OnceLock<ResolvedStorageTopology>> =
+        Arc::new(OnceLock::new());
+    let storage_topology_for_headers = Arc::clone(&resolved_storage_topology);
     let provider_init_error: Arc<OnceLock<String>> = Arc::new(OnceLock::new());
     let init_error_for_middleware = Arc::clone(&provider_init_error);
     let fallback_stoke_for_hosts = stoke_config.clone();
@@ -868,11 +724,14 @@ pub fn configure_with_root(root_dir: impl Into<PathBuf>) -> ApplicationBuilder {
             providers.add(StokeCoreProvider::new(
                 root_dir,
                 stoke_config,
-                resolved_stoke_config,
-                resolved_reverb_public_url,
-                resolved_reverb_hardening_env,
-                resolved_trusted_proxies,
-                provider_init_error,
+                StokeProviderSharedCells {
+                    resolved_stoke_config,
+                    resolved_reverb_public_url,
+                    resolved_reverb_hardening_env,
+                    resolved_trusted_proxies,
+                    resolved_storage_topology,
+                    init_error: provider_init_error,
+                },
             ));
         })
         .with_services(|app| {
@@ -1008,6 +867,10 @@ pub fn configure_with_root(root_dir: impl Into<PathBuf>) -> ApplicationBuilder {
             if let Some(trusted_hosts) = compute_multi_site_trusted_hosts(active_stoke, config) {
                 middleware.trust_hosts(trusted_hosts);
             }
+            let remote_media_origins: &[String] = storage_topology_for_headers
+                .get()
+                .map(|t| t.media_csp_origins.as_slice())
+                .unwrap_or(&[]);
             middleware
                 .remove::<laravel::http::middleware::SecurityHeaders>()
                 .prepend(
@@ -1022,7 +885,8 @@ pub fn configure_with_root(root_dir: impl Into<PathBuf>) -> ApplicationBuilder {
                         config,
                         reverb_public_url,
                     )
-                    .with_storage_config(&active_stoke.storage),
+                    .with_storage_config(&active_stoke.storage)
+                    .with_remote_media_origins(remote_media_origins),
                 )
                 .api(|api| {
                     api.prepend(JsonErrorEnvelope::api());
@@ -1068,10 +932,17 @@ fn is_subdomain_of(host: &str, base: &str) -> bool {
 /// Computes an explicit `TrustHosts` host allowlist whenever configured `sites[].url` includes
 /// any valid hostname not already covered by `TrustHosts::default()` (`APP_URL` and its
 /// subdomains), preventing production multi-site deployments from returning `400 Bad Request`.
+///
+/// On Laravel Cloud (`config.app.laravel_cloud == true`), returns `None` so `laravel-rust`'s
+/// native Cloud host trust remains active (allowing Cloud-routed `*.laravel.cloud` preview/vanity
+/// domains and custom domains without overriding Cloud's ingress allowlist).
 pub(crate) fn compute_multi_site_trusted_hosts(
     stoke_config: &StokeConfig,
     config: &Config,
 ) -> Option<Vec<String>> {
+    if config.app.laravel_cloud {
+        return None;
+    }
     let app_host = extract_trusted_host_from_url(&config.app.url);
     let mut site_hosts: Vec<String> = Vec::new();
     for site in &stoke_config.sites {
@@ -1576,7 +1447,7 @@ fn render_migrations_required_response(request: &laravel::http::Request) -> Resp
 
 #[cfg(test)]
 mod tests {
-    use laravel::config::database::SqliteOptions;
+    use laravel::config::database::{ConnectionConfig as DbConnectionConfig, SqliteOptions};
 
     use super::*;
 
@@ -1775,6 +1646,10 @@ mod tests {
                 "carnets.fr".to_owned()
             ]
         );
+
+        // On Laravel Cloud (`LARAVEL_CLOUD=1`), leave Cloud's native routed-host trust untouched.
+        cfg.app.laravel_cloud = true;
+        assert!(compute_multi_site_trusted_hosts(&stoke, &cfg).is_none());
     }
 
     #[test]

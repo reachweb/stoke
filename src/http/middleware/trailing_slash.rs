@@ -41,8 +41,11 @@ struct TrailingSlashLayerState {
 
 impl TrailingSlashLayerState {
     fn from_state(app_state: Arc<AppState>, app_config: Option<&Config>) -> Self {
+        let is_laravel_cloud = app_config.is_some_and(|cfg| cfg.app.laravel_cloud);
         let trusted_hosts = app_config.and_then(|cfg| {
-            if matches!(cfg.app.env, Environment::Local | Environment::Testing) {
+            if matches!(cfg.app.env, Environment::Local | Environment::Testing)
+                || cfg.app.laravel_cloud
+            {
                 return None;
             }
             let mut hosts: Vec<String> = Vec::new();
@@ -80,33 +83,18 @@ impl TrailingSlashLayerState {
         });
 
         let boot_settings = app_state.trusted_proxy_settings();
-        let proxy_tokens: Vec<String> = if !boot_settings.proxies.is_empty() {
-            boot_settings.proxies.clone()
-        } else {
-            std::env::var("STOKE_TRUSTED_PROXIES")
-                .unwrap_or_default()
-                .split(',')
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned)
-                .collect()
-        };
-        let trusted_proxies: Vec<TrustedProxyEntry> = proxy_tokens
+        let mut trusted_proxies: Vec<TrustedProxyEntry> = boot_settings
+            .proxies
             .iter()
             .filter_map(|tok| TrustedProxyEntry::parse(tok))
             .collect();
+        // Mirror `laravel-rust`'s native Laravel Cloud load-balancer proxy trust when
+        // `LARAVEL_CLOUD=1` and the application has not configured custom trusted proxies.
+        if trusted_proxies.is_empty() && is_laravel_cloud {
+            trusted_proxies.push(TrustedProxyEntry::All);
+        }
 
-        let header_tokens: Vec<String> = if !boot_settings.forwarded_headers.is_empty() {
-            boot_settings.forwarded_headers.clone()
-        } else {
-            std::env::var("STOKE_TRUSTED_FORWARDED_HEADERS")
-                .unwrap_or_default()
-                .split(',')
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned)
-                .collect()
-        };
+        let header_tokens = &boot_settings.forwarded_headers;
         let trust_forwarded_host = !trusted_proxies.is_empty()
             && (header_tokens.is_empty()
                 || header_tokens
@@ -231,7 +219,9 @@ async fn redirect_non_canonical_trailing_slash(
     // Use boot-time `state.config` for mounted system prefixes (matching Axum's actual mounts).
     let cp_prefix = state.config.brand.cp_prefix.as_str();
     let mcp_path = state.config.mcp.http_path.as_str();
-    let asset_prefix = state.config.storage.active_local_public_url_prefix();
+    let asset_prefix = (!state.uses_remote_storage())
+        .then(|| state.config.storage.active_local_public_url_prefix())
+        .flatten();
 
     if is_reserved_or_non_cms_path(raw_path, cp_prefix, mcp_path, asset_prefix.as_deref()) {
         return next.run(request).await;

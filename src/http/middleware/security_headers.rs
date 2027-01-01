@@ -74,6 +74,7 @@ pub struct StokeSecurityHeaders {
     hot_file_path: PathBuf,
     reverb_ws_origin: Option<String>,
     media_url_prefixes: Vec<String>,
+    remote_media_origins: Vec<String>,
 }
 
 impl StokeSecurityHeaders {
@@ -104,7 +105,22 @@ impl StokeSecurityHeaders {
                 reverb_public_url,
             ),
             media_url_prefixes: vec!["/assets".to_owned()],
+            remote_media_origins: Vec::new(),
         }
+    }
+
+    /// Configures validated remote media origins (e.g. Laravel Cloud Object Storage / R2 or S3 CDN
+    /// origins) allowed in Control Panel CSP `img-src` and `media-src`.
+    #[must_use]
+    pub fn with_remote_media_origins(mut self, origins: &[String]) -> Self {
+        for raw in origins {
+            if let Some(clean) = crate::compat::cloud::extract_clean_csp_origin(raw)
+                && !self.remote_media_origins.contains(&clean)
+            {
+                self.remote_media_origins.push(clean);
+            }
+        }
+        self
     }
 
     /// Configures the local media URL prefixes guarded against `.meta/` sidecar and dotfile
@@ -191,6 +207,7 @@ impl StokeSecurityHeaders {
             hot_file_path,
             reverb_ws_origin,
             media_url_prefixes: vec!["/assets".to_owned()],
+            remote_media_origins: Vec::new(),
         }
     }
 
@@ -272,8 +289,16 @@ impl StokeSecurityHeaders {
         };
         let mut style_src = String::from("'self' 'unsafe-inline'");
         let mut img_src = String::from("'self' data: blob:");
+        let mut media_src = String::from("'self' blob:");
         let mut font_src = String::from("'self' data:");
         let mut connect_src = String::from("'self'");
+
+        for origin in &self.remote_media_origins {
+            img_src.push(' ');
+            img_src.push_str(origin);
+            media_src.push(' ');
+            media_src.push_str(origin);
+        }
 
         if let Some(ref reverb_origin) = self.reverb_ws_origin {
             connect_src.push(' ');
@@ -290,6 +315,9 @@ impl StokeSecurityHeaders {
             img_src.push(' ');
             img_src.push_str(http_origin);
 
+            media_src.push(' ');
+            media_src.push_str(http_origin);
+
             font_src.push(' ');
             font_src.push_str(http_origin);
 
@@ -304,6 +332,7 @@ impl StokeSecurityHeaders {
              script-src {script_src}; \
              style-src {style_src}; \
              img-src {img_src}; \
+             media-src {media_src}; \
              font-src {font_src}; \
              connect-src {connect_src}; \
              frame-src 'self'; \

@@ -379,6 +379,10 @@ impl SiteConfig {
 pub struct StorageConfig {
     /// Default disk handle in [`Self::disks`].
     pub default_disk: String,
+    /// Optional explicit private disk handle used for visitor form file uploads (`storage_mode: private`).
+    /// Must reference a private disk (`visibility: private` / private Laravel Cloud bucket).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub private_uploads_disk: Option<String>,
     /// Root path for public uploaded assets.
     pub asset_root: String,
     /// Directory for transformed/resized image cache artifacts.
@@ -461,6 +465,7 @@ impl Default for StorageConfig {
     fn default() -> Self {
         Self {
             default_disk: "public".to_string(),
+            private_uploads_disk: None,
             asset_root: "storage/app/public/assets".to_string(),
             image_cache_dir: "storage/cache/images".to_string(),
             html_cache_dir: "storage/cache/html".to_string(),
@@ -469,7 +474,7 @@ impl Default for StorageConfig {
     }
 }
 
-/// Settings for an individual asset storage disk (`local` or `s3`).
+/// Settings for an individual asset storage disk (`local`, `s3`, or `laravel_cloud`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct DiskSettings {
@@ -1204,6 +1209,87 @@ impl StokeConfig {
             self.brand.cp_prefix = val;
         }
 
+        if let Some(val) = env("STOKE_STORAGE_DISK") {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                if !is_valid_disk_name(trimmed) {
+                    return Err(ConfigError::InvalidEnvOverride {
+                        var: "STOKE_STORAGE_DISK",
+                        value: val,
+                        expected: "a valid disk handle matching [a-zA-Z0-9_-]{1,64}",
+                    });
+                }
+                if !self.storage.disks.contains_key(trimmed) {
+                    if trimmed == "s3"
+                        && let Some(bucket) = env("AWS_BUCKET")
+                            .map(|v| v.trim().to_owned())
+                            .filter(|v| !v.is_empty())
+                    {
+                        let region = env("AWS_DEFAULT_REGION")
+                            .or_else(|| env("AWS_REGION"))
+                            .map(|v| v.trim().to_owned())
+                            .filter(|v| !v.is_empty());
+                        let endpoint = env("AWS_ENDPOINT")
+                            .or_else(|| env("AWS_ENDPOINT_URL"))
+                            .map(|v| v.trim().to_owned())
+                            .filter(|v| !v.is_empty());
+                        let url = env("AWS_URL")
+                            .map(|v| v.trim().to_owned())
+                            .filter(|v| !v.is_empty());
+                        let prefix = env("AWS_PREFIX")
+                            .map(|v| v.trim().to_owned())
+                            .filter(|v| !v.is_empty());
+                        let path_style = env("AWS_USE_PATH_STYLE_ENDPOINT")
+                            .as_deref()
+                            .is_some_and(|v| {
+                                matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes")
+                            });
+                        self.storage.disks.insert(
+                            "s3".to_owned(),
+                            DiskSettings {
+                                driver: "s3".to_owned(),
+                                bucket: Some(bucket),
+                                region,
+                                endpoint,
+                                url,
+                                prefix,
+                                path_style,
+                                visibility: "public".to_owned(),
+                                ..DiskSettings::default()
+                            },
+                        );
+                    } else if env("LARAVEL_CLOUD_DISK_CONFIG")
+                        .is_some_and(|v| !v.trim().is_empty())
+                    {
+                        self.storage.disks.insert(
+                            trimmed.to_owned(),
+                            DiskSettings {
+                                driver: "laravel_cloud".to_owned(),
+                                visibility: "public".to_owned(),
+                                ..DiskSettings::default()
+                            },
+                        );
+                    }
+                }
+                self.storage.default_disk = trimmed.to_owned();
+            }
+        }
+        if let Some(val) = env("STOKE_FORMS_UPLOAD_DISK") {
+            let trimmed = val.trim();
+            if trimmed.is_empty() {
+                self.storage.private_uploads_disk = None;
+            } else {
+                if !is_valid_disk_name(trimmed) {
+                    return Err(ConfigError::InvalidEnvOverride {
+                        var: "STOKE_FORMS_UPLOAD_DISK",
+                        value: val,
+                        expected: "a valid disk handle matching [a-zA-Z0-9_-]{1,64}",
+                    });
+                }
+                self.storage.private_uploads_disk = Some(trimmed.to_owned());
+            }
+        }
+
         if let Some(val) = env("STOKE_GIT_ENABLED") {
             self.git.enabled = parse_env_bool("STOKE_GIT_ENABLED", &val)?;
         }
@@ -1585,6 +1671,26 @@ impl StokeConfig {
                 ),
             });
         }
+        if let Some(ref private_disk_name) = self.storage.private_uploads_disk {
+            if !is_valid_disk_name(private_disk_name) {
+                errors.push(ConfigError::InvalidField {
+                    field: "storage.private_uploads_disk",
+                    message: format!(
+                        "private uploads disk '{private_disk_name}' must match [a-zA-Z0-9_-]{{1,64}}"
+                    ),
+                });
+            } else if let Some(disk) = self.storage.disks.get(private_disk_name)
+                && !disk.visibility.eq_ignore_ascii_case("private")
+            {
+                errors.push(ConfigError::InvalidField {
+                    field: "storage.private_uploads_disk",
+                    message: format!(
+                        "private uploads disk '{private_disk_name}' must have visibility 'private' (got '{}')",
+                        disk.visibility
+                    ),
+                });
+            }
+        }
         for (disk_name, disk) in &self.storage.disks {
             if disk_name.trim().is_empty() {
                 errors.push(ConfigError::InvalidField {
@@ -1710,11 +1816,25 @@ impl StokeConfig {
                         });
                     }
                 }
+                "laravel_cloud" => {
+                    if let Some(prefix) = disk.prefix.as_deref()
+                        && (prefix.contains("..")
+                            || prefix.contains('\\')
+                            || prefix.chars().any(char::is_control))
+                    {
+                        errors.push(ConfigError::InvalidField {
+                            field: "storage.disks[].prefix",
+                            message: format!(
+                                "laravel_cloud disk '{disk_name}' prefix must not contain '..', backslashes, or control characters"
+                            ),
+                        });
+                    }
+                }
                 other => {
                     errors.push(ConfigError::InvalidField {
                         field: "storage.disks[].driver",
                         message: format!(
-                            "disk '{disk_name}' has unsupported driver '{other}' (expected 'local' or 's3')"
+                            "disk '{disk_name}' has unsupported driver '{other}' (expected 'local', 's3', or 'laravel_cloud')"
                         ),
                     });
                 }
@@ -2119,6 +2239,14 @@ fn default_sites() -> Vec<SiteConfig> {
     vec![SiteConfig::default()]
 }
 
+fn is_valid_disk_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 64
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+}
+
 fn default_disks() -> IndexMap<String, DiskSettings> {
     let mut disks = IndexMap::new();
     disks.insert(
@@ -2323,6 +2451,7 @@ fn find_unknown_config_key(
     ];
     const STORAGE_KEYS: &[&str] = &[
         "default_disk",
+        "private_uploads_disk",
         "asset_root",
         "image_cache_dir",
         "html_cache_dir",
@@ -3923,6 +4052,72 @@ git:
                 ..
             }
         ));
+
+        // `laravel_cloud` driver and `private_uploads_disk` validate cleanly and reject public private disk.
+        let cloud_cfg = StokeConfig::load_from_str_with_env(
+            r#"
+storage:
+  default_disk: cloud_media
+  private_uploads_disk: cloud_private
+  disks:
+    cloud_media:
+      driver: laravel_cloud
+      visibility: public
+    cloud_private:
+      driver: laravel_cloud
+      visibility: private
+"#,
+            no_env(),
+        )
+        .expect("laravel_cloud driver and private_uploads_disk should validate");
+        assert_eq!(cloud_cfg.storage.default_disk, "cloud_media");
+        assert_eq!(
+            cloud_cfg.storage.private_uploads_disk.as_deref(),
+            Some("cloud_private")
+        );
+        assert_eq!(cloud_cfg.storage.active_local_asset_root(), None);
+        assert_eq!(cloud_cfg.storage.active_local_public_url_prefix(), None);
+
+        let public_private_err = StokeConfig::load_from_str_with_env(
+            r#"
+storage:
+  default_disk: cloud_media
+  private_uploads_disk: cloud_media
+  disks:
+    cloud_media:
+      driver: laravel_cloud
+      visibility: public
+"#,
+            no_env(),
+        )
+        .expect_err("private_uploads_disk pointing to public disk must fail");
+        assert!(matches!(
+            public_private_err,
+            ConfigError::InvalidField {
+                field: "storage.private_uploads_disk",
+                ..
+            }
+        ));
+
+        // STOKE_STORAGE_DISK=s3 + AWS_BUCKET synthesizes remote s3 disk without editing stoke.yaml.
+        let s3_env_cfg = StokeConfig::load_from_str_with_env("", |k| match k {
+            "STOKE_STORAGE_DISK" => Some("s3".to_owned()),
+            "AWS_BUCKET" => Some("my-bucket".to_owned()),
+            "AWS_REGION" => Some("eu-central-1".to_owned()),
+            "AWS_ENDPOINT_URL" => Some("https://r2.example.com".to_owned()),
+            _ => None,
+        })
+        .expect("STOKE_STORAGE_DISK=s3 with AWS_BUCKET should succeed");
+        assert_eq!(s3_env_cfg.storage.default_disk, "s3");
+        assert_eq!(s3_env_cfg.storage.active_local_asset_root(), None);
+        assert_eq!(
+            s3_env_cfg.storage.disks["s3"].endpoint.as_deref(),
+            Some("https://r2.example.com")
+        );
+        assert_eq!(
+            s3_env_cfg.storage.disks["s3"].region.as_deref(),
+            Some("eu-central-1")
+        );
 
         // Local disk missing root.
         let missing_root = StokeConfig::load_from_str_with_env(

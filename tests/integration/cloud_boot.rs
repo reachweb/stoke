@@ -1,0 +1,477 @@
+//! Integration tests for Laravel Cloud zero-config boot (`T12.1` & `T12.2`).
+//!
+//! Verifies:
+//! 1. Split Postgres env vars (`DB_CONNECTION=pgsql`, `DB_HOST`, `DB_PORT`, `DB_DATABASE`,
+//!    `DB_USERNAME`, `DB_PASSWORD`, `STOKE_DB_STATEMENT_CACHE_CAPACITY`) synthesize a typed
+//!    `PostgresOptions` connection with `SslMode::Require` on `LARAVEL_CLOUD=1`.
+//! 2. Explicit `DATABASE_URL` takes precedence over split `DB_*` variables.
+//! 3. `LARAVEL_CLOUD_DISK_CONFIG` JSON auto-wires a public `LaravelCloudDisk` for media (including
+//!    CP CSP `img-src` / `media-src` origins) and a separate private `LaravelCloudDisk` for private
+//!    form uploads with zero `config/stoke.yaml` changes.
+//! 4. Fail-closed validation: pointing `STOKE_FORMS_UPLOAD_DISK` at a public bucket fails boot;
+//!    `LARAVEL_CLOUD=1` with only a public bucket marks private uploads unavailable instead of
+//!    leaking PII into a public bucket or ephemeral disk.
+//! 5. Local default sites without Cloud env vars remain 100% identical to `v0.4.4`.
+//! 6. `LARAVEL_CLOUD=1` + `PORT=8080` resolves `Server::from_env` to `("::", 8080)`, leaves
+//!    Cloud host trust active on multi-site, trusts Cloud LB `X-Forwarded-Host` in trailing-slash
+//!    redirects, and suppresses false-positive `https_without_trusted_proxies` upgrade advisories.
+
+use std::fs;
+use std::sync::Arc;
+
+use app::compat::cloud::{
+    MediaStorageTarget, PrivateUploadsTarget, ResolvedStorageTopology,
+    ensure_postgres_connection_from_db_vars, sync_stoke_disks_to_laravel_filesystems,
+};
+use app::console::upgrade::checks::run_compatibility_checks;
+use app::http::middleware::security_headers::StokeSecurityHeaders;
+use app::http::middleware::trailing_slash::wrap_public_router_with_config;
+use app::state::AppState;
+use laravel::config::database::{Source as DbSource, SslMode};
+use laravel::config::server::Server;
+use laravel::config::{Config, Env};
+use laravel::http::header::{CONTENT_SECURITY_POLICY, HOST, LOCATION};
+use laravel::http::{Method, StatusCode};
+use stoke_core::config::StokeConfig;
+use tempfile::TempDir;
+use tower::ServiceExt as _;
+
+const CLOUD_DISKS_PUBLIC_AND_PRIVATE: &str = r#"[
+  {
+    "disk": "r2_media",
+    "access_key_id": "pub-key",
+    "access_key_secret": "pub-secret",
+    "bucket": "stoke-media-pub",
+    "url": "https://media.fieldnotes.laravel.cloud/assets",
+    "endpoint": "https://0123456789abcdef.r2.cloudflarestorage.com",
+    "region": "auto",
+    "is_default": true
+  },
+  {
+    "disk": "r2_private",
+    "access_key_id": "priv-key",
+    "access_key_secret": "priv-secret",
+    "bucket": "stoke-uploads-priv",
+    "url": null,
+    "endpoint": "https://0123456789abcdef.r2.cloudflarestorage.com",
+    "region": "auto",
+    "is_default": false
+  }
+]"#;
+
+const CLOUD_DISKS_PUBLIC_ONLY: &str = r#"[
+  {
+    "disk": "r2_media",
+    "access_key_id": "pub-key",
+    "access_key_secret": "pub-secret",
+    "bucket": "stoke-media-pub",
+    "url": "https://media.fieldnotes.laravel.cloud",
+    "endpoint": "https://0123456789abcdef.r2.cloudflarestorage.com",
+    "region": "auto",
+    "is_default": true
+  }
+]"#;
+
+#[test]
+fn split_postgres_env_vars_build_typed_connection_with_cloud_ssl_require_and_statement_cache() {
+    let env = Env::from_iter([
+        ("LARAVEL_CLOUD", "1"),
+        ("DB_CONNECTION", "pgsql"),
+        ("DB_HOST", "ep-cool-forest-1234.us-east-2.aws.neon.tech"),
+        ("DB_PORT", "5432"),
+        ("DB_DATABASE", "fieldnotes"),
+        ("DB_USERNAME", "cloud_user"),
+        ("DB_PASSWORD", "super-secret-pass"),
+        ("DB_MAX_CONNECTIONS", "15"),
+        ("STOKE_DB_STATEMENT_CACHE_CAPACITY", "0"),
+    ]);
+    let mut config = Config::from_env(&env);
+    ensure_postgres_connection_from_db_vars(&mut config, &env)
+        .expect("split postgres env vars should synthesize connection");
+
+    assert_eq!(config.database.default, "pgsql");
+    let conn = config
+        .database
+        .connections
+        .get("pgsql")
+        .expect("pgsql connection must be registered");
+    assert_eq!(conn.max_connections, 15);
+    let DbSource::Postgres(ref opts) = conn.source else {
+        panic!("expected typed Source::Postgres connection");
+    };
+    assert_eq!(opts.host, "ep-cool-forest-1234.us-east-2.aws.neon.tech");
+    assert_eq!(opts.port, 5432);
+    assert_eq!(opts.database.as_deref(), Some("fieldnotes"));
+    assert_eq!(opts.username, "cloud_user");
+    assert_eq!(opts.password.as_deref(), Some("super-secret-pass"));
+    assert_eq!(opts.ssl_mode, SslMode::Require);
+    assert_eq!(opts.statement_cache_capacity, 0);
+
+    // Non-cloud defaults to SslMode::Prefer unless DB_SSLMODE is explicitly given.
+    let local_env = Env::from_iter([
+        ("DB_CONNECTION", "postgres"),
+        ("DB_HOST", "127.0.0.1"),
+        ("DB_DATABASE", "stoke_local"),
+    ]);
+    let mut local_cfg = Config::from_env(&local_env);
+    ensure_postgres_connection_from_db_vars(&mut local_cfg, &local_env).unwrap();
+    let DbSource::Postgres(ref local_opts) = local_cfg.database.connections["postgres"].source
+    else {
+        panic!("expected typed Source::Postgres");
+    };
+    assert_eq!(local_opts.ssl_mode, SslMode::Prefer);
+
+    // Invalid DB_PORT or DB_SSLMODE fails closed.
+    let bad_ssl = Env::from_iter([
+        ("DB_CONNECTION", "pgsql"),
+        ("DB_HOST", "db.internal"),
+        ("DB_SSLMODE", "insecure-typo"),
+    ]);
+    let mut bad_cfg = Config::from_env(&bad_ssl);
+    assert!(ensure_postgres_connection_from_db_vars(&mut bad_cfg, &bad_ssl).is_err());
+
+    let bad_port = Env::from_iter([
+        ("DB_CONNECTION", "pgsql"),
+        ("DB_HOST", "db.internal"),
+        ("DB_PORT", "0"),
+    ]);
+    let mut bad_port_cfg = Config::from_env(&bad_port);
+    assert!(ensure_postgres_connection_from_db_vars(&mut bad_port_cfg, &bad_port).is_err());
+}
+
+#[test]
+fn explicit_database_url_takes_precedence_over_split_db_vars() {
+    let env = Env::from_iter([
+        ("LARAVEL_CLOUD", "1"),
+        ("DB_CONNECTION", "pgsql"),
+        ("DATABASE_URL", "postgres://url_user:url_pass@url-host:5432/url_db"),
+        ("DB_HOST", "split-host-should-be-ignored"),
+        ("DB_DATABASE", "split_db"),
+    ]);
+    let mut config = Config::from_env(&env);
+    ensure_postgres_connection_from_db_vars(&mut config, &env)
+        .expect("DATABASE_URL should be preserved cleanly");
+
+    let conn = config
+        .database
+        .connections
+        .get("pgsql")
+        .expect("pgsql connection must exist");
+    let DbSource::Url(ref url) = conn.source else {
+        panic!("expected DATABASE_URL Source::Url to take precedence over split DB_* vars");
+    };
+    assert!(url.contains("url-host"));
+    assert!(!url.contains("split-host"));
+}
+
+#[test]
+fn laravel_cloud_disk_config_auto_wires_public_media_private_uploads_and_csp_origins() {
+    let env = Env::from_iter([
+        ("LARAVEL_CLOUD", "1"),
+        ("LARAVEL_CLOUD_DISK_CONFIG", CLOUD_DISKS_PUBLIC_AND_PRIVATE),
+    ]);
+    let mut config = Config::from_env(&env);
+    let stoke_cfg = StokeConfig::default();
+    sync_stoke_disks_to_laravel_filesystems(&mut config, &env, &stoke_cfg);
+
+    let topology = ResolvedStorageTopology::resolve(&config, &env, &stoke_cfg)
+        .expect("Laravel Cloud disk config should auto-wire cleanly without editing stoke.yaml");
+
+    assert!(topology.media_is_remote);
+    assert!(topology.media_is_public);
+    assert_eq!(
+        topology.media,
+        MediaStorageTarget::Remote {
+            disk_name: "r2_media".to_owned(),
+            driver: "laravel_cloud".to_owned(),
+            public_url: Some("https://media.fieldnotes.laravel.cloud/assets".to_owned()),
+            is_public: true,
+        }
+    );
+    assert_eq!(
+        topology.raw_url_prefix,
+        "https://media.fieldnotes.laravel.cloud/assets"
+    );
+    assert_eq!(
+        topology.media_csp_origins,
+        vec!["https://media.fieldnotes.laravel.cloud".to_owned()]
+    );
+    assert!(topology.private_uploads_is_remote);
+    assert_eq!(
+        topology.private_uploads,
+        PrivateUploadsTarget::Remote {
+            disk_name: "r2_private".to_owned(),
+            key_prefix: "_private/form-uploads/".to_owned(),
+        }
+    );
+
+    // CP CSP must include the R2 origin in both `img-src` and `media-src`.
+    let headers = StokeSecurityHeaders::from_config_with_reverb_public_url("/cp", &config, None)
+        .with_remote_media_origins(&topology.media_csp_origins);
+    let csp = headers.build_cp_csp("testNonce123");
+    assert!(
+        csp.contains("img-src 'self' data: blob: https://media.fieldnotes.laravel.cloud;"),
+        "expected img-src to allow Laravel Cloud bucket origin, got: {csp}"
+    );
+    assert!(
+        csp.contains("media-src 'self' blob: https://media.fieldnotes.laravel.cloud;"),
+        "expected media-src to allow Laravel Cloud bucket origin, got: {csp}"
+    );
+}
+
+#[test]
+fn private_form_uploads_fail_closed_on_public_bucket_and_ephemeral_cloud_without_private_disk() {
+    // 1. Pointing `STOKE_FORMS_UPLOAD_DISK` at a public Laravel Cloud bucket must fail closed at boot.
+    let bad_env = Env::from_iter([
+        ("LARAVEL_CLOUD", "1"),
+        ("LARAVEL_CLOUD_DISK_CONFIG", CLOUD_DISKS_PUBLIC_AND_PRIVATE),
+        ("STOKE_FORMS_UPLOAD_DISK", "r2_media"),
+    ]);
+    let config = Config::from_env(&bad_env);
+    let stoke_cfg = StokeConfig::load_from_str_with_env("", |k| bad_env.get::<String>(k))
+        .expect("stoke config accepts disk handle name");
+    let err = ResolvedStorageTopology::resolve(&config, &bad_env, &stoke_cfg)
+        .expect_err("pointing STOKE_FORMS_UPLOAD_DISK at a public Laravel Cloud bucket must fail");
+    assert!(
+        err.contains("public Laravel Cloud bucket"),
+        "unexpected error: {err}"
+    );
+
+    // 2. Pointing `STOKE_FORMS_UPLOAD_DISK` at local `public` disk fails closed right in StokeConfig validation.
+    let local_public_err = StokeConfig::load_from_str_with_env("", |k| {
+        (k == "STOKE_FORMS_UPLOAD_DISK").then(|| "public".to_owned())
+    })
+    .expect_err("STOKE_FORMS_UPLOAD_DISK=public must fail closed");
+    assert!(local_public_err.to_string().contains("private"));
+
+    // 3. `LARAVEL_CLOUD=1` with ONLY a public bucket must NEVER leak private uploads into it.
+    let pub_only_env = Env::from_iter([
+        ("LARAVEL_CLOUD", "1"),
+        ("LARAVEL_CLOUD_DISK_CONFIG", CLOUD_DISKS_PUBLIC_ONLY),
+    ]);
+    let pub_only_cfg = Config::from_env(&pub_only_env);
+    let topology = ResolvedStorageTopology::resolve(&pub_only_cfg, &pub_only_env, &StokeConfig::default())
+        .expect("boot succeeds while marking private uploads unavailable");
+    assert!(topology.media_is_remote);
+    assert_eq!(topology.media.disk_name(), "r2_media");
+    assert!(!topology.private_uploads_is_remote);
+    assert_eq!(
+        topology.private_uploads,
+        PrivateUploadsTarget::UnavailableOnEphemeralCloud
+    );
+}
+
+#[test]
+fn local_default_site_without_cloud_env_matches_v044_behavior() {
+    let env = Env::default();
+    let config = Config::from_env(&env);
+    let stoke_cfg = StokeConfig::default();
+
+    let topology = ResolvedStorageTopology::resolve(&config, &env, &stoke_cfg)
+        .expect("local default topology resolves cleanly");
+    assert!(!topology.media_is_remote);
+    assert!(topology.media_is_public);
+    assert_eq!(topology.raw_url_prefix, "/assets");
+    assert!(topology.media_csp_origins.is_empty());
+    assert!(!topology.private_uploads_is_remote);
+    assert_eq!(
+        topology.private_uploads,
+        PrivateUploadsTarget::Local {
+            root_rel: "storage/app/private/form-uploads".to_owned(),
+        }
+    );
+}
+
+#[test]
+fn server_from_env_resolves_ipv6_wildcard_and_port_on_laravel_cloud() {
+    let env = Env::from_iter([("LARAVEL_CLOUD", "1"), ("PORT", "8080")]);
+    let server = Server::from_env(&env);
+    assert_eq!(server.host, "::");
+    assert_eq!(server.port, 8080);
+
+    // Explicit SERVER_HOST / SERVER_PORT still override when supplied.
+    let explicit = Env::from_iter([
+        ("LARAVEL_CLOUD", "1"),
+        ("PORT", "8080"),
+        ("SERVER_HOST", "127.0.0.1"),
+        ("SERVER_PORT", "9090"),
+    ]);
+    let explicit_server = Server::from_env(&explicit);
+    assert_eq!(explicit_server.host, "127.0.0.1");
+    assert_eq!(explicit_server.port, 9090);
+}
+
+#[tokio::test]
+async fn laravel_cloud_boot_wires_app_state_csp_proxy_trust_and_upgrade_checks() {
+    let dir = TempDir::new().expect("temp site");
+    let root = dir.path();
+    fs::create_dir_all(root.join("config")).unwrap();
+    fs::create_dir_all(root.join("content/collections/pages")).unwrap();
+    fs::create_dir_all(root.join("templates")).unwrap();
+    fs::write(
+        root.join("config/stoke.yaml"),
+        r#"brand:
+  name: Fieldnotes Cloud
+sites:
+  - handle: en
+    name: English
+    locale: en
+    url_prefix: /
+    url: https://fieldnotes.example
+    default: true
+  - handle: fr
+    name: French
+    locale: fr
+    url_prefix: /fr
+    url: https://carnets.example
+"#,
+    )
+    .unwrap();
+    fs::write(
+        root.join("content/collections/pages/collection.yaml"),
+        "title: Pages\nroute: \"/{slug}\"\ntemplate: default.html\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("content/collections/pages/about.md"),
+        "---\nid: 01J00000000000000000000001\ntitle: About\nslug: about\nstatus: published\n---\nHello cloud.\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("templates/default.html"),
+        "<!doctype html><html><body>{{ entry.title }}</body></html>",
+    )
+    .unwrap();
+    fs::write(
+        root.join(".env"),
+        "APP_ENV=production\nAPP_KEY=base64:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\nAPP_URL=https://fieldnotes.example\nLARAVEL_CLOUD=1\n",
+    )
+    .unwrap();
+
+    // 1. Upgrade checks suppress the false-positive `https_without_trusted_proxies` info advisory on Laravel Cloud.
+    let stoke_cfg = StokeConfig::load_from_file(root.join("config/stoke.yaml")).unwrap();
+    let advisories = run_compatibility_checks(root, &stoke_cfg, false);
+    assert!(
+        !advisories
+            .iter()
+            .any(|a| a.code == "https_without_trusted_proxies"),
+        "expected LARAVEL_CLOUD=1 to suppress https_without_trusted_proxies advisory, got: {advisories:?}"
+    );
+
+    // 2. Full Laravel Rust Application boot with LARAVEL_CLOUD=1 + LARAVEL_CLOUD_DISK_CONFIG:
+    //    - Auto-wires R2 media & private upload buckets into AppState
+    //    - Preserves Laravel Cloud host trust on *.laravel.cloud vanity domains even on multi-site
+    //    - Honors Cloud LB X-Forwarded-Host in TrailingSlashLayerState
+    //    - Emits R2 origin in Control Panel CSP img-src / media-src
+    let app = app::app::configure_with_root(root)
+        .for_testing(env!("CARGO_MANIFEST_DIR"))
+        .with_envs([
+            ("APP_ENV", "production"),
+            ("APP_KEY", "base64:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="),
+            ("APP_URL", "https://fieldnotes.example"),
+            ("DB_CONNECTION", "sqlite"),
+            ("DATABASE_URL", "sqlite::memory:"),
+            ("LARAVEL_CLOUD", "1"),
+            ("LARAVEL_CLOUD_DISK_CONFIG", CLOUD_DISKS_PUBLIC_AND_PRIVATE),
+        ])
+        .create();
+    app.boot()
+        .await
+        .expect("Laravel Cloud application should boot cleanly");
+    assert!(app.config().app.laravel_cloud);
+    assert_eq!(app.config().app.env, laravel::config::app::Environment::Production);
+
+    let state = app.resolve::<AppState>().await;
+    assert!(state.uses_remote_storage());
+    assert!(state.uses_any_remote_storage());
+    assert_eq!(state.media_service.disk_name(), "r2_media");
+    assert_eq!(
+        state.storage_topology.private_uploads,
+        PrivateUploadsTarget::Remote {
+            disk_name: "r2_private".to_owned(),
+            key_prefix: "_private/form-uploads/".to_owned(),
+        }
+    );
+
+    let router = wrap_public_router_with_config(
+        app.clone().into_router(),
+        Arc::new((*state).clone()),
+        app.config(),
+    );
+
+    // Request arriving on a `*.laravel.cloud` vanity domain via Cloud LB X-Forwarded-Host
+    // must NOT be rejected with 400 Bad Request by TrustHosts and must canonicalize `/about/` -> 301 `/about`.
+    let redirect_req = laravel::axum::http::Request::builder()
+        .method(Method::GET)
+        .uri("/about/")
+        .header(HOST, "internal-pod.local")
+        .header("x-forwarded-host", "preview-abc.laravel.cloud")
+        .header("x-forwarded-proto", "https")
+        .body(laravel::axum::body::Body::empty())
+        .unwrap();
+    let redirect_res = router.clone().oneshot(redirect_req).await.unwrap();
+    assert_eq!(
+        redirect_res.status(),
+        StatusCode::MOVED_PERMANENTLY,
+        "expected Cloud LB routed *.laravel.cloud trailing-slash 301 redirect"
+    );
+    assert_eq!(
+        redirect_res.headers().get(LOCATION).and_then(|v| v.to_str().ok()),
+        Some("/about")
+    );
+
+    // Health check `/up` works on `*.laravel.cloud` vanity domain.
+    let up_req = laravel::axum::http::Request::builder()
+        .method(Method::GET)
+        .uri("/up")
+        .header(HOST, "preview-abc.laravel.cloud")
+        .body(laravel::axum::body::Body::empty())
+        .unwrap();
+    let up_res = router.clone().oneshot(up_req).await.unwrap();
+    assert_eq!(up_res.status(), StatusCode::OK);
+
+    // CP login page includes the R2 public URL origin in CSP `img-src` and `media-src`.
+    let cp_req = laravel::axum::http::Request::builder()
+        .method(Method::GET)
+        .uri("/cp/login")
+        .header(HOST, "preview-abc.laravel.cloud")
+        .body(laravel::axum::body::Body::empty())
+        .unwrap();
+    let cp_res = router.oneshot(cp_req).await.unwrap();
+    let csp = cp_res
+        .headers()
+        .get(CONTENT_SECURITY_POLICY)
+        .and_then(|v| v.to_str().ok())
+        .expect("CP HTML response must include Content-Security-Policy");
+    assert!(
+        csp.contains("img-src 'self' data: blob: https://media.fieldnotes.laravel.cloud;"),
+        "expected CP CSP img-src to include R2 origin, got: {csp}"
+    );
+    assert!(
+        csp.contains("media-src 'self' blob: https://media.fieldnotes.laravel.cloud;"),
+        "expected CP CSP media-src to include R2 origin, got: {csp}"
+    );
+
+    // 3. End-to-end boot MUST fail closed when STOKE_FORMS_UPLOAD_DISK points at a public Cloud bucket.
+    let bad_app = app::app::configure_with_root(root)
+        .for_testing(env!("CARGO_MANIFEST_DIR"))
+        .with_envs([
+            ("APP_ENV", "production"),
+            ("APP_KEY", "base64:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="),
+            ("APP_URL", "https://fieldnotes.example"),
+            ("DB_CONNECTION", "sqlite"),
+            ("DATABASE_URL", "sqlite::memory:"),
+            ("LARAVEL_CLOUD", "1"),
+            ("LARAVEL_CLOUD_DISK_CONFIG", CLOUD_DISKS_PUBLIC_AND_PRIVATE),
+            ("STOKE_FORMS_UPLOAD_DISK", "r2_media"),
+        ])
+        .create();
+    let boot_err = bad_app
+        .boot()
+        .await
+        .expect_err("boot must fail closed when STOKE_FORMS_UPLOAD_DISK points at a public bucket");
+    assert!(
+        boot_err.to_string().contains("public Laravel Cloud bucket"),
+        "unexpected boot error: {boot_err}"
+    );
+}

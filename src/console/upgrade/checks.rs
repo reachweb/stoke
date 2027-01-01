@@ -170,7 +170,14 @@ fn check_dotenv_hygiene(root: &Path, config: &StokeConfig, out: &mut Vec<Upgrade
         });
     }
 
-    if let Some(app_url) = dotenv.get("APP_URL")
+    let is_laravel_cloud = dotenv.get("LARAVEL_CLOUD").is_some_and(|v| {
+        matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true")
+    }) || std::env::var("LARAVEL_CLOUD").is_ok_and(|v| {
+        matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true")
+    });
+
+    if !is_laravel_cloud
+        && let Some(app_url) = dotenv.get("APP_URL")
         && app_url.trim().to_ascii_lowercase().starts_with("https://")
         && dotenv
             .get("STOKE_TRUSTED_PROXIES")
