@@ -15,7 +15,6 @@ use crate::services::form_connect::{
     CTX_FORM_DELIVERY_ID, CTX_FORM_PASSTHROUGH_SUB_ID, CTX_FORM_SUBMISSION_DB_ID,
     FormConnectConfig, FormConnectError, FormConnectService, FormConnectSnapshot,
 };
-use crate::services::form_uploads::FormUploadService;
 use crate::state::AppState;
 
 /// Queued job delivering a single Form Connect email notification or visitor auto-responder.
@@ -470,14 +469,14 @@ async fn cleanup_ephemeral_after_email(
     submission_db_id: Option<i64>,
     snapshot: Option<&FormConnectSnapshot>,
 ) {
-    let uploads = FormUploadService::new(state.root_dir.as_ref());
     let file_ids: &[String] = snapshot.map_or(&[], |s| s.file_ids.as_slice());
     let pt_sub_id = if submission_db_id.is_none() {
         snapshot.map(|s| s.submission_id.as_str())
     } else {
         None
     };
-    if let Err(err) = uploads
+    if let Err(err) = state
+        .form_uploads
         .cleanup_ephemeral_if_settled_with_batch(submission_db_id, pt_sub_id, file_ids)
         .await
     {

@@ -20,7 +20,6 @@ use crate::http::handlers::cp::entries::{
 };
 use crate::http::handlers::cp::forms::user_can_view_submissions;
 use crate::models::{FormSubmission, FormSubmissionFile, User};
-use crate::services::form_uploads::FormUploadService;
 use crate::state::AppState;
 
 /// Returns a safe static `Content-Type` from a strict non-executable allowlist; any active or
@@ -180,9 +179,8 @@ pub async fn download_file(
         ));
     }
 
-    let uploads = FormUploadService::new(state.root_dir.as_ref());
     let max_read = state.config.media.max_upload_bytes.max(25 * 1024 * 1024);
-    let bytes = match uploads.read_upload_bytes(&file, max_read).await {
+    let bytes = match state.form_uploads.read_upload_bytes(&file, max_read).await {
         Ok(b) => b,
         Err(_) => {
             return Ok(not_found_response(

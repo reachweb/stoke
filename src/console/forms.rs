@@ -445,13 +445,13 @@ impl FormsPruneCommand {
         let summary = if let Some((conn_opt, probes)) = db_probe
             && probes[0]
         {
-            let root = state.root().to_path_buf();
+            let uploads = std::sync::Arc::clone(&state.form_uploads);
             let graph_arc = std::sync::Arc::clone(&graph);
             let form_filter = self.form.clone();
             let dry_run = self.dry_run;
             match run_on_workspace_db(state.root(), conn_opt, move || async move {
                 FormSubmissionService::prune_retention_for_form(
-                    &root,
+                    uploads.as_ref(),
                     &graph_arc,
                     form_filter.as_deref(),
                     dry_run,

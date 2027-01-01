@@ -40,7 +40,7 @@ use crate::models::{FormDelivery, FormSubmission, FormSubmissionFile};
 use crate::services::form_submissions::{
     FormSubmissionError, FormSubmissionService, field_value_to_plain_text,
 };
-use crate::services::form_uploads::{FormUploadError, FormUploadService};
+use crate::services::form_uploads::FormUploadError;
 use crate::services::webhooks::{
     HEADER_WEBHOOK_DELIVERY, HEADER_WEBHOOK_EVENT, HEADER_WEBHOOK_SIGNATURE,
     HEADER_WEBHOOK_TIMESTAMP, ValidatedWebhookTarget, redact_webhook_url, sign_webhook_payload,
@@ -1261,7 +1261,6 @@ impl FormConnectService {
         }
 
         if rule.attach_files && !files.is_empty() {
-            let uploads = FormUploadService::new(state.root_dir.as_ref());
             let max_total = u64::from(rule.max_attachment_mb.clamp(1, 20))
                 .saturating_mul(1024 * 1024)
                 .min(HARD_MAX_CONNECT_ATTACHMENT_BYTES);
@@ -1285,7 +1284,7 @@ impl FormConnectService {
                     );
                     continue;
                 }
-                let bytes = match uploads.read_upload_bytes(file, remaining).await {
+                let bytes = match state.form_uploads.read_upload_bytes(file, remaining).await {
                     Ok(b) => b,
                     Err(FormUploadError::FileTooLarge { .. }) => {
                         tracing::warn!(
@@ -1870,8 +1869,8 @@ async fn on_form_connect_job_processed(event: Event<JobProcessed>) {
     {
         let sub_db_id = context::get::<i64>(CTX_FORM_SUBMISSION_DB_ID);
         let pt_sub_id = context::get::<String>(CTX_FORM_PASSTHROUGH_SUB_ID);
-        let uploads = FormUploadService::new(state.root_dir.as_ref());
-        let _ = uploads
+        let _ = state
+            .form_uploads
             .cleanup_ephemeral_if_settled_with_batch(sub_db_id, pt_sub_id.as_deref(), &[])
             .await;
     }

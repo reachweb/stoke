@@ -333,6 +333,14 @@ impl LocalFsDisk {
         self
     }
 
+    /// Write files with owner-only `0o600` permissions on Unix via `atomic_write_bytes_private`
+    /// (preserves `R11.1 §5.3` private form-upload security parity).
+    #[must_use]
+    pub fn with_private_permissions(mut self, private: bool) -> Self {
+        self.inner = self.inner.with_private_permissions(private);
+        self
+    }
+
     /// The root directory on the host filesystem.
     #[must_use]
     pub fn root(&self) -> &Path {

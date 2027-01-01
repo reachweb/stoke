@@ -353,7 +353,13 @@ async fn execute_prune(cmd: MaintenancePruneCommand, console: &mut Console) -> l
     let form_submissions = match laravel::resolve::<AppState>().await {
         Ok(state) => {
             let graph = state.content_store.load();
-            match FormSubmissionService::prune_retention(state.root(), &graph, cmd.dry_run).await {
+            match FormSubmissionService::prune_retention(
+                state.form_uploads.as_ref(),
+                &graph,
+                cmd.dry_run,
+            )
+            .await
+            {
                 Ok(summary) => summary,
                 Err(err) => {
                     return emit_prune_error(

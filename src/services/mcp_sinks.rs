@@ -2,7 +2,6 @@
 //! Streamable HTTP MCP runtime (`T3.5`, `T3.6`).
 
 use std::collections::HashMap;
-use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::time::Duration;
@@ -30,6 +29,7 @@ use crate::services::form_connect::FormConnectService;
 use crate::services::form_submissions::{
     FormSubmissionError, FormSubmissionService, SubmissionQueryParams,
 };
+use crate::services::form_uploads::FormUploadService;
 use crate::state::AppState;
 
 /// Names what a commit is about: the file's stem, or the folder for `collection.yaml` and
@@ -580,31 +580,31 @@ pub struct SqlFormSubmissionMcpSink {
     ctx: laravel::context::Context,
     connection: Option<String>,
     content_store: Arc<ContentStore>,
-    workspace_root: PathBuf,
+    form_uploads: Arc<FormUploadService>,
 }
 
 impl std::fmt::Debug for SqlFormSubmissionMcpSink {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("SqlFormSubmissionMcpSink")
             .field("connection", &self.connection)
-            .field("workspace_root", &self.workspace_root)
+            .field("form_uploads", &self.form_uploads)
             .finish_non_exhaustive()
     }
 }
 
 impl SqlFormSubmissionMcpSink {
-    /// Creates a new [`SqlFormSubmissionMcpSink`] bound to `ctx` and `content_store`.
+    /// Creates a new [`SqlFormSubmissionMcpSink`] bound to `ctx`, `content_store`, and `form_uploads`.
     #[must_use]
     pub fn new(
         ctx: laravel::context::Context,
         content_store: Arc<ContentStore>,
-        workspace_root: PathBuf,
+        form_uploads: Arc<FormUploadService>,
     ) -> Self {
         Self {
             ctx,
             connection: None,
             content_store,
-            workspace_root,
+            form_uploads,
         }
     }
 
@@ -939,10 +939,10 @@ impl FormSubmissionMcpSink for SqlFormSubmissionMcpSink {
         form_handle: &'a str,
     ) -> BoxFuture<'a, Result<u64, McpSubmissionSinkError>> {
         let form = form_handle.to_owned();
-        let root = self.workspace_root.clone();
+        let uploads = Arc::clone(&self.form_uploads);
         Box::pin(async move {
             self.run_scoped(move || async move {
-                FormSubmissionService::delete_all_for_form(&root, &form)
+                FormSubmissionService::delete_all_for_form(uploads.as_ref(), &form)
                     .await
                     .map_err(map_form_sub_err)
             })
@@ -985,7 +985,7 @@ pub async fn build_http_mcp_server_with_policy_flag(
         SqlFormSubmissionMcpSink::new(
             ctx.clone(),
             Arc::clone(&state.content_store),
-            state.root().to_path_buf(),
+            Arc::clone(&state.form_uploads),
         ),
     );
     let semantic_search = state.semantic_search_with_context(ctx);

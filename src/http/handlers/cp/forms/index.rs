@@ -471,7 +471,7 @@ pub async fn destroy(
     }
 
     let deleted_submissions =
-        FormSubmissionService::delete_all_for_form(state.root_dir.as_ref(), &handle)
+        FormSubmissionService::delete_all_for_form(state.form_uploads.as_ref(), &handle)
             .await
             .map_err(|err| {
                 tracing::error!(

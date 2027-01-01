@@ -376,7 +376,7 @@ pub async fn build_mcp_server_from_state_with_options(
                     let mut sql_subs = SqlFormSubmissionMcpSink::new(
                         ctx,
                         Arc::clone(&state.content_store),
-                        state.root().to_path_buf(),
+                        Arc::clone(&state.form_uploads),
                     );
                     if let Some(ref conn_name) = connection_opt {
                         sql_subs = sql_subs.with_connection(conn_name.clone());

@@ -2,7 +2,6 @@
 //! PostgreSQL-safe advisory locks & row locking, set-based mutations).
 
 use std::collections::HashMap;
-use std::path::Path;
 
 use chrono::{DateTime, Utc};
 use laravel::db::{self, FromRow};
@@ -813,9 +812,9 @@ impl FormSubmissionService {
     }
 
     /// Deletes a submission inside a SQL transaction FIRST, then removes its physical upload
-    /// files on disk after commit (so a DB failure never destroys active attachment bytes).
+    /// files after commit (so a DB failure never destroys active attachment bytes).
     pub async fn delete_submission(
-        workspace_root: &Path,
+        uploads: &FormUploadService,
         form_handle: &str,
         submission_id: &str,
     ) -> Result<bool, FormSubmissionError> {
@@ -848,7 +847,6 @@ impl FormSubmissionService {
         let Some(paths) = deleted_paths else {
             return Ok(false);
         };
-        let uploads = FormUploadService::new(workspace_root);
         for rel in &paths {
             if let Err(err) = uploads.remove_physical_file_only(rel).await {
                 tracing::warn!(error = %err, stored_path = %rel, "failed removing physical form upload after submission delete");
@@ -858,9 +856,9 @@ impl FormSubmissionService {
     }
 
     /// Deletes multiple submissions inside a single transaction (deduplicated) and then cleans up
-    /// their physical upload files on disk.
+    /// their physical upload files.
     pub async fn bulk_delete(
-        workspace_root: &Path,
+        uploads: &FormUploadService,
         form_handle: &str,
         submission_ids: &[String],
     ) -> Result<u64, FormSubmissionError> {
@@ -905,7 +903,6 @@ impl FormSubmissionService {
         .await
         .map_err(|e| FormSubmissionError::Database(e.to_string()))?;
 
-        let uploads = FormUploadService::new(workspace_root);
         for rel in &stored_paths {
             if let Err(err) = uploads.remove_physical_file_only(rel).await {
                 tracing::warn!(error = %err, stored_path = %rel, "failed removing physical form upload after bulk delete");
@@ -915,9 +912,9 @@ impl FormSubmissionService {
     }
 
     /// Empties all quarantined spam submissions for `form_handle` transactionally, then cleans up
-    /// their physical files on disk.
+    /// their physical files.
     pub async fn empty_spam(
-        workspace_root: &Path,
+        uploads: &FormUploadService,
         form_handle: &str,
     ) -> Result<u64, FormSubmissionError> {
         let form_owned = form_handle.to_owned();
@@ -951,7 +948,6 @@ impl FormSubmissionService {
         .await
         .map_err(|e| FormSubmissionError::Database(e.to_string()))?;
 
-        let uploads = FormUploadService::new(workspace_root);
         for rel in &stored_paths {
             if let Err(err) = uploads.remove_physical_file_only(rel).await {
                 tracing::warn!(error = %err, stored_path = %rel, "failed removing physical spam upload");
@@ -962,7 +958,7 @@ impl FormSubmissionService {
 
     /// Deletes ALL submissions, deliveries, notes, and private upload files belonging to `form_handle`.
     pub async fn delete_all_for_form(
-        workspace_root: &Path,
+        uploads: &FormUploadService,
         form_handle: &str,
     ) -> Result<u64, FormSubmissionError> {
         let form_owned = form_handle.to_owned();
@@ -994,7 +990,6 @@ impl FormSubmissionService {
         .await
         .map_err(|e| FormSubmissionError::Database(e.to_string()))?;
 
-        let uploads = FormUploadService::new(workspace_root);
         for rel in &stored_paths {
             if let Err(err) = uploads.remove_physical_file_only(rel).await {
                 tracing::warn!(error = %err, stored_path = %rel, "failed removing physical form upload on form delete");

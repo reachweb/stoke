@@ -34,6 +34,7 @@ use crate::compat::storage::{LaravelStorageDisk, LocalFsDisk, StokeDisk, into_me
 use crate::http::handlers::media::MediaTransformState;
 use crate::http::middleware::html_cache::StaticHtmlCache;
 use crate::services::form_spam::HmacFormTokenSigner;
+use crate::services::form_uploads::FormUploadService;
 use crate::services::preview_store::PreviewStore;
 
 /// Maximum number of concurrent transient draft preview overlays retained in memory.
@@ -1614,6 +1615,8 @@ pub struct AppState {
     trusted_proxies: Arc<TrustedProxySettings>,
     /// Unified boot-time storage topology (`LaravelCloudDisk`, `S3Disk`, or `LocalFsDisk`).
     pub storage_topology: Arc<ResolvedStorageTopology>,
+    /// Private & ephemeral visitor form-upload storage service (`T12.3`/`T12.4`).
+    pub form_uploads: Arc<FormUploadService>,
 }
 
 /// Lightweight on-disk metadata fingerprint used to cache BLAKE3 ETags for local media files
@@ -1884,6 +1887,11 @@ impl AppState {
         let asset_etag_cache = Arc::new(RwLock::new(HashMap::new()));
         let search_index = Arc::new(OnceCell::new());
         let trusted_proxies = Arc::new(options.trusted_proxies);
+        let form_uploads = Arc::new(FormUploadService::from_topology(
+            &root_dir,
+            &storage_topology,
+            Arc::clone(&storage_fallback_context),
+        ));
 
         Ok(Self {
             root_dir: Arc::new(root_dir),
@@ -1913,6 +1921,7 @@ impl AppState {
             search_index,
             trusted_proxies,
             storage_topology,
+            form_uploads,
         })
     }
 
