@@ -156,37 +156,53 @@ pub async fn login(
 
     // Enforce a true full `LOGIN_LOCKOUT_MINUTES` lockout once all 5 attempts are exhausted
     // (avoiding GCRA's 1-token-per-3-minute trickle refill after lockout begins).
-    if let Ok(Some(unlock_epoch)) = cache::get::<i64>(&lockout_key).await {
-        if unlock_epoch > now_epoch {
-            let max_lockout_secs = u64::try_from(LOGIN_LOCKOUT_MINUTES * 60).unwrap_or(900);
-            let remaining_secs = u64::try_from(unlock_epoch.saturating_sub(now_epoch))
-                .unwrap_or(max_lockout_secs)
-                .clamp(1, max_lockout_secs);
-            let retry_after = std::time::Duration::from_secs(remaining_secs);
-            if let Err(err) = event::dispatch(LoginThrottled {
-                login: login.email.clone(),
-                ip: client_ip,
-                retry_after: retry_after.into(),
-            })
-            .await
-            {
+    match cache::get::<i64>(&lockout_key).await {
+        Ok(Some(unlock_epoch)) => {
+            if unlock_epoch > now_epoch {
+                let max_lockout_secs = u64::try_from(LOGIN_LOCKOUT_MINUTES * 60).unwrap_or(900);
+                let remaining_secs = u64::try_from(unlock_epoch.saturating_sub(now_epoch))
+                    .unwrap_or(max_lockout_secs)
+                    .clamp(1, max_lockout_secs);
+                let retry_after = std::time::Duration::from_secs(remaining_secs);
+                if let Err(err) = event::dispatch(LoginThrottled {
+                    login: login.email.clone(),
+                    ip: client_ip,
+                    retry_after: retry_after.into(),
+                })
+                .await
+                {
+                    tracing::warn!(
+                        target: "stoke::auth",
+                        error = %err,
+                        "failed to dispatch LoginThrottled event"
+                    );
+                }
+
+                let retry_mins = remaining_secs.div_ceil(60).max(1);
+                invalid!(
+                    password => laravel::lang::choice!(
+                        retry_mins,
+                        "Too many failed sign-in attempts. Try again in :count minute.",
+                        "Too many failed sign-in attempts. Try again in :count minutes.",
+                    )
+                );
+            }
+            if let Err(err) = cache::forget(&lockout_key).await {
                 tracing::warn!(
                     target: "stoke::auth",
                     error = %err,
-                    "failed to dispatch LoginThrottled event"
+                    "failed to clear expired login lockout cache entry"
                 );
             }
-
-            let retry_mins = remaining_secs.div_ceil(60).max(1);
-            invalid!(
-                password => laravel::lang::choice!(
-                    retry_mins,
-                    "Too many failed sign-in attempts. Try again in :count minute.",
-                    "Too many failed sign-in attempts. Try again in :count minutes.",
-                )
+        }
+        Ok(None) => {}
+        Err(err) => {
+            tracing::warn!(
+                target: "stoke::auth",
+                error = %err,
+                "failed to read login lockout cache entry"
             );
         }
-        let _ = cache::forget(&lockout_key).await;
     }
 
     let quota = match rate_limit::attempt(&key, limit).await? {
@@ -242,12 +258,19 @@ pub async fn login(
             )
         } else {
             let unlock_epoch = now_epoch.saturating_add(LOGIN_LOCKOUT_MINUTES * 60);
-            let _ = cache::put(
+            if let Err(err) = cache::put(
                 &lockout_key,
                 &unlock_epoch,
                 LOGIN_LOCKOUT_MINUTES.minutes(),
             )
-            .await;
+            .await
+            {
+                tracing::warn!(
+                    target: "stoke::auth",
+                    error = %err,
+                    "failed to persist login lockout cache entry"
+                );
+            }
             laravel::lang::choice!(
                 LOGIN_LOCKOUT_MINUTES,
                 "That email and password don't match. Sign-in is locked for :count minute.",
@@ -258,7 +281,13 @@ pub async fn login(
     };
 
     rate_limit::clear(&key).await?;
-    let _ = cache::forget(&lockout_key).await;
+    if let Err(err) = cache::forget(&lockout_key).await {
+        tracing::warn!(
+            target: "stoke::auth",
+            error = %err,
+            "failed to clear login lockout cache entry after successful login"
+        );
+    }
     auth.login(&user).remember(login.remember).await?;
 
     let config = resolve_stoke_config().await;

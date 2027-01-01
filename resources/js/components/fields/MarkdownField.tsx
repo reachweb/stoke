@@ -12,23 +12,10 @@ import {
 } from 'lucide-react';
 import { FieldWrapper } from '@/components/fields/FieldWrapper';
 import type { FieldComponentProps } from '@/components/fields/types';
+import { isSafeLinkHref } from '@/lib/aesopCodec';
 import { cn } from '@/lib/utils';
 
 type MarkdownMode = 'write' | 'preview';
-
-function isSafeLinkHref(raw: string): boolean {
-    const trimmed = raw.trim();
-    if (!trimmed) return false;
-    // Reject ASCII control characters and backslashes (browsers normalize `/\evil.com` to `//evil.com`).
-    if (/[\u0000-\u001f\u007f]/.test(trimmed) || trimmed.includes('\\')) {
-        return false;
-    }
-    if (trimmed.startsWith('/')) {
-        return !trimmed.startsWith('//');
-    }
-    if (trimmed.startsWith('#')) return true;
-    return /^(https?:\/\/|mailto:|tel:)/i.test(trimmed);
-}
 
 /**
  * Pure React JSX Markdown inline renderer (zero `dangerouslySetInnerHTML`, zero XSS surface).

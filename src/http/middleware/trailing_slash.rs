@@ -23,6 +23,7 @@ use stoke_core::store::graph::{apply_trailing_slash, normalize_uri};
 
 use crate::http::middleware::reverb_hardening::TrustedProxyEntry;
 use crate::http::middleware::security_headers::StokeSecurityHeaders;
+use crate::http::origin::parse_authority;
 use crate::state::AppState;
 
 const HEADER_X_FORWARDED_HOST: HeaderName = HeaderName::from_static("x-forwarded-host");
@@ -146,7 +147,9 @@ impl TrailingSlashLayerState {
         let Some(ref allowed) = self.trusted_hosts else {
             return true;
         };
-        let host = strip_port(host_with_optional_port).to_ascii_lowercase();
+        let Some((host, _port)) = parse_authority(host_with_optional_port) else {
+            return false;
+        };
         if host.is_empty() {
             return false;
         }
@@ -284,20 +287,16 @@ async fn redirect_non_canonical_trailing_slash(
 
 fn extract_effective_host(request: &AxumRequest, layer_state: &TrailingSlashLayerState) -> String {
     if layer_state.peer_is_trusted_proxy(request)
-        // Inspect the rightmost header line and rightmost comma-separated element appended by the
-        // closest trusted proxy without falling back to a client-supplied value to its left.
+        // Inspect strictly the rightmost header line and rightmost comma-separated token appended
+        // by the closest trusted proxy — never fall back leftward to client-supplied values.
         && let Some(last_header) = request
             .headers()
             .get_all(&HEADER_X_FORWARDED_HOST)
             .iter()
-            .rev()
-            .filter_map(|v| v.to_str().ok())
-            .find(|s| !s.trim().is_empty())
-        && let Some(rightmost) = last_header
-            .split(',')
-            .rev()
-            .map(str::trim)
-            .find(|s| !s.is_empty())
+            .next_back()
+            .and_then(|v| v.to_str().ok())
+        && let Some(rightmost) = last_header.rsplit(',').next().map(str::trim)
+        && !rightmost.is_empty()
         && !rightmost
             .chars()
             .any(|c| c.is_control() || c.is_whitespace())
@@ -310,22 +309,9 @@ fn extract_effective_host(request: &AxumRequest, layer_state: &TrailingSlashLaye
         .and_then(|v| v.to_str().ok())
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .or_else(|| request.uri().host())
+        .or_else(|| request.uri().authority().map(|a| a.as_str()))
         .unwrap_or("localhost")
         .to_owned()
-}
-
-fn strip_port(host: &str) -> &str {
-    let trimmed = host.trim();
-    if let Some(rest) = trimmed.strip_prefix('[') {
-        rest.split_once(']').map_or(trimmed, |(inner, _)| inner)
-    } else if let Some((h, port)) = trimmed.rsplit_once(':')
-        && port.chars().all(|c| c.is_ascii_digit())
-    {
-        h
-    } else {
-        trimmed
-    }
 }
 
 fn matches_prefix(path: &str, prefix: &str) -> bool {
@@ -500,5 +486,28 @@ mod tests {
             extract_effective_host(&req_mapped_v6, &layer_with_xfh),
             "fieldnotes.dev"
         );
+
+        // 3. Trailing blank X-Forwarded-Host token must NOT fall back leftward to client spoof.
+        let mut req_trailing_blank = AxumRequest::builder()
+            .uri("/about/")
+            .header(HOST, "fieldnotes.dev")
+            .header(&HEADER_X_FORWARDED_HOST, "evil.example, ")
+            .body(laravel::axum::body::Body::empty())
+            .unwrap();
+        req_trailing_blank
+            .extensions_mut()
+            .insert(ConnectInfo(SocketAddr::new(mapped_v6, 51234)));
+        assert_eq!(
+            extract_effective_host(&req_trailing_blank, &layer_with_xfh),
+            "fieldnotes.dev"
+        );
+
+        // 4. `host_is_trusted` rejects bracketed host spoofing and empty-port syntax.
+        let mut strict_layer = layer_with_xfh.clone();
+        strict_layer.trusted_hosts = Some(vec!["fieldnotes.dev".to_owned()]);
+        assert!(strict_layer.host_is_trusted("fieldnotes.dev"));
+        assert!(strict_layer.host_is_trusted("fieldnotes.dev:443"));
+        assert!(!strict_layer.host_is_trusted("[fieldnotes.dev]evil.com"));
+        assert!(!strict_layer.host_is_trusted("fieldnotes.dev:"));
     }
 }

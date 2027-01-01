@@ -616,10 +616,34 @@ impl StokeMcpServer {
 
                 let before_hash = read_file_blake3(self.content_store().root(), &rel_path).await;
                 let schema_exists = safe_path.as_path().exists();
-                if schema_exists && !caller.can_publish(&self.policy()) {
-                    return Err(McpToolError::draft_policy_enforced(
-                        "Draft-only policy is active (or caller lacks 'mcp:publish'); overwriting existing live blueprints, fieldsets, or blocks is not permitted.",
-                    ));
+                if !caller.can_publish(&self.policy()) {
+                    let targets_live_or_shared_namespace = if schema_exists {
+                        true
+                    } else if let Some(col_handle) = namespace.strip_prefix("collections/") {
+                        let graph = self.content_store().load();
+                        graph.collections.get(col_handle).is_some_and(|col| {
+                            col.route.as_deref().is_some_and(|r| !r.trim().is_empty())
+                                || graph.entries_by_collection.get(col_handle).is_some_and(|ids| {
+                                    ids.iter().any(|id| {
+                                        graph.entries_by_id.get(id).is_some_and(|e| {
+                                            matches!(
+                                                e.status,
+                                                EntryStatus::Published | EntryStatus::Scheduled
+                                            )
+                                        })
+                                    })
+                                })
+                        })
+                    } else {
+                        // Globals, taxonomies, assets, blocks, fieldsets, and root namespaces
+                        // immediately coerce and affect live shared content.
+                        true
+                    };
+                    if targets_live_or_shared_namespace {
+                        return Err(McpToolError::draft_policy_enforced(
+                            "Draft-only policy is active (or caller lacks 'mcp:publish'); creating or overwriting schemas for existing live/shared namespaces or routed collections is not permitted.",
+                        ));
+                    }
                 }
                 if !params.overwrite
                     && params.expected_etag.is_none()

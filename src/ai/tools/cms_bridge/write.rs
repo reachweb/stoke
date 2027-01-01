@@ -1344,7 +1344,11 @@ pub(crate) fn approval_reason_for_tool_call(
                 .get("caption")
                 .and_then(Value::as_str)
                 .map(str::to_owned);
-            requires_asset_meta_approval(agent, &path, &alt, &caption, &None, &None)
+            let credit = args.get("credit").and_then(Value::as_str).map(str::to_owned);
+            let focal_point = args
+                .get("focal_point")
+                .and_then(|v| serde_json::from_value::<Vec<f32>>(v.clone()).ok());
+            requires_asset_meta_approval(agent, &path, &alt, &caption, &credit, &focal_point)
                 .and_then(|a| a.reason)
         }
         _ => None,

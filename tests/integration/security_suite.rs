@@ -1701,14 +1701,27 @@ async fn tm16_csrf_rejects_cross_site_cp_and_broadcasting_mutations_with_403()
         assert_eq!(csrf_cp_preview.status(), 403);
         assert_eq!(csrf_cp_preview.header("x-csrf-error"), Some("token-mismatch"));
 
-        // 6. Same request WITH valid X-CSRF-TOKEN succeeds!
+        // 6a. Even WITH a valid X-CSRF-TOKEN, a cross-site Fetch Metadata header is blocked by
+        //     `CpOriginGuard` (`403 cross_origin_forbidden`, defense-in-depth against cookie tossing).
         let csrf_token = login_resp
             .cookie("XSRF-TOKEN")
             .expect("login sets XSRF-TOKEN cookie");
-        let valid_folder = app
+        let cross_site_with_csrf = app
             .post("/cp/assets/folders")
             .with_cookies_from(&login_resp)
             .header("sec-fetch-site", "cross-site")
+            .header("x-csrf-token", &csrf_token)
+            .header("accept", "application/json")
+            .json(json!({ "name": "blocked-cross-site-folder" }))
+            .await;
+        cross_site_with_csrf.assert_forbidden();
+        assert_eq!(cross_site_with_csrf.json()["error"], "cross_origin_forbidden");
+
+        // 6b. Same-origin request WITH valid X-CSRF-TOKEN succeeds!
+        let valid_folder = app
+            .post("/cp/assets/folders")
+            .with_cookies_from(&login_resp)
+            .header("sec-fetch-site", "same-origin")
             .header("x-csrf-token", &csrf_token)
             .header("accept", "application/json")
             .json(json!({ "name": "legit-folder" }))
@@ -3723,7 +3736,34 @@ async fn sec01_private_media_disk_blocks_unauthenticated_img_endpoints() -> lara
             .contains("no-store")
     );
 
-    Ok(())
+    // Authenticated CP asset listings and search MUST emit `/cp/assets/file/*`, never `/img/*`.
+    app.scope(async || {
+        let admin = create!(User {
+            name: "Private Disk Admin",
+            email: "priv-admin@fieldnotes.dev",
+            password: "SecurityAdminPass2026!",
+            is_super_admin: true,
+        })
+        .await?;
+
+        let cp_search = app
+            .get("/cp/api/search?q=hero")
+            .acting_as(&admin)
+            .header("accept", "application/json")
+            .await;
+        cp_search.assert_ok();
+        let assets = cp_search.json()["assets"].as_array().cloned().unwrap_or_default();
+        assert!(!assets.is_empty(), "expected hero asset in CP search");
+        for asset in &assets {
+            let thumb = asset["thumbUrl"].as_str().unwrap_or("");
+            assert!(
+                thumb.starts_with("/cp/assets/file/") && !thumb.starts_with("/img/"),
+                "private disk CP search must use /cp/assets/file/*, got {thumb}"
+            );
+        }
+        Ok(())
+    })
+    .await
 }
 
 /// `SEC-02` & `SEC-13`: MCP `McpScope::Schema` tools (`scaffold_template`, `create_collection`,
@@ -3812,7 +3852,30 @@ async fn sec02_mcp_schema_tools_enforce_draft_only_policy_and_safe_nav_urls() ->
         assert_eq!(bp["result"]["isError"], json!(true));
         assert!(bp.to_string().contains("DRAFT_POLICY_ENFORCED"), "{bp}");
 
-        // 4. Creating a taxonomy with a live route override MUST be denied.
+        // 3b. Creating a new blueprint in a live/shared namespace (`globals`) or existing routed
+        //     collection (`collections/articles`) MUST be denied under draft-only policy.
+        let bp_globals = mcp_rpc(
+            &app,
+            &schema_pat,
+            &sid,
+            106,
+            "tools/call",
+            json!({
+                "name": "create_blueprint",
+                "arguments": {
+                    "handle": "site_settings",
+                    "namespace": "globals",
+                    "title": "Hijacked Globals BP",
+                    "sections": { "main": { "display": "Main", "fields": [] } }
+                }
+            }),
+        )
+        .await;
+        assert_eq!(bp_globals["result"]["isError"], json!(true));
+        assert!(bp_globals.to_string().contains("DRAFT_POLICY_ENFORCED"), "{bp_globals}");
+
+        // 4. Creating a taxonomy (even without `route` override) activates live `/{handle}` routes
+        //    and MUST be denied unconditionally under draft-only policy.
         let tax = mcp_rpc(
             &app,
             &schema_pat,
@@ -3823,8 +3886,7 @@ async fn sec02_mcp_schema_tools_enforce_draft_only_policy_and_safe_nav_urls() ->
                 "name": "create_taxonomy",
                 "arguments": {
                     "handle": "topics",
-                    "title": "Topics",
-                    "route": "/articles/{slug}"
+                    "title": "Topics"
                 }
             }),
         )
@@ -3930,6 +3992,40 @@ async fn sec03_mcp_token_minting_and_policy_toggle_block_rbac_escalation() -> la
             resp.assert_forbidden();
         }
 
+        // Even a non-super-admin holding schema + publish CP permissions MUST NOT mint `mcp:schema`
+        // (which unlocks `scaffold_template` arbitrary live template writes).
+        let delegated_role = create!(Role {
+            handle: "delegated_schema_mgr",
+            title: "Delegated Schema Manager",
+            permissions: json!([
+                "mcp.manage",
+                "blueprints.manage",
+                "collections.manage",
+                "forms.manage",
+                "entries.publish"
+            ]),
+        })
+        .await?;
+        let delegated_user = create!(User {
+            name: "Delegated Manager",
+            email: "delegated-mgr@fieldnotes.dev",
+            password: "SecurityAdminPass2026!",
+            is_super_admin: false,
+        })
+        .await?;
+        assign_role(&delegated_user, &delegated_role).await?;
+        app.post("/cp/settings/tokens")
+            .acting_as(&delegated_user)
+            .header("accept", "application/json")
+            .json(json!({
+                "name": "esc-schema-templates",
+                "scopes": ["mcp:schema", "mcp:publish"],
+                "draftOnly": false,
+                "rateLimitRpm": 60
+            }))
+            .await
+            .assert_forbidden();
+
         // Cannot disable site-wide draft_only_policy without super-admin or settings.manage + entries.publish.
         let policy_resp = app
             .put("/cp/settings/tokens/policy")
@@ -3952,6 +4048,18 @@ async fn sec03_mcp_token_minting_and_policy_toggle_block_rbac_escalation() -> la
 async fn sec04_publish_rbac_enforced_on_bulk_draft_submit_review_and_scheduled_restore()
 -> laravel::Result<()> {
     let dir = build_security_workspace();
+    // Add a localized `fr` site so we can test a `Draft` origin entry inherited by a `Published`
+    // localized child (`entry_requires_publish_permission`).
+    let cfg_path = dir.path().join("config/stoke.yaml");
+    let raw_cfg = fs::read_to_string(&cfg_path).unwrap();
+    fs::write(
+        &cfg_path,
+        raw_cfg.replace(
+            "    default: true",
+            "    default: true\n  - handle: fr\n    name: Fieldnotes FR\n    locale: fr\n    url_prefix: /fr\n    url: https://fieldnotes.dev/fr\n    fallback_site: default",
+        ),
+    )
+    .unwrap();
     let app = security_app(dir.path());
 
     app.scope(async || {
@@ -4044,6 +4152,97 @@ async fn sec04_publish_rbac_enforced_on_bulk_draft_submit_review_and_scheduled_r
             .acting_as(&editor)
             .header("accept", "application/json")
             .json(json!({}))
+            .await
+            .assert_forbidden();
+
+        // 6. Draft origin entry inherited by a Published localized child: `revert_to_draft` MUST
+        //    also enforce `entry_requires_publish_permission` -> 403 for `entries.edit`-only user.
+        let origin_draft_id = "01JSECARTORG00000000000010";
+        let child_pub_id = "01JSECARTCHD00000000000011";
+        state
+            .content_store
+            .upsert_entry(stoke_core::store::UpsertEntryInput {
+                id: Some(origin_draft_id.to_owned()),
+                collection: "articles".to_owned(),
+                blueprint: Some("collections/articles/article".to_owned()),
+                site: Some("default".to_owned()),
+                origin_id: None,
+                slug: "origin-draft-live-child".to_owned(),
+                status: stoke_core::schema::EntryStatus::Draft,
+                published_at: None,
+                updated_at: None,
+                updated_by: Some("Publisher".to_owned()),
+                data: indexmap::indexmap! {
+                    "title".to_owned() => stoke_core::schema::FieldValue::String("Origin Draft".to_owned()),
+                },
+                body_markdown: Some("Shared inherited body".to_owned()),
+                expected_etag: None,
+                coercion_options: Default::default(),
+            })
+            .await
+            .expect("seed origin draft");
+        state
+            .content_store
+            .upsert_entry(stoke_core::store::UpsertEntryInput {
+                id: Some(child_pub_id.to_owned()),
+                collection: "articles".to_owned(),
+                blueprint: Some("collections/articles/article".to_owned()),
+                site: Some("fr".to_owned()),
+                origin_id: Some(origin_draft_id.to_owned()),
+                slug: "child-published-inheriting".to_owned(),
+                status: stoke_core::schema::EntryStatus::Published,
+                published_at: Some(Utc::now() - ChronoDuration::hours(1)),
+                updated_at: None,
+                updated_by: Some("Publisher".to_owned()),
+                data: indexmap::indexmap! {
+                    "title".to_owned() => stoke_core::schema::FieldValue::String("Live Child".to_owned()),
+                },
+                body_markdown: None,
+                expected_etag: None,
+                coercion_options: Default::default(),
+            })
+            .await
+            .expect("seed live child");
+
+        app.post(format!("/cp/collections/articles/entries/{origin_draft_id}/draft"))
+            .acting_as(&editor)
+            .header("accept", "application/json")
+            .json(json!({ "bodyMarkdown": "Tampered live inherited body" }))
+            .await
+            .assert_forbidden();
+
+        // 7. User holding `entries.delete:articles` (without `entries.publish:articles`) MUST NOT
+        //    delete live Published entries via `destroy` or `bulk("delete")`.
+        let deleter_role = create!(Role {
+            handle: "article_deleter_only",
+            title: "Article Deleter",
+            permissions: json!([
+                "entries.view:articles",
+                "entries.edit:articles",
+                "entries.delete:articles"
+            ]),
+        })
+        .await?;
+        let deleter = create!(User {
+            name: "Article Deleter",
+            email: "deleter-sec04@fieldnotes.dev",
+            password: "SecurityAdminPass2026!",
+            is_super_admin: false,
+        })
+        .await?;
+        assign_role(&deleter, &deleter_role).await?;
+
+        app.delete(format!("/cp/collections/articles/entries/{ARTICLE_PUB_ID}"))
+            .acting_as(&deleter)
+            .header("accept", "application/json")
+            .json(json!({ "force": true }))
+            .await
+            .assert_forbidden();
+
+        app.post("/cp/collections/articles/bulk")
+            .acting_as(&deleter)
+            .header("accept", "application/json")
+            .json(json!({ "action": "delete", "ids": [ARTICLE_PUB_ID], "force": true }))
             .await
             .assert_forbidden();
 
@@ -4232,8 +4431,68 @@ async fn sec08_sec09_cp_no_store_origin_guard_and_dashboard_nav_search_ai_rbac()
         dup_orig.assert_forbidden();
         assert_eq!(dup_orig.json()["error"], "cross_origin_forbidden");
 
+        // Empty `Origin: ""` -> 403 fail closed.
+        let empty_orig = app
+            .post("/cp/settings/reindex")
+            .with_cookies_from(&login_resp)
+            .header("x-csrf-token", &csrf_token)
+            .header("host", "localhost:8000")
+            .header("origin", "")
+            .header("accept", "application/json")
+            .await;
+        empty_orig.assert_forbidden();
+        assert_eq!(empty_orig.json()["error"], "cross_origin_forbidden");
+
+        // `Sec-Fetch-Site: cross-site` or `same-site` (cross-subdomain) without `Origin` -> 403.
+        for bad_sfs in ["cross-site", "same-site"] {
+            let sfs_resp = app
+                .post("/cp/settings/reindex")
+                .with_cookies_from(&login_resp)
+                .header("x-csrf-token", &csrf_token)
+                .header("host", "localhost:8000")
+                .header("sec-fetch-site", bad_sfs)
+                .header("accept", "application/json")
+                .await;
+            sfs_resp.assert_forbidden();
+            assert_eq!(sfs_resp.json()["error"], "cross_origin_forbidden");
+        }
+
+        // Positive control: matching same-origin `Origin` + `Sec-Fetch-Site: same-origin` succeeds.
+        let ok_orig = app
+            .post("/cp/settings/reindex")
+            .with_cookies_from(&login_resp)
+            .header("x-csrf-token", &csrf_token)
+            .header("host", "localhost:8000")
+            .header("origin", "http://localhost:8000")
+            .header("sec-fetch-site", "same-origin")
+            .header("accept", "application/json")
+            .await;
+        ok_orig.assert_ok();
+
         // 3. SEC-09: `GET /cp` for `pages_user` MUST NOT leak `articles` entries/drafts/reviews,
-        //    git repo info, or asset counts.
+        //    git repo info, or asset counts; and a `blueprints.manage`-only user MUST NOT see any
+        //    entry titles or reviews on `GET /cp`.
+        let bp_only_role = create!(Role {
+            handle: "blueprints_only_sec09",
+            title: "Blueprints Only",
+            permissions: json!(["blueprints.manage", "collections.manage", "settings.manage"]),
+        })
+        .await?;
+        let bp_only_user = create!(User {
+            name: "Schema Admin",
+            email: "schema-sec09@fieldnotes.dev",
+            password: "SecurityAdminPass2026!",
+            is_super_admin: false,
+        })
+        .await?;
+        assign_role(&bp_only_user, &bp_only_role).await?;
+        let dash_bp_only = app.get("/cp").acting_as(&bp_only_user).await;
+        dash_bp_only.assert_ok();
+        let dash_bp_body = dash_bp_only.text();
+        assert!(!dash_bp_body.contains("SECRET_DRAFT_CANARY_TITLE"));
+        assert!(!dash_bp_body.contains("SECRET_REVIEW_CANARY_TITLE"));
+        assert!(!dash_bp_body.contains("Welcome Published Article"));
+
         let dash_low = app.get("/cp").acting_as(&pages_user).await;
         dash_low.assert_ok();
         let dash_body = dash_low.text();
@@ -4269,7 +4528,9 @@ async fn sec08_sec09_cp_no_store_origin_guard_and_dashboard_nav_search_ai_rbac()
             "user without assets.* must not enumerate assets via /cp/api/search"
         );
 
-        // 5. SEC-09: No-role user MUST get `403` on `/cp/api/ai/conversations` and `/cp/api/ai/tasks/nonexistent`.
+        // 5. SEC-09: No-role user MUST get `403` on `/cp/api/ai/conversations`,
+        //    `/cp/api/ai/tasks/nonexistent`, and `POST /cp/api/ai/tasks/nonexistent/decide`
+        //    (without leaking AI configuration/503 status).
         app.get("/cp/api/ai/conversations")
             .acting_as(&no_role_user)
             .header("accept", "application/json")
@@ -4281,6 +4542,15 @@ async fn sec08_sec09_cp_no_store_origin_guard_and_dashboard_nav_search_ai_rbac()
             .header("accept", "application/json")
             .await
             .assert_forbidden();
+
+        let decide_resp = app
+            .post("/cp/api/ai/tasks/nonexistent/decide")
+            .acting_as(&no_role_user)
+            .header("accept", "application/json")
+            .json(json!({ "decisions": {}, "fallback": { "decision": "reject" } }))
+            .await;
+        decide_resp.assert_forbidden();
+        assert_eq!(decide_resp.json()["error"], "forbidden");
 
         Ok(())
     })

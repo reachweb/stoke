@@ -807,10 +807,12 @@ pub async fn restore(
         .await);
     }
 
+    let can_publish =
+        roles_allow_permission(&user, &roles, "entries.publish", Some(&existing.collection));
     // Restoring a Published, Scheduled, or live-inherited origin entry mutates live/queued
     // publication content -> require `entries.publish`.
     if crate::http::handlers::cp::ai_proposals::entry_requires_publish_permission(&graph, existing)
-        && !roles_allow_permission(&user, &roles, "entries.publish", Some(&existing.collection))
+        && !can_publish
     {
         return Ok(forbidden_response(
             &user,
@@ -900,7 +902,13 @@ pub async fn restore(
     }
 
     let expected_etag = match resolve_expected_etag(&request, payload.expected_etag.as_deref()) {
-        Ok(tag) => tag,
+        Ok(tag) => {
+            if !can_publish {
+                tag.or_else(|| Some(existing.content_hash.clone()))
+            } else {
+                tag
+            }
+        }
         Err(conflicting) => {
             return Ok(json_no_store(
                 StatusCode::CONFLICT,
@@ -989,13 +997,7 @@ pub async fn restore(
 
     // Synchronously invalidate public HTML and sitemap caches so restored live entries reflect
     // immediately without waiting for TTL expiry.
-    state.html_cache.invalidate_tag(&format!("entry:{}", saved.id));
-    state
-        .html_cache
-        .invalidate_tag(&format!("collection:{}", saved.collection));
-    if let Ok(mut guard) = state.sitemap_cache.write() {
-        guard.clear();
-    }
+    state.invalidate_entry_caches(&saved.id, &saved.collection);
 
     let title = entry_display_title(&saved);
     record_cp_audit(

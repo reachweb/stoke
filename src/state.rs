@@ -1929,6 +1929,17 @@ impl AppState {
         }
     }
 
+    /// Synchronously invalidates public HTML cache tags and cached sitemaps for an entry mutation
+    /// or deletion so live public delivery reflects changes immediately.
+    pub fn invalidate_entry_caches(&self, entry_id: &str, collection: &str) {
+        self.html_cache.invalidate_tag(&format!("entry:{entry_id}"));
+        self.html_cache
+            .invalidate_tag(&format!("collection:{collection}"));
+        if let Ok(mut guard) = self.sitemap_cache.write() {
+            guard.clear();
+        }
+    }
+
     /// Returns the current asset-count invalidation epoch so callers performing an explicit full
     /// listing can safely populate the cache via [`Self::set_assets_count_cache_if_epoch`].
     #[must_use]

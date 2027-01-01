@@ -348,7 +348,7 @@ describe('T4.7 All 15 Core Field Components', () => {
                     field={{ handle: 'body', display: 'Body', type: 'markdown' }}
                     name="data.body"
                     id="f-md"
-                    value="Hello [bad](javascript:alert(1)) **world**"
+                    value="Hello [bad](javascript:alert(1)) [backslash](/\evil.example) [hostless](https://) [good](https://example.com/docs) **world**"
                     onChange={onMd}
                 />
                 <CodeField
@@ -400,7 +400,7 @@ describe('T4.7 All 15 Core Field Components', () => {
                     field={{ handle: 'body', display: 'Body', type: 'markdown' }}
                     name="data.body"
                     id="f-md"
-                    value="Hello [bad](javascript:alert(1)) **world**"
+                    value="Hello [bad](javascript:alert(1)) [backslash](/\evil.example) [hostless](https://) [good](https://example.com/docs) **world**"
                     onChange={onMd}
                 />
                 <CodeField
@@ -436,10 +436,16 @@ describe('T4.7 All 15 Core Field Components', () => {
         );
         expect(onSlug).toHaveBeenCalledWith('zero-js-flat-files');
 
-        // Markdown safe preview strips unsafe javascript: hrefs
+        // Markdown safe preview strips unsafe javascript:, /\evil.example, and hostless hrefs
         fireEvent.click(screen.getByRole('button', { name: /Preview/i }));
         expect(screen.getByText('world').tagName).toBe('STRONG');
         expect(screen.queryByRole('link', { name: 'bad' })).not.toBeInTheDocument();
+        expect(screen.queryByRole('link', { name: 'backslash' })).not.toBeInTheDocument();
+        expect(screen.queryByRole('link', { name: 'hostless' })).not.toBeInTheDocument();
+        expect(screen.getByRole('link', { name: 'good' })).toHaveAttribute(
+            'href',
+            'https://example.com/docs',
+        );
 
         // CodeField Tab inserts 2 spaces
         const codeArea = screen.getByLabelText('Snippet') as HTMLTextAreaElement;

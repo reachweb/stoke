@@ -768,26 +768,11 @@ fn parse_xml_attributes(attrs: &str) -> Result<Vec<(String, String)>, MediaError
 
 /// Validates CSS inside `<style>` elements and `style="..."` attributes.
 ///
-/// Rejects CSS backslash escapes (`\`) unconditionally so `u\72 l(...)` / `@\69 mport` cannot
-/// obfuscate forbidden directives, plus blocks `@import`, `expression(`, dangerous URI schemes,
-/// and any `url(...)` not targeting an internal `#fragment`.
-fn strip_css_comments(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
-    let mut rest = input;
-    while let Some(start) = rest.find("/*") {
-        out.push_str(&rest[..start]);
-        let after = &rest[start + 2..];
-        if let Some(end) = after.find("*/") {
-            rest = &after[end + 2..];
-        } else {
-            // Unterminated CSS comment -> drop remainder so comment obfuscation cannot hide tokens.
-            return out;
-        }
-    }
-    out.push_str(rest);
-    out
-}
-
+/// Rejects CSS backslash escapes (`\`) and CSS comments (`/*`, `*/`) unconditionally so
+/// `u\72 l(...)`, `@\69 mport`, quote-embedded `"/*"`, or `red/**/url(...)` token splicing
+/// cannot obfuscate or blind forbidden directive detection. Blocks `@import`, `expression(`,
+/// `image-set(`, `cross-fade(`, `src(`, dangerous URI schemes, and any `url(...)` not targeting
+/// an internal `#fragment`.
 fn validate_css_payload(raw_css: &str, context: &str) -> Result<(), MediaError> {
     let decoded = decode_xml_entities_recursive(raw_css);
     if decoded.contains('\\') {
@@ -795,8 +780,12 @@ fn validate_css_payload(raw_css: &str, context: &str) -> Result<(), MediaError> 
             "CSS backslash escapes are forbidden in {context}"
         )));
     }
-    let without_comments = strip_css_comments(&decoded);
-    let lower = without_comments.to_ascii_lowercase();
+    if decoded.contains("/*") || decoded.contains("*/") {
+        return Err(MediaError::UnsafeSvg(format!(
+            "CSS comments are forbidden in {context}"
+        )));
+    }
+    let lower = decoded.to_ascii_lowercase();
     let collapsed = collapse_ascii_ws_and_controls(&lower);
     for forbidden in [
         "@import",
@@ -1016,6 +1005,10 @@ mod tests {
             br#"<svg xmlns="http://www.w3.org/2000/svg"><rect mask="image-set('//evil.example/px.png' 1x)" width="10" height="10"/></svg>"#.as_slice(),
             br#"<svg xmlns="http://www.w3.org/2000/svg"><style>@&#0000000000000000105;mport "//evil.example/x.css";</style><rect width="10" height="10"/></svg>"#.as_slice(),
             br#"<svg xmlns="http://www.w3.org/2000/svg"><style>rect{fill:&#0000000000000000117;rl(//evil.example/px)}</style><rect width="10" height="10"/></svg>"#.as_slice(),
+            // Quoted `/*` must never blind downstream CSS checks, and `/**/` must never splice tokens.
+            br#"<svg xmlns="http://www.w3.org/2000/svg"><style>.a{content:"/*"}rect{fill:url("https://evil.example/exfil")}</style><rect width="10" height="10"/></svg>"#.as_slice(),
+            br#"<svg xmlns="http://www.w3.org/2000/svg"><rect style="content:'/*';fill:url(https://evil.example/px)" width="10" height="10"/></svg>"#.as_slice(),
+            br#"<svg xmlns="http://www.w3.org/2000/svg"><style>rect{background:red/**/url(//evil.example/px.png)}</style><rect width="10" height="10"/></svg>"#.as_slice(),
         ] {
             let err = sanitize_svg_bytes(payload)
                 .expect_err("CSS image-set/cross-fade external URL must be rejected");

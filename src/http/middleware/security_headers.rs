@@ -424,19 +424,34 @@ impl Middleware for CpOriginGuard {
 }
 
 fn cp_mutation_origin_is_same_site(request: &Request) -> bool {
-    let mut origin_values = request
-        .headers()
-        .get_all(ORIGIN)
-        .iter()
-        .filter_map(|v| v.to_str().ok())
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
+    // 1. Validate `Sec-Fetch-Site` fail-closed when present: reject duplicates, non-UTF-8, and
+    //    any cross-site or cross-subdomain (`same-site`) mutation.
+    let sec_fetch_site_hdr = HeaderName::from_static("sec-fetch-site");
+    let mut sfs_values = request.headers().get_all(&sec_fetch_site_hdr).iter();
+    if let Some(first_sfs) = sfs_values.next() {
+        if sfs_values.next().is_some() {
+            return false;
+        }
+        let Ok(sfs_str) = first_sfs.to_str() else {
+            return false;
+        };
+        if !sfs_str.trim().eq_ignore_ascii_case("same-origin") {
+            return false;
+        }
+    }
 
-    let Some(raw_origin) = origin_values.next() else {
+    // 2. Validate raw `Origin` headers fail-closed: reject duplicate, non-UTF-8, or empty values.
+    let mut origin_values = request.headers().get_all(ORIGIN).iter();
+    let Some(first_origin) = origin_values.next() else {
         return true;
     };
-    // Fail closed if duplicate `Origin` headers are sent (smuggling / ambiguity defense).
     if origin_values.next().is_some() {
+        return false;
+    }
+    let Ok(raw_origin) = first_origin.to_str().map(str::trim) else {
+        return false;
+    };
+    if raw_origin.is_empty() {
         return false;
     }
 
@@ -473,14 +488,15 @@ fn cp_mutation_origin_is_same_site(request: &Request) -> bool {
         }
     }
 
-    // Also match strictly against the request's effective `(scheme, canonical host, port)`.
+    // Also match strictly against the request's effective `(scheme, canonical host, port)`,
+    // preserving non-default ports on HTTP/2 requests via `uri().authority()`.
     let host_raw = request
         .headers()
         .get(HOST)
         .and_then(|v| v.to_str().ok())
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .or_else(|| request.uri().host());
+        .or_else(|| request.uri().authority().map(|a| a.as_str()));
 
     if let Some(raw_host) = host_raw
         && let Some((req_host, req_port)) = parse_authority(raw_host)

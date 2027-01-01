@@ -542,12 +542,14 @@ async fn scopes_and_draft_only_policy_guard_every_tool() {
     refused(&schema, "delete_term", delete.clone(), UNAUTHORIZED_SCOPE).await;
     // Changes are live at once, so they need publish rights even without the policy.
     let no_publish = as_caller(&["mcp:schema", "mcp:write"]);
+    refused(&no_publish, "create_taxonomy", create.clone(), DRAFT_POLICY_ENFORCED).await;
     refused(&no_publish, "upsert_term", upsert.clone(), DRAFT_POLICY_ENFORCED).await;
     refused(&no_publish, "delete_term", delete.clone(), DRAFT_POLICY_ENFORCED).await;
     refused(&no_publish, "delete_taxonomy", delete_tax.clone(), DRAFT_POLICY_ENFORCED).await;
     // A token's own draft-only flag wins over its publish scope.
     let flagged = caller(&["mcp:schema", "mcp:write", "mcp:publish"], true);
     let flagged = fx.server.clone().with_default_caller(flagged);
+    refused(&flagged, "create_taxonomy", create.clone(), DRAFT_POLICY_ENFORCED).await;
     refused(&flagged, "upsert_term", upsert.clone(), DRAFT_POLICY_ENFORCED).await;
     refused(&flagged, "delete_term", delete.clone(), DRAFT_POLICY_ENFORCED).await;
     refused(&flagged, "delete_taxonomy", delete_tax.clone(), DRAFT_POLICY_ENFORCED).await;
@@ -563,11 +565,11 @@ async fn scopes_and_draft_only_policy_guard_every_tool() {
     };
     let fx = fixture(policy).await;
     let before = snapshot(&fx);
+    refused(&fx.server, "create_taxonomy", create, DRAFT_POLICY_ENFORCED).await;
     refused(&fx.server, "upsert_term", upsert, DRAFT_POLICY_ENFORCED).await;
     refused(&fx.server, "delete_term", delete, DRAFT_POLICY_ENFORCED).await;
     refused(&fx.server, "delete_taxonomy", delete_tax, DRAFT_POLICY_ENFORCED).await;
     assert_eq!(snapshot(&fx), before);
-    ok(&fx.server, "create_taxonomy", create).await;
 }
 
 #[tokio::test]

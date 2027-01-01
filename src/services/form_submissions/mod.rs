@@ -458,9 +458,10 @@ fn redact_ipv6_in_text(input: &str) -> String {
     let mut i = 0usize;
     while i < bytes.len() {
         let is_v6_char = |b: u8| b.is_ascii_hexdigit() || b == b':' || b == b'.';
-        if is_v6_char(bytes[i])
-            && (i == 0 || !bytes[i - 1].is_ascii_alphanumeric())
-        {
+        // Valid IPv6 literals start with an ASCII hex digit or `::` (never `.` or a single `:`).
+        let can_start_v6 = bytes[i].is_ascii_hexdigit()
+            || (bytes[i] == b':' && bytes.get(i + 1) == Some(&b':'));
+        if can_start_v6 && (i == 0 || !bytes[i - 1].is_ascii_alphanumeric()) {
             let mut end = i;
             let mut colons = 0usize;
             while end < bytes.len() && is_v6_char(bytes[end]) {
@@ -471,7 +472,8 @@ fn redact_ipv6_in_text(input: &str) -> String {
             }
             if colons >= 2 {
                 // Trim trailing sentence punctuation (`.`) and, if parsing fails on a trailing
-                // single `:` (e.g. `2001:db8::1: rejected`), retry without the trailing colon.
+                // punctuation `:` (e.g. `2001:db8::1: rejected` or `2001:db8::: blocked`), retry
+                // without the trailing colon.
                 let mut trimmed_end = end;
                 while trimmed_end > i && bytes[trimmed_end - 1] == b'.' {
                     trimmed_end -= 1;
@@ -484,10 +486,7 @@ fn redact_ipv6_in_text(input: &str) -> String {
                     && input[i..candidate_end].parse::<std::net::Ipv6Addr>().is_ok()
                 {
                     matched = true;
-                } else if candidate_end > i + 1
-                    && bytes[candidate_end - 1] == b':'
-                    && bytes[candidate_end - 2] != b':'
-                {
+                } else if candidate_end > i + 1 && bytes[candidate_end - 1] == b':' {
                     candidate_end -= 1;
                     if input[i..candidate_end].parse::<std::net::Ipv6Addr>().is_ok() {
                         matched = true;
@@ -734,7 +733,7 @@ mod tests {
     #[test]
     fn redact_pii_string_masks_ipv6_literals_and_spam_reasons() {
         let masked = redact_pii_string(
-            "Contact alice@example.com from 2001:db8:85a3::8a2e:370:7334, ::ffff:192.0.2.42, 2001:db8::1: blocked, or 192.0.2.42.",
+            "Contact alice@example.com from 2001:db8:85a3::8a2e:370:7334, ::ffff:192.0.2.42, 2001:db8::1: blocked, ...2001:db8::2, ip=:2001:db8::3, 2001:db8::: denied, or 192.0.2.42.",
             false,
             false,
         );
@@ -745,6 +744,9 @@ mod tests {
         );
         assert!(!masked.contains("::ffff:"), "v4-mapped ipv6 leaked: {masked}");
         assert!(!masked.contains("2001:db8::1"), "colon-suffixed ipv6 leaked: {masked}");
+        assert!(!masked.contains("2001:db8::2"), "dot-prefixed ipv6 leaked: {masked}");
+        assert!(!masked.contains("2001:db8::3"), "colon-prefixed ipv6 leaked: {masked}");
+        assert!(!masked.contains("2001:db8::"), "double-colon-terminated ipv6 leaked: {masked}");
         assert!(!masked.contains("192.0.2.42"), "ipv4 leaked: {masked}");
         assert!(masked.contains("[redacted-ip]"), "missing marker: {masked}");
 

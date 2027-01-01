@@ -349,22 +349,19 @@ impl StokeMcpServer {
                 let handle = params.handle.trim().to_owned();
                 reject_unsafe_path_segment("taxonomy handle", &handle)?;
 
+                // Taxonomies always activate live public routes (`/{handle}` and `/{handle}/{slug}`)
+                // even when `route` is omitted, and `match_taxonomy_index` precedes custom routes.
+                // Fail closed whenever the caller cannot publish.
+                if !caller.can_publish(&self.policy()) {
+                    return Err(McpToolError::draft_policy_enforced(
+                        "Draft-only policy is active (or caller lacks 'mcp:publish'); creating or modifying taxonomies exposes live public routes and is not permitted.",
+                    ));
+                }
                 let create = !self
                     .content_store()
                     .load()
                     .taxonomies
                     .contains_key(&handle);
-                if !caller.can_publish(&self.policy()) {
-                    let has_live_route = params
-                        .route
-                        .as_deref()
-                        .is_some_and(|r| !r.trim().is_empty());
-                    if !create || has_live_route || params.collections.is_some() {
-                        return Err(McpToolError::draft_policy_enforced(
-                            "Draft-only policy is active (or caller lacks 'mcp:publish'); updating existing taxonomies, overriding taxonomy routes, or modifying live collection links is not permitted.",
-                        ));
-                    }
-                }
                 if create && params.expected_etag.is_some() {
                     return Err(McpToolError::not_found(format!(
                         "Taxonomy '{handle}' doesn't exist, so there is no version matching expected_etag. Leave expected_etag out to create it."

@@ -137,14 +137,14 @@ pub async fn index(
     let graph = state.content_store.load();
     let roles = load_user_roles(&user).await;
 
+    // Entry content visibility strictly requires `entries.*` permissions (matching `cp/entries.rs`,
+    // `cp/search.rs`, and `cp/shared.rs` — never leaking draft/published entries to schema-only
+    // roles such as `blueprints.manage`, `collections.manage`, or `settings.manage`).
     let can_view_collection = |handle: &str| {
         roles_allow_any(
             &user,
             &roles,
             &[
-                "collections.manage",
-                "blueprints.manage",
-                "settings.manage",
                 "entries.view",
                 "entries.edit",
                 "entries.publish",
@@ -268,16 +268,31 @@ pub async fn index(
         })
         .collect();
 
-    // Waiting for review: combine SQL `editorial_reviews` (in_review, active site) + flat-file
-    // `InReview` entries, filtered strictly by collection RBAC and AI Inbox permissions.
-    let reviews = EditorialReview::query()
-        .filter(EditorialReview::status.eq("in_review"))
-        .filter(EditorialReview::site.eq(&active_site))
-        .order_by(EditorialReview::created_at.desc())
-        .limit(24)
-        .get()
-        .await
-        .unwrap_or_default();
+    // Waiting for review: push collection RBAC and AI Inbox gating into SQL BEFORE `.limit(24)`
+    // so restricted-collection reviews cannot crowd out permitted collection reviews.
+    let permitted_review_collections: Vec<String> = graph
+        .collections
+        .keys()
+        .filter(|h| can_view_collection(h))
+        .cloned()
+        .collect();
+    let reviews = if permitted_review_collections.is_empty() {
+        Vec::new()
+    } else {
+        let mut query = EditorialReview::query()
+            .filter(EditorialReview::status.eq("in_review"))
+            .filter(EditorialReview::site.eq(&active_site))
+            .filter(EditorialReview::collection.is_in(permitted_review_collections));
+        if !can_view_ai_inbox {
+            query = query.filter(EditorialReview::author_id.is_not_null());
+        }
+        query
+            .order_by(EditorialReview::created_at.desc())
+            .limit(24)
+            .get()
+            .await
+            .unwrap_or_default()
+    };
 
     let mut waiting_for_review: Vec<DashboardReviewItem> = Vec::new();
     for review in &reviews {

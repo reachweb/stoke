@@ -3829,16 +3829,15 @@ pub async fn tokens_store(
             .await);
         }
 
-        if canonical_scopes.iter().any(|s| s == "mcp:schema")
-            && !(has_unscoped(&["blueprints.manage"])
-                && has_unscoped(&["collections.manage"])
-                && has_unscoped(&["forms.manage"]))
-        {
+        // `mcp:schema` includes `scaffold_template` (writing arbitrary live MiniJinja templates
+        // under `templates/`), which no non-super-admin CP permission grants. Require super-admin
+        // to mint `mcp:schema` tokens so delegated admins cannot escalate into template authoring.
+        if canonical_scopes.iter().any(|s| s == "mcp:schema") && !user.is_super_admin {
             return Ok(forbidden_response(
                 &user,
                 &request,
                 &cp_prefix,
-                "blueprints.manage",
+                "super_admin",
                 None,
                 "MCP Tokens",
                 "mint MCP tokens with mcp:schema access",
