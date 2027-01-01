@@ -897,12 +897,16 @@ fn entry_excerpt(entry: &Entry) -> Option<String> {
     None
 }
 
-fn entry_avatar_url(entry: &Entry) -> Option<String> {
+fn entry_avatar_url(entry: &Entry, cp_prefix: &str, is_public_disk: bool) -> Option<String> {
     for key in ["avatar", "photo", "image", "featured_image", "cover_image"] {
         if let Some(FieldValue::String(path)) = entry.data.get(key) {
             let clean = path.trim().trim_start_matches('/');
             if !clean.is_empty() && !clean.contains("..") {
-                return Some(preset_url("thumb", clean));
+                if is_public_disk {
+                    return Some(preset_url("thumb", clean));
+                }
+                let encoded = crate::http::handlers::cp::assets::encode_url_path(clean);
+                return Some(format!("{cp_prefix}/assets/file/{encoded}"));
             }
         }
     }
@@ -1176,7 +1180,16 @@ pub(crate) fn build_element_summary(
         status: status_slug(entry.status).to_owned(),
         uri: entry.uri.clone(),
         excerpt: entry_excerpt(entry),
-        avatar_url: entry_avatar_url(entry),
+        avatar_url: entry_avatar_url(
+            entry,
+            cp_prefix,
+            graph
+                .config
+                .storage
+                .disks
+                .get(&graph.config.storage.default_disk)
+                .is_none_or(|d| d.visibility.eq_ignore_ascii_case("public")),
+        ),
         json_url: edit_url.clone(),
         edit_url,
     }
@@ -2959,8 +2972,9 @@ impl<S: Send + Sync> FromRequest<S> for ValidatedEntryUpdate {
 
         let requires_publish_perm =
             matches!(status, EntryStatus::Published | EntryStatus::Scheduled)
-                || (matches!(existing.status, EntryStatus::Published | EntryStatus::Scheduled)
-                    && status != existing.status);
+                || crate::http::handlers::cp::ai_proposals::entry_requires_publish_permission(
+                    &graph, &existing,
+                );
         if requires_publish_perm
             && !roles_allow_permission(&user, &roles, "entries.publish", Some(&handle))
         {
@@ -3366,6 +3380,31 @@ pub async fn bulk(
 
     match action.as_str() {
         "publish" | "draft" => {
+            let can_publish =
+                roles_allow_permission(&user, &roles, "entries.publish", Some(&handle));
+            // Unpublishing a live `Published`, `Scheduled`, or live-inherited origin entry affects
+            // live public delivery and requires `entries.publish:{handle}`.
+            if action == "draft"
+                && target_entries.iter().any(|e| {
+                    crate::http::handlers::cp::ai_proposals::entry_requires_publish_permission(
+                        &graph, e,
+                    )
+                })
+                && !can_publish
+            {
+                return Ok(forbidden_response(
+                    &user,
+                    &request,
+                    cp_prefix,
+                    "entries.publish",
+                    Some(&handle),
+                    &collection_cfg.title,
+                    "unpublish published or scheduled entries",
+                    Some("collections"),
+                )
+                .await);
+            }
+
             let next_status = if action == "publish" {
                 EntryStatus::Published
             } else {
@@ -3374,6 +3413,13 @@ pub async fn bulk(
             let now = Utc::now();
 
             for entry in &target_entries {
+                // Pin `expected_etag` for non-publishers to close TOCTOU if an entry is published
+                // concurrently between our RBAC check and `upsert_entry`.
+                let expected_etag = if !can_publish {
+                    Some(entry.content_hash.clone())
+                } else {
+                    None
+                };
                 let input = UpsertEntryInput {
                     id: Some(entry.id.clone()),
                     collection: entry.collection.clone(),
@@ -3391,7 +3437,7 @@ pub async fn bulk(
                     updated_by: Some(user.name.clone()),
                     data: entry.data.clone(),
                     body_markdown: entry.body_markdown.clone(),
-                    expected_etag: None,
+                    expected_etag,
                     coercion_options: CoercionOptions::default(),
                 };
                 match state.content_store.upsert_entry(input).await {
@@ -3423,6 +3469,7 @@ pub async fn bulk(
                             )
                             .await;
                         }
+                        state.invalidate_entry_caches(&saved.id, &saved.collection);
                         sync_origin_entry_lineage(&state, entry, &saved, Some(&user.name)).await;
                         let saved_title = entry_display_title(&saved);
                         broadcast_entry_saved(&saved, &saved_title).await;
@@ -3477,6 +3524,29 @@ pub async fn bulk(
             Ok(Redirect::back().into_response())
         }
         "delete" => {
+            let can_publish =
+                roles_allow_permission(&user, &roles, "entries.publish", Some(&handle));
+            // Deleting a live `Published`, `Scheduled`, or live-inherited origin entry removes live
+            // content from public delivery and requires `entries.publish:{handle}`.
+            if target_entries.iter().any(|e| {
+                crate::http::handlers::cp::ai_proposals::entry_requires_publish_permission(
+                    &graph, e,
+                )
+            }) && !can_publish
+            {
+                return Ok(forbidden_response(
+                    &user,
+                    &request,
+                    cp_prefix,
+                    "entries.publish",
+                    Some(&handle),
+                    &collection_cfg.title,
+                    "delete published or scheduled entries",
+                    Some("collections"),
+                )
+                .await);
+            }
+
             let external_backlinks = collect_backlinks_for_targets(&graph, &ids, cp_prefix);
 
             // Fail-closed backlink guard: require explicit `force: true` when other entries link here.
@@ -3530,8 +3600,14 @@ pub async fn bulk(
                     };
                     if ref_entry.site != site
                         || !roles_allow_permission(&user, &roles, "entries.edit", Some(&ref_entry.collection))
-                        || (ref_entry.status == EntryStatus::Published
-                            && !roles_allow_permission(&user, &roles, "entries.publish", Some(&ref_entry.collection)))
+                        || (crate::http::handlers::cp::ai_proposals::entry_requires_publish_permission(
+                            &latest, ref_entry,
+                        ) && !roles_allow_permission(
+                            &user,
+                            &roles,
+                            "entries.publish",
+                            Some(&ref_entry.collection),
+                        ))
                     {
                         continue;
                     }
@@ -3544,8 +3620,8 @@ pub async fn bulk(
                         }
                         next_data.insert(k.clone(), nv);
                     }
-                    if changed {
-                        let _ = state
+                    if changed
+                        && state
                             .content_store
                             .upsert_entry(UpsertEntryInput {
                                 id: Some(ref_entry.id.clone()),
@@ -3560,18 +3636,31 @@ pub async fn bulk(
                                 updated_by: Some(user.name.clone()),
                                 data: next_data,
                                 body_markdown: ref_entry.body_markdown.clone(),
-                                expected_etag: None,
+                                expected_etag: if !roles_allow_permission(
+                                    &user,
+                                    &roles,
+                                    "entries.publish",
+                                    Some(&ref_entry.collection),
+                                ) {
+                                    Some(ref_entry.content_hash.clone())
+                                } else {
+                                    None
+                                },
                                 coercion_options: CoercionOptions::default(),
                             })
-                            .await;
+                            .await
+                            .is_ok()
+                    {
+                        state.invalidate_entry_caches(&ref_entry.id, &ref_entry.collection);
                     }
                 }
             }
 
             for entry in &target_entries {
+                let delete_etag = (!can_publish).then_some(entry.content_hash.as_str());
                 state
                     .content_store
-                    .delete_entry(&entry.id, None)
+                    .delete_entry(&entry.id, delete_etag)
                     .await
                     .map_err(|err| std::io::Error::other(err.to_string()))?;
                 delete_all_autosaves_for_entry(&entry.id).await;
@@ -3593,6 +3682,18 @@ pub async fn bulk(
                 let deleted_title = entry_display_title(entry);
                 broadcast_entry_deleted(entry, &deleted_title, Some(user.name.clone())).await;
                 affected_ids.push(entry.id.clone());
+            }
+
+            for id in &affected_ids {
+                state.html_cache.invalidate_tag(&format!("entry:{id}"));
+            }
+            if !affected_ids.is_empty() {
+                state
+                    .html_cache
+                    .invalidate_tag(&format!("collection:{handle}"));
+                if let Ok(mut guard) = state.sitemap_cache.write() {
+                    guard.clear();
+                }
             }
 
             let count = affected_ids.len();
@@ -4108,6 +4209,25 @@ pub async fn destroy(
         .await);
     }
 
+    let can_publish = roles_allow_permission(&user, &roles, "entries.publish", Some(&handle));
+    // Deleting a live `Published`, `Scheduled`, or live-inherited origin entry takes live content
+    // offline and requires `entries.publish:{handle}`.
+    if crate::http::handlers::cp::ai_proposals::entry_requires_publish_permission(&graph, existing)
+        && !can_publish
+    {
+        return Ok(forbidden_response(
+            &user,
+            &request,
+            cp_prefix,
+            "entries.publish",
+            Some(&handle),
+            &collection_cfg.title,
+            &format!("delete published or scheduled entries in {}", collection_cfg.title),
+            Some("collections"),
+        )
+        .await);
+    }
+
     let payload: DeleteEntryPayload = {
         let _ = request.load_input().await;
         request
@@ -4149,8 +4269,14 @@ pub async fn destroy(
             };
             if ref_entry.site != existing.site
                 || !roles_allow_permission(&user, &roles, "entries.edit", Some(&ref_entry.collection))
-                || (ref_entry.status == EntryStatus::Published
-                    && !roles_allow_permission(&user, &roles, "entries.publish", Some(&ref_entry.collection)))
+                || (crate::http::handlers::cp::ai_proposals::entry_requires_publish_permission(
+                    &latest, ref_entry,
+                ) && !roles_allow_permission(
+                    &user,
+                    &roles,
+                    "entries.publish",
+                    Some(&ref_entry.collection),
+                ))
             {
                 continue;
             }
@@ -4163,8 +4289,8 @@ pub async fn destroy(
                 }
                 next_data.insert(k.clone(), nv);
             }
-            if changed {
-                let _ = state
+            if changed
+                && state
                     .content_store
                     .upsert_entry(UpsertEntryInput {
                         id: Some(ref_entry.id.clone()),
@@ -4179,16 +4305,34 @@ pub async fn destroy(
                         updated_by: Some(user.name.clone()),
                         data: next_data,
                         body_markdown: ref_entry.body_markdown.clone(),
-                        expected_etag: None,
+                        expected_etag: if !roles_allow_permission(
+                            &user,
+                            &roles,
+                            "entries.publish",
+                            Some(&ref_entry.collection),
+                        ) {
+                            Some(ref_entry.content_hash.clone())
+                        } else {
+                            None
+                        },
                         coercion_options: CoercionOptions::default(),
                     })
-                    .await;
+                    .await
+                    .is_ok()
+            {
+                state.invalidate_entry_caches(&ref_entry.id, &ref_entry.collection);
             }
         }
     }
 
     let delete_expected_etag = match resolve_expected_etag(&request, payload.expected_etag.as_deref()) {
-        Ok(tag) => tag,
+        Ok(tag) => {
+            if !can_publish {
+                tag.or_else(|| Some(existing.content_hash.clone()))
+            } else {
+                tag
+            }
+        }
         Err(conflicting) => {
             return Ok(build_etag_conflict_response(
                 &state,
@@ -4229,6 +4373,7 @@ pub async fn destroy(
     delete_all_autosaves_for_entry(&id).await;
     cleanup_entry_workflows_on_delete(&id, &existing.site).await;
     delete_localization_states_for_entry(&id).await;
+    state.invalidate_entry_caches(&id, &existing.collection);
     {
         let entry_id_key = id.clone();
         let now_ts = chrono_to_jiff(Utc::now()).unwrap_or_else(|_| laravel::now().timestamp());

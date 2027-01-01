@@ -345,10 +345,18 @@ impl StokeMcpServer {
             &context,
             "create_taxonomy",
             McpScope::Schema,
-            move |_| async move {
+            move |caller| async move {
                 let handle = params.handle.trim().to_owned();
                 reject_unsafe_path_segment("taxonomy handle", &handle)?;
 
+                // Taxonomies always activate live public routes (`/{handle}` and `/{handle}/{slug}`)
+                // even when `route` is omitted, and `match_taxonomy_index` precedes custom routes.
+                // Fail closed whenever the caller cannot publish.
+                if !caller.can_publish(&self.policy()) {
+                    return Err(McpToolError::draft_policy_enforced(
+                        "Draft-only policy is active (or caller lacks 'mcp:publish'); creating or modifying taxonomies exposes live public routes and is not permitted.",
+                    ));
+                }
                 let create = !self
                     .content_store()
                     .load()

@@ -681,12 +681,9 @@ fn validate_svg_tag_attributes(attrs: &str) -> Result<(), MediaError> {
                     | "background"
                     | "background-image"
             );
-            if is_css_presentation_attr && decoded_trimmed.contains('\\') {
-                return Err(MediaError::UnsafeSvg(format!(
-                    "CSS escape sequences are forbidden in `{attr_name}`"
-                )));
-            }
-            if has_external_css_url(&decoded_trimmed.to_ascii_lowercase()) {
+            if is_css_presentation_attr {
+                validate_css_payload(decoded_trimmed, &attr_name)?;
+            } else if has_external_css_url(&decoded_trimmed.to_ascii_lowercase()) {
                 return Err(MediaError::UnsafeSvg(format!(
                     "external `url(...)` reference in `{attr_name}` is forbidden"
                 )));
@@ -771,14 +768,21 @@ fn parse_xml_attributes(attrs: &str) -> Result<Vec<(String, String)>, MediaError
 
 /// Validates CSS inside `<style>` elements and `style="..."` attributes.
 ///
-/// Rejects CSS backslash escapes (`\`) unconditionally so `u\72 l(...)` / `@\69 mport` cannot
-/// obfuscate forbidden directives, plus blocks `@import`, `expression(`, dangerous URI schemes,
-/// and any `url(...)` not targeting an internal `#fragment`.
+/// Rejects CSS backslash escapes (`\`) and CSS comments (`/*`, `*/`) unconditionally so
+/// `u\72 l(...)`, `@\69 mport`, quote-embedded `"/*"`, or `red/**/url(...)` token splicing
+/// cannot obfuscate or blind forbidden directive detection. Blocks `@import`, `expression(`,
+/// `image-set(`, `cross-fade(`, `src(`, dangerous URI schemes, and any `url(...)` not targeting
+/// an internal `#fragment`.
 fn validate_css_payload(raw_css: &str, context: &str) -> Result<(), MediaError> {
     let decoded = decode_xml_entities_recursive(raw_css);
     if decoded.contains('\\') {
         return Err(MediaError::UnsafeSvg(format!(
             "CSS backslash escapes are forbidden in {context}"
+        )));
+    }
+    if decoded.contains("/*") || decoded.contains("*/") {
+        return Err(MediaError::UnsafeSvg(format!(
+            "CSS comments are forbidden in {context}"
         )));
     }
     let lower = decoded.to_ascii_lowercase();
@@ -791,6 +795,12 @@ fn validate_css_payload(raw_css: &str, context: &str) -> Result<(), MediaError> 
         "data:",
         "behavior:",
         "-moz-binding",
+        "image-set(",
+        "-webkit-image-set(",
+        "cross-fade(",
+        "src(",
+        "http://",
+        "https://",
     ] {
         if collapsed.contains(forbidden) {
             return Err(MediaError::UnsafeSvg(format!(
@@ -854,22 +864,33 @@ fn decode_xml_entities_recursive(input: &str) -> String {
     current
 }
 
+/// Decodes XML named and numeric character entities in strict `O(N)` time.
+///
+/// Scanning only valid entity characters (`[A-Za-z0-9#]`, which cannot include `&`) visits every
+/// input byte at most once (eliminating `O(N^2)` DoS on repeated `&` floods) while still decoding
+/// arbitrary zero-padded XML 1.0 numeric character references like `&#0000000000000000105;`.
 fn decode_xml_entities(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     let mut rest = input;
     while let Some(amp) = rest.find('&') {
         out.push_str(&rest[..amp]);
         let after_amp = &rest[amp + 1..];
-        if let Some(semi) = after_amp.find(';') {
-            let entity = &after_amp[..semi];
+        let bytes = after_amp.as_bytes();
+        let mut j = 0;
+        while j < bytes.len() && (bytes[j].is_ascii_alphanumeric() || bytes[j] == b'#') {
+            j += 1;
+        }
+        if j > 0 && bytes.get(j) == Some(&b';') {
+            let entity = &after_amp[..j];
             if let Some(decoded_char) = decode_single_entity(entity) {
                 out.push(decoded_char);
-                rest = &after_amp[semi + 1..];
+                rest = &after_amp[j + 1..];
                 continue;
             }
         }
         out.push('&');
-        rest = after_amp;
+        out.push_str(&after_amp[..j]);
+        rest = &after_amp[j..];
     }
     out.push_str(rest);
     out
@@ -956,5 +977,45 @@ mod tests {
             inspect_svg_dimensions(br#"<svg width="24pt" height="12pt"></svg>"#),
             Some((32, 16))
         );
+    }
+
+    #[test]
+    fn decode_xml_entities_handles_massive_ampersand_input_in_linear_time() {
+        let mut payload = b"<svg xmlns=\"http://www.w3.org/2000/svg\"><desc>".to_vec();
+        payload.extend(std::iter::repeat_n(b'&', 512 * 1024));
+        payload.extend_from_slice(b"</desc></svg>");
+
+        let start = std::time::Instant::now();
+        let cleaned = sanitize_svg_bytes(&payload).expect("valid SVG with text ampersands");
+        assert!(!cleaned.is_empty());
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(2),
+            "SVG entity decoding took too long ({:?}); possible quadratic blowup",
+            start.elapsed()
+        );
+    }
+
+    #[test]
+    fn rejects_css_image_set_and_cross_fade_external_urls() {
+        for payload in [
+            br#"<svg xmlns="http://www.w3.org/2000/svg"><style>rect{fill:image-set("https://evil.example/px.png" 1x)}</style><rect width="10" height="10"/></svg>"#.as_slice(),
+            br#"<svg xmlns="http://www.w3.org/2000/svg"><style>rect{fill:-webkit-image-set("https://evil.example/px.png" 1x)}</style><rect width="10" height="10"/></svg>"#.as_slice(),
+            br#"<svg xmlns="http://www.w3.org/2000/svg"><style>rect{fill:cross-fade("https://evil.example/a.png", "https://evil.example/b.png")}</style><rect width="10" height="10"/></svg>"#.as_slice(),
+            br#"<svg xmlns="http://www.w3.org/2000/svg"><rect style="background-image:image-set('https://evil.example/px.png' 1x)" width="10" height="10"/></svg>"#.as_slice(),
+            br#"<svg xmlns="http://www.w3.org/2000/svg"><rect mask="image-set('//evil.example/px.png' 1x)" width="10" height="10"/></svg>"#.as_slice(),
+            br#"<svg xmlns="http://www.w3.org/2000/svg"><style>@&#0000000000000000105;mport "//evil.example/x.css";</style><rect width="10" height="10"/></svg>"#.as_slice(),
+            br#"<svg xmlns="http://www.w3.org/2000/svg"><style>rect{fill:&#0000000000000000117;rl(//evil.example/px)}</style><rect width="10" height="10"/></svg>"#.as_slice(),
+            // Quoted `/*` must never blind downstream CSS checks, and `/**/` must never splice tokens.
+            br#"<svg xmlns="http://www.w3.org/2000/svg"><style>.a{content:"/*"}rect{fill:url("https://evil.example/exfil")}</style><rect width="10" height="10"/></svg>"#.as_slice(),
+            br#"<svg xmlns="http://www.w3.org/2000/svg"><rect style="content:'/*';fill:url(https://evil.example/px)" width="10" height="10"/></svg>"#.as_slice(),
+            br#"<svg xmlns="http://www.w3.org/2000/svg"><style>rect{background:red/**/url(//evil.example/px.png)}</style><rect width="10" height="10"/></svg>"#.as_slice(),
+        ] {
+            let err = sanitize_svg_bytes(payload)
+                .expect_err("CSS image-set/cross-fade external URL must be rejected");
+            assert!(
+                matches!(err, MediaError::UnsafeSvg(_)),
+                "expected UnsafeSvg error, got: {err:?}"
+            );
+        }
     }
 }

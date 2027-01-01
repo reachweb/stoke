@@ -13,6 +13,9 @@ use stoke_core::validation::DiagnosticCategory;
 use stoke_templates::ProjectValidator;
 
 use crate::compat::inertia::render_cp;
+use crate::http::handlers::cp::ai_inbox::AI_INBOX_VIEW_PERMISSIONS;
+use crate::http::handlers::cp::entries::{load_user_roles, roles_allow_any};
+use crate::http::handlers::cp::git::GIT_VIEW_PERMISSIONS;
 use crate::http::handlers::cp::shared::{ACTIVE_SITE_SESSION_KEY, initials_for_name};
 use crate::models::{EditorialReview, User};
 use crate::state::AppState;
@@ -132,9 +135,42 @@ pub async fn index(
         });
 
     let graph = state.content_store.load();
+    let roles = load_user_roles(&user).await;
 
-    // Quick-create actions for top 3 collections.
-    let mut collections: Vec<_> = graph.collections.values().collect();
+    // Entry content visibility strictly requires `entries.*` permissions (matching `cp/entries.rs`,
+    // `cp/search.rs`, and `cp/shared.rs` — never leaking draft/published entries to schema-only
+    // roles such as `blueprints.manage`, `collections.manage`, or `settings.manage`).
+    let can_view_collection = |handle: &str| {
+        roles_allow_any(
+            &user,
+            &roles,
+            &[
+                "entries.view",
+                "entries.edit",
+                "entries.publish",
+                "entries.create",
+            ],
+            Some(handle),
+        )
+    };
+    let can_create_in_collection = |handle: &str| {
+        roles_allow_any(&user, &roles, &["entries.create", "entries.edit"], Some(handle))
+    };
+    let can_view_ai_inbox = roles_allow_any(&user, &roles, AI_INBOX_VIEW_PERMISSIONS, None);
+    let can_view_git = roles_allow_any(&user, &roles, GIT_VIEW_PERMISSIONS, None);
+    let can_view_health = roles_allow_any(
+        &user,
+        &roles,
+        &["settings.manage", "blueprints.manage", "collections.manage"],
+        None,
+    ) || can_view_git;
+
+    // Quick-create actions for top 3 collections the user can actually create entries in.
+    let mut collections: Vec<_> = graph
+        .collections
+        .values()
+        .filter(|col| can_create_in_collection(&col.handle))
+        .collect();
     collections.sort_by(|a, b| a.title.cmp(&b.title));
     let quick_create: Vec<DashboardQuickCreateItem> = collections
         .iter()
@@ -163,11 +199,12 @@ pub async fn index(
         })
         .collect();
 
-    // Recent entries (Continue writing) and recently published entries for active site.
+    // Recent entries (Continue writing) and recently published entries for active site,
+    // strictly filtered to collections the authenticated user is permitted to view.
     let mut site_entries: Vec<_> = graph
         .entries_by_id
         .values()
-        .filter(|e| e.site == active_site)
+        .filter(|e| e.site == active_site && can_view_collection(&e.collection))
         .collect();
     site_entries.sort_by_key(|a| std::cmp::Reverse(a.updated_at));
 
@@ -231,18 +268,44 @@ pub async fn index(
         })
         .collect();
 
-    // Waiting for review: combine SQL `editorial_reviews` (in_review, active site) + flat-file `InReview` entries.
-    let reviews = EditorialReview::query()
-        .filter(EditorialReview::status.eq("in_review"))
-        .filter(EditorialReview::site.eq(&active_site))
-        .order_by(EditorialReview::created_at.desc())
-        .limit(6)
-        .get()
-        .await
-        .unwrap_or_default();
+    // Waiting for review: push collection RBAC and AI Inbox gating into SQL BEFORE `.limit(24)`
+    // so restricted-collection reviews cannot crowd out permitted collection reviews.
+    let permitted_review_collections: Vec<String> = graph
+        .collections
+        .keys()
+        .filter(|h| can_view_collection(h))
+        .cloned()
+        .collect();
+    let reviews = if permitted_review_collections.is_empty() {
+        Vec::new()
+    } else {
+        let mut query = EditorialReview::query()
+            .filter(EditorialReview::status.eq("in_review"))
+            .filter(EditorialReview::site.eq(&active_site))
+            .filter(EditorialReview::collection.is_in(permitted_review_collections));
+        if !can_view_ai_inbox {
+            query = query.filter(EditorialReview::author_id.is_not_null());
+        }
+        query
+            .order_by(EditorialReview::created_at.desc())
+            .limit(24)
+            .get()
+            .await
+            .unwrap_or_default()
+    };
 
     let mut waiting_for_review: Vec<DashboardReviewItem> = Vec::new();
     for review in &reviews {
+        if waiting_for_review.len() >= 6 {
+            break;
+        }
+        if !can_view_collection(&review.collection) {
+            continue;
+        }
+        let is_mcp = review.author_id.is_none();
+        if is_mcp && !can_view_ai_inbox {
+            continue;
+        }
         let entry = graph.entries_by_id.get(&review.entry_id);
         let title = entry
             .map(|e| entry_title(e))
@@ -251,7 +314,6 @@ pub async fn index(
             .collections
             .get(&review.collection)
             .map_or_else(|| review.collection.clone(), |c| c.title.clone());
-        let is_mcp = review.author_id.is_none();
         let actor_summary = if is_mcp {
             format!("{col_title} · drafted by an agent via MCP")
         } else {
@@ -310,11 +372,25 @@ pub async fn index(
     }
 
     // Defer project validation off the initial render and onto Tokio's blocking pool so
-    // `GET /cp` responds immediately without starving async worker threads.
+    // `GET /cp` responds immediately without starving async worker threads. Gate project-wide
+    // validation and Git branch metadata behind settings/schema/git view permissions.
     let store_for_health = Arc::clone(&state.content_store);
     let templates_for_health = Arc::clone(&state.templates);
-    let branch_for_health = state.content_store.config().git.branch.clone();
+    let branch_for_health = if can_view_git {
+        state.content_store.config().git.branch.clone()
+    } else {
+        String::new()
+    };
     let health = inertia::defer(async move || -> DashboardHealthSummary {
+        if !can_view_health {
+            return DashboardHealthSummary {
+                errors: 0,
+                warnings: 0,
+                broken_links: 0,
+                branch: String::new(),
+                checked_label: "restricted".to_owned(),
+            };
+        }
         match tokio::task::spawn_blocking(move || {
             ProjectValidator::validate_all(&store_for_health, &templates_for_health, None)
         })

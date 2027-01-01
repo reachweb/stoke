@@ -395,7 +395,9 @@ pub async fn index(
     let can_edit = roles_allow_permission(&user, &roles, "entries.edit", Some(&entry.collection));
     let can_publish =
         roles_allow_permission(&user, &roles, "entries.publish", Some(&entry.collection));
-    let can_restore = can_edit && (entry.status != EntryStatus::Published || can_publish);
+    let requires_publish =
+        crate::http::handlers::cp::ai_proposals::entry_requires_publish_permission(&graph, entry);
+    let can_restore = can_edit && (!requires_publish || can_publish);
 
     // Fetch only the newest `MAX_REVISIONS_RETURNED` rows with eager-loaded authors first, then
     // compute the exact ordinal of the newest returned row (`id <= newest.id`) so revision numbers
@@ -805,9 +807,12 @@ pub async fn restore(
         .await);
     }
 
-    // Restoring a Published entry pushes content live immediately -> require `entries.publish`.
-    if existing.status == EntryStatus::Published
-        && !roles_allow_permission(&user, &roles, "entries.publish", Some(&existing.collection))
+    let can_publish =
+        roles_allow_permission(&user, &roles, "entries.publish", Some(&existing.collection));
+    // Restoring a Published, Scheduled, or live-inherited origin entry mutates live/queued
+    // publication content -> require `entries.publish`.
+    if crate::http::handlers::cp::ai_proposals::entry_requires_publish_permission(&graph, existing)
+        && !can_publish
     {
         return Ok(forbidden_response(
             &user,
@@ -816,7 +821,7 @@ pub async fn restore(
             "entries.publish",
             Some(&existing.collection),
             &collection_title,
-            &format!("restore published entries in {collection_title}"),
+            &format!("restore published or scheduled entries in {collection_title}"),
             Some("collections"),
         )
         .await);
@@ -897,7 +902,13 @@ pub async fn restore(
     }
 
     let expected_etag = match resolve_expected_etag(&request, payload.expected_etag.as_deref()) {
-        Ok(tag) => tag,
+        Ok(tag) => {
+            if !can_publish {
+                tag.or_else(|| Some(existing.content_hash.clone()))
+            } else {
+                tag
+            }
+        }
         Err(conflicting) => {
             return Ok(json_no_store(
                 StatusCode::CONFLICT,
@@ -983,6 +994,10 @@ pub async fn restore(
 
     // Clear the restoring user's provisional auto-save (per `frame:2pbre0d4qv`).
     let autosave_replaced = delete_user_autosave(&saved.id, user.id).await;
+
+    // Synchronously invalidate public HTML and sitemap caches so restored live entries reflect
+    // immediately without waiting for TTL expiry.
+    state.invalidate_entry_caches(&saved.id, &saved.collection);
 
     let title = entry_display_title(&saved);
     record_cp_audit(

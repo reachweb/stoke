@@ -2020,16 +2020,38 @@ async fn durable_ai_editorial_task_streams_authorizes_channel_and_resumes_across
             .await;
         wf_revoke.assert_waiting_for(ai_editorial_task_token(&revoked_task_id));
 
-        // Revoke all roles from `owner` while task is suspended!
+        // 3a. Revoking ALL roles from `owner` immediately blocks `show_task` & `decide_task` with 403.
         let owner_id = owner.id;
         db::query!("DELETE FROM user_roles WHERE user_id = {owner_id}")
             .delete()
             .await?;
 
+        app.get(format!("/cp/api/ai/tasks/{revoked_task_id}"))
+            .acting_as(&owner)
+            .await
+            .assert_forbidden();
+        app.post(format!("/cp/api/ai/tasks/{revoked_task_id}/decide"))
+            .acting_as(&owner)
+            .json(json!({ "decisions": {}, "fallback": { "decision": "reject" } }))
+            .await
+            .assert_forbidden();
+
+        // 3b. Downgrading `owner` to a read-only `entries.view` role (without `entries.delete`)
+        //     still allows viewing/deciding the task, while live SQL role reload on workflow resume
+        //     fails `delete_entry` closed with 403 (leaving ARTICLE_REF_ID intact on disk).
+        let viewer_role = create!(Role {
+            handle: "viewer_after_revoke",
+            title: "Viewer Only",
+            permissions: json!(["entries.view:articles"]),
+        })
+        .await?;
+        assign_role(&owner, &viewer_role).await?;
+
         let show_rev = app
             .get(format!("/cp/api/ai/tasks/{revoked_task_id}"))
             .acting_as(&owner)
             .await;
+        show_rev.assert_ok();
         let rev_call_id = show_rev.json()["pendingCallIds"][0]
             .as_str()
             .unwrap()

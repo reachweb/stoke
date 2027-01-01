@@ -335,7 +335,7 @@ impl StokeMcpServer {
             &context,
             "create_collection",
             McpScope::Schema,
-            move |_| async move {
+            move |caller| async move {
                 let handle = params.handle.trim();
                 validate_safe_snake_handle("collection", "handle", handle)?;
 
@@ -364,6 +364,17 @@ impl StokeMcpServer {
                 }
 
                 let existing_col = graph.collections.get(handle).cloned();
+                if !caller.can_publish(&self.policy()) {
+                    let has_live_route = params
+                        .route
+                        .as_deref()
+                        .is_some_and(|r| !r.trim().is_empty());
+                    if existing_col.is_some() || has_live_route {
+                        return Err(McpToolError::draft_policy_enforced(
+                            "Draft-only policy is active (or caller lacks 'mcp:publish'); updating existing collections or binding live public routes is not permitted.",
+                        ));
+                    }
+                }
                 let default_blueprint = params
                     .default_blueprint
                     .as_deref()
@@ -393,13 +404,32 @@ impl StokeMcpServer {
                     )));
                 }
 
-                // Pre-validate `default_blueprint` before writing `collection.yaml` so malformed
-                // or path-traversal blueprint keys can never leave partial state on disk.
+                // Pre-validate `default_blueprint` before writing `collection.yaml` so malformed,
+                // path-traversal, or cross-namespace (e.g. `blocks/*` / `collections/<other>/*`)
+                // blueprint keys can never overwrite unrelated live schemas on disk.
                 let (bp_namespace_raw, bp_handle_raw) =
                     split_blueprint_key(&default_blueprint, handle);
                 let validated_bp_namespace =
                     normalize_and_validate_namespace(&bp_namespace_raw)?;
                 validate_safe_snake_handle("blueprint", "default_blueprint", &bp_handle_raw)?;
+                let expected_bp_namespace = format!("collections/{handle}");
+                if validated_bp_namespace != expected_bp_namespace {
+                    return Err(McpToolError::blueprint_validation_failed(
+                        format!(
+                            "Collection '{handle}' default_blueprint must belong to namespace '{expected_bp_namespace}', got '{validated_bp_namespace}/{bp_handle_raw}'."
+                        ),
+                        vec![McpErrorDetail {
+                            field_path: "default_blueprint".to_owned(),
+                            rule: "namespace".to_owned(),
+                            expected: format!("{expected_bp_namespace}/<handle>"),
+                            actual: format!("{validated_bp_namespace}/{bp_handle_raw}"),
+                            fix_hint: format!(
+                                "Use a handle under '{expected_bp_namespace}/' (e.g. '{expected_bp_namespace}/{handle}')."
+                            ),
+                        }],
+                        None,
+                    ));
+                }
                 let default_blueprint = format!("{validated_bp_namespace}/{bp_handle_raw}");
 
                 let sort_field = params
@@ -480,7 +510,12 @@ impl StokeMcpServer {
                 // Register a starter default blueprint if none exists for this collection yet.
                 let updated_graph = self.content_store().load();
                 let bp_prefix = format!("collections/{handle}/");
-                let has_any_bp = updated_graph.blueprints.contains_key(&default_blueprint)
+                let bp_rel = format!("blueprints/{default_blueprint}.yaml");
+                let bp_file_exists = SafePath::resolve(self.content_store().root(), &bp_rel)
+                    .map(|p| p.as_path().exists())
+                    .unwrap_or(true);
+                let has_any_bp = bp_file_exists
+                    || updated_graph.blueprints.contains_key(&default_blueprint)
                     || updated_graph
                         .blueprints
                         .keys()
@@ -497,7 +532,7 @@ impl StokeMcpServer {
                         .save_blueprint(starter_bp, None)
                         .await
                         .map_err(|err| map_store_error(err, Some(&default_blueprint)))?;
-                    changed_files.push(format!("blueprints/{default_blueprint}.yaml"));
+                    changed_files.push(bp_rel);
                 }
 
                 ToolOutcome::json(&json!({
@@ -541,7 +576,7 @@ impl StokeMcpServer {
             &context,
             "create_blueprint",
             McpScope::Schema,
-            move |_| async move {
+            move |caller| async move {
                 let namespace = normalize_and_validate_namespace(&params.namespace)?;
                 let handle = params.handle.trim();
                 validate_safe_snake_handle("blueprint", "handle", handle)?;
@@ -580,9 +615,39 @@ impl StokeMcpServer {
                     })?;
 
                 let before_hash = read_file_blake3(self.content_store().root(), &rel_path).await;
+                let schema_exists = safe_path.as_path().exists();
+                if !caller.can_publish(&self.policy()) {
+                    let targets_live_or_shared_namespace = if schema_exists {
+                        true
+                    } else if let Some(col_handle) = namespace.strip_prefix("collections/") {
+                        let graph = self.content_store().load();
+                        graph.collections.get(col_handle).is_some_and(|col| {
+                            col.route.as_deref().is_some_and(|r| !r.trim().is_empty())
+                                || graph.entries_by_collection.get(col_handle).is_some_and(|ids| {
+                                    ids.iter().any(|id| {
+                                        graph.entries_by_id.get(id).is_some_and(|e| {
+                                            matches!(
+                                                e.status,
+                                                EntryStatus::Published | EntryStatus::Scheduled
+                                            )
+                                        })
+                                    })
+                                })
+                        })
+                    } else {
+                        // Globals, taxonomies, assets, blocks, fieldsets, and root namespaces
+                        // immediately coerce and affect live shared content.
+                        true
+                    };
+                    if targets_live_or_shared_namespace {
+                        return Err(McpToolError::draft_policy_enforced(
+                            "Draft-only policy is active (or caller lacks 'mcp:publish'); creating or overwriting schemas for existing live/shared namespaces or routed collections is not permitted.",
+                        ));
+                    }
+                }
                 if !params.overwrite
                     && params.expected_etag.is_none()
-                    && safe_path.as_path().exists()
+                    && schema_exists
                 {
                     return Err(McpToolError::conflict_etag_mismatch(format!(
                         "Schema '{schema_key}' already exists at '{rel_path}'. Pass overwrite: true or expected_etag to update it."
@@ -2067,20 +2132,25 @@ fn validate_and_convert_nav_node(
 }
 
 fn is_safe_nav_url(url: &str) -> bool {
-    if url.chars().any(char::is_control) {
+    if url.is_empty() || url.chars().any(char::is_control) {
         return false;
     }
-    if url.starts_with('/') && !url.starts_with("//") {
-        return true;
+    if url.starts_with('/') {
+        return !url.starts_with("//") && !url.contains('\\');
     }
     if url.starts_with('#') {
         return true;
     }
     let lower = url.to_ascii_lowercase();
-    lower.starts_with("https://")
-        || lower.starts_with("http://")
-        || lower.starts_with("mailto:")
-        || lower.starts_with("tel:")
+    if lower.starts_with("mailto:") || lower.starts_with("tel:") {
+        return true;
+    }
+    if lower.starts_with("https://") || lower.starts_with("http://") {
+        return url::Url::parse(url)
+            .ok()
+            .is_some_and(|parsed| matches!(parsed.scheme(), "http" | "https") && parsed.has_host());
+    }
+    false
 }
 
 fn resolve_asset_meta_text_patch(

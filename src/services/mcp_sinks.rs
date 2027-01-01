@@ -643,6 +643,11 @@ fn map_form_sub_err(err: FormSubmissionError) -> McpSubmissionSinkError {
         FormSubmissionError::LimitReached { form, cap } => {
             McpSubmissionSinkError::InvalidInput(format!("form '{form}' reached cap {cap}"))
         }
+        FormSubmissionError::ExportLimitExceeded { max_rows } => {
+            McpSubmissionSinkError::InvalidInput(format!(
+                "export exceeds maximum of {max_rows} submissions per request"
+            ))
+        }
         FormSubmissionError::Upload(e) => McpSubmissionSinkError::Internal(e.to_string()),
         FormSubmissionError::Database(e) => McpSubmissionSinkError::Internal(e),
     }

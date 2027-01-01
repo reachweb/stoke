@@ -1285,13 +1285,7 @@ pub async fn publish_now(
         )
         .await;
 
-    state.html_cache.invalidate_tag(&format!("entry:{}", saved.id));
-    state
-        .html_cache
-        .invalidate_tag(&format!("collection:{}", saved.collection));
-    if let Ok(mut guard) = state.sitemap_cache.write() {
-        guard.clear();
-    }
+    state.invalidate_entry_caches(&saved.id, &saved.collection);
 
     sync_origin_entry_lineage(&state, &existing, &saved, Some(&user.name)).await;
     broadcast_entry_saved(&saved, &title).await;
@@ -1577,6 +1571,8 @@ pub async fn schedule_entry(
                     &stoke_git::GitAuthor::new(&post.user.name, &post.user.email),
                 )
                 .await;
+            post.state
+                .invalidate_entry_caches(&post.saved.id, &post.saved.collection);
             broadcast_entry_saved(&post.saved, &post.title).await;
         },
     )
@@ -1669,9 +1665,11 @@ pub async fn revert_to_draft(
         .await);
     }
 
-    // Unpublishing a live entry or cancelling a publisher's schedule requires `entries.publish`.
-    if matches!(existing.status, EntryStatus::Published | EntryStatus::Scheduled)
-        && !roles_allow_permission(&user, &roles, "entries.publish", Some(&handle))
+    let can_publish = roles_allow_permission(&user, &roles, "entries.publish", Some(&handle));
+    // Unpublishing a live entry, cancelling a publisher's schedule, or mutating an origin entry
+    // whose fields are inherited by a live localized child requires `entries.publish`.
+    if crate::http::handlers::cp::ai_proposals::entry_requires_publish_permission(&graph, &existing)
+        && !can_publish
     {
         return Ok(forbidden_response(
             &user,
@@ -1692,7 +1690,15 @@ pub async fn revert_to_draft(
         &request,
         payload.entry_fields.expected_etag.as_deref(),
     ) {
-        Ok(tag) => tag,
+        Ok(tag) => {
+            // Pin `expected_etag` for non-publishers to close TOCTOU if the entry is concurrently
+            // published between our RBAC check and `upsert_entry`.
+            if !can_publish {
+                tag.or_else(|| Some(existing.content_hash.clone()))
+            } else {
+                tag
+            }
+        }
         Err(conflicting) => {
             return Ok(build_etag_conflict_response(
                 &state,
@@ -1795,13 +1801,7 @@ pub async fn revert_to_draft(
         )
         .await;
 
-    state.html_cache.invalidate_tag(&format!("entry:{}", saved.id));
-    state
-        .html_cache
-        .invalidate_tag(&format!("collection:{}", saved.collection));
-    if let Ok(mut guard) = state.sitemap_cache.write() {
-        guard.clear();
-    }
+    state.invalidate_entry_caches(&saved.id, &saved.collection);
 
     sync_origin_entry_lineage(&state, &existing, &saved, Some(&user.name)).await;
     broadcast_entry_saved(&saved, &title).await;
@@ -1875,6 +1875,29 @@ pub async fn submit_for_review(
         .await);
     }
 
+    let can_publish = roles_allow_permission(&user, &roles, "entries.publish", Some(&handle));
+    // Moving an already-Published, Scheduled, or live-inherited origin entry to `InReview` takes it
+    // offline / cancels its scheduled publish or mutates live inherited fields and requires
+    // `entries.publish:{handle}`.
+    if crate::http::handlers::cp::ai_proposals::entry_requires_publish_permission(&graph, &existing)
+        && !can_publish
+    {
+        return Ok(forbidden_response(
+            &user,
+            &request,
+            cp_prefix,
+            "entries.publish",
+            Some(&handle),
+            &collection_cfg.title,
+            &format!(
+                "move published or scheduled entries in {} into review",
+                collection_cfg.title
+            ),
+            Some("collections"),
+        )
+        .await);
+    }
+
     request.load_input().await?;
     let payload: SubmitReviewPayload = read_optional_json_body(&request)?;
 
@@ -1922,7 +1945,13 @@ pub async fn submit_for_review(
         &request,
         payload.entry_fields.expected_etag.as_deref(),
     ) {
-        Ok(tag) => tag,
+        Ok(tag) => {
+            if !can_publish {
+                tag.or_else(|| Some(existing.content_hash.clone()))
+            } else {
+                tag
+            }
+        }
         Err(conflicting) => {
             return Ok(build_etag_conflict_response(
                 &state,
@@ -2114,6 +2143,8 @@ pub async fn submit_for_review(
                 post.reviewer_id,
             )
             .await;
+            post.state
+                .invalidate_entry_caches(&post.saved.id, &post.saved.collection);
             broadcast_entry_saved(&post.saved, &post.title).await;
         },
     )

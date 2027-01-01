@@ -24,6 +24,7 @@ use crate::http::middleware::inertia::{CpEncryptHistory, HandleInertiaRequests};
 use crate::http::middleware::require_permission::{
     CpAuthenticate, CpRedirectIfAuthenticated, RequirePermission,
 };
+use crate::http::middleware::security_headers::CpOriginGuard;
 
 /// Register stateless public site routes (zero session, zero CSRF, zero Inertia JS).
 ///
@@ -98,6 +99,7 @@ pub fn cp_routes_with_upload_limit(
         route.get("/csrf", cp_auth::csrf_cookie);
 
         route
+            .middleware(CpOriginGuard)
             .middleware(JsonErrorEnvelope::cp())
             .middleware(inertia::middleware(HandleInertiaRequests))
             .middleware(CpEncryptHistory)

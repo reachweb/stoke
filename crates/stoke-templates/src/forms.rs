@@ -301,6 +301,7 @@ fn render_form_helper(
         let token = if scope.form_static_export {
             None
         } else {
+            scope.mark_live_form_rendered();
             signer.sign_form_token(handle, entry_id.as_deref(), scope.effective_now())
         };
         let flash = active_flash_for(scope, handle).cloned();
@@ -424,6 +425,7 @@ fn render_form_open(
         let token = if scope.form_static_export {
             None
         } else {
+            scope.mark_live_form_rendered();
             signer.sign_form_token(handle, entry_id.as_deref(), scope.effective_now())
         };
         let redirect = custom_redirect
@@ -467,6 +469,9 @@ fn render_form_fields_only(handle: &str, signer: &dyn FormTokenSigner) -> Result
         };
         let blueprint = scope.graph.blueprint_for_form(form);
         let flash = active_flash_for(scope, handle);
+        if !scope.form_static_export {
+            scope.mark_live_form_rendered();
+        }
         let mut out = build_fields_html(&scope.graph, form, blueprint.map(|b| &**b), flash, signer);
         out.push_str(&build_captcha_html(form, signer, scope.form_static_export));
         Ok(out)
@@ -588,7 +593,12 @@ fn build_form_open_tag(
     } else {
         html.push_str("<input type=\"hidden\" name=\"_stoke_form_sig\" value=\"\">\n");
     }
-    if !redirect.trim().is_empty() && redirect.starts_with('/') && !redirect.starts_with("//") {
+    if !redirect.trim().is_empty()
+        && redirect.starts_with('/')
+        && !redirect.starts_with("//")
+        && !redirect.contains('\\')
+        && !redirect.chars().any(char::is_control)
+    {
         let _ = writeln!(
             html,
             "<input type=\"hidden\" name=\"_stoke_redirect\" value=\"{}\">",

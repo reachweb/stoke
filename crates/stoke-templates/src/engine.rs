@@ -7,6 +7,7 @@ use std::collections::HashSet;
 use std::fmt;
 use std::io::ErrorKind as IoErrorKind;
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
@@ -189,6 +190,11 @@ pub struct RenderScope {
     /// `entry_by_id()`, `entries` relations, entry `link` fields, and `stoke_entry()`. Always
     /// `None` on public SSR, static export, and MCP previews.
     pub referenced_entries: Option<Arc<PreviewEntryCollector>>,
+    /// Interior-mutable flag set to `true` whenever a live (non-static-export) `{{ form(...) }}`
+    /// or `{{ form_open(...) }}` helper executes during this render. Signals `public::resolve` to
+    /// emit `Cache-Control: private, no-store` so single-use `_stoke_form_sig` tokens and Altcha
+    /// challenges are never shared across visitors via `StaticHtmlCache` or CDNs.
+    rendered_live_form: Arc<AtomicBool>,
 }
 
 impl RenderScope {
@@ -212,7 +218,26 @@ impl RenderScope {
             form_static_export: false,
             form_action_base_url: None,
             referenced_entries: None,
+            rendered_live_form: Arc::new(AtomicBool::new(false)),
         }
+    }
+
+    /// Marks this render as having emitted a live form with per-request signed tokens/challenges.
+    pub fn mark_live_form_rendered(&self) {
+        self.rendered_live_form.store(true, Ordering::Release);
+    }
+
+    /// Returns `true` if a live form was rendered during this scope.
+    #[must_use]
+    pub fn rendered_live_form(&self) -> bool {
+        self.rendered_live_form.load(Ordering::Acquire)
+    }
+
+    /// Returns a shared handle to the `rendered_live_form` flag so callers that transfer `self`
+    /// into [`TemplateEngine::render_with_graph`] can inspect it after rendering completes.
+    #[must_use]
+    pub fn live_form_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.rendered_live_form)
     }
 
     /// Attaches a collector for referenced entry IDs accessed during CP Live Preview renders.

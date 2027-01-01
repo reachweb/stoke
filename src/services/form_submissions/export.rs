@@ -106,7 +106,11 @@ fn redact_json_value(
     }
 }
 
-/// Fetches ALL matching submissions across SQL chunks (no 200-row UI pagination cap) along with
+/// Hard upper bound on rows buffered in memory during a single HTTP/CLI export to prevent
+/// unbounded RAM exhaustion on high-volume forms.
+const MAX_EXPORT_ROWS: usize = 50_000;
+
+/// Fetches matching submissions across SQL chunks (up to [`MAX_EXPORT_ROWS`]) along with
 /// file metadata for the matched submissions.
 async fn fetch_all_matching_for_export(
     params: &SubmissionQueryParams,
@@ -120,6 +124,11 @@ async fn fetch_all_matching_for_export(
 
         if batch.is_empty() {
             break;
+        }
+        if items.len().saturating_add(batch.len()) > MAX_EXPORT_ROWS {
+            return Err(FormSubmissionError::ExportLimitExceeded {
+                max_rows: MAX_EXPORT_ROWS,
+            });
         }
         let batch_len = batch.len();
         last_id = batch.last().map(|r| r.id);
@@ -296,6 +305,9 @@ impl FormSubmissionService {
                     .map(|_| "[redacted]".to_owned());
                 if let Some(ref origin) = item.origin_uri {
                     item.origin_uri = Some(redact_origin_uri(origin));
+                }
+                for reason in &mut item.spam_reasons {
+                    reason.redact_pii();
                 }
                 for (k, v) in item.data.iter_mut() {
                     redact_json_value(v, Some(k), &hints);

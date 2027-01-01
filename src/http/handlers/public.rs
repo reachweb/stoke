@@ -750,6 +750,7 @@ fn render_matched_response(
     )
     .with_include_drafts(resolved.include_drafts)
     .with_now(now);
+    let live_form_flag = scope.live_form_flag();
     if let Some(flash) = form_flash {
         scope = scope.with_form_flash(flash);
     }
@@ -784,10 +785,15 @@ fn render_matched_response(
         }
     };
 
+    let rendered_live_form = live_form_flag.load(std::sync::atomic::Ordering::Acquire);
     let etag_hex = blake3::hash(html.as_bytes()).to_hex().to_string();
     let quoted_etag = format!("\"{etag_hex}\"");
 
-    if !resolved.is_preview && !has_flash_cookie && if_none_match_matches(request, &etag_hex) {
+    if !resolved.is_preview
+        && !has_flash_cookie
+        && !rendered_live_form
+        && if_none_match_matches(request, &etag_hex)
+    {
         let mut resp = StatusCode::NOT_MODIFIED.into_response();
         let headers = resp.headers_mut();
         if let Ok(etag_hdr) = HeaderValue::from_str(&quoted_etag) {
@@ -836,6 +842,14 @@ fn render_matched_response(
         if !is_head {
             append_clear_flash_cookie(headers, is_https_request(request));
         }
+    } else if rendered_live_form {
+        // Pages embedding `{{ form(...) }}` or `{{ form_open(...) }}` contain single-use
+        // `_stoke_form_sig` tokens and/or single-use Altcha challenges; mark non-cacheable so
+        // `StaticHtmlCacheMiddleware` and CDNs never share one visitor's nonce with others.
+        headers.insert(
+            CACHE_CONTROL,
+            HeaderValue::from_static("private, no-store"),
+        );
     } else {
         headers.insert(
             CACHE_CONTROL,

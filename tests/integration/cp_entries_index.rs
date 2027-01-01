@@ -458,8 +458,9 @@ async fn cp_collection_index_pagination_filtering_partial_reload_and_bulk_action
         let after_pub_page = AssertablePage::from_body(&after_pub.text());
         assert_eq!(after_pub_page.page().props["entries"]["total"], 2);
 
-        // 6. Bulk move to draft works for editor with `entries.edit:articles`.
-        let draft_resp = app
+        // 6a. Bulk unpublishing a Published entry MUST fail closed (403) for an editor lacking
+        //     `entries.publish:articles`.
+        let forbidden_draft_resp = app
             .post("/cp/collections/articles/bulk")
             .header("Accept", "application/json")
             .json(json!({
@@ -467,6 +468,18 @@ async fn cp_collection_index_pagination_filtering_partial_reload_and_bulk_action
                 "ids": ["01JART00000000000000000002"]
             }))
             .acting_as(&editor)
+            .await;
+        forbidden_draft_resp.assert_forbidden();
+
+        // 6b. Bulk move to draft works for a user with `entries.publish:articles` (admin).
+        let draft_resp = app
+            .post("/cp/collections/articles/bulk")
+            .header("Accept", "application/json")
+            .json(json!({
+                "action": "draft",
+                "ids": ["01JART00000000000000000002"]
+            }))
+            .acting_as(&admin)
             .await;
         draft_resp.assert_ok();
 
