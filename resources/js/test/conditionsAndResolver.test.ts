@@ -393,6 +393,232 @@ describe('T4.6 blueprintResolver.ts — Draft 2020-12 AJV resolver & error mappi
         expect(protoAndKeywordsValidator({ toString: 'ok', stepped: 1.3 })).toBe(false);
         expect(protoAndKeywordsValidator({ toString: 'ok', empty_list: ['x'] })).toBe(false);
         expect(protoAndKeywordsValidator({ toString: 'ok', extra: 1 })).toBe(false);
+
+        // Overflowing multipleOf quotient must fail closed (never silently pass via NaN)
+        const overflowMultipleValidator = createCspSafeValidator({
+            type: 'object',
+            properties: {
+                huge: { type: 'number', multipleOf: 1e-300 },
+            },
+        });
+        expect(overflowMultipleValidator({ huge: 1e308 })).toBe(false);
+    });
+
+    it('ranks oneOf branches by type and kind/type discriminator for Aesop, Replicator, and optional Link fields', async () => {
+        const unionFields: ResolvedFieldDef[] = [
+            {
+                handle: 'body',
+                display: 'Body',
+                type: 'aesop',
+                required: false,
+                blocks: [
+                    {
+                        handle: 'callout',
+                        title: 'Callout',
+                        fields: [
+                            { handle: 'heading', display: 'Heading', type: 'text', required: true },
+                            { handle: 'copy', display: 'Copy', type: 'text', required: true },
+                        ],
+                    },
+                    {
+                        handle: 'divider',
+                        title: 'Divider',
+                        fields: [],
+                    },
+                ],
+            },
+            {
+                handle: 'cta',
+                display: 'CTA Link',
+                type: 'link',
+                required: false,
+            },
+            {
+                handle: 'blocks',
+                display: 'Blocks',
+                type: 'replicator',
+                required: false,
+                blocks: [
+                    {
+                        handle: 'hero',
+                        title: 'Hero',
+                        fields: [
+                            { handle: 'title', display: 'Hero Title', type: 'text', required: true },
+                            { handle: 'subtitle', display: 'Hero Subtitle', type: 'text', required: true },
+                        ],
+                    },
+                    {
+                        handle: 'spacer',
+                        title: 'Spacer',
+                        fields: [],
+                    },
+                ],
+            },
+            {
+                handle: 'toString',
+                display: 'Proto Key',
+                type: 'text',
+                required: true,
+                show_when: { equals: { field: 'cta', value: 'never_hidden' } },
+            },
+        ];
+
+        const unionSchema: Record<string, unknown> = {
+            type: 'object',
+            properties: {
+                body: {
+                    oneOf: [
+                        {
+                            type: 'array',
+                            items: {
+                                oneOf: [
+                                    {
+                                        type: 'object',
+                                        required: ['kind', 'node'],
+                                        properties: {
+                                            kind: { const: 'prose' },
+                                            node: { type: 'object' },
+                                        },
+                                    },
+                                    {
+                                        type: 'object',
+                                        required: ['kind', 'id', 'type', 'values'],
+                                        properties: {
+                                            kind: { const: 'set' },
+                                            id: { type: 'string', minLength: 1 },
+                                            type: { const: 'callout' },
+                                            values: {
+                                                type: 'object',
+                                                required: ['heading', 'copy'],
+                                                properties: {
+                                                    heading: { type: 'string', minLength: 1 },
+                                                    copy: { type: 'string', minLength: 1 },
+                                                },
+                                            },
+                                        },
+                                    },
+                                    {
+                                        type: 'object',
+                                        required: ['kind', 'id', 'type', 'values'],
+                                        properties: {
+                                            kind: { const: 'set' },
+                                            id: { type: 'string', minLength: 1 },
+                                            type: { const: 'divider' },
+                                            values: { type: 'object' },
+                                        },
+                                    },
+                                ],
+                            },
+                        },
+                        { type: 'string' },
+                        { type: 'null' },
+                    ],
+                },
+                cta: {
+                    oneOf: [
+                        {
+                            type: 'object',
+                            required: ['kind', 'url'],
+                            properties: {
+                                kind: { const: 'url' },
+                                url: { type: 'string', format: 'uri' },
+                                label: { type: 'string', minLength: 1 },
+                            },
+                        },
+                        { type: 'null' },
+                    ],
+                },
+                blocks: {
+                    type: 'array',
+                    items: {
+                        oneOf: [
+                            {
+                                type: 'object',
+                                required: ['id', 'type', 'title', 'subtitle'],
+                                properties: {
+                                    id: { type: 'string', minLength: 1 },
+                                    type: { const: 'hero' },
+                                    title: { type: 'string', minLength: 1 },
+                                    subtitle: { type: 'string', minLength: 1 },
+                                },
+                            },
+                            {
+                                type: 'object',
+                                required: ['id', 'type'],
+                                properties: {
+                                    id: { type: 'string', minLength: 1 },
+                                    type: { const: 'spacer' },
+                                },
+                            },
+                        ],
+                    },
+                },
+            },
+        };
+
+        const resolver = createBlueprintAjvResolver(unionFields, unionSchema);
+        const result = await resolver(
+            {
+                data: {
+                    body: [
+                        {
+                            kind: 'set',
+                            id: 'set_1',
+                            type: 'callout',
+                            values: { heading: '', copy: '' },
+                        },
+                    ],
+                    cta: { kind: 'url', url: 'not-a-valid-uri', label: '' },
+                    blocks: [{ id: 'blk_1', type: 'hero' }],
+                },
+            },
+            undefined,
+            { fields: {}, shouldUseNativeValidation: false },
+        );
+
+        const flat = flattenFormErrors(result.errors);
+        const paths = flat.map((e) => e.path);
+        const messages = flat.map((e) => e.message);
+
+        // Must surface nested Aesop set errors (not "Body must be a valid string.")
+        expect(paths).toContain('data.body.0.values.heading');
+        expect(paths).toContain('data.body.0.values.copy');
+        expect(messages.some((m) => m.includes('valid string'))).toBe(false);
+
+        // Must surface nested Link object errors (not "CTA Link must be a valid null.")
+        expect(paths).toContain('data.cta.url');
+        expect(messages.some((m) => m.includes('valid null'))).toBe(false);
+
+        // Must surface matching Replicator hero block errors (not spacer discriminator error)
+        expect(paths).toContain('data.blocks.0.title');
+        expect(paths).toContain('data.blocks.0.subtitle');
+
+        // Absent conditional required field whose handle collides with Object.prototype must fail
+        const protoFields: ResolvedFieldDef[] = [
+            {
+                handle: 'trigger',
+                display: 'Trigger',
+                type: 'text',
+                required: false,
+            },
+            {
+                handle: 'toString',
+                display: 'Proto Key',
+                type: 'text',
+                required: true,
+                show_when: { equals: { field: 'trigger', value: 'yes' } },
+            },
+        ];
+        const protoResolver = createBlueprintAjvResolver(protoFields, {
+            type: 'object',
+            properties: { trigger: { type: 'string' }, toString: { type: 'string' } },
+        });
+        const protoRes = await protoResolver(
+            { data: { trigger: 'yes' } },
+            undefined,
+            { fields: {}, shouldUseNativeValidation: false },
+        );
+        expect(flattenFormErrors(protoRes.errors).map((e) => e.path)).toContain('data.toString');
     });
 
     it('compiles cleanly via getStokeAjv under strict CSP meta nonce without triggering eval', async () => {

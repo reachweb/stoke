@@ -531,11 +531,14 @@ impl SqliteFts5Search {
                 ulid::Ulid::generate()
             );
             let dir = base.join(dir_name);
-            std::fs::create_dir(&dir)?;
             #[cfg(unix)]
             {
-                use std::os::unix::fs::PermissionsExt;
-                let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
+                use std::os::unix::fs::DirBuilderExt;
+                std::fs::DirBuilder::new().mode(0o700).create(&dir)?;
+            }
+            #[cfg(not(unix))]
+            {
+                std::fs::create_dir(&dir)?;
             }
             Ok::<_, std::io::Error>(dir)
         })
@@ -606,6 +609,108 @@ impl SqliteFts5Search {
     pub fn synced_generation(&self) -> u64 {
         self.synced_generation
             .load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    fn advance_synced_generation(&self, generation: u64) {
+        let mut current = self
+            .synced_generation
+            .load(std::sync::atomic::Ordering::Acquire);
+        loop {
+            if current != u64::MAX && generation <= current {
+                return;
+            }
+            match self.synced_generation.compare_exchange_weak(
+                current,
+                generation,
+                std::sync::atomic::Ordering::AcqRel,
+                std::sync::atomic::Ordering::Acquire,
+            ) {
+                Ok(_) => return,
+                Err(actual) => current = actual,
+            }
+        }
+    }
+
+    /// Lightweight ID-only FTS5 match scan (omitting `snippet()` formatting and `bm25()` sorting)
+    /// used to compute exact visibility-filtered total counts when paginated hit collection stops
+    /// early.
+    pub async fn search_scoped_sites_entry_ids(
+        &self,
+        query: &str,
+        collections: Option<&[&str]>,
+        sites: Option<&[&str]>,
+    ) -> Result<Vec<(String, String, String)>, SearchError> {
+        if collections.is_some_and(<[&str]>::is_empty) || sites.is_some_and(<[&str]>::is_empty) {
+            return Ok(Vec::new());
+        }
+        let tokens = sanitize_search_tokens(query);
+        if tokens.is_empty() {
+            return Ok(Vec::new());
+        }
+        let match_expr = build_fts5_match_query(&tokens, true);
+        let unique_cols: Option<Vec<String>> = collections.map(|cols| {
+            let mut out = Vec::with_capacity(cols.len());
+            for &c in cols {
+                if !out.iter().any(|existing| existing == c) {
+                    out.push(c.to_owned());
+                }
+            }
+            out
+        });
+        let unique_sites: Option<Vec<String>> = sites.map(|ss| {
+            let mut out = Vec::with_capacity(ss.len());
+            for &s in ss {
+                if !out.iter().any(|existing| existing == s) {
+                    out.push(s.to_owned());
+                }
+            }
+            out
+        });
+
+        self.run_read_blocking(move |conn| {
+            let mut sql = String::from(
+                "SELECT entry_id, collection, site \
+                 FROM content_fts \
+                 WHERE content_fts MATCH ?1",
+            );
+            let mut bound = Vec::new();
+            bound.push(SqlValue::Text(match_expr));
+
+            if let Some(cols) = unique_cols {
+                sql.push_str(" AND collection IN (");
+                for (idx, col) in cols.into_iter().enumerate() {
+                    if idx > 0 {
+                        sql.push_str(", ");
+                    }
+                    let param_num = bound.len() + 1;
+                    let _ = write!(&mut sql, "?{param_num}");
+                    bound.push(SqlValue::Text(col));
+                }
+                sql.push(')');
+            }
+
+            if let Some(ss) = unique_sites {
+                sql.push_str(" AND site IN (");
+                for (idx, site) in ss.into_iter().enumerate() {
+                    if idx > 0 {
+                        sql.push_str(", ");
+                    }
+                    let param_num = bound.len() + 1;
+                    let _ = write!(&mut sql, "?{param_num}");
+                    bound.push(SqlValue::Text(site));
+                }
+                sql.push(')');
+            }
+
+            let mut stmt = conn.prepare_cached(&sql)?;
+            let mut rows = stmt.query(params_from_iter(bound))?;
+            let mut out = Vec::new();
+            while let Some(row) = rows.next()? {
+                out.push((row.get(0)?, row.get(1)?, row.get(2)?));
+            }
+            Ok(out)
+        })
+        .await
     }
 
     /// Executes an FTS5 BM25 query with optional multi-collection `IN (...)`, multi-site
@@ -713,9 +818,13 @@ impl SqliteFts5Search {
         // Acquire the async mutex BEFORE spawning onto Tokio's blocking pool so concurrent
         // writes suspend asynchronously rather than parking OS blocking threads.
         let mut guard = Arc::clone(&self.conn).lock_owned().await;
-        tokio::task::spawn_blocking(move || op(&mut guard))
-            .await
-            .map_err(|err| SearchError::Backend(format!("SQLite FTS5 worker task failed: {err}")))?
+        let ephemeral_dir = self._ephemeral_dir.clone();
+        tokio::task::spawn_blocking(move || {
+            let _keep_dir_alive = ephemeral_dir;
+            op(&mut guard)
+        })
+        .await
+        .map_err(|err| SearchError::Backend(format!("SQLite FTS5 worker task failed: {err}")))?
     }
 
     async fn run_read_blocking<T, F>(&self, op: F) -> Result<T, SearchError>
@@ -731,21 +840,28 @@ impl SqliteFts5Search {
             .next_reader
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
             % len;
+        let ephemeral_dir = self._ephemeral_dir.clone();
         // Prefer an uncontended reader connection if one is immediately free.
         for offset in 0..len {
             let idx = (start + offset) % len;
             if let Ok(mut guard) = Arc::clone(&self.read_conns[idx]).try_lock_owned() {
-                return tokio::task::spawn_blocking(move || op(&mut guard))
-                    .await
-                    .map_err(|err| {
-                        SearchError::Backend(format!("SQLite FTS5 reader task failed: {err}"))
-                    })?;
+                return tokio::task::spawn_blocking(move || {
+                    let _keep_dir_alive = ephemeral_dir;
+                    op(&mut guard)
+                })
+                .await
+                .map_err(|err| {
+                    SearchError::Backend(format!("SQLite FTS5 reader task failed: {err}"))
+                })?;
             }
         }
         let mut guard = Arc::clone(&self.read_conns[start]).lock_owned().await;
-        tokio::task::spawn_blocking(move || op(&mut guard))
-            .await
-            .map_err(|err| SearchError::Backend(format!("SQLite FTS5 reader task failed: {err}")))?
+        tokio::task::spawn_blocking(move || {
+            let _keep_dir_alive = ephemeral_dir;
+            op(&mut guard)
+        })
+        .await
+        .map_err(|err| SearchError::Backend(format!("SQLite FTS5 reader task failed: {err}")))?
     }
 
     async fn upsert_documents(&self, docs: Vec<IndexedDocument>) -> Result<(), SearchError> {
@@ -823,10 +939,22 @@ impl SqliteFts5Search {
     }
 
     /// Applies a single [`StoreEvent`] to the FTS5 index using the latest snapshot from `store`.
+    ///
+    /// Advances [`Self::synced_generation`] strictly to `event.generation()` (never beyond the
+    /// event's own generation) so queued events for newer snapshots cannot be skipped.
     pub async fn apply_store_event(
         &self,
         event: &StoreEvent,
         store: &ContentStore,
+    ) -> Result<(), SearchError> {
+        self.apply_store_event_inner(event, store, true).await
+    }
+
+    async fn apply_store_event_inner(
+        &self,
+        event: &StoreEvent,
+        store: &ContentStore,
+        publish_generation: bool,
     ) -> Result<(), SearchError> {
         match event {
             StoreEvent::EntryUpserted { entry_id, site, .. } => {
@@ -843,9 +971,8 @@ impl SqliteFts5Search {
                     self.remove_entry(entry_id, Some(site)).await?;
                     self.reindex_descendants(&graph, entry_id).await
                 };
-                if res.is_ok() {
-                    self.synced_generation
-                        .store(graph.generation, std::sync::atomic::Ordering::Release);
+                if res.is_ok() && publish_generation {
+                    self.advance_synced_generation(event.generation());
                 }
                 res
             }
@@ -853,9 +980,8 @@ impl SqliteFts5Search {
                 let graph = store.load();
                 self.remove_entry(entry_id, Some(site)).await?;
                 let res = self.reindex_descendants(&graph, entry_id).await;
-                if res.is_ok() {
-                    self.synced_generation
-                        .store(graph.generation, std::sync::atomic::Ordering::Release);
+                if res.is_ok() && publish_generation {
+                    self.advance_synced_generation(event.generation());
                 }
                 res
             }
@@ -873,9 +999,9 @@ impl SqliteFts5Search {
             | StoreEvent::TermsDeleted { .. }
             | StoreEvent::FormSaved { .. }
             | StoreEvent::FormDeleted { .. } => {
-                let graph = store.load();
-                self.synced_generation
-                    .store(graph.generation, std::sync::atomic::Ordering::Release);
+                if publish_generation {
+                    self.advance_synced_generation(event.generation());
+                }
                 Ok(())
             }
         }
@@ -922,37 +1048,115 @@ impl SqliteFts5Search {
         drop(store);
 
         tokio::spawn(async move {
+            let mut dirty = false;
             loop {
+                let mut batch: Vec<StoreEvent> = Vec::new();
+                let mut lagged = false;
+                let mut closed = false;
+
                 match rx.recv().await {
-                    Ok(event) => {
-                        let Some(store) = weak_store.upgrade() else {
-                            break;
-                        };
-                        if let Err(err) = self.apply_store_event(&event, &store).await {
+                    Ok(event) => batch.push(event),
+                    Err(broadcast::error::RecvError::Lagged(skipped)) => {
+                        tracing::warn!(
+                            skipped,
+                            "SQLite FTS5 search listener lagged; rebuilding full index"
+                        );
+                        lagged = true;
+                    }
+                    Err(broadcast::error::RecvError::Closed) => break,
+                }
+
+                let Some(store) = weak_store.upgrade() else {
+                    break;
+                };
+
+                // Drain every immediately buffered event and wait briefly for any in-progress
+                // multi-event broadcast batch (e.g. `delete_terms`) to finish emitting before
+                // advancing `synced_generation`.
+                let mut max_batch_gen = batch.iter().map(StoreEvent::generation).max().unwrap_or(0);
+                let mut yields = 0u8;
+                loop {
+                    loop {
+                        match rx.try_recv() {
+                            Ok(ev) => {
+                                max_batch_gen = max_batch_gen.max(ev.generation());
+                                batch.push(ev);
+                            }
+                            Err(broadcast::error::TryRecvError::Lagged(skipped)) => {
+                                tracing::warn!(
+                                    skipped,
+                                    "SQLite FTS5 search listener lagged during batch drain; rebuilding full index"
+                                );
+                                lagged = true;
+                            }
+                            Err(broadcast::error::TryRecvError::Empty) => break,
+                            Err(broadcast::error::TryRecvError::Closed) => {
+                                closed = true;
+                                break;
+                            }
+                        }
+                    }
+                    if lagged
+                        || closed
+                        || batch.is_empty()
+                        || store.emitted_generation() >= max_batch_gen
+                        || yields >= 64
+                    {
+                        break;
+                    }
+                    yields += 1;
+                    tokio::task::yield_now().await;
+                }
+
+                let needs_full_rebuild = lagged
+                    || dirty
+                    || batch.iter().any(|ev| {
+                        matches!(
+                            ev,
+                            StoreEvent::GraphReloaded { .. } | StoreEvent::BlueprintSaved { .. }
+                        )
+                    });
+
+                if needs_full_rebuild {
+                    let graph = store.load();
+                    match self.rebuild_all(&graph).await {
+                        Ok(()) => {
+                            dirty = false;
+                        }
+                        Err(err) => {
+                            dirty = true;
+                            tracing::warn!(
+                                error = %err,
+                                "failed to rebuild SQLite FTS5 index"
+                            );
+                        }
+                    }
+                } else {
+                    let mut batch_failed = false;
+                    for event in &batch {
+                        if let Err(err) = self.apply_store_event_inner(event, &store, false).await {
                             tracing::warn!(
                                 error = %err,
                                 ?event,
                                 "failed to apply StoreEvent to SQLite FTS5 search index"
                             );
-                        }
-                    }
-                    Err(broadcast::error::RecvError::Lagged(skipped)) => {
-                        let Some(store) = weak_store.upgrade() else {
+                            batch_failed = true;
                             break;
-                        };
-                        tracing::warn!(
-                            skipped,
-                            "SQLite FTS5 search listener lagged; rebuilding full index"
-                        );
-                        let graph = store.load();
-                        if let Err(err) = self.rebuild_all(&graph).await {
-                            tracing::warn!(
-                                error = %err,
-                                "failed to rebuild SQLite FTS5 index after broadcast lag"
-                            );
                         }
                     }
-                    Err(broadcast::error::RecvError::Closed) => break,
+                    if batch_failed {
+                        dirty = true;
+                        let graph = store.load();
+                        if self.rebuild_all(&graph).await.is_ok() {
+                            dirty = false;
+                        }
+                    } else if store.emitted_generation() >= max_batch_gen && rx.is_empty() {
+                        self.advance_synced_generation(max_batch_gen);
+                    }
+                }
+
+                if closed {
+                    break;
                 }
             }
         })
@@ -2162,5 +2366,95 @@ status: published
             .await
             .unwrap();
         assert_eq!(dyn_scoped.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn apply_store_event_advances_synced_generation_only_to_event_generation() {
+        let dir = TempDir::new().unwrap();
+        write_file(
+            dir.path(),
+            "content/collections/articles/collection.yaml",
+            "title: Articles\nroute: /articles/{slug}\n",
+        );
+        let store = Arc::new(ContentStore::open(dir.path(), StokeConfig::default()).await.unwrap());
+        let search = SqliteFts5Search::ephemeral_wal().await.unwrap();
+
+        #[cfg(unix)]
+        if let Some(ref eph) = search._ephemeral_dir {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&eph.dir).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o700, "ephemeral WAL directory must be 0o700");
+        }
+
+        search.rebuild_all(&store.load()).await.unwrap();
+        let gen0 = store.load().generation;
+        assert_eq!(search.synced_generation(), gen0);
+
+        // Perform two mutations so `store.load().generation == gen0 + 2`.
+        let e1 = store
+            .upsert_entry(UpsertEntryInput {
+                id: None,
+                collection: "articles".to_owned(),
+                blueprint: None,
+                site: None,
+                origin_id: None,
+                slug: "first".to_owned(),
+                status: EntryStatus::Published,
+                published_at: None,
+                updated_at: None,
+                data: IndexMap::from([("title".to_owned(), FieldValue::String("Alpha".to_owned()))]),
+                body_markdown: Some("alpha token".to_owned()),
+                updated_by: None,
+                expected_etag: None,
+                coercion_options: Default::default(),
+            })
+            .await
+            .unwrap();
+        let gen1 = store.load().generation;
+        let _e2 = store
+            .upsert_entry(UpsertEntryInput {
+                id: None,
+                collection: "articles".to_owned(),
+                blueprint: None,
+                site: None,
+                origin_id: None,
+                slug: "second".to_owned(),
+                status: EntryStatus::Published,
+                published_at: None,
+                updated_at: None,
+                data: IndexMap::from([("title".to_owned(), FieldValue::String("Beta".to_owned()))]),
+                body_markdown: Some("beta token".to_owned()),
+                updated_by: None,
+                expected_etag: None,
+                coercion_options: Default::default(),
+            })
+            .await
+            .unwrap();
+        let gen2 = store.load().generation;
+        assert_eq!(gen2, gen1 + 1);
+
+        // Applying only the gen1 event must NOT advance `synced_generation` to `gen2`.
+        search
+            .apply_store_event(
+                &StoreEvent::EntryUpserted {
+                    entry_id: e1.id.clone(),
+                    collection: "articles".to_owned(),
+                    site: e1.site.clone(),
+                    generation: gen1,
+                },
+                &store,
+            )
+            .await
+            .unwrap();
+        assert_eq!(search.synced_generation(), gen1);
+        assert_ne!(search.synced_generation(), gen2);
+
+        // ID-only scan returns matching `(entry_id, collection, site)` triples cleanly.
+        let ids = search
+            .search_scoped_sites_entry_ids("alpha", Some(&["articles"]), None)
+            .await
+            .unwrap();
+        assert_eq!(ids.len(), 1);
+        assert_eq!(ids[0].0, e1.id);
     }
 }

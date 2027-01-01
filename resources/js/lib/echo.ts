@@ -1,7 +1,7 @@
 /**
  * Stoke Control Panel Laravel Reverb & Echo Client (`T5.1`).
  *
- * Configures `@laravel/echo-react` + `pusher-js` exclusively from the public
+ * Configures `laravel-echo` + lazily loaded `pusher-js` exclusively from the public
  * `props.reverb` shared Inertia prop (which NEVER carries `REVERB_APP_SECRET`
  * or `REVERB_APP_ID`), and degrades cleanly to HTTP polling whenever Reverb is
  * disabled (`BROADCAST_CONNECTION=discard|log`), unauthenticated, or unreachable.
@@ -74,6 +74,7 @@ export type BroadcastAuthHandler = (
 /** Dependency overrides for deterministic unit tests (unused in production). */
 export interface RealtimeDependencies {
     PusherCtor?: typeof Pusher;
+    loadPusher?: () => Promise<typeof Pusher>;
     fetchImpl?: typeof fetch;
 }
 
@@ -84,6 +85,7 @@ const DEFAULT_AUTH_ENDPOINT = '/broadcasting/auth';
 type StatusListener = (status: RealtimeStatus) => void;
 
 interface PendingLiveSubscription {
+    transport: LiveTransport;
     channel: LiveChannel;
     event: string;
     handler: LiveEventHandler;
@@ -102,7 +104,6 @@ let stopConnectionWatch: (() => void) | null = null;
 const statusListeners = new Set<StatusListener>();
 const instanceListeners = new Set<() => void>();
 const pendingLiveSubscriptions = new Set<PendingLiveSubscription>();
-let activeLiveEchoTransport: LiveTransport | null = null;
 
 function notifyInstanceListeners(): void {
     for (const listener of instanceListeners) {
@@ -258,6 +259,7 @@ export function disconnectRealtime(): void {
     stopConnectionWatch?.();
     stopConnectionWatch = null;
 
+    const hadInstance = activeInstance !== null;
     if (activeInstance) {
         try {
             activeInstance.leaveAllChannels();
@@ -274,20 +276,21 @@ export function disconnectRealtime(): void {
 
     realtimeEnabled = false;
     activeConfigSignature = null;
-    notifyInstanceListeners();
+    if (hadInstance) {
+        notifyInstanceListeners();
+    }
     emitStatus('disabled');
 }
 
 function flushPendingLiveSubscriptions(): void {
-    if (!isRealtimeEnabled() || !activeLiveEchoTransport || pendingLiveSubscriptions.size === 0) {
+    if (!isRealtimeEnabled() || pendingLiveSubscriptions.size === 0) {
         return;
     }
-    const transport = activeLiveEchoTransport;
     const queued = Array.from(pendingLiveSubscriptions);
     pendingLiveSubscriptions.clear();
     for (const item of queued) {
         try {
-            const unsub = transport.subscribe(item.channel, item.event, item.handler);
+            const unsub = item.transport.subscribe(item.channel, item.event, item.handler);
             item.attach(unsub);
         } catch (error) {
             console.warn(
@@ -389,8 +392,11 @@ export function configureRealtime(
     pendingConfigSignature = nextSig;
     emitStatus('connecting');
 
-    void import('pusher-js')
-        .then(({ default: LoadedPusher }) => {
+    const loadPusher =
+        deps.loadPusher ?? (() => import('pusher-js').then((mod) => mod.default));
+
+    void loadPusher()
+        .then((LoadedPusher) => {
             cachedPusherCtor = LoadedPusher;
             if (pendingLoadSeq !== loadSeq || pendingConfigSignature !== nextSig) {
                 return;
@@ -545,8 +551,6 @@ export function createStokeLiveOptions(
         echoIsConfigured: isRealtimeEnabled,
     });
 
-    activeLiveEchoTransport = echoTransport;
-
     const guardedTransport: LiveTransport = {
         subscribe(channel: LiveChannel, event: string, handler: LiveEventHandler) {
             if (!isRealtimeEnabled()) {
@@ -554,6 +558,7 @@ export function createStokeLiveOptions(
                     let attachedUnsub: (() => void) | null = null;
                     let cancelled = false;
                     const entry: PendingLiveSubscription = {
+                        transport: echoTransport,
                         channel,
                         event,
                         handler,
@@ -630,6 +635,7 @@ export function readInitialReverbConfigFromDom(): SharedReverbConfig | undefined
 /** Resets internal realtime state between Vitest runs. */
 export function resetRealtimeForTests(): void {
     disconnectRealtime();
+    cachedPusherCtor = null;
     statusListeners.clear();
     instanceListeners.clear();
 }

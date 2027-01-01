@@ -2246,37 +2246,49 @@ fn compute_file_line_stats_with_tree(
     in_head: bool,
     on_disk: bool,
 ) -> (usize, usize, bool, bool) {
-    let old_bytes = match status {
-        FileChangeStatus::Added => Vec::new(),
-        _ => read_head_blob_bytes(head_tree, rel_path).unwrap_or_default(),
+    let mut old_bytes = match status {
+        FileChangeStatus::Added => Some(Vec::new()),
+        _ => read_head_blob_bytes(head_tree, rel_path),
     };
+    let mut old_truncated = false;
+    if let Some(ref mut bytes) = old_bytes
+        && bytes.len() > MAX_DIFF_BYTES
+    {
+        bytes.truncate(MAX_DIFF_BYTES);
+        old_truncated = true;
+    }
 
-    let (new_bytes, truncated) = match status {
+    let (new_bytes, new_truncated) = match status {
         FileChangeStatus::Deleted => (Vec::new(), false),
         _ => match read_worktree_bytes_capped(&canonical_root.join(rel_path)) {
             Ok(pair) => pair,
             Err(_) => return (0, 0, false, false),
         },
     };
+    let truncated = old_truncated || new_truncated;
 
-    if in_head && on_disk && !truncated && old_bytes == new_bytes {
+    if in_head && on_disk && !truncated && old_bytes.as_deref() == Some(new_bytes.as_slice()) {
         return (0, 0, false, true);
     }
 
-    let is_binary = is_binary_bytes(&old_bytes) || is_binary_bytes(&new_bytes);
+    let old_slice = old_bytes.as_deref().unwrap_or(&[]);
+    let is_binary = is_binary_bytes(old_slice) || is_binary_bytes(&new_bytes);
     if is_binary {
         return (0, 0, true, false);
     }
 
-    let old_text = String::from_utf8_lossy(&old_bytes);
-    let new_text = String::from_utf8_lossy(&new_bytes);
-    let input = InternedInput::new(old_text.as_ref(), new_text.as_ref());
+    let (Ok(old_text), Ok(new_text)) = (
+        std::str::from_utf8(old_slice),
+        std::str::from_utf8(&new_bytes),
+    ) else {
+        return (0, 0, true, false);
+    };
+    let input = InternedInput::new(old_text, new_text);
     let diff = diff_with_slider_heuristics(Algorithm::Histogram, &input);
     let additions = diff.count_additions() as usize;
     let deletions = diff.count_removals() as usize;
 
-    let unchanged = in_head && on_disk && !truncated && additions == 0 && deletions == 0 && old_bytes == new_bytes;
-    (additions, deletions, false, unchanged)
+    (additions, deletions, false, false)
 }
 
 fn read_head_blob_bytes(head_tree: Option<&gix::Tree<'_>>, rel_path: &str) -> Option<Vec<u8>> {
@@ -3856,5 +3868,54 @@ mod tests {
             .validate_path("storage/app/private/form-uploads/contact/2026-12/fil_01.pdf")
             .unwrap_err();
         assert!(matches!(err, GitError::DisallowedPath { .. }));
+    }
+
+    #[tokio::test]
+    async fn line_stats_mark_non_utf8_without_nul_as_binary_and_cap_large_head_blobs() {
+        let dir = init_fixture_repo();
+        let svc = GitService::new(dir.path());
+
+        // 1. Non-UTF-8 file with zero NUL bytes must be treated as binary (matching file_diff).
+        write_file(
+            dir.path(),
+            "content/collections/articles/latin1.md",
+            b"invalid utf8: \xff\xfe\xfd\n",
+        );
+        // 2. Tracked >1 MiB file modified by 1 line must not report thousands of bogus deletions.
+        let mut big = String::with_capacity(MAX_DIFF_BYTES + 20_000);
+        for i in 0..70_000 {
+            big.push_str(&format!("line-{i:06}-padding-text\n"));
+        }
+        assert!(big.len() > MAX_DIFF_BYTES);
+        write_file(dir.path(), "content/collections/articles/big.md", big.as_bytes());
+        svc.stage_and_commit(
+            &["content/collections/articles/big.md".to_owned()],
+            "seed large file",
+            &GitAuthor::new("Tester", "tester@example.com"),
+        )
+        .await
+        .unwrap();
+
+        let edited = big.replacen("line-000000", "line-edited", 1);
+        write_file(dir.path(), "content/collections/articles/big.md", edited.as_bytes());
+
+        let status = svc.status().await.unwrap();
+        let latin1 = status
+            .iter()
+            .find(|f| f.path == "content/collections/articles/latin1.md")
+            .expect("latin1.md in status");
+        assert!(latin1.is_binary);
+        assert_eq!((latin1.additions, latin1.deletions), (0, 0));
+
+        let big_stat = status
+            .iter()
+            .find(|f| f.path == "content/collections/articles/big.md")
+            .expect("big.md in status");
+        assert!(!big_stat.is_binary);
+        assert!(
+            big_stat.deletions <= 5,
+            "capped HEAD vs worktree diff must not report bogus deletions, got {}",
+            big_stat.deletions
+        );
     }
 }

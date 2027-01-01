@@ -1590,6 +1590,9 @@ pub struct AppState {
     pub git_service: Arc<GitService>,
     /// Short-TTL cached Git sidebar summary so every CP navigation stays sub-millisecond.
     git_summary_cache: Arc<RwLock<Option<(Instant, GitSummary)>>>,
+    /// Monotonic invalidation epoch preventing stale in-flight git refreshes from overwriting
+    /// a concurrent `invalidate_git_summary_cache()` call.
+    git_summary_epoch: Arc<AtomicU64>,
     /// Singleflight lock coalescing concurrent cold `git_summary_cached()` refreshes.
     git_summary_refresh_lock: Arc<tokio::sync::Mutex<()>>,
     /// Cached recursive asset count for CP sidebar & settings (invalidated on asset mutations).
@@ -1840,6 +1843,7 @@ impl AppState {
         let html_cache = Arc::new(StaticHtmlCache::from_config(&config.cache));
         let git_service = build_git_service(&root_dir, &config.storage, &content_store);
         let git_summary_cache = Arc::new(RwLock::new(None));
+        let git_summary_epoch = Arc::new(AtomicU64::new(0));
         let git_summary_refresh_lock = Arc::new(tokio::sync::Mutex::new(()));
         let assets_count_cache = Arc::new(RwLock::new(None));
         let asset_catalog_cache = Arc::new(RwLock::new(None));
@@ -1865,6 +1869,7 @@ impl AppState {
             html_cache,
             git_service,
             git_summary_cache,
+            git_summary_epoch,
             git_summary_refresh_lock,
             assets_count_cache,
             asset_catalog_cache,
@@ -1997,9 +2002,12 @@ impl AppState {
             return summary.clone();
         }
 
+        let epoch_before = self.git_summary_epoch.load(Ordering::Acquire);
         let default_branch = self.content_store.config().git.branch.clone();
         let summary = self.git_service.summary(&default_branch).await;
-        if let Ok(mut guard) = self.git_summary_cache.write() {
+        if let Ok(mut guard) = self.git_summary_cache.write()
+            && self.git_summary_epoch.load(Ordering::Acquire) == epoch_before
+        {
             *guard = Some((Instant::now(), summary.clone()));
         }
         summary
@@ -2007,6 +2015,7 @@ impl AppState {
 
     /// Invalidates the cached [`GitSummary`] after commits or flat-file mutations.
     pub fn invalidate_git_summary_cache(&self) {
+        self.git_summary_epoch.fetch_add(1, Ordering::AcqRel);
         if let Ok(mut guard) = self.git_summary_cache.write() {
             *guard = None;
         }

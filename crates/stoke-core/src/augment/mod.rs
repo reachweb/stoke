@@ -9,7 +9,6 @@ use std::collections::{HashMap, HashSet};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, RwLock};
-use std::time::UNIX_EPOCH;
 
 use chrono::{DateTime, NaiveDate, Utc};
 use indexmap::IndexMap;
@@ -1056,8 +1055,7 @@ const MAX_LOCAL_SIDECAR_CACHE_ENTRIES: usize = 4_096;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct SidecarFileFingerprint {
     len: u64,
-    mtime_secs: i64,
-    mtime_nanos: u32,
+    modified: Option<std::time::SystemTime>,
     #[cfg(unix)]
     ino: u64,
     #[cfg(unix)]
@@ -1068,17 +1066,6 @@ struct SidecarFileFingerprint {
 
 impl SidecarFileFingerprint {
     fn from_metadata(meta: &std::fs::Metadata) -> Self {
-        let (mtime_secs, mtime_nanos) = meta
-            .modified()
-            .ok()
-            .map(|t| match t.duration_since(UNIX_EPOCH) {
-                Ok(d) => (d.as_secs() as i64, d.subsec_nanos()),
-                Err(err) => {
-                    let d = err.duration();
-                    (-(d.as_secs() as i64), d.subsec_nanos())
-                }
-            })
-            .unwrap_or((0, 0));
         #[cfg(unix)]
         let (ino, ctime_secs, ctime_nanos) = {
             use std::os::unix::fs::MetadataExt;
@@ -1086,8 +1073,7 @@ impl SidecarFileFingerprint {
         };
         Self {
             len: meta.len(),
-            mtime_secs,
-            mtime_nanos,
+            modified: meta.modified().ok(),
             #[cfg(unix)]
             ino,
             #[cfg(unix)]
@@ -1098,18 +1084,18 @@ impl SidecarFileFingerprint {
     }
 }
 
-/// Verifies that no directory component strictly between `base` and `leaf` has been swapped for a
-/// symlink since the cache entry was verified via `SafePath::resolve`.
-fn intermediate_dirs_are_real(base: &Path, leaf: &Path) -> bool {
-    let Ok(rel) = leaf.strip_prefix(base) else {
+/// Verifies that `base` itself and every directory component from `base` through `target_dir`
+/// (inclusive) are real non-symlink directories.
+fn dirs_are_real_inclusive(base: &Path, target_dir: &Path) -> bool {
+    let Ok(rel) = target_dir.strip_prefix(base) else {
         return false;
     };
+    match std::fs::symlink_metadata(base) {
+        Ok(meta) if meta.file_type().is_dir() && !meta.file_type().is_symlink() => {}
+        _ => return false,
+    }
     let mut cursor = base.to_path_buf();
-    let mut comps = rel.components().peekable();
-    while let Some(comp) = comps.next() {
-        if comps.peek().is_none() {
-            break;
-        }
+    for comp in rel.components() {
         cursor.push(comp);
         match std::fs::symlink_metadata(&cursor) {
             Ok(meta) if meta.file_type().is_dir() && !meta.file_type().is_symlink() => {}
@@ -1121,6 +1107,7 @@ fn intermediate_dirs_are_real(base: &Path, leaf: &Path) -> bool {
 
 #[derive(Debug, Clone)]
 struct CachedLocalSidecarEntry {
+    canonical_graph_root: PathBuf,
     disk_root: PathBuf,
     asset_path: PathBuf,
     sidecar_path: PathBuf,
@@ -1157,33 +1144,58 @@ fn resolve_cached_local_asset_sidecar(
         safe_rel_path.to_owned(),
     );
 
-    if let Ok(guard) = LOCAL_ASSET_SIDECAR_CACHE.read()
-        && let Some(entry) = guard.get(&cache_key)
-    {
+    // Clone out of the global RwLock and drop the guard BEFORE performing filesystem syscalls.
+    let cached_entry = LOCAL_ASSET_SIDECAR_CACHE
+        .read()
+        .ok()
+        .and_then(|guard| guard.get(&cache_key).cloned());
+
+    if let Some(entry) = cached_entry {
         // Fast verification via `symlink_metadata` (never follows symlinks):
-        // - Verify intermediate parent directories under `disk_root` are still real directories.
+        // - Verify every directory component from `canonical_graph_root` through `disk_root`
+        //   (inclusive) down to the asset parent directory is still a real non-symlink directory.
         // - If the cached asset itself became a symlink or disappeared, fall through to full `SafePath::resolve`.
-        // - If the sidecar file matches the exact `(len, mtime, ino, ctime)` and is not a symlink,
-        //   return the cached parsed `AssetSidecarMeta` with zero YAML parsing.
-        let dirs_ok = intermediate_dirs_are_real(&entry.disk_root, &entry.asset_path)
-            && intermediate_dirs_are_real(&entry.disk_root, &entry.sidecar_path);
-        let asset_ok = dirs_ok
+        // - For absent sidecars (`fingerprint: None`), a missing `.meta/` directory is a valid
+        //   negative cache hit (avoiding repeated SafePath + write-lock thrashing).
+        let asset_parent_ok = entry.asset_path.parent().is_some_and(|asset_parent| {
+            dirs_are_real_inclusive(&entry.canonical_graph_root, &entry.disk_root)
+                && dirs_are_real_inclusive(&entry.disk_root, asset_parent)
+        });
+        let asset_ok = asset_parent_ok
             && match std::fs::symlink_metadata(&entry.asset_path) {
                 Ok(m) => !m.file_type().is_symlink(),
                 Err(_) => false,
             };
         if asset_ok {
-            match (std::fs::symlink_metadata(&entry.sidecar_path), entry.fingerprint) {
-                (Ok(sm), Some(fp))
-                    if !sm.file_type().is_symlink()
-                        && SidecarFileFingerprint::from_metadata(&sm) == fp =>
-                {
-                    return LocalAssetLookup::Ok(entry.meta.clone());
+            let meta_dir = entry.sidecar_path.parent();
+            match entry.fingerprint {
+                Some(fp) => {
+                    let meta_dir_ok = meta_dir.is_some_and(|dir| {
+                        std::fs::symlink_metadata(dir).is_ok_and(|m| {
+                            m.file_type().is_dir() && !m.file_type().is_symlink()
+                        })
+                    });
+                    if meta_dir_ok
+                        && let Ok(sm) = std::fs::symlink_metadata(&entry.sidecar_path)
+                        && !sm.file_type().is_symlink()
+                        && SidecarFileFingerprint::from_metadata(&sm) == fp
+                    {
+                        return LocalAssetLookup::Ok(entry.meta);
+                    }
                 }
-                (Err(err), None) if err.kind() == std::io::ErrorKind::NotFound => {
-                    return LocalAssetLookup::Ok(None);
-                }
-                _ => {}
+                None => match meta_dir.map(std::fs::symlink_metadata) {
+                    Some(Err(err)) if err.kind() == std::io::ErrorKind::NotFound => {
+                        return LocalAssetLookup::Ok(None);
+                    }
+                    Some(Ok(m)) if m.file_type().is_dir() && !m.file_type().is_symlink() => {
+                        if let Err(err) = std::fs::symlink_metadata(&entry.sidecar_path)
+                            && err.kind() == std::io::ErrorKind::NotFound
+                        {
+                            return LocalAssetLookup::Ok(None);
+                        }
+                    }
+                    _ => {}
+                },
             }
         }
     }
@@ -1191,12 +1203,14 @@ fn resolve_cached_local_asset_sidecar(
     let Ok(disk_safe) = SafePath::resolve(graph_root, root_rel) else {
         return LocalAssetLookup::InvalidPath;
     };
+    let canonical_graph_root = std::fs::canonicalize(graph_root).ok();
     match disk_safe.as_path().try_exists() {
         Ok(true) => match SafePath::resolve(disk_safe.as_path(), safe_rel_path) {
             Ok(asset_safe) => {
                 let (sidecar_path, fingerprint, meta) =
                     read_asset_sidecar_with_fingerprint(&disk_safe, &asset_safe);
-                if let Some(sc_path) = sidecar_path
+                if let (Some(sc_path), Some(canon_root)) = (sidecar_path, canonical_graph_root)
+                    && disk_safe.as_path().starts_with(&canon_root)
                     && let Ok(mut guard) = LOCAL_ASSET_SIDECAR_CACHE.write()
                 {
                     if guard.len() >= MAX_LOCAL_SIDECAR_CACHE_ENTRIES {
@@ -1205,6 +1219,7 @@ fn resolve_cached_local_asset_sidecar(
                     guard.insert(
                         cache_key,
                         CachedLocalSidecarEntry {
+                            canonical_graph_root: canon_root,
                             disk_root: disk_safe.as_path().to_path_buf(),
                             asset_path: asset_safe.as_path().to_path_buf(),
                             sidecar_path: sc_path,
@@ -2310,5 +2325,42 @@ sections:
             })
             .collect();
         assert_eq!(gb_ids, vec!["game-1-en", "game-2-el", "game-3-el"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn local_asset_sidecar_cache_caches_missing_meta_and_blocks_disk_root_symlink_swap() {
+        use std::os::unix::fs::symlink;
+
+        invalidate_local_asset_sidecar_cache();
+        let workspace = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let disk_dir = workspace.path().join("public/assets");
+        std::fs::create_dir_all(&disk_dir).unwrap();
+        std::fs::write(disk_dir.join("hero.jpg"), b"img-bytes").unwrap();
+        std::fs::write(outside.path().join("hero.jpg"), b"secret-bytes").unwrap();
+
+        // First lookup populates cache with negative sidecar entry (no `.meta/` dir yet).
+        assert!(matches!(
+            resolve_cached_local_asset_sidecar(workspace.path(), "public/assets", "hero.jpg"),
+            LocalAssetLookup::Ok(None)
+        ));
+        // Second lookup hits negative cache cleanly without failing on missing `.meta/`.
+        assert!(matches!(
+            resolve_cached_local_asset_sidecar(workspace.path(), "public/assets", "hero.jpg"),
+            LocalAssetLookup::Ok(None)
+        ));
+
+        // Swap `public/assets` (`disk_root`) for a symlink escaping outside `workspace`.
+        std::fs::remove_dir_all(&disk_dir).unwrap();
+        symlink(outside.path(), &disk_dir).unwrap();
+
+        assert!(
+            matches!(
+                resolve_cached_local_asset_sidecar(workspace.path(), "public/assets", "hero.jpg"),
+                LocalAssetLookup::InvalidPath
+            ),
+            "symlink swap on disk_root must be rejected even with a warm sidecar cache entry"
+        );
     }
 }

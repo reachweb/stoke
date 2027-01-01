@@ -462,6 +462,8 @@ fn build_asset_response(bytes: Bytes, rel_path: &str, is_gzip: bool) -> Response
     if is_gzip {
         headers.insert(CONTENT_ENCODING, HeaderValue::from_static("gzip"));
         headers.insert(VARY, HeaderValue::from_static("Accept-Encoding"));
+    } else if is_gzip_beneficial_asset(rel_path) && len >= 256 {
+        headers.insert(VARY, HeaderValue::from_static("Accept-Encoding"));
     }
     headers.insert(X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
     Response::from_http(http_resp)

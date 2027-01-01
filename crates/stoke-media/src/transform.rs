@@ -421,7 +421,7 @@ pub fn resize_color_correct(
             }
 
             let (eff_w, eff_h, eff_raw, eff_crop) =
-                pre_crop_u8_pixels(rgba_raw, src_w, src_h, 4, geom.crop_box);
+                pre_crop_u8_pixels(rgba_raw, src_w, src_h, 4, geom);
 
             let mapper = srgb_mapper();
             let alg = resize_algorithm(geom.is_upscale);
@@ -484,8 +484,7 @@ fn resize_rgb8_or_noop(
         });
     }
 
-    let (eff_w, eff_h, eff_raw, eff_crop) =
-        pre_crop_u8_pixels(rgb_data, src_w, src_h, 3, geom.crop_box);
+    let (eff_w, eff_h, eff_raw, eff_crop) = pre_crop_u8_pixels(rgb_data, src_w, src_h, 3, geom);
 
     let mapper = srgb_mapper();
     let alg = resize_algorithm(geom.is_upscale);
@@ -526,16 +525,23 @@ fn pre_crop_u8_pixels(
     src_w: u32,
     src_h: u32,
     channels: usize,
-    crop_box: CropBox,
+    geom: ComputedGeometry,
 ) -> (u32, u32, Vec<u8>, CropBox) {
+    let crop_box = geom.crop_box;
     // When the requested crop covers significantly less than the full frame (< 80% area),
-    // slice out the bounded u8 sub-rectangle (with a 4px margin for sub-pixel boundary safety)
-    // BEFORE running sRGB->linear U16 forward LUT mapping and alpha premultiplication.
-    let margin = 4.0;
-    let x0 = (crop_box.left - margin).floor().max(0.0) as u32;
-    let y0 = (crop_box.top - margin).floor().max(0.0) as u32;
-    let x1 = ((crop_box.left + crop_box.width + margin).ceil() as u32).min(src_w);
-    let y1 = ((crop_box.top + crop_box.height + margin).ceil() as u32).min(src_h);
+    // slice out the bounded u8 sub-rectangle BEFORE running sRGB->linear U16 forward LUT
+    // mapping and alpha premultiplication. Account for `fast_image_resize`'s adaptive filter
+    // support radius (`support * max(crop_dim / dst_dim, 1.0)`) per axis so Lanczos3 / CatmullRom
+    // border filter taps are never truncated on high-ratio downscales.
+    let filter_support = if geom.is_upscale { 2.0 } else { 3.0 };
+    let scale_x = (crop_box.width / f64::from(geom.dst_width.max(1))).max(1.0);
+    let scale_y = (crop_box.height / f64::from(geom.dst_height.max(1))).max(1.0);
+    let margin_x = (filter_support * scale_x).ceil() + 1.0;
+    let margin_y = (filter_support * scale_y).ceil() + 1.0;
+    let x0 = (crop_box.left - margin_x).floor().max(0.0) as u32;
+    let y0 = (crop_box.top - margin_y).floor().max(0.0) as u32;
+    let x1 = ((crop_box.left + crop_box.width + margin_x).ceil() as u32).min(src_w);
+    let y1 = ((crop_box.top + crop_box.height + margin_y).ceil() as u32).min(src_h);
 
     let sub_w = x1.saturating_sub(x0);
     let sub_h = y1.saturating_sub(y0);
@@ -1181,13 +1187,70 @@ impl Drop for InFlightGuard {
     }
 }
 
+#[derive(Debug, Clone)]
+struct CachedCanonicalDir {
+    path: PathBuf,
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
+}
+
+impl CachedCanonicalDir {
+    fn from_dir(dir: &Path) -> Option<Self> {
+        let canon = fs::canonicalize(dir).ok()?;
+        let meta = fs::symlink_metadata(&canon).ok()?;
+        if !meta.file_type().is_dir() || meta.file_type().is_symlink() {
+            return None;
+        }
+        #[cfg(unix)]
+        let (dev, ino) = {
+            use std::os::unix::fs::MetadataExt;
+            (meta.dev(), meta.ino())
+        };
+        Some(Self {
+            path: canon,
+            #[cfg(unix)]
+            dev,
+            #[cfg(unix)]
+            ino,
+        })
+    }
+
+    fn matches_live(&self, raw_dir: &Path) -> bool {
+        let Ok(canon_meta) = fs::symlink_metadata(&self.path) else {
+            return false;
+        };
+        if !canon_meta.file_type().is_dir() || canon_meta.file_type().is_symlink() {
+            return false;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            if canon_meta.dev() != self.dev || canon_meta.ino() != self.ino {
+                return false;
+            }
+            let Ok(raw_meta) = fs::metadata(raw_dir) else {
+                return false;
+            };
+            raw_meta.file_type().is_dir()
+                && raw_meta.dev() == self.dev
+                && raw_meta.ino() == self.ino
+        }
+        #[cfg(not(unix))]
+        {
+            fs::canonicalize(raw_dir).is_ok_and(|p| p == self.path)
+        }
+    }
+}
+
 /// On-the-fly responsive image transformation service with content-addressed BLAKE3 disk cache,
 /// two-tier Tokio concurrency isolation, and singleflight miss coalescing.
 #[derive(Clone)]
 pub struct ImageTransformer {
     media_service: Arc<MediaService>,
     cache_dir: PathBuf,
-    canonical_cache_dir: Arc<OnceLock<PathBuf>>,
+    canonical_cache_dir: Arc<RwLock<Option<CachedCanonicalDir>>>,
     config: MediaConfig,
     max_decode_pixels: u64,
     acquire_timeout: Duration,
@@ -1231,7 +1294,7 @@ impl ImageTransformer {
         Self {
             media_service,
             cache_dir: cache_dir.into(),
-            canonical_cache_dir: Arc::new(OnceLock::new()),
+            canonical_cache_dir: Arc::new(RwLock::new(None)),
             config,
             max_decode_pixels,
             acquire_timeout: SEMAPHORE_ACQUIRE_TIMEOUT,
@@ -1521,7 +1584,11 @@ impl ImageTransformer {
             .and_then(|rel| self.media_service.disk().local_path(&rel));
 
         if let Some(ref local_path) = local_sidecar_path {
-            let current_fp = local_sidecar_fingerprint(local_path);
+            let path_before = local_path.clone();
+            let current_fp = tokio::task::spawn_blocking(move || local_sidecar_fingerprint(&path_before))
+                .await
+                .ok()
+                .flatten();
             if let Ok(guard) = self.sidecar_cache.read()
                 && let Some(CachedSidecarEntry::Local {
                     path,
@@ -1546,7 +1613,18 @@ impl ImageTransformer {
                 }
             };
 
-            if let Ok(mut guard) = self.sidecar_cache.write() {
+            let path_after = local_path.clone();
+            let after_fp = tokio::task::spawn_blocking(move || local_sidecar_fingerprint(&path_after))
+                .await
+                .ok()
+                .flatten();
+
+            // Guard against TOCTOU (sidecar created/deleted/modified across `get_meta().await`):
+            // only cache when the before/after fingerprints agree and match `loaded.is_some()`.
+            if after_fp == current_fp
+                && after_fp.is_some() == loaded.is_some()
+                && let Ok(mut guard) = self.sidecar_cache.write()
+            {
                 if guard.len() >= MAX_TRANSFORMER_SIDECAR_CACHE_ENTRIES {
                     guard.clear();
                 }
@@ -1554,7 +1632,7 @@ impl ImageTransformer {
                     normalized_path.to_owned(),
                     CachedSidecarEntry::Local {
                         path: local_path.clone(),
-                        fingerprint: current_fp,
+                        fingerprint: after_fp,
                         meta: loaded.clone(),
                     },
                 );
@@ -1763,36 +1841,59 @@ impl ImageTransformer {
         Ok(bytes)
     }
 
-    fn resolve_cached_file_path(&self, rel_cache_path: &str) -> Result<Option<PathBuf>, TransformError> {
-        if let Some(canon_root) = self.canonical_cache_dir.get() {
-            // `rel_cache_path` is strictly `{hex2}/{hex64}.{ext}` generated by `cache_relative_path`;
-            // verify both the shard parent directory and target file via `symlink_metadata` so
-            // neither intermediate shard symlinks nor leaf symlinks are ever followed.
-            let candidate = canon_root.join(rel_cache_path);
-            let parent_ok = candidate.parent().is_some_and(|parent| {
-                parent == canon_root
-                    || matches!(
-                        fs::symlink_metadata(parent),
-                        Ok(m) if m.file_type().is_dir() && !m.file_type().is_symlink()
-                    )
-            });
-            if !parent_ok {
-                return Ok(None);
+    fn resolve_cached_file_path(
+        &self,
+        rel_cache_path: &str,
+    ) -> Result<Option<(PathBuf, fs::Metadata)>, TransformError> {
+        let cached_root = self
+            .canonical_cache_dir
+            .read()
+            .ok()
+            .and_then(|guard| guard.clone());
+
+        if let Some(cached) = cached_root {
+            if cached.matches_live(&self.cache_dir) {
+                // `rel_cache_path` is strictly `{hex2}/{hex64}.{ext}` generated by `cache_relative_path`;
+                // verify both the shard parent directory and target file via `symlink_metadata` so
+                // neither intermediate shard symlinks nor leaf symlinks are ever followed.
+                let candidate = cached.path.join(rel_cache_path);
+                let parent_ok = candidate.parent().is_some_and(|parent| {
+                    parent == cached.path
+                        || matches!(
+                            fs::symlink_metadata(parent),
+                            Ok(m) if m.file_type().is_dir() && !m.file_type().is_symlink()
+                        )
+                });
+                if !parent_ok {
+                    return Ok(None);
+                }
+                return match fs::symlink_metadata(&candidate) {
+                    Ok(meta) if meta.file_type().is_file() => Ok(Some((candidate, meta))),
+                    Ok(_) => Ok(None),
+                    Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
+                    Err(err) => Err(TransformError::Io(err)),
+                };
             }
-            return match fs::symlink_metadata(&candidate) {
-                Ok(meta) if meta.file_type().is_file() => Ok(Some(candidate)),
-                Ok(_) => Ok(None),
-                Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
-                Err(err) => Err(TransformError::Io(err)),
-            };
+            // Cache root disappeared, was recreated, or was retargeted: clear stale entry and
+            // fall back to full `SafePath::resolve`.
+            if let Ok(mut guard) = self.canonical_cache_dir.write() {
+                *guard = None;
+            }
         }
 
         match SafePath::resolve(&self.cache_dir, rel_cache_path) {
             Ok(safe) => {
-                if let Ok(canon) = fs::canonicalize(&self.cache_dir) {
-                    let _ = self.canonical_cache_dir.set(canon);
+                if let Some(fresh) = CachedCanonicalDir::from_dir(&self.cache_dir)
+                    && let Ok(mut guard) = self.canonical_cache_dir.write()
+                {
+                    *guard = Some(fresh);
                 }
-                Ok(Some(safe.into_path_buf()))
+                let path = safe.into_path_buf();
+                match fs::symlink_metadata(&path) {
+                    Ok(meta) => Ok(Some((path, meta))),
+                    Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
+                    Err(err) => Err(TransformError::Io(err)),
+                }
             }
             Err(stoke_core::fs::SafePathError::InvalidRoot { source, .. })
                 if source.kind() == io::ErrorKind::NotFound =>
@@ -1807,13 +1908,8 @@ impl ImageTransformer {
         let this = self.clone();
         let rel = rel_cache_path.to_owned();
         tokio::task::spawn_blocking(move || {
-            let Some(path) = this.resolve_cached_file_path(&rel)? else {
+            let Some((_path, meta)) = this.resolve_cached_file_path(&rel)? else {
                 return Ok(false);
-            };
-            let meta = match fs::symlink_metadata(&path) {
-                Ok(m) => m,
-                Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(false),
-                Err(err) => return Err(TransformError::Io(err)),
             };
             Ok(meta.file_type().is_file()
                 && meta.len() > 0
@@ -1834,14 +1930,8 @@ impl ImageTransformer {
         let key = cache_key.to_owned();
 
         tokio::task::spawn_blocking(move || {
-            let Some(path) = this.resolve_cached_file_path(&rel)? else {
+            let Some((path, meta)) = this.resolve_cached_file_path(&rel)? else {
                 return Ok(None);
-            };
-
-            let meta = match fs::symlink_metadata(&path) {
-                Ok(m) => m,
-                Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
-                Err(err) => return Err(TransformError::Io(err)),
             };
             if !meta.file_type().is_file()
                 || meta.len() == 0
@@ -2030,10 +2120,10 @@ impl ImageTransformer {
                 .map_err(|err| TransformError::Storage(err.to_string()))?;
             atomic_write_bytes_unsynced(safe.as_path(), &encoded)
                 .map_err(|err| TransformError::Storage(err.to_string()))?;
-            if canonical_cache_dir.get().is_none()
-                && let Ok(canon) = fs::canonicalize(&cache_dir)
+            if let Some(fresh) = CachedCanonicalDir::from_dir(&cache_dir)
+                && let Ok(mut guard) = canonical_cache_dir.write()
             {
-                let _ = canonical_cache_dir.set(canon);
+                *guard = Some(fresh);
             }
             if let Ok(mut guard) = disk_cache_dims.write() {
                 if guard.len() >= MAX_TRANSFORMER_DIMS_CACHE_ENTRIES {
@@ -3230,6 +3320,93 @@ mod tests {
                 .unwrap()
                 .unwrap(),
             first_bytes
+        );
+    }
+
+    #[tokio::test]
+    async fn canonical_cache_dir_recovers_after_cache_directory_recreation() {
+        let (_dir, media_service, transformer) = setup_transformer();
+        let bytes = make_rgb_png(64, 48);
+        media_service
+            .upload_new_unique("recreate", "sample", "png", bytes, Some("image/png"))
+            .await
+            .unwrap();
+
+        let params = TransformParams {
+            w: Some(32),
+            h: Some(24),
+            fit: MediaFit::Cover,
+            fm: OutputFormat::Webp,
+            q: 80,
+            focal: None,
+        };
+        let first = transformer
+            .transform_custom("recreate/sample.png", params.clone())
+            .await
+            .unwrap();
+        assert!(!first.cache_hit);
+
+        let second = transformer
+            .transform_custom("recreate/sample.png", params.clone())
+            .await
+            .unwrap();
+        assert!(second.cache_hit);
+
+        // Delete and recreate cache_dir while `transformer` is live; reads must not stay pinned
+        // to the deleted inode.
+        fs::remove_dir_all(&transformer.cache_dir).unwrap();
+        fs::create_dir_all(&transformer.cache_dir).unwrap();
+
+        let after_recreate = transformer
+            .transform_custom("recreate/sample.png", params.clone())
+            .await
+            .unwrap();
+        assert!(!after_recreate.cache_hit);
+
+        let hit_after_rewrite = transformer
+            .transform_custom("recreate/sample.png", params)
+            .await
+            .unwrap();
+        assert!(hit_after_rewrite.cache_hit);
+    }
+
+    #[test]
+    fn pre_crop_u8_pixels_preserves_adaptive_lanczos3_margin_on_high_ratio_downscale() {
+        let src_w = 800u32;
+        let src_h = 800u32;
+        let mut raw = vec![0u8; (src_w * src_h * 3) as usize];
+        // Bright stripe 10px outside the crop box tests that adaptive Lanczos3 margin (>4px on
+        // 10x downscale) is kept inside the pre-cropped sub-buffer.
+        for y in 0..src_h {
+            for x in 0..src_w {
+                let idx = ((y * src_w + x) * 3) as usize;
+                raw[idx] = (x % 256) as u8;
+                raw[idx + 1] = (y % 256) as u8;
+                raw[idx + 2] = 128;
+            }
+        }
+        let geom = ComputedGeometry {
+            crop_box: CropBox {
+                left: 200.0,
+                top: 200.0,
+                width: 300.0,
+                height: 300.0,
+            },
+            dst_width: 30,
+            dst_height: 30,
+            is_upscale: false,
+        };
+        let (eff_w, eff_h, _cropped, eff_crop) = pre_crop_u8_pixels(raw, src_w, src_h, 3, geom);
+        // 10x downscale with Lanczos3 (support=3.0) requires >= 30px margin on each side.
+        assert!(eff_crop.left >= 30.0, "expected >=30px left margin, got {}", eff_crop.left);
+        assert!(eff_crop.top >= 30.0, "expected >=30px top margin, got {}", eff_crop.top);
+        assert!(
+            f64::from(eff_w) - (eff_crop.left + eff_crop.width) >= 30.0,
+            "expected >=30px right margin"
+        );
+        assert!(
+            f64::from(eff_h) - (eff_crop.top + eff_crop.height) >= 30.0,
+            "expected >=30px bottom margin"
         );
     }
 }

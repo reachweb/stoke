@@ -17,7 +17,7 @@
 //!   followed by a post-export on-disk link & asset integrity verification pass.
 
 use std::cell::{Cell, RefCell};
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt::Write as _;
 use std::fs;
 use std::future::Future;
@@ -630,7 +630,9 @@ impl StaticExporter {
             }
         }
 
-        // 6. Pre-render discovered `/img/*` derivatives concurrently and build custom-URL rewrite map.
+        // 6. Pre-render discovered `/img/*` derivatives with bounded concurrency, deduplicating
+        //    identical output paths and streaming each write to disk immediately so peak RAM stays
+        //    bounded by `io_concurrency` rather than the entire media library.
         let io_concurrency = std::thread::available_parallelism()
             .map(usize::from)
             .unwrap_or(4)
@@ -645,37 +647,106 @@ impl StaticExporter {
                     .map(|(idx, discovered)| (idx, discovered.request.clone()))
                     .collect();
                 let renderer_arc = Arc::clone(renderer);
-                let mut rendered_images: Vec<(usize, Result<RenderedStaticImage, String>)> =
+                let out_dir_arc = Arc::new(canonical_out_dir.clone());
+                let claimed_image_paths: Arc<std::sync::Mutex<HashSet<String>>> =
+                    Arc::new(std::sync::Mutex::new(HashSet::new()));
+
+                enum ImageExportOutcome {
+                    Written {
+                        static_rel_path: String,
+                        written_len: Option<usize>,
+                    },
+                    RenderFailed(String),
+                }
+
+                let mut image_outcomes: Vec<(usize, Result<ImageExportOutcome, StaticExportError>)> =
                     stream::iter(image_jobs)
                         .map(move |(idx, req)| {
                             let renderer_arc = Arc::clone(&renderer_arc);
-                            async move { (idx, renderer_arc.render_image(&req).await) }
+                            let out_dir_arc = Arc::clone(&out_dir_arc);
+                            let claimed = Arc::clone(&claimed_image_paths);
+                            async move {
+                                let outcome = match renderer_arc.render_image(&req).await {
+                                    Ok(rendered) => {
+                                        let static_rel_path = match &req {
+                                            StaticImageRequest::Preset { preset, asset_path } => {
+                                                format!("img/{preset}/{asset_path}")
+                                            }
+                                            StaticImageRequest::Custom {
+                                                asset_path,
+                                                raw_query,
+                                            } => match build_custom_static_rel_path(
+                                                asset_path,
+                                                raw_query,
+                                                &rendered.etag,
+                                                &rendered.extension,
+                                            ) {
+                                                Ok(path) => path,
+                                                Err(err) => return (idx, Err(err)),
+                                            },
+                                        };
+
+                                        let should_write = claimed
+                                            .lock()
+                                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                            .insert(static_rel_path.clone());
+                                        let written_len = if should_write {
+                                            let rel_for_write = static_rel_path.clone();
+                                            let out_dir_for_write = Arc::clone(&out_dir_arc);
+                                            let bytes = rendered.bytes;
+                                            let write_res = tokio::task::spawn_blocking(move || {
+                                                let safe_dest = resolve_export_safe_path(
+                                                    &out_dir_for_write,
+                                                    &rel_for_write,
+                                                )?;
+                                                let res = atomic_write_bytes_unsynced(
+                                                    safe_dest.as_path(),
+                                                    &bytes,
+                                                )
+                                                .map_err(|source| StaticExportError::AtomicWrite {
+                                                    rel_path: rel_for_write,
+                                                    source,
+                                                })?;
+                                                Ok::<usize, StaticExportError>(res.bytes_written)
+                                            })
+                                            .await
+                                            .map_err(|err| {
+                                                StaticExportError::Io {
+                                                    path: out_dir_arc.as_ref().clone(),
+                                                    source: std::io::Error::other(format!(
+                                                        "image write worker failed: {err}"
+                                                    )),
+                                                }
+                                            });
+                                            match write_res {
+                                                Ok(Ok(n)) => Some(n),
+                                                Ok(Err(err)) | Err(err) => return (idx, Err(err)),
+                                            }
+                                        } else {
+                                            None
+                                        };
+                                        Ok(ImageExportOutcome::Written {
+                                            static_rel_path,
+                                            written_len,
+                                        })
+                                    }
+                                    Err(err) => Ok(ImageExportOutcome::RenderFailed(err)),
+                                };
+                                (idx, outcome)
+                            }
                         })
                         .buffer_unordered(io_concurrency)
                         .collect()
                         .await;
-                rendered_images.sort_by_key(|(idx, _)| *idx);
+                image_outcomes.sort_by_key(|(idx, _)| *idx);
 
-                let mut pending_image_writes: Vec<(String, Vec<u8>)> = Vec::new();
-                for (idx, result) in rendered_images {
+                for (idx, outcome) in image_outcomes {
                     let discovered = image_items[idx];
-                    match result {
-                        Ok(rendered) => {
-                            let static_rel_path = match &discovered.request {
-                                StaticImageRequest::Preset { preset, asset_path } => {
-                                    format!("img/{preset}/{asset_path}")
-                                }
-                                StaticImageRequest::Custom {
-                                    asset_path,
-                                    raw_query,
-                                } => build_custom_static_rel_path(
-                                    asset_path,
-                                    raw_query,
-                                    &rendered.etag,
-                                    &rendered.extension,
-                                )?,
-                            };
-
+                    match outcome? {
+                        ImageExportOutcome::Written {
+                            static_rel_path,
+                            written_len,
+                        } => {
                             if matches!(discovered.request, StaticImageRequest::Custom { .. }) {
                                 let clean_url = format!(
                                     "/{}",
@@ -686,31 +757,19 @@ impl StaticExporter {
                                         .insert(orig_path_and_query.clone(), clean_url.clone());
                                 }
                             }
-                            pending_image_writes.push((static_rel_path, rendered.bytes));
+                            if let Some(len) = written_len
+                                && written_files.insert(static_rel_path)
+                            {
+                                images_written += 1;
+                                bytes_written += len as u64;
+                            }
                         }
-                        Err(err) => {
+                        ImageExportOutcome::RenderFailed(err) => {
                             warnings.push(format!(
                                 "Failed to pre-render image {:?}: {err}",
                                 discovered.request
                             ));
                         }
-                    }
-                }
-
-                let write_outcomes = map_in_parallel(&pending_image_writes, |(rel_path, bytes)| {
-                    let safe_dest = resolve_export_safe_path(&canonical_out_dir, rel_path)?;
-                    let write_res = atomic_write_bytes_unsynced(safe_dest.as_path(), bytes)
-                        .map_err(|source| StaticExportError::AtomicWrite {
-                            rel_path: rel_path.clone(),
-                            source,
-                        })?;
-                    Ok::<(String, usize), StaticExportError>((rel_path.clone(), write_res.bytes_written))
-                });
-                for outcome in write_outcomes {
-                    let (rel_path, written_len) = outcome?;
-                    if written_files.insert(rel_path) {
-                        images_written += 1;
-                        bytes_written += written_len as u64;
                     }
                 }
             } else {
@@ -721,93 +780,163 @@ impl StaticExporter {
             }
         }
 
-        // Copy directly referenced raw local assets concurrently (e.g., `/assets/docs/guide.pdf`).
+        // Copy directly referenced raw local assets concurrently with bounded RAM (streaming each
+        // asset directly to disk inside `buffer_unordered(io_concurrency)`).
         if !discovered_raw_assets.is_empty()
             && let Some(renderer) = &self.image_renderer
         {
             let asset_items: Vec<(&String, &String)> = discovered_raw_assets.iter().collect();
-            let asset_jobs: Vec<(usize, String)> = asset_items
+            let asset_jobs: Vec<(usize, String, String)> = asset_items
                 .iter()
                 .enumerate()
-                .map(|(idx, (_, asset_rel))| (idx, (*asset_rel).clone()))
+                .map(|(idx, (out_rel, asset_rel))| {
+                    (idx, (*out_rel).clone(), (*asset_rel).clone())
+                })
                 .collect();
             let renderer_arc = Arc::clone(renderer);
-            type FetchedRawAsset = (usize, Result<Option<Vec<u8>>, String>);
-            let mut fetched_assets: Vec<FetchedRawAsset> = stream::iter(asset_jobs)
-                .map(move |(idx, asset_rel)| {
-                    let renderer_arc = Arc::clone(&renderer_arc);
-                    async move { (idx, renderer_arc.read_raw_asset(&asset_rel).await) }
-                })
-                .buffer_unordered(io_concurrency)
-                .collect()
-                .await;
-            fetched_assets.sort_by_key(|(idx, _)| *idx);
+            let out_dir_arc = Arc::new(canonical_out_dir.clone());
 
-            let mut pending_asset_writes: Vec<(String, Vec<u8>)> = Vec::new();
-            for (idx, result) in fetched_assets {
-                let (out_rel_path, asset_rel_path) = asset_items[idx];
-                match result {
-                    Ok(Some(bytes)) => {
-                        pending_asset_writes.push((out_rel_path.clone(), bytes));
+            enum RawAssetOutcome {
+                Written {
+                    out_rel_path: String,
+                    written_len: usize,
+                },
+                Missing,
+                ReadFailed(String),
+            }
+
+            let mut asset_outcomes: Vec<(usize, Result<RawAssetOutcome, StaticExportError>)> =
+                stream::iter(asset_jobs)
+                    .map(move |(idx, out_rel, asset_rel)| {
+                        let renderer_arc = Arc::clone(&renderer_arc);
+                        let out_dir_arc = Arc::clone(&out_dir_arc);
+                        async move {
+                            let outcome = match renderer_arc.read_raw_asset(&asset_rel).await {
+                                Ok(Some(bytes)) => {
+                                    let rel_for_write = out_rel.clone();
+                                    let out_dir_for_write = Arc::clone(&out_dir_arc);
+                                    let write_res = tokio::task::spawn_blocking(move || {
+                                        let safe_dest = resolve_export_safe_path(
+                                            &out_dir_for_write,
+                                            &rel_for_write,
+                                        )?;
+                                        let res = atomic_write_bytes_unsynced(
+                                            safe_dest.as_path(),
+                                            &bytes,
+                                        )
+                                        .map_err(|source| StaticExportError::AtomicWrite {
+                                            rel_path: rel_for_write,
+                                            source,
+                                        })?;
+                                        Ok::<usize, StaticExportError>(res.bytes_written)
+                                    })
+                                    .await
+                                    .map_err(|err| StaticExportError::Io {
+                                        path: out_dir_arc.as_ref().clone(),
+                                        source: std::io::Error::other(format!(
+                                            "asset copy worker failed: {err}"
+                                        )),
+                                    });
+                                    match write_res {
+                                        Ok(Ok(written_len)) => Ok(RawAssetOutcome::Written {
+                                            out_rel_path: out_rel,
+                                            written_len,
+                                        }),
+                                        Ok(Err(err)) | Err(err) => Err(err),
+                                    }
+                                }
+                                Ok(None) => Ok(RawAssetOutcome::Missing),
+                                Err(err) => Ok(RawAssetOutcome::ReadFailed(err)),
+                            };
+                            (idx, outcome)
+                        }
+                    })
+                    .buffer_unordered(io_concurrency)
+                    .collect()
+                    .await;
+            asset_outcomes.sort_by_key(|(idx, _)| *idx);
+
+            for (idx, outcome) in asset_outcomes {
+                let (_, asset_rel_path) = asset_items[idx];
+                match outcome? {
+                    RawAssetOutcome::Written {
+                        out_rel_path,
+                        written_len,
+                    } => {
+                        if written_files.insert(out_rel_path) {
+                            assets_written += 1;
+                            bytes_written += written_len as u64;
+                        }
                     }
-                    Ok(None) => {
+                    RawAssetOutcome::Missing => {
                         warnings.push(format!(
                             "Referenced local asset '{asset_rel_path}' was not found on asset disk."
                         ));
                     }
-                    Err(err) => {
+                    RawAssetOutcome::ReadFailed(err) => {
                         warnings.push(format!(
                             "Failed to copy local asset '{asset_rel_path}': {err}"
                         ));
                     }
                 }
             }
-
-            let asset_write_outcomes =
-                map_in_parallel(&pending_asset_writes, |(out_rel_path, bytes)| {
-                    let safe_dest = resolve_export_safe_path(&canonical_out_dir, out_rel_path)?;
-                    let write_res = atomic_write_bytes_unsynced(safe_dest.as_path(), bytes)
-                        .map_err(|source| StaticExportError::AtomicWrite {
-                            rel_path: out_rel_path.clone(),
-                            source,
-                        })?;
-                    Ok::<(String, usize), StaticExportError>((
-                        out_rel_path.clone(),
-                        write_res.bytes_written,
-                    ))
-                });
-            for outcome in asset_write_outcomes {
-                let (out_rel_path, written_len) = outcome?;
-                if written_files.insert(out_rel_path) {
-                    assets_written += 1;
-                    bytes_written += written_len as u64;
-                }
-            }
         }
 
-        // 7. Rewrite custom image URLs (scoped strictly to custom URLs present on each page)
-        //    and write all HTML pages atomically inside `out_dir` in parallel.
+        // 7. Precompute custom URL rewrite variants once, apply fast page-scoped rewrites first,
+        //    and run the precomputed global fallback table if any inline CSS/SVG/script occurrence
+        //    of `"custom"` remains, then write all HTML pages atomically inside `out_dir`.
+        let variants_by_original: HashMap<String, Vec<(String, String)>> = rewrite_by_original
+            .iter()
+            .map(|(orig, clean)| {
+                let variants = custom_url_rewrite_variants(orig)
+                    .into_iter()
+                    .map(|variant| (variant, clean.clone()))
+                    .collect();
+                (orig.clone(), variants)
+            })
+            .collect();
+        let global_rewrite_table: Vec<(String, String)> = if rewrite_by_original.is_empty() {
+            Vec::new()
+        } else {
+            let mut all_pairs: Vec<(String, String)> = rewrite_by_original
+                .iter()
+                .map(|(orig, clean)| (orig.clone(), clean.clone()))
+                .collect();
+            all_pairs.sort_by(|a, b| b.0.len().cmp(&a.0.len()).then_with(|| a.0.cmp(&b.0)));
+            build_custom_url_rewrite_table(&all_pairs)
+        };
+
         let page_indices: Vec<usize> = (0..rendered_pages.len()).collect();
         let page_write_outcomes = map_in_parallel(&page_indices, |&idx| {
             let page = &rendered_pages[idx];
             let page_customs = &page_custom_originals[idx];
-            let rewritten_html = if !rewrite_by_original.is_empty() && !page_customs.is_empty() {
-                let mut page_pairs: Vec<(String, String)> = Vec::with_capacity(page_customs.len());
-                for orig in page_customs {
-                    if let Some(clean) = rewrite_by_original.get(orig) {
-                        page_pairs.push((orig.clone(), clean.clone()));
+            let mut rewritten_html: Option<String> = None;
+            if !rewrite_by_original.is_empty() {
+                if !page_customs.is_empty() {
+                    let mut page_table: Vec<(String, String)> = Vec::new();
+                    for orig in page_customs {
+                        if let Some(variants) = variants_by_original.get(orig) {
+                            page_table.extend(variants.iter().cloned());
+                        }
+                    }
+                    if !page_table.is_empty() {
+                        page_table
+                            .sort_by(|a, b| b.0.len().cmp(&a.0.len()).then_with(|| a.0.cmp(&b.0)));
+                        page_table.dedup_by(|a, b| a.0 == b.0);
+                        rewritten_html =
+                            Some(apply_precomputed_custom_url_rewrites(&page.html, &page_table));
                     }
                 }
-                if page_pairs.is_empty() {
-                    None
-                } else {
-                    page_pairs.sort_by(|a, b| b.0.len().cmp(&a.0.len()).then_with(|| a.0.cmp(&b.0)));
-                    let table = build_custom_url_rewrite_table(&page_pairs);
-                    Some(apply_precomputed_custom_url_rewrites(&page.html, &table))
+                let current_html = rewritten_html.as_deref().unwrap_or(page.html.as_str());
+                if rewrite_by_original.len() > page_customs.len() && current_html.contains("custom")
+                {
+                    let fallback_out =
+                        apply_precomputed_custom_url_rewrites(current_html, &global_rewrite_table);
+                    if fallback_out != current_html {
+                        rewritten_html = Some(fallback_out);
+                    }
                 }
-            } else {
-                None
-            };
+            }
             let html_ref = rewritten_html.as_deref().unwrap_or(page.html.as_str());
             let safe_dest = resolve_export_safe_path(&canonical_out_dir, &page.rel_path)?;
             let write_res =

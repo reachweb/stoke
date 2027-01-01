@@ -101,14 +101,8 @@ export function useEntryPresence({
     const channelName = canJoin ? `cp.entry.${trimmedCollection}.${trimmedEntryId}` : null;
 
     React.useEffect(() => {
-        if (!channelName || realtimeStatus === 'disabled') {
-            setMembers([]);
-            setJoined(false);
-            return undefined;
-        }
-
         const echoInstance = realtimeEcho;
-        if (!echoInstance) {
+        if (!channelName || !echoInstance) {
             setMembers([]);
             setJoined(false);
             return undefined;
@@ -161,7 +155,7 @@ export function useEntryPresence({
                 // Ignore cleanup errors during unmount/disconnect.
             }
         };
-    }, [channelName, realtimeEcho, realtimeStatus]);
+    }, [channelName, realtimeEcho]);
 
     const coEditors = React.useMemo(() => {
         if (typeof currentUserId !== 'number') {

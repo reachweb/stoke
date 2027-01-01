@@ -716,6 +716,7 @@ struct TemplateSnapshot {
 #[derive(Clone)]
 pub struct TemplateEngine {
     snapshot: Arc<ArcSwap<TemplateSnapshot>>,
+    reload_lock: Arc<std::sync::Mutex<()>>,
     templates_root: PathBuf,
     config: TemplateEngineConfig,
 }
@@ -751,9 +752,10 @@ impl TemplateEngine {
             raw_root
         };
 
-        let snapshot = build_template_snapshot(&normalized_root, &config);
+        let snapshot = build_template_snapshot(&normalized_root, &config)?;
         Ok(Self {
             snapshot: Arc::new(ArcSwap::from_pointee(snapshot)),
+            reload_lock: Arc::new(std::sync::Mutex::new(())),
             templates_root: normalized_root,
             config,
         })
@@ -846,8 +848,15 @@ impl TemplateEngine {
 
     /// Rebuilds the internal MiniJinja [`Environment`] and template index from scratch and swaps
     /// the snapshot atomically via `ArcSwap` so template edits on disk take effect immediately.
+    ///
+    /// Serializes concurrent writers via `reload_lock` (readers stay lock-free via `ArcSwap::load`)
+    /// and preserves the existing snapshot intact if directory discovery fails.
     pub fn reload(&self) -> Result<(), TemplateError> {
-        let fresh = Arc::new(build_template_snapshot(&self.templates_root, &self.config));
+        let _guard = self
+            .reload_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let fresh = Arc::new(build_template_snapshot(&self.templates_root, &self.config)?);
         self.snapshot.store(fresh);
         Ok(())
     }
@@ -868,7 +877,8 @@ impl TemplateEngine {
             });
         }
         let check_config = self.config.clone().with_debug_info(true);
-        let mut env = build_environment(&self.templates_root, &check_config);
+        let known = Arc::clone(&self.snapshot.load().known_templates);
+        let mut env = build_environment_with_known(&self.templates_root, &check_config, known);
         env.add_template_owned(name.to_owned(), source.to_owned())
             .map_err(|source_err| TemplateError::Compile {
                 template: name.to_owned(),
@@ -893,7 +903,8 @@ impl TemplateEngine {
         };
 
         let check_config = self.config.clone().with_debug_info(true);
-        let env = build_environment(&self.templates_root, &check_config);
+        let known: Arc<HashSet<String>> = Arc::new(names.iter().cloned().collect());
+        let env = build_environment_with_known(&self.templates_root, &check_config, known);
         let mut errors = Vec::new();
 
         for name in names {
@@ -954,10 +965,9 @@ impl TemplateEngine {
 fn build_template_snapshot(
     templates_root: &Path,
     config: &TemplateEngineConfig,
-) -> TemplateSnapshot {
+) -> Result<TemplateSnapshot, TemplateError> {
     let known_templates: Arc<HashSet<String>> = Arc::new(
-        discover_template_names(templates_root)
-            .unwrap_or_default()
+        discover_template_names(templates_root)?
             .into_iter()
             .collect(),
     );
@@ -966,20 +976,10 @@ fn build_template_snapshot(
         config,
         Arc::clone(&known_templates),
     ));
-    TemplateSnapshot {
+    Ok(TemplateSnapshot {
         env,
         known_templates,
-    }
-}
-
-fn build_environment(templates_root: &Path, config: &TemplateEngineConfig) -> Environment<'static> {
-    let known_templates: Arc<HashSet<String>> = Arc::new(
-        discover_template_names(templates_root)
-            .unwrap_or_default()
-            .into_iter()
-            .collect(),
-    );
-    build_environment_with_known(templates_root, config, known_templates)
+    })
 }
 
 fn build_environment_with_known(

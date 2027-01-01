@@ -70,10 +70,8 @@ pub type CacheKey = (String, String);
 /// Single cached public HTML response stored inside [`StaticHtmlCache`].
 #[derive(Debug, Clone)]
 pub struct CachedHtmlResponse {
-    /// Cached HTML payload bytes.
-    pub body: Arc<[u8]>,
-    /// Zero-copy `Bytes` backing the HTTP response body (eliminates per-hit `to_vec()` memcpy).
-    body_bytes: Bytes,
+    /// Zero-copy cached HTML payload bytes (eliminates per-hit memcpy and duplicate buffers).
+    pub body: Bytes,
     /// Lazily pre-compressed gzip representation (computed at most once per cached entry).
     gzip_body: Arc<OnceLock<Option<Bytes>>>,
     /// Unquoted strong ETag digest (e.g. BLAKE3 hex).
@@ -101,10 +99,8 @@ impl CachedHtmlResponse {
         expires_at: DateTime<Utc>,
         tags: HashSet<String>,
     ) -> Self {
-        let body_bytes = Bytes::copy_from_slice(&body);
         Self {
-            body,
-            body_bytes,
+            body: Bytes::from_owner(body),
             gzip_body: Arc::new(OnceLock::new()),
             etag,
             content_type,
@@ -116,17 +112,15 @@ impl CachedHtmlResponse {
     }
 
     fn from_bytes(
-        body_bytes: Bytes,
+        body: Bytes,
         etag: Arc<str>,
         content_type: Arc<str>,
         cached_at: DateTime<Utc>,
         expires_at: DateTime<Utc>,
         tags: HashSet<String>,
     ) -> Self {
-        let body: Arc<[u8]> = Arc::from(body_bytes.as_ref());
         Self {
             body,
-            body_bytes,
             gzip_body: Arc::new(OnceLock::new()),
             etag,
             content_type,
@@ -138,18 +132,29 @@ impl CachedHtmlResponse {
     }
 
     fn gzip_bytes(&self) -> Option<&Bytes> {
-        let len = self.body_bytes.len();
+        let len = self.body.len();
         if !(MIN_PREGZIP_BYTES..=MAX_PREGZIP_BYTES).contains(&len) {
             return None;
         }
         self.gzip_body
             .get_or_init(|| {
-                gzip_compress(&self.body_bytes)
+                gzip_compress(&self.body)
                     .ok()
-                    .filter(|gz| gz.len() < self.body_bytes.len())
+                    .filter(|gz| gz.len() < self.body.len())
                     .map(Bytes::from)
             })
             .as_ref()
+    }
+
+    /// Worst-case RAM reservation for `StaticHtmlCache` accounting: raw `body.len()` plus an
+    /// upper-bound allowance for a lazily populated gzip variant (which is strictly `< body.len()`).
+    fn accounted_bytes(&self) -> usize {
+        let raw = self.body.len();
+        if (MIN_PREGZIP_BYTES..=MAX_PREGZIP_BYTES).contains(&raw) {
+            raw.saturating_add(raw / 2)
+        } else {
+            raw
+        }
     }
 
     /// Returns `true` if this entry is still valid at `now`.
@@ -174,7 +179,7 @@ struct CacheInner {
 impl CacheInner {
     fn remove_key(&mut self, key: &CacheKey) -> Option<Arc<CachedHtmlResponse>> {
         let removed = self.entries.remove(key)?;
-        self.total_bytes = self.total_bytes.saturating_sub(removed.body_bytes.len());
+        self.total_bytes = self.total_bytes.saturating_sub(removed.accounted_bytes());
         for tag in &removed.tags {
             if let Some(bucket) = self.tag_index.get_mut(tag) {
                 bucket.remove(key);
@@ -226,10 +231,12 @@ impl HtmlCacheInFlightGuard {
 impl Drop for HtmlCacheInFlightGuard {
     fn drop(&mut self) {
         if let Some(tx) = self.tx.take() {
+            // Remove the in-flight key BEFORE notifying waiters (preserving the exact same
+            // ordering as `complete()` and avoiding evicting a subsequent leader after `complete`).
+            if let Ok(mut guard) = self.map.lock() {
+                guard.remove(&self.key);
+            }
             let _ = tx.send(Some(None));
-        }
-        if let Ok(mut guard) = self.map.lock() {
-            guard.remove(&self.key);
         }
     }
 }
@@ -385,9 +392,10 @@ impl StaticHtmlCache {
         snapshot_generation: Option<u64>,
     ) -> Option<Arc<CachedHtmlResponse>> {
         let now = Utc::now();
-        let entry_bytes = entry.body_bytes.len();
+        let raw_bytes = entry.body.len();
+        let entry_bytes = entry.accounted_bytes();
         if !entry.is_fresh_at(now)
-            || entry_bytes > self.max_body_bytes
+            || raw_bytes > self.max_body_bytes
             || entry_bytes > self.max_total_bytes
         {
             return None;
@@ -771,7 +779,7 @@ fn build_cache_hit_response(request: &Request, cached: &CachedHtmlResponse) -> R
     } else {
         quoted_etag.clone()
     };
-    let should_vary_encoding = gzip_selected || cached.body_bytes.len() >= 256;
+    let should_vary_encoding = gzip_selected || cached.body.len() >= 256;
 
     if if_none_match_matches(request, &cached.etag) {
         let mut resp = StatusCode::NOT_MODIFIED.into_response();
@@ -796,7 +804,7 @@ fn build_cache_hit_response(request: &Request, cached: &CachedHtmlResponse) -> R
     {
         (Body::from(gz.clone()), gz.len())
     } else {
-        (Body::from(cached.body_bytes.clone()), cached.body_bytes.len())
+        (Body::from(cached.body.clone()), cached.body.len())
     };
 
     let mut http_resp = axum_http::Response::new(body);
@@ -1317,5 +1325,43 @@ mod tests {
             "fresh render from generation 2 must be accepted"
         );
         assert!(cache.get("default", "/articles/e1").is_some());
+    }
+
+    #[test]
+    fn in_flight_guard_drop_after_complete_preserves_subsequent_leader_entry() {
+        let map: Arc<InFlightCacheMap> = Arc::new(StdMutex::new(HashMap::new()));
+        let key: CacheKey = ("default".to_owned(), "/articles/race".to_owned());
+
+        let (tx1, _rx1) = watch::channel(None);
+        map.lock().unwrap().insert(key.clone(), tx1.clone());
+        let guard1 = HtmlCacheInFlightGuard {
+            map: Arc::clone(&map),
+            key: key.clone(),
+            tx: Some(tx1),
+        };
+
+        // Simulate leader 1 completing, removing `key`, and leader 2 immediately registering `tx2`
+        // BEFORE leader 1's guard finishes dropping.
+        guard1.complete(None);
+        let (tx2, _rx2) = watch::channel(None);
+        map.lock().unwrap().insert(key.clone(), tx2);
+
+        assert!(
+            map.lock().unwrap().contains_key(&key),
+            "leader 2's active in-flight entry must not be removed"
+        );
+
+        // Dropping an uncompleted guard must remove the key AND notify waiters with `Some(None)`.
+        let (tx3, rx3) = watch::channel(None);
+        map.lock().unwrap().insert(key.clone(), tx3.clone());
+        {
+            let _guard3 = HtmlCacheInFlightGuard {
+                map: Arc::clone(&map),
+                key: key.clone(),
+                tx: Some(tx3),
+            };
+        }
+        assert!(!map.lock().unwrap().contains_key(&key));
+        assert!(matches!(*rx3.borrow(), Some(None)));
     }
 }

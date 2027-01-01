@@ -1662,7 +1662,7 @@ fn validate_replicator_field(
 
         let cached_resolved = ctx
             .resolved_blueprints
-            .and_then(|map| map.get(&block_bp.key()).or_else(|| map.get(&block.block_type)));
+            .and_then(|map| map.get(&block_bp.key()));
         let owned_resolved;
         let resolved: &[ResolvedField] = if let Some(cached) = cached_resolved {
             cached.as_slice()
@@ -1836,7 +1836,7 @@ fn validate_aesop_field(
 
                 let cached_resolved = ctx
                     .resolved_blueprints
-                    .and_then(|map| map.get(&block_bp.key()).or_else(|| map.get(block_type)));
+                    .and_then(|map| map.get(&block_bp.key()));
                 let owned_resolved;
                 let resolved: &[ResolvedField] = if let Some(cached) = cached_resolved {
                     cached.as_slice()

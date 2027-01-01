@@ -12,15 +12,24 @@ import {
 } from '@tiptap/react';
 import StarterKit from '@tiptap/starter-kit';
 import bash from 'highlight.js/lib/languages/bash';
+import c from 'highlight.js/lib/languages/c';
+import cpp from 'highlight.js/lib/languages/cpp';
 import css from 'highlight.js/lib/languages/css';
 import diff from 'highlight.js/lib/languages/diff';
 import go from 'highlight.js/lib/languages/go';
+import graphql from 'highlight.js/lib/languages/graphql';
+import ini from 'highlight.js/lib/languages/ini';
+import java from 'highlight.js/lib/languages/java';
 import javascript from 'highlight.js/lib/languages/javascript';
 import json from 'highlight.js/lib/languages/json';
+import makefile from 'highlight.js/lib/languages/makefile';
 import markdown from 'highlight.js/lib/languages/markdown';
+import php from 'highlight.js/lib/languages/php';
 import plaintext from 'highlight.js/lib/languages/plaintext';
 import python from 'highlight.js/lib/languages/python';
+import ruby from 'highlight.js/lib/languages/ruby';
 import rust from 'highlight.js/lib/languages/rust';
+import scss from 'highlight.js/lib/languages/scss';
 import sql from 'highlight.js/lib/languages/sql';
 import typescript from 'highlight.js/lib/languages/typescript';
 import xml from 'highlight.js/lib/languages/xml';
@@ -70,15 +79,24 @@ declare module '@tiptap/core' {
 
 const lowlight = createLowlight({
     bash,
+    c,
+    cpp,
     css,
     diff,
     go,
+    graphql,
+    ini,
+    java,
     javascript,
     json,
+    makefile,
     markdown,
+    php,
     plaintext,
     python,
+    ruby,
     rust,
+    scss,
     sql,
     typescript,
     xml,
@@ -86,10 +104,13 @@ const lowlight = createLowlight({
 });
 lowlight.registerAlias({
     bash: ['sh', 'shell', 'zsh'],
+    cpp: ['c++', 'cc', 'hpp'],
+    ini: ['toml'],
     javascript: ['js', 'jsx'],
     markdown: ['md'],
     plaintext: ['plain', 'txt', 'text'],
     python: ['py'],
+    ruby: ['rb'],
     rust: ['rs'],
     typescript: ['ts', 'tsx'],
     xml: ['html', 'svg'],
@@ -349,6 +370,11 @@ export function AesopEditor({
             window.removeEventListener('stoke:flush-editors', onFlush);
             if (debounceTimerRef.current) {
                 clearTimeout(debounceTimerRef.current);
+                debounceTimerRef.current = null;
+                const ed = editorInstanceRef.current;
+                if (ed && !ed.isDestroyed) {
+                    flushEmit(ed.getJSON());
+                }
             }
         };
     }, [flushEmit]);

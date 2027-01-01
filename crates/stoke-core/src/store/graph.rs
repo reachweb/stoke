@@ -440,6 +440,7 @@ impl ContentGraph {
     ///
     /// Used by both [`Self::build_with_loader`] and incremental [`crate::store::ContentStore`] mutations.
     pub fn rebuild_indexes_and_validation(&mut self) {
+        self.instance_id = GraphInstanceId::next();
         self.resolved_blueprints.clear();
         self.resolved_field_indexes.clear();
         self.scheduled_publish_timestamps.clear();
@@ -1795,12 +1796,11 @@ impl ContentGraph {
         let bp = self.blueprint_for_entry(entry)?;
         let key = bp.key();
         let resolved = self.resolved_blueprints.get(&key)?;
-        if let Some(&idx) = self
-            .resolved_field_indexes
-            .get(&key)
-            .and_then(|map| map.get(field_handle))
-        {
-            return resolved.get(idx).map(|rf| &rf.field);
+        if let Some(map) = self.resolved_field_indexes.get(&key) {
+            return map
+                .get(field_handle)
+                .and_then(|&idx| resolved.get(idx))
+                .map(|rf| &rf.field);
         }
         resolved
             .iter()

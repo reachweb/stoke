@@ -155,7 +155,7 @@ function pruneAndNormalizeVisibleData(
             continue;
         }
 
-        const rawVal = localData[field.handle];
+        const rawVal = hasOwn(localData, field.handle) ? localData[field.handle] : undefined;
         const required = isFieldRequired(field);
         const conditional = isConditionalField(field);
 
@@ -599,7 +599,7 @@ function validateFallbackNode(
         if (typeof schema.multipleOf === 'number' && Number.isFinite(schema.multipleOf) && schema.multipleOf > 0) {
             const quotient = value / schema.multipleOf;
             const nearest = Math.round(quotient);
-            if (Math.abs(quotient - nearest) > 1e-9 * Math.max(1, Math.abs(quotient))) {
+            if (!Number.isFinite(quotient) || Math.abs(quotient - nearest) > 1e-9 * Math.max(1, Math.abs(quotient))) {
                 errors.push(
                     makeError(
                         instancePath,
@@ -781,8 +781,34 @@ function validateFallbackNode(
         }
         const ok = unionKey === 'oneOf' ? matchedCount === 1 : matchedCount >= 1;
         if (!ok) {
-            // Surface errors from the closest-matching branch (e.g. matching discriminator `type`/`kind`).
-            branchErrors.sort((a, b) => a.length - b.length);
+            // Rank failing union branches by structural match before error count so an array/object
+            // branch with nested field errors is never beaten by a 1-error `{ type: "string" }` or
+            // `{ type: "null" }` branch (e.g. Aesop with `allow_markdown_input: true`, optional
+            // `link`, or Replicator/Aesop blocks with `const` `kind`/`type` discriminators).
+            const kindPath = `${instancePath}/kind`;
+            const typePath = `${instancePath}/type`;
+            const scoreBranch = (errs: ErrorObject[]): [number, number, number] => {
+                let rootTypeMismatch = 0;
+                let discriminatorMismatches = 0;
+                for (const err of errs) {
+                    if (err.instancePath === instancePath && err.keyword === 'type') {
+                        rootTypeMismatch = 1;
+                    } else if (
+                        (err.keyword === 'const' || err.keyword === 'enum') &&
+                        (err.instancePath === kindPath || err.instancePath === typePath)
+                    ) {
+                        discriminatorMismatches += 1;
+                    }
+                }
+                return [rootTypeMismatch, discriminatorMismatches, errs.length];
+            };
+            branchErrors.sort((a, b) => {
+                const [aType, aDisc, aLen] = scoreBranch(a);
+                const [bType, bDisc, bLen] = scoreBranch(b);
+                if (aType !== bType) return aType - bType;
+                if (aDisc !== bDisc) return aDisc - bDisc;
+                return aLen - bLen;
+            });
             if (branchErrors[0]) {
                 errors.push(...branchErrors[0]);
             }
@@ -870,14 +896,19 @@ export function createBlueprintAjvResolver<T extends FieldValues>(
         const valid = validate(visibleData);
         if (!valid && validate.errors) {
             for (const err of validate.errors) {
-                // Skip noisy union-branch wrapper errors when specific leaf errors exist underneath.
+                // Skip noisy union-branch wrapper errors when specific leaf errors exist underneath
+                // (including `required` property errors attached to the same object `instancePath`).
                 if (
-                    err.keyword === 'oneOf' &&
+                    (err.keyword === 'oneOf' || err.keyword === 'anyOf') &&
                     validate.errors.some(
                         (other) =>
                             other !== err &&
-                            other.instancePath.startsWith(err.instancePath) &&
-                            other.instancePath.length > err.instancePath.length,
+                            other.keyword !== 'oneOf' &&
+                            other.keyword !== 'anyOf' &&
+                            ((other.instancePath.startsWith(`${err.instancePath}/`) &&
+                                other.instancePath.length > err.instancePath.length) ||
+                                (other.instancePath === err.instancePath &&
+                                    other.keyword === 'required')),
                     )
                 ) {
                     continue;
