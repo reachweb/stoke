@@ -1054,30 +1054,40 @@ pub async fn delete_entry(
 
 /// Dynamic approval predicate for [`update_asset_meta`].
 ///
-/// Requires explicit human approval when overwriting existing non-empty `alt` or `caption`
-/// metadata on an asset (after confirming the user holds `assets.edit`/`assets.manage`).
+/// Always requires explicit human approval when `ai.draft_only_policy` is active (since writing
+/// `.meta/*.yaml` immediately updates live public `<img alt>`, captions, attribution credits, and
+/// image crops). When `draft_only_policy` is disabled, requires approval before overwriting
+/// existing non-empty `alt`, `caption`, `credit`, or non-default `focal_point`.
 fn requires_asset_meta_approval(
     agent: &StokeEditorialAgent,
     path: &str,
     alt: &Option<String>,
     caption: &Option<String>,
-    _credit: &Option<String>,
-    _focal_point: &Option<Vec<f32>>,
+    credit: &Option<String>,
+    focal_point: &Option<Vec<f32>>,
 ) -> Option<Approval> {
     if !agent.session.can_edit_assets() {
         return None;
     }
-    if alt.is_none() && caption.is_none() {
+
+    let clean = normalize_asset_rel_path(path).ok()?;
+
+    if agent.session.draft_only_policy {
+        return Some(Approval::required(Some(format!(
+            "Draft-only AI policy is enabled; updating live asset metadata on '{clean}' requires approval."
+        ))));
+    }
+
+    if alt.is_none() && caption.is_none() && credit.is_none() && focal_point.is_none() {
         return None;
     }
 
-    let clean = normalize_asset_rel_path(path).ok()?;
     let existing = match read_asset_meta_sync(&agent.state.media_service, &clean) {
         Ok(meta) => meta,
         Err(()) => {
             // Fail closed when remote sidecar metadata cannot be inspected synchronously.
             return Some(Approval::required(Some(format!(
-                "Updating alt/caption metadata on remote asset '{clean}' requires approval."
+                "Updating metadata on remote asset '{clean}' requires approval."
             ))));
         }
     };
@@ -1095,6 +1105,19 @@ fn requires_asset_meta_approval(
             .is_some_and(|existing_cap| !existing_cap.trim().is_empty())
     {
         overwritten.push("caption");
+    }
+    if credit.is_some()
+        && meta
+            .credit
+            .as_deref()
+            .is_some_and(|existing_credit| !existing_credit.trim().is_empty())
+    {
+        overwritten.push("credit");
+    }
+    if focal_point.is_some()
+        && ((meta.focal_point[0] - 0.5).abs() > 1e-4 || (meta.focal_point[1] - 0.5).abs() > 1e-4)
+    {
+        overwritten.push("focal_point");
     }
 
     if overwritten.is_empty() {

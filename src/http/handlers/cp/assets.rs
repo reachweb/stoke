@@ -1288,7 +1288,9 @@ pub(crate) fn build_asset_dto(
     let raw_cp_url = format!("{cp_prefix}/assets/file/{encoded_rel}");
     let download_url = format!("{raw_cp_url}?download=1");
 
-    let thumb_url = if is_raster {
+    let public_img_available = state.media_transform_state.is_public_disk();
+
+    let thumb_url = if is_raster && public_img_available {
         Some(preset_url("thumb", &item.path))
     } else if is_image {
         Some(raw_cp_url.clone())
@@ -1296,7 +1298,7 @@ pub(crate) fn build_asset_dto(
         None
     };
 
-    let preview_url = if is_raster {
+    let preview_url = if is_raster && public_img_available {
         Some(signed_custom_url(
             state.signing_key(),
             &item.path,
@@ -1316,8 +1318,9 @@ pub(crate) fn build_asset_dto(
     };
 
     // Primary insert URL for AesopEditor & public templates: aspect-preserving signed WebP for
-    // raster images (works on public Zero-JS routes without CP auth); raw CP URL for SVG/non-raster.
-    let url = if is_raster {
+    // raster images (works on public Zero-JS routes without CP auth); raw CP URL for SVG/non-raster
+    // or when the active media disk is private.
+    let url = if is_raster && public_img_available {
         signed_custom_url(
             state.signing_key(),
             &item.path,

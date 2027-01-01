@@ -9,13 +9,16 @@ use laravel::http::header::{
 use laravel::http::{IntoResponse, Request, Response, StatusCode};
 use laravel::routing::Params;
 
+use crate::http::errors::cp_json_error;
 use crate::http::handlers::cp::entries::{
     forbidden_response, load_user_roles, not_found_response, parse_query_map, record_cp_audit,
 };
 use crate::http::handlers::cp::form_submissions::parse_date_range;
 use crate::http::handlers::cp::forms::user_can_export_submissions;
 use crate::models::User;
-use crate::services::form_submissions::{FormSubmissionService, SubmissionQueryParams};
+use crate::services::form_submissions::{
+    FormSubmissionError, FormSubmissionService, SubmissionQueryParams,
+};
 use crate::state::AppState;
 
 fn parse_redact_pii_flag(request: &Request) -> bool {
@@ -96,7 +99,7 @@ pub async fn export_csv(
     let redact_pii = parse_redact_pii_flag(&request);
     let params = query_params_from_export_request(&handle, &request);
     let blueprint = graph.blueprint_for_form(&form).map(|b| &**b);
-    let csv = FormSubmissionService::export_csv_with_options(
+    let csv = match FormSubmissionService::export_csv_with_options(
         &form,
         blueprint,
         &graph,
@@ -104,7 +107,17 @@ pub async fn export_csv(
         redact_pii,
     )
     .await
-    .map_err(|e| std::io::Error::other(e.to_string()))?;
+    {
+        Ok(csv) => csv,
+        Err(err @ FormSubmissionError::ExportLimitExceeded { .. }) => {
+            return Ok(cp_json_error(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "export_limit_exceeded",
+                err.to_string(),
+            ));
+        }
+        Err(e) => return Err(std::io::Error::other(e.to_string()).into()),
+    };
 
     record_cp_audit(
         &user,
@@ -167,7 +180,7 @@ pub async fn export_json(
     let redact_pii = parse_redact_pii_flag(&request);
     let params = query_params_from_export_request(&handle, &request);
     let blueprint = graph.blueprint_for_form(&form).map(|b| &**b);
-    let json_str = FormSubmissionService::export_json_with_blueprint(
+    let json_str = match FormSubmissionService::export_json_with_blueprint(
         &form,
         blueprint,
         Some(&graph),
@@ -175,7 +188,17 @@ pub async fn export_json(
         redact_pii,
     )
     .await
-    .map_err(|e| std::io::Error::other(e.to_string()))?;
+    {
+        Ok(json_str) => json_str,
+        Err(err @ FormSubmissionError::ExportLimitExceeded { .. }) => {
+            return Ok(cp_json_error(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "export_limit_exceeded",
+                err.to_string(),
+            ));
+        }
+        Err(e) => return Err(std::io::Error::other(e.to_string()).into()),
+    };
 
     record_cp_audit(
         &user,

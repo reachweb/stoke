@@ -998,13 +998,18 @@ async fn build_shared_nav(active_site: &str, user: &SharedUser) -> SharedNav {
         };
     };
 
-    let live_git = state.git_summary_cached().await;
-    let base_git = SharedGitSummary::from_live_git(Some(&live_git));
-    let git = if base_git.is_repo && shared_user_allows_any(user, GIT_VIEW_PERMISSIONS, None) {
-        let snap = load_latest_git_sync_snapshot().await;
-        base_git.with_sync_snapshot(snap)
+    let can_view_git = shared_user_allows_any(user, GIT_VIEW_PERMISSIONS, None);
+    let git = if can_view_git {
+        let live_git = state.git_summary_cached().await;
+        let base_git = SharedGitSummary::from_live_git(Some(&live_git));
+        if base_git.is_repo {
+            let snap = load_latest_git_sync_snapshot().await;
+            base_git.with_sync_snapshot(snap)
+        } else {
+            base_git
+        }
     } else {
-        base_git
+        fallback_git
     };
 
     let graph = state.content_store.load();
@@ -1067,7 +1072,14 @@ async fn build_shared_nav(active_site: &str, user: &SharedUser) -> SharedNav {
     let mut globals: Vec<SharedNavGlobal> = graph
         .globals
         .values()
-        .filter(|g| g.site == active_site)
+        .filter(|g| {
+            g.site == active_site
+                && shared_user_allows_any(
+                    user,
+                    &["globals.view", "globals.edit", "globals.manage"],
+                    Some(&g.handle),
+                )
+        })
         .map(|g| SharedNavGlobal {
             handle: g.handle.clone(),
             title: g.title.clone().unwrap_or_else(|| g.handle.clone()),
@@ -1099,10 +1111,26 @@ async fn build_shared_nav(active_site: &str, user: &SharedUser) -> SharedNav {
     let navigations_count = graph
         .navigations
         .keys()
-        .filter(|(site, _)| site == active_site)
+        .filter(|(site, handle)| {
+            site == active_site
+                && shared_user_allows_any(
+                    user,
+                    &["navigations.view", "navigations.edit", "navigations.manage"],
+                    Some(handle),
+                )
+        })
         .count();
 
-    let assets_count = state.assets_count_cached().await;
+    let can_view_assets = shared_user_allows_any(
+        user,
+        &["assets.view", "assets.edit", "assets.upload", "assets.manage"],
+        None,
+    );
+    let assets_count = if can_view_assets {
+        state.assets_count_cached().await
+    } else {
+        0
+    };
 
     SharedNav {
         collections,

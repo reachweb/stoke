@@ -1504,6 +1504,8 @@ pub struct AppState {
     storage_fallback_context: Arc<OnceLock<laravel::context::Context>>,
     /// Lazily initialized, auto-synced SQLite FTS5 search index backing `/cp/api/search`.
     search_index: Arc<OnceCell<Arc<SqliteFts5Search>>>,
+    /// Validated trusted proxy / forwarded-header settings resolved from `.env` + environment.
+    trusted_proxies: Arc<TrustedProxySettings>,
 }
 
 /// Lightweight on-disk metadata fingerprint used to cache BLAKE3 ETags for local media files
@@ -1560,6 +1562,14 @@ fn system_time_to_pair(t: std::time::SystemTime) -> (i64, u32) {
 
 const MAX_ASSET_ETAG_CACHE_ENTRIES: usize = 2048;
 
+/// Resolved `STOKE_TRUSTED_PROXIES` and `STOKE_TRUSTED_FORWARDED_HEADERS` configuration shared
+/// between `laravel-rust`'s `TrustProxies` middleware and Stoke's outer trailing-slash layer.
+#[derive(Debug, Clone, Default)]
+pub struct TrustedProxySettings {
+    pub proxies: Vec<String>,
+    pub forwarded_headers: Vec<String>,
+}
+
 /// Runtime options for constructing [`AppState`].
 #[derive(Debug, Clone, Default)]
 pub struct AppStateOptions {
@@ -1567,6 +1577,9 @@ pub struct AppStateOptions {
     pub allow_vite_hmr: bool,
     /// Optional CDN base URL (`ASSET_URL`) prepended to built public Vite manifest paths (`v0.7.0`).
     pub asset_url: Option<String>,
+    /// Validated `.env`-backed trusted proxy configuration (`STOKE_TRUSTED_PROXIES` /
+    /// `STOKE_TRUSTED_FORWARDED_HEADERS`) shared with outer HTTP layers.
+    pub trusted_proxies: TrustedProxySettings,
 }
 
 impl AppStateOptions {
@@ -1581,6 +1594,13 @@ impl AppStateOptions {
     #[must_use]
     pub fn with_asset_url(mut self, asset_url: Option<String>) -> Self {
         self.asset_url = asset_url;
+        self
+    }
+
+    /// Sets validated trusted proxy settings resolved from `.env` + process environment.
+    #[must_use]
+    pub fn with_trusted_proxies(mut self, settings: TrustedProxySettings) -> Self {
+        self.trusted_proxies = settings;
         self
     }
 }
@@ -1694,8 +1714,16 @@ impl AppState {
             cache_dir,
             config.media.clone(),
         ));
-        let media_transform_state =
-            MediaTransformState::new(Arc::clone(&image_transformer), signing_key.as_ref());
+        let is_public_disk = config
+            .storage
+            .disks
+            .get(&config.storage.default_disk)
+            .is_none_or(|d| d.visibility.eq_ignore_ascii_case("public"));
+        let media_transform_state = MediaTransformState::with_public_visibility(
+            Arc::clone(&image_transformer),
+            signing_key.as_ref(),
+            is_public_disk,
+        );
 
         let raw_url_prefix = config
             .storage
@@ -1741,6 +1769,7 @@ impl AppState {
         let assets_count_epoch = Arc::new(AtomicU64::new(0));
         let asset_etag_cache = Arc::new(RwLock::new(HashMap::new()));
         let search_index = Arc::new(OnceCell::new());
+        let trusted_proxies = Arc::new(options.trusted_proxies);
 
         Ok(Self {
             root_dir: Arc::new(root_dir),
@@ -1764,7 +1793,14 @@ impl AppState {
             asset_etag_cache,
             storage_fallback_context,
             search_index,
+            trusted_proxies,
         })
+    }
+
+    /// Returns the validated trusted proxy & forwarded-header settings resolved at boot.
+    #[must_use]
+    pub fn trusted_proxy_settings(&self) -> &TrustedProxySettings {
+        &self.trusted_proxies
     }
 
     /// Returns `true` when the active default media disk uses a non-local storage driver (e.g. S3).

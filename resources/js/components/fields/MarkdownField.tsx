@@ -19,8 +19,15 @@ type MarkdownMode = 'write' | 'preview';
 function isSafeLinkHref(raw: string): boolean {
     const trimmed = raw.trim();
     if (!trimmed) return false;
-    if (trimmed.startsWith('/') && !trimmed.startsWith('//')) return true;
-    return /^(https?:|mailto:|tel:)/i.test(trimmed);
+    // Reject ASCII control characters and backslashes (browsers normalize `/\evil.com` to `//evil.com`).
+    if (/[\u0000-\u001f\u007f]/.test(trimmed) || trimmed.includes('\\')) {
+        return false;
+    }
+    if (trimmed.startsWith('/')) {
+        return !trimmed.startsWith('//');
+    }
+    if (trimmed.startsWith('#')) return true;
+    return /^(https?:\/\/|mailto:|tel:)/i.test(trimmed);
 }
 
 /**

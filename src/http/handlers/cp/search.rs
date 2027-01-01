@@ -514,14 +514,11 @@ pub async fn search(
     }
 
     // 4. Assets matching filename, relative path, or alt text (RBAC-aware, never leaking OS paths).
-    let can_any_collection = graph
-        .collections
-        .keys()
-        .any(|col| can_view_collection(&user, &user_roles, col));
     let can_assets = user_has_permission(&user, &user_roles, "assets.view", None)
+        || user_has_permission(&user, &user_roles, "assets.edit", None)
         || user_has_permission(&user, &user_roles, "assets.upload", None)
-        || user_has_permission(&user, &user_roles, "assets.manage", None)
-        || can_any_collection;
+        || user_has_permission(&user, &user_roles, "assets.manage", None);
+    let public_img_available = state.media_transform_state.is_public_disk();
     let mut assets = Vec::new();
     if !query_lower.is_empty()
         && can_assets
@@ -557,8 +554,14 @@ pub async fn search(
                     .filter(|m| m.bytes > 0)
                     .map(|m| format_bytes(m.bytes));
                 let mime = item.meta.as_ref().map(|m| m.mime.clone());
-                let thumb_url = is_previewable_image(mime.as_deref(), &filename)
-                    .then(|| preset_url("thumb", &item.path));
+                let thumb_url = is_previewable_image(mime.as_deref(), &filename).then(|| {
+                    if public_img_available {
+                        preset_url("thumb", &item.path)
+                    } else {
+                        let encoded = crate::http::handlers::cp::assets::encode_url_path(&item.path);
+                        format!("{cp_prefix}/assets/file/{encoded}")
+                    }
+                });
 
                 assets.push(SearchAssetHit {
                     url: format!(
@@ -611,14 +614,22 @@ pub async fn search(
         });
     }
 
-    all_actions.push(SearchActionHit {
-        id: "open-ai-inbox".to_owned(),
-        title: "Open AI / MCP Inbox".to_owned(),
-        subtitle: Some("Review agent-authored drafts and tool calls".to_owned()),
-        icon: "sparkles".to_owned(),
-        shortcut: Some("G I".to_owned()),
-        url: format!("{cp_prefix}/ai-inbox"),
-    });
+    let can_ai_inbox = crate::http::handlers::cp::entries::roles_allow_any(
+        &user,
+        &user_roles,
+        crate::http::handlers::cp::ai_inbox::AI_INBOX_VIEW_PERMISSIONS,
+        None,
+    );
+    if can_ai_inbox {
+        all_actions.push(SearchActionHit {
+            id: "open-ai-inbox".to_owned(),
+            title: "Open AI / MCP Inbox".to_owned(),
+            subtitle: Some("Review agent-authored drafts and tool calls".to_owned()),
+            icon: "sparkles".to_owned(),
+            shortcut: Some("G I".to_owned()),
+            url: format!("{cp_prefix}/ai-inbox"),
+        });
+    }
 
     if can_blueprints {
         all_actions.push(SearchActionHit {

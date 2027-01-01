@@ -1062,7 +1062,14 @@ impl MediaService {
         }
 
         let final_bytes = if detected_mime == "image/svg+xml" {
-            match sanitize_svg_bytes(&bytes) {
+            let sanitized = tokio::task::spawn_blocking(move || sanitize_svg_bytes(&bytes))
+                .await
+                .map_err(|err| {
+                    MediaError::Io(std::io::Error::other(format!(
+                        "SVG sanitization task panicked: {err}"
+                    )))
+                })?;
+            match sanitized {
                 Ok(cleaned) => cleaned,
                 Err(err) => {
                     warn!(path = %normalized_path, error = %err, "rejected unsafe SVG upload");

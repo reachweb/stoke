@@ -61,6 +61,19 @@ impl SpamReason {
             Self::CaptchaFailed { provider, .. } => format!("{provider} failed"),
         }
     }
+
+    /// Redacts potentially sensitive detail strings inside structured spam reasons for PII-safe exports.
+    pub fn redact_pii(&mut self) {
+        match self {
+            Self::BlockedKeyword { keyword } => {
+                *keyword = redact_pii_string(keyword, false, false);
+            }
+            Self::CaptchaFailed { detail, .. } => {
+                *detail = redact_pii_string(detail, false, false);
+            }
+            Self::Honeypot | Self::TooFast { .. } | Self::BlockedEmail | Self::BlockedIp => {}
+        }
+    }
 }
 
 /// Errors returned by [`FormSubmissionService`].
@@ -77,6 +90,12 @@ pub enum FormSubmissionError {
     /// Requested status transition or filter value was invalid.
     #[error("invalid submission status '{status}'")]
     InvalidStatus { status: String },
+
+    /// Export exceeded the safe in-memory row cap.
+    #[error(
+        "export exceeds maximum of {max_rows} submissions per request; narrow the date range or status filter"
+    )]
+    ExportLimitExceeded { max_rows: usize },
 
     /// File storage error while deleting or reading attached files.
     #[error("upload error: {0}")]
@@ -337,6 +356,7 @@ pub fn redact_pii_string(raw: &str, looks_like_email: bool, looks_like_phone: bo
         let first = local.chars().next().unwrap_or('*');
         out = format!("{first}***@{domain}");
     }
+    out = redact_ipv6_in_text(&out);
     out = redact_ipv4_in_text(&out);
     out = redact_phones_in_text(&out);
     out
@@ -421,6 +441,65 @@ fn redact_ipv4_in_text(input: &str) -> String {
                 copied_until = end;
                 i = end;
                 continue;
+            }
+            i = end;
+            continue;
+        }
+        i += 1;
+    }
+    out.push_str(&input[copied_until..]);
+    out
+}
+
+fn redact_ipv6_in_text(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut copied_until = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let is_v6_char = |b: u8| b.is_ascii_hexdigit() || b == b':' || b == b'.';
+        if is_v6_char(bytes[i])
+            && (i == 0 || !bytes[i - 1].is_ascii_alphanumeric())
+        {
+            let mut end = i;
+            let mut colons = 0usize;
+            while end < bytes.len() && is_v6_char(bytes[end]) {
+                if bytes[end] == b':' {
+                    colons += 1;
+                }
+                end += 1;
+            }
+            if colons >= 2 {
+                // Trim trailing sentence punctuation (`.`) and, if parsing fails on a trailing
+                // single `:` (e.g. `2001:db8::1: rejected`), retry without the trailing colon.
+                let mut trimmed_end = end;
+                while trimmed_end > i && bytes[trimmed_end - 1] == b'.' {
+                    trimmed_end -= 1;
+                }
+                let mut candidate_end = trimmed_end;
+                let mut matched = false;
+                if candidate_end > i
+                    && (candidate_end == bytes.len()
+                        || !bytes[candidate_end].is_ascii_alphanumeric())
+                    && input[i..candidate_end].parse::<std::net::Ipv6Addr>().is_ok()
+                {
+                    matched = true;
+                } else if candidate_end > i + 1
+                    && bytes[candidate_end - 1] == b':'
+                    && bytes[candidate_end - 2] != b':'
+                {
+                    candidate_end -= 1;
+                    if input[i..candidate_end].parse::<std::net::Ipv6Addr>().is_ok() {
+                        matched = true;
+                    }
+                }
+                if matched {
+                    out.push_str(&input[copied_until..i]);
+                    out.push_str("[redacted-ip]");
+                    copied_until = candidate_end;
+                    i = candidate_end;
+                    continue;
+                }
             }
             i = end;
             continue;
@@ -645,5 +724,41 @@ pub(crate) fn note_to_dto(n: &FormSubmissionNote) -> SubmissionNoteDto {
         author_name: n.author_name.clone(),
         body: n.body.clone(),
         created_at: jiff_to_chrono(n.created_at).unwrap_or_else(|_| Utc::now()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn redact_pii_string_masks_ipv6_literals_and_spam_reasons() {
+        let masked = redact_pii_string(
+            "Contact alice@example.com from 2001:db8:85a3::8a2e:370:7334, ::ffff:192.0.2.42, 2001:db8::1: blocked, or 192.0.2.42.",
+            false,
+            false,
+        );
+        assert!(!masked.contains("alice@example.com"), "email leaked: {masked}");
+        assert!(
+            !masked.contains("2001:db8:85a3::8a2e:370:7334"),
+            "ipv6 leaked: {masked}"
+        );
+        assert!(!masked.contains("::ffff:"), "v4-mapped ipv6 leaked: {masked}");
+        assert!(!masked.contains("2001:db8::1"), "colon-suffixed ipv6 leaked: {masked}");
+        assert!(!masked.contains("192.0.2.42"), "ipv4 leaked: {masked}");
+        assert!(masked.contains("[redacted-ip]"), "missing marker: {masked}");
+
+        let mut reason = SpamReason::CaptchaFailed {
+            provider: "turnstile".to_owned(),
+            detail: "rejected alice@example.com from 2001:db8::1".to_owned(),
+        };
+        reason.redact_pii();
+        match reason {
+            SpamReason::CaptchaFailed { detail, .. } => {
+                assert!(!detail.contains("alice@example.com"));
+                assert!(!detail.contains("2001:db8::1"));
+            }
+            other => panic!("unexpected variant: {other:?}"),
+        }
     }
 }

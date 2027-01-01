@@ -3782,23 +3782,29 @@ pub async fn tokens_store(
         request,
     } = validated;
 
-    // Privilege-escalation guard: minting a token with PII `mcp:submissions` scope requires
-    // super-admin or unscoped `submissions.view` / `submissions.manage` authority.
-    if canonical_scopes.iter().any(|s| s == "mcp:submissions") {
+    let site_draft_only = resolve_live_draft_only_policy(&state).await;
+    let effective_draft_only = draft_only || site_draft_only;
+
+    // Privilege-escalation guard: because `/mcp` Bearer PATs authorize solely by their granted
+    // `McpScope` list across the entire site, non-super-admins may only mint scopes backed by
+    // corresponding unscoped Control Panel permissions.
+    if !user.is_super_admin {
         let roles = load_user_roles(&user).await;
-        if !user.is_super_admin
-            && !crate::http::handlers::cp::entries::roles_allow_any(
-                &user,
-                &roles,
-                &["submissions.view", "submissions.manage"],
-                None,
-            )
+        let has_unscoped = |perms: &[&str]| {
+            crate::http::handlers::cp::entries::roles_allow_any(&user, &roles, perms, None)
+        };
+
+        // `mcp:submissions` grants mutating `triage_submission` and destructive
+        // `delete_form(delete_submissions: true)` — require both `submissions.manage` and
+        // `submissions.delete` (never read-only `submissions.view`).
+        if canonical_scopes.iter().any(|s| s == "mcp:submissions")
+            && !(has_unscoped(&["submissions.manage"]) && has_unscoped(&["submissions.delete"]))
         {
             return Ok(forbidden_response(
                 &user,
                 &request,
                 &cp_prefix,
-                "submissions.view",
+                "submissions.delete",
                 None,
                 "Submissions",
                 "mint MCP tokens with mcp:submissions access",
@@ -3806,10 +3812,83 @@ pub async fn tokens_store(
             )
             .await);
         }
-    }
 
-    let site_draft_only = resolve_live_draft_only_policy(&state).await;
-    let effective_draft_only = draft_only || site_draft_only;
+        if canonical_scopes.iter().any(|s| s == "mcp:publish")
+            && !has_unscoped(&["entries.publish"])
+        {
+            return Ok(forbidden_response(
+                &user,
+                &request,
+                &cp_prefix,
+                "entries.publish",
+                None,
+                "MCP Tokens",
+                "mint MCP tokens with mcp:publish access",
+                Some("settings"),
+            )
+            .await);
+        }
+
+        if canonical_scopes.iter().any(|s| s == "mcp:schema")
+            && !(has_unscoped(&["blueprints.manage"])
+                && has_unscoped(&["collections.manage"])
+                && has_unscoped(&["forms.manage"]))
+        {
+            return Ok(forbidden_response(
+                &user,
+                &request,
+                &cp_prefix,
+                "blueprints.manage",
+                None,
+                "MCP Tokens",
+                "mint MCP tokens with mcp:schema access",
+                Some("settings"),
+            )
+            .await);
+        }
+
+        if canonical_scopes.iter().any(|s| s == "mcp:write")
+            && !(has_unscoped(&["entries.edit"])
+                && has_unscoped(&["entries.create"])
+                && has_unscoped(&["entries.delete"])
+                && has_unscoped(&["assets.edit", "assets.manage"])
+                && has_unscoped(&["globals.edit", "globals.manage"])
+                && has_unscoped(&["navigations.edit", "navigations.manage"])
+                && has_unscoped(&["taxonomies.edit", "taxonomies.manage"]))
+        {
+            return Ok(forbidden_response(
+                &user,
+                &request,
+                &cp_prefix,
+                "entries.edit",
+                None,
+                "MCP Tokens",
+                "mint MCP tokens with mcp:write access",
+                Some("settings"),
+            )
+            .await);
+        }
+
+        if canonical_scopes.iter().any(|s| s == "mcp:read")
+            && !(has_unscoped(&["entries.view", "entries.edit"])
+                && has_unscoped(&["assets.view", "assets.edit", "assets.upload", "assets.manage"])
+                && has_unscoped(&["globals.view", "globals.edit", "globals.manage"])
+                && has_unscoped(&["navigations.view", "navigations.edit", "navigations.manage"])
+                && has_unscoped(&["forms.view", "forms.manage"]))
+        {
+            return Ok(forbidden_response(
+                &user,
+                &request,
+                &cp_prefix,
+                "entries.view",
+                None,
+                "MCP Tokens",
+                "mint MCP tokens with mcp:read access",
+                Some("settings"),
+            )
+            .await);
+        }
+    }
 
     let generated = generate_pat().map_err(io::Error::other)?;
     let expires_ts = match expires_dt {
@@ -3937,6 +4016,44 @@ pub async fn tokens_update_policy(
 ) -> laravel::Result<Response> {
     let payload: UpdatePolicyPayload = read_json_payload(&mut request).await?;
     let requested_policy = payload.draft_only_policy;
+
+    // Disabling site-wide `draft_only_policy` unlocks direct live publishing for MCP agents and
+    // requires super-admin or both `settings.manage` and unscoped `entries.publish`.
+    if !requested_policy && !user.is_super_admin {
+        let roles = load_user_roles(&user).await;
+        let can_disable = crate::http::handlers::cp::entries::roles_allow_any(
+            &user,
+            &roles,
+            &["settings.manage"],
+            None,
+        ) && crate::http::handlers::cp::entries::roles_allow_any(
+            &user,
+            &roles,
+            &["entries.publish"],
+            None,
+        );
+        if !can_disable {
+            let cp_prefix = state
+                .content_store
+                .config()
+                .brand
+                .cp_prefix
+                .trim_end_matches('/')
+                .to_owned();
+            return Ok(forbidden_response(
+                &user,
+                &request,
+                &cp_prefix,
+                "entries.publish",
+                None,
+                "MCP Draft-Only Policy",
+                "disable the site-wide draft-only agent policy",
+                Some("settings"),
+            )
+            .await);
+        }
+    }
+
     let (effective, _digest, _generation) = match state
         .content_store
         .update_config(|cfg| {

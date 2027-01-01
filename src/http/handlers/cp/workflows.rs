@@ -1577,6 +1577,15 @@ pub async fn schedule_entry(
                     &stoke_git::GitAuthor::new(&post.user.name, &post.user.email),
                 )
                 .await;
+            post.state
+                .html_cache
+                .invalidate_tag(&format!("entry:{}", post.saved.id));
+            post.state
+                .html_cache
+                .invalidate_tag(&format!("collection:{}", post.saved.collection));
+            if let Ok(mut guard) = post.state.sitemap_cache.write() {
+                guard.clear();
+            }
             broadcast_entry_saved(&post.saved, &post.title).await;
         },
     )
@@ -1875,6 +1884,28 @@ pub async fn submit_for_review(
         .await);
     }
 
+    // Moving an already-Published, Scheduled, or live-inherited origin entry to `InReview` takes it
+    // offline / cancels its scheduled publish or mutates live inherited fields and requires
+    // `entries.publish:{handle}`.
+    if crate::http::handlers::cp::ai_proposals::entry_requires_publish_permission(&graph, &existing)
+        && !roles_allow_permission(&user, &roles, "entries.publish", Some(&handle))
+    {
+        return Ok(forbidden_response(
+            &user,
+            &request,
+            cp_prefix,
+            "entries.publish",
+            Some(&handle),
+            &collection_cfg.title,
+            &format!(
+                "move published or scheduled entries in {} into review",
+                collection_cfg.title
+            ),
+            Some("collections"),
+        )
+        .await);
+    }
+
     request.load_input().await?;
     let payload: SubmitReviewPayload = read_optional_json_body(&request)?;
 
@@ -2114,6 +2145,15 @@ pub async fn submit_for_review(
                 post.reviewer_id,
             )
             .await;
+            post.state
+                .html_cache
+                .invalidate_tag(&format!("entry:{}", post.saved.id));
+            post.state
+                .html_cache
+                .invalidate_tag(&format!("collection:{}", post.saved.collection));
+            if let Ok(mut guard) = post.state.sitemap_cache.write() {
+                guard.clear();
+            }
             broadcast_entry_saved(&post.saved, &post.title).await;
         },
     )

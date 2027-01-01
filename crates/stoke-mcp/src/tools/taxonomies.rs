@@ -345,7 +345,7 @@ impl StokeMcpServer {
             &context,
             "create_taxonomy",
             McpScope::Schema,
-            move |_| async move {
+            move |caller| async move {
                 let handle = params.handle.trim().to_owned();
                 reject_unsafe_path_segment("taxonomy handle", &handle)?;
 
@@ -354,6 +354,17 @@ impl StokeMcpServer {
                     .load()
                     .taxonomies
                     .contains_key(&handle);
+                if !caller.can_publish(&self.policy()) {
+                    let has_live_route = params
+                        .route
+                        .as_deref()
+                        .is_some_and(|r| !r.trim().is_empty());
+                    if !create || has_live_route || params.collections.is_some() {
+                        return Err(McpToolError::draft_policy_enforced(
+                            "Draft-only policy is active (or caller lacks 'mcp:publish'); updating existing taxonomies, overriding taxonomy routes, or modifying live collection links is not permitted.",
+                        ));
+                    }
+                }
                 if create && params.expected_etag.is_some() {
                     return Err(McpToolError::not_found(format!(
                         "Taxonomy '{handle}' doesn't exist, so there is no version matching expected_etag. Leave expected_etag out to create it."

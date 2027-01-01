@@ -174,18 +174,26 @@ async fn zero_js_prg_flash_cookie_preserves_old_input_and_bypasses_static_html_c
     .await
     .unwrap();
 
-    // 1. First anonymous GET populates StaticHtmlCache (MISS -> HIT).
+    // 1. Pages embedding a live `{{ form(...) }}` carry per-request single-use `_stoke_form_sig`
+    //    nonces, so they MUST emit `Cache-Control: private, no-store` and bypass `StaticHtmlCache`
+    //    on every GET (preventing single-use nonce replay DoS and `min_fill_seconds` bypasses).
     let first = app.get("/contact").await;
     first.assert_status(StatusCode::OK);
-    assert_eq!(
-        first.header("x-cache").map(str::to_owned).as_deref(),
-        Some("MISS")
+    assert_eq!(first.header("x-cache"), Some("BYPASS"));
+    assert!(
+        first
+            .header("cache-control")
+            .unwrap_or("")
+            .contains("no-store"),
+        "embedded live form page must emit Cache-Control: private, no-store"
     );
     let second = app.get("/contact").await;
     second.assert_status(StatusCode::OK);
-    assert_eq!(
-        second.header("x-cache").map(str::to_owned).as_deref(),
-        Some("HIT")
+    assert_eq!(second.header("x-cache"), Some("BYPASS"));
+    assert_ne!(
+        first.text(),
+        second.text(),
+        "consecutive GETs to an embedded form page must issue distinct single-use form tokens"
     );
 
     // 2. Mint signed token from /forms/contact/token.
@@ -243,10 +251,11 @@ async fn zero_js_prg_flash_cookie_preserves_old_input_and_bypasses_static_html_c
         "flash cookie must clear after one-shot render"
     );
 
-    // 5. Meanwhile, another anonymous visitor WITHOUT the cookie STILL hits StaticHtmlCache!
+    // 5. Meanwhile, another anonymous visitor WITHOUT the cookie gets a clean non-cached render
+    //    with fresh token and ZERO trace of Clara Osei's flash errors or old input!
     let anon_hit = app.get("/contact").await;
     anon_hit.assert_status(StatusCode::OK);
-    assert_eq!(anon_hit.header("x-cache"), Some("HIT"));
+    assert_eq!(anon_hit.header("x-cache"), Some("BYPASS"));
     assert!(!anon_hit.text().contains("Clara Osei"));
 
     // 6. Valid Zero-JS submission persists row and redirects with success flash.

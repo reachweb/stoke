@@ -125,14 +125,15 @@ pub(crate) fn validate_stateless_origin(
         return Ok(());
     }
 
-    // If `Origin` is absent on browser form posts (not JSON API), check `Referer` fail-closed.
-    if !is_api_route
-        && let Some(raw_ref) = request
-            .headers()
-            .get(REFERER)
-            .and_then(|v| v.to_str().ok())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
+    // If `Origin` is absent (e.g. legacy browser or cross-origin Referer-only client), check
+    // `Referer` fail-closed on BOTH browser form posts and JSON API routes.
+    let _ = is_api_route;
+    if let Some(raw_ref) = request
+        .headers()
+        .get(REFERER)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
     {
         let Ok(parsed_url) = url::Url::parse(raw_ref) else {
             return Err("Invalid Referer header.".to_owned());
