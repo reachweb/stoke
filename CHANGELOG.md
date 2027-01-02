@@ -6,6 +6,41 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ---
 
+## [0.4.5] — 2027-01-02
+
+Release adding one-click Laravel Cloud deployment (`--deploy laravel-cloud`, verified `scripts/install-stoke.sh`, `LARAVEL_CLOUD=1` IPv6/proxy/Postgres/R2 auto-wiring), pure-HTTPS GitHub Git Data API content sync (`git.transport: github_api`), single-container `stoke serve --worker` / `--scheduler` supervision, cloud-backed private form uploads, multi-replica Live Preview & distributed HTML cache invalidation, and signed inbound GitHub sync webhooks (`T12.1`–`T12.13`).
+
+### Added
+
+- **Laravel Cloud Zero-Config Boot, Storage Topology & Proxy Alignment (`T12.1`–`T12.2`):**
+  - Integrated `laravel-rust v0.7.0`'s `LARAVEL_CLOUD=1` detection (`src/compat/cloud.rs`) so Stoke automatically binds IPv6 `::` on `$PORT`, trusts Laravel Cloud forwarded headers and host validation (`TrailingSlashMiddleware`), bridges both `DATABASE_URL` and split `DB_*` PostgreSQL variables with `sslmode=require`, and exposes `STOKE_DB_STATEMENT_CACHE_CAPACITY` for PgBouncer / Neon transaction poolers.
+  - Added automatic `LaravelCloudDisk` (`LARAVEL_CLOUD_DISK_CONFIG`) detection and `STOKE_STORAGE_DISK` / `STOKE_MEDIA_DISK` / `STOKE_FORMS_UPLOAD_DISK` selection so attached Laravel Cloud Object Storage (R2) public buckets serve CMS media without editing `config/stoke.yaml` (and extend Control Panel CSP `img-src` / `media-src`), while private form uploads fail closed (`503`) unless backed by a dedicated private disk.
+- **Cloud-Backed Form Uploads (`T12.3`–`T12.4`):**
+  - Refactored `FormUploadService` onto `StokeDisk` and mounted it on `AppState` so visitor form attachments support S3/R2 private buckets alongside local private storage, with strict `_private/` namespace isolation across public delivery, Control Panel Asset Manager, MCP completions, and static export, plus resilient batch deletion (`delete_many`).
+- **Stateless GitHub Git Data API Transport & Durable Mutation Snapshots (`T12.5`–`T12.7`):**
+  - Added `git.transport: auto | local_cli | github_api` and `git.repository: owner/repo` (`STOKE_GIT_TRANSPORT`, `STOKE_GIT_REPOSITORY`) plus dual-driver migration `2027_01_01_000019_add_git_mutation_payloads` storing allowlisted file snapshots (`content_base64` / `sha256`) durably in `git_pending_mutations`.
+  - Added pure-HTTPS GitHub Git Data REST API commits (`crates/stoke-git/src/github_api_sync.rs`) supporting `direct` and `pull_request` push modes, strict `"force": false`, multi-author `Co-authored-by:` trailers, non-fast-forward conflict detection and quarantine (`conflict:*` with atomic `conflict:claiming:*` PR recovery), and zero `.git` directory or shared volume requirements between web and worker pods.
+- **Single-Container Process Supervision (`stoke serve --worker` / `--scheduler`) (`T12.8`–`T12.9`):**
+  - Extracted a shared `ChildSupervisor` (`src/console/supervisor.rs`) for `stoke dev` and `stoke serve`, adding `--worker`, `--scheduler`, `--no-scheduler`, and `--worker-queues` (plus `STOKE_EMBEDDED_WORKER`, `STOKE_EMBEDDED_SCHEDULER`, `STOKE_WORKER_QUEUES`) so one container runs HTTP + `queue:work` + `schedule:work` with coordinated `SIGTERM` shutdown and automatic skip on `QUEUE_CONNECTION=sync` or `discard`.
+- **Control Panel GitHub API UI, `--deploy laravel-cloud` Scaffold & Binary Installer (`T12.10`–`T12.11`):**
+  - Upgraded `/cp/git` and `/cp/settings/git` for `github_api` mode (transport selector, `owner/repo` field, pending Postgres mutation queues, remote status/history, and one-click conflict-branch PR recovery without a local `.git` repository).
+  - Added `--deploy laravel-cloud` to `stoke new` and `stoke init`, scaffolding `scripts/install-stoke.sh` (POSIX shell installer that downloads and SHA-256-verifies the prebuilt Linux/macOS binary matching `stoke.lock` into `./bin/stoke`), `"build:cloud"` in `package.json`, and `docs/LARAVEL_CLOUD.md`.
+- **Multi-Replica Live Preview, Distributed HTML Cache Epochs & Signed GitHub Sync Webhook (`T12.12`–`T12.13`):**
+  - Mirrored Split-Screen Live Preview snapshots (`stoke:preview:{token_id}`) in shared `CACHE_STORE` (`redis` / `database`) with typed Tier-2 `FieldValue` fidelity (`Date`, `DateTime`, `Aesop`, `Replicator`) and constant-time owner/session verification across replicas.
+  - Added distributed static HTML cache epoch synchronization (`stoke:html_cache:epoch`) so content invalidations propagate across horizontally scaled web pods.
+  - Added signed inbound GitHub push webhook (`POST /api/v1/webhooks/github-content-sync`, `STOKE_GIT_WEBHOOK_SECRET`, 2-minute timeout, RAII delivery dedup guard, force-push tree reconciliation, and write-locked `ContentStore` reload preserving local pending mutations) alongside `STOKE_GIT_SYNC_ON_BOOT=true` startup reconciliation.
+
+### Changed
+
+- **Deployment note:** Run `stoke migrate --force` (or `stoke upgrade --site-only`) on deploy to apply `2027_01_01_000019_add_git_mutation_payloads`.
+
+### Fixed
+
+- **CLI `--path` Environment Isolation & Storage Hardening:** Captured inherited process environment variables before CWD `.env` export so `--path <OTHER_DIR>` commands never leak the caller's `.env` or remote S3/R2 buckets; isolated `build_isolated_storage_context` from ambient `MAIL_MAILER`; and enforced canonical/ancestor symlink checks so local private upload roots cannot overlap the workspace root, `public/`, or public media root.
+- **GitHub API Sync Reliability:** Prevented `403` auth errors from triggering cached-token retries or returning false `UpToDate` results in `pull_request` mode, ordered inbound blob fetches before disk deletes and upserts (pruning empty parent directories and handling case-only renames safely), expanded `get_content_object_type_at_ref` response limits to 8 MiB, and moved webhook `last_synced_tip` tracking to per-replica memory so multi-replica deployments never skip local reloads.
+
+---
+
 ## [0.4.4] — 2027-01-01
 
 Release adding `stoke.lock` and `stoke version`, `stoke assets:sync`, Live Preview entry click-through, per-site localized alt text, `translations()`, `trailing_slash` and `--html-style file` static export options, built-in gzip and `Cache-Control` for `public/` assets, a Control Panel **View site** link, graceful CLI preflight errors, a full-stack security hardening wave, and broad performance optimizations across startup, rendering, search, media, HTTP caching, SQL indexes, and the Control Panel bundle.
