@@ -116,7 +116,16 @@ pub fn workspace_has_vite_frontend(root: &Path) -> bool {
     let has_frontend_script = parsed
         .get("scripts")
         .and_then(serde_json::Value::as_object)
-        .is_some_and(|scripts| scripts.contains_key("build") || scripts.contains_key("dev"));
+        .is_some_and(|scripts| {
+            scripts.contains_key("dev")
+                || scripts
+                    .get("build")
+                    .and_then(serde_json::Value::as_str)
+                    .is_some_and(|cmd| {
+                        let trimmed = cmd.trim();
+                        !trimmed.is_empty() && trimmed != "sh scripts/install-stoke.sh"
+                    })
+        });
     if has_frontend_script {
         return true;
     }
@@ -349,7 +358,8 @@ mod tests {
                 assert_eq!(report.detected_preset, preset);
                 assert_eq!(report.detected_frontend, frontend);
                 assert!(!report.has_drift(), "unexpected drift: {report:#?}");
-                assert_eq!(report.unchanged.len(), 5);
+                // 5 core companion files + `scripts/install-stoke.sh` (Laravel Cloud ready by default).
+                assert_eq!(report.unchanged.len(), 6);
             }
         }
     }

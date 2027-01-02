@@ -55,7 +55,7 @@ pub struct NewCommand {
     #[arg(long, default_value = "vite")]
     pub frontend: String,
 
-    /// Optional deployment target scaffolding (e.g. `laravel-cloud`).
+    /// Deployment target scaffolding (`laravel-cloud` by default, or `none` to omit cloud helpers).
     #[arg(long, value_name = "TARGET")]
     pub deploy: Option<String>,
 
@@ -140,7 +140,7 @@ impl ValidatedNewFlags {
         let frontend: ScaffoldFrontend = cmd.frontend.parse()?;
         let deploy: ScaffoldDeployTarget = match cmd.deploy.as_deref() {
             Some(raw) => raw.parse()?,
-            None => ScaffoldDeployTarget::None,
+            None => ScaffoldDeployTarget::default(),
         };
         let preset = match cmd.preset {
             Some(raw) => Some(raw.parse::<ScaffoldPreset>()?),
