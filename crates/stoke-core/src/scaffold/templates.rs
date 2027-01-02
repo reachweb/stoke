@@ -32,14 +32,58 @@ const ABOUT_ENTRY_ID: &str = "01JFA000000000000000000002";
 const ARTICLE_WELCOME_ID: &str = "01JFA000000000000000000010";
 
 /// Builds the complete ordered list of starter project files (excluding `.agents/skills/*`,
-/// which are written from [`crate::scaffold::skills::EMBEDDED_SKILLS`]).
+/// which are written from [`crate::scaffold::skills::EMBEDDED_SKILLS`]), using the default
+/// deployment target ([`ScaffoldDeployTarget::LaravelCloud`]).
 #[must_use]
 pub fn build_starter_files(
     site_name: &str,
     preset: ScaffoldPreset,
     frontend: ScaffoldFrontend,
 ) -> Vec<ScaffoldFile> {
-    build_starter_files_with_deploy(site_name, preset, frontend, ScaffoldDeployTarget::None)
+    build_starter_files_with_deploy(
+        site_name,
+        preset,
+        frontend,
+        ScaffoldDeployTarget::default(),
+    )
+}
+
+/// Builds only the Laravel Cloud deployment helper files (`scripts/install-stoke.sh`,
+/// `docs/LARAVEL_CLOUD.md`, root `package.json`, zero-dependency `package-lock.json` for
+/// `--frontend none`, and `.gitignore`) for surgical addition to an existing Stoke workspace.
+#[must_use]
+pub fn build_laravel_cloud_deploy_files(
+    site_name: &str,
+    frontend: ScaffoldFrontend,
+) -> Vec<ScaffoldFile> {
+    let clean_name = sanitize_display_name(site_name);
+    let mut files = vec![
+        ScaffoldFile::new(".gitignore", STARTER_GITIGNORE_LARAVEL_CLOUD),
+        ScaffoldFile::new("scripts/install-stoke.sh", INSTALL_STOKE_SH),
+        ScaffoldFile::new(
+            "docs/LARAVEL_CLOUD.md",
+            render_laravel_cloud_guide(&clean_name, frontend),
+        ),
+    ];
+    match frontend {
+        ScaffoldFrontend::Vite => {
+            files.push(ScaffoldFile::new(
+                "package.json",
+                render_cloud_package_json_vite(&clean_name),
+            ));
+        }
+        ScaffoldFrontend::None => {
+            files.push(ScaffoldFile::new(
+                "package.json",
+                render_cloud_package_json_none(&clean_name),
+            ));
+            files.push(ScaffoldFile::new(
+                "package-lock.json",
+                render_cloud_package_lock_none(&clean_name),
+            ));
+        }
+    }
+    files
 }
 
 /// Builds starter project files with optional platform deployment helpers (e.g.
@@ -193,9 +237,9 @@ pub fn build_starter_files_with_deploy(
             files.push(ScaffoldFile::new(
                 "package.json",
                 if is_laravel_cloud {
-                    STARTER_PACKAGE_JSON_CLOUD_VITE
+                    render_cloud_package_json_vite(&clean_name)
                 } else {
-                    STARTER_PACKAGE_JSON
+                    STARTER_PACKAGE_JSON.to_owned()
                 },
             ));
             files.push(ScaffoldFile::new("vite.config.js", STARTER_VITE_CONFIG_JS));
@@ -222,7 +266,11 @@ pub fn build_starter_files_with_deploy(
             if is_laravel_cloud {
                 files.push(ScaffoldFile::new(
                     "package.json",
-                    STARTER_PACKAGE_JSON_CLOUD_NONE,
+                    render_cloud_package_json_none(&clean_name),
+                ));
+                files.push(ScaffoldFile::new(
+                    "package-lock.json",
+                    render_cloud_package_lock_none(&clean_name),
                 ));
             }
             files.push(ScaffoldFile::new("public/css/site.css", STARTER_PREBUILT_CSS));
@@ -452,6 +500,34 @@ stoke build --static --clean --out dist
 ```
 "#
     )
+}
+
+/// Sanitizes a site display name into a valid lowercase ASCII npm package name (`[a-z0-9-]`),
+/// falling back to `"stoke-site"` when no ASCII alphanumeric characters are present.
+#[must_use]
+pub fn sanitize_npm_package_name(raw: &str) -> String {
+    let mut slug = String::new();
+    let mut last_dash = false;
+    for ch in raw.chars() {
+        if ch.is_ascii_alphanumeric() {
+            slug.push(ch.to_ascii_lowercase());
+            last_dash = false;
+        } else if !slug.is_empty() && !last_dash {
+            slug.push('-');
+            last_dash = true;
+        }
+    }
+    let trimmed = slug.trim_matches('-');
+    let capped = if trimmed.len() > 64 {
+        trimmed[..64].trim_end_matches('-')
+    } else {
+        trimmed
+    };
+    if capped.is_empty() {
+        "stoke-site".to_owned()
+    } else {
+        capped.to_owned()
+    }
 }
 
 fn sanitize_display_name(raw: &str) -> String {
@@ -1193,40 +1269,81 @@ Thumbs.db
 .claude/settings.local.json
 "#;
 
-const STARTER_PACKAGE_JSON_CLOUD_VITE: &str = r#"{
+/// Renders a Laravel-Cloud-ready `package.json` for Vite+ starter sites.
+#[must_use]
+pub fn render_cloud_package_json_vite(site_name: &str) -> String {
+    let pkg_name = sanitize_npm_package_name(site_name);
+    format!(
+        r#"{{
+  "name": "{pkg_name}",
   "private": true,
   "type": "module",
-  "engines": {
+  "engines": {{
     "node": "^22.18.0 || ^24.11.0 || >=26.0.0"
-  },
-  "scripts": {
+  }},
+  "scripts": {{
     "dev": "vp dev",
     "build": "vp build",
     "build:cloud": "sh scripts/install-stoke.sh && npm run build",
+    "start": "./bin/stoke serve --worker",
     "check": "vp check",
     "check:fix": "vp check --fix"
-  },
-  "devDependencies": {
+  }},
+  "devDependencies": {{
     "@tailwindcss/typography": "^0.5.19",
     "@tailwindcss/vite": "^4.3.5",
     "laravel-vite-plugin": "^3.2.1",
     "tailwindcss": "^4.3.5",
     "vite": "npm:@voidzero-dev/vite-plus-core@^8.4.4001",
     "vite-plus": "^1.11.1"
-  },
-  "overrides": {
+  }},
+  "overrides": {{
     "vite": "npm:@voidzero-dev/vite-plus-core@^8.4.4001"
-  }
+  }}
+}}
+"#
+    )
 }
-"#;
 
-const STARTER_PACKAGE_JSON_CLOUD_NONE: &str = r#"{
+/// Renders a zero-dependency root `package.json` for `--frontend none` sites so Laravel Cloud
+/// automatically detects `/` as a JavaScript/Node application without prompting for a custom
+/// application directory.
+#[must_use]
+pub fn render_cloud_package_json_none(site_name: &str) -> String {
+    let pkg_name = sanitize_npm_package_name(site_name);
+    format!(
+        r#"{{
+  "name": "{pkg_name}",
   "private": true,
-  "scripts": {
-    "build:cloud": "sh scripts/install-stoke.sh"
-  }
+  "scripts": {{
+    "build": "sh scripts/install-stoke.sh",
+    "build:cloud": "sh scripts/install-stoke.sh",
+    "start": "./bin/stoke serve --worker"
+  }}
+}}
+"#
+    )
 }
-"#;
+
+/// Renders a matching zero-dependency npm v3 `package-lock.json` for `--frontend none` sites so
+/// Laravel Cloud's default `npm ci --audit false` step succeeds immediately with zero packages.
+#[must_use]
+pub fn render_cloud_package_lock_none(site_name: &str) -> String {
+    let pkg_name = sanitize_npm_package_name(site_name);
+    format!(
+        r#"{{
+  "name": "{pkg_name}",
+  "lockfileVersion": 3,
+  "requires": true,
+  "packages": {{
+    "": {{
+      "name": "{pkg_name}"
+    }}
+  }}
+}}
+"#
+    )
+}
 
 /// Canonical POSIX shell installer that fetches and SHA-256-verifies the pinned prebuilt
 /// `stoke` binary matching `stoke.lock` into `./bin/stoke` for fast Laravel Cloud deploys (`T12.11`).
@@ -1300,7 +1417,11 @@ else
   esac
 fi
 
-if [ -x "$BIN_PATH" ]; then
+if [ -d "$BIN_PATH" ]; then
+  fail "destination '${BIN_PATH}' is a directory"
+fi
+
+if [ -f "$BIN_PATH" ] && [ -x "$BIN_PATH" ]; then
   INSTALLED_VER="$("$BIN_PATH" --version 2>/dev/null || true)"
   if printf '%s\n' "$INSTALLED_VER" | grep -Eq "(^|[[:space:]])[Ss]toke[[:space:]]+${ESCAPED_VERSION}($|[[:space:]])"; then
     printf 'install-stoke: cache hit — %s already matches v%s\n' "$BIN_PATH" "$VERSION"
@@ -1326,7 +1447,7 @@ download_release_file() {
   src_url="$1"
   dest_path="$2"
   if [ "$CURL_PROTO_MODE" = "https" ]; then
-    curl -fsSL --proto '=https' --proto-redir '=https' --tlsv1.2 -o "$dest_path" -- "$src_url"
+    curl -fsSL --connect-timeout 15 --max-time 180 --retry 3 --retry-delay 2 --proto '=https' --proto-redir '=https' --tlsv1.2 -o "$dest_path" -- "$src_url"
   else
     curl -fsS --proto '=file' -o "$dest_path" -- "$src_url"
   fi
@@ -1340,7 +1461,9 @@ cleanup() {
     rm -f "$STAGE_BIN"
   fi
 }
-trap cleanup EXIT INT TERM
+trap cleanup EXIT
+trap 'cleanup; exit 130' INT
+trap 'cleanup; exit 143' TERM
 
 printf 'install-stoke: downloading %s...\n' "$TARBALL"
 download_release_file "${BASE_URL}/${TARBALL}" "${TMP_DIR}/${TARBALL}" \
@@ -1407,14 +1530,19 @@ fn render_laravel_cloud_guide(clean_name: &str, frontend: ScaffoldFrontend) -> S
             "npm ci && npm run build:cloud",
             "\n> **Prerequisite (`package-lock.json`):** Run `npm install` locally and commit `package-lock.json` before your first deploy so `npm ci` succeeds on Laravel Cloud (or use `npm install && npm run build:cloud` if you prefer not to commit a lockfile).\n",
         ),
-        ScaffoldFrontend::None => ("npm run build:cloud", ""),
+        ScaffoldFrontend::None => (
+            "npm run build:cloud",
+            "\n> **Why `package.json` and `package-lock.json` exist:** Laravel Cloud detects the repository root from `package.json` (JavaScript runtime) so you never hit the \"We couldn't find a supported framework at the root\" prompt, and the zero-dependency `package-lock.json` lets Laravel Cloud's default `npm ci --audit false && npm run build` succeed immediately.\n",
+        ),
     };
     format!(
         r#"# Deploying {clean_name} on Laravel Cloud
 
-This project is pre-configured for **One-Click Deployment on Laravel Cloud** using the pinned prebuilt `stoke` binary (`scripts/install-stoke.sh`), **Laravel Serverless Postgres**, **Laravel Cloud Object Storage**, and pure-HTTPS **GitHub API** content sync.
+This project is pre-configured out of the box for **One-Click Deployment on Laravel Cloud** using the pinned prebuilt `stoke` binary (`scripts/install-stoke.sh`), **Laravel Serverless Postgres**, **Laravel Cloud Object Storage**, and pure-HTTPS **GitHub API** content sync.
 
 ## 1. Laravel Cloud Application Commands
+
+Connect your GitHub repository in Laravel Cloud (root `/` is detected automatically via `package.json`) and configure these four commands:
 
 | Setting | Value |
 | :--- | :--- |

@@ -414,23 +414,27 @@ BROADCAST_CONNECTION=reverb \
 
 Stoke integrates natively with `laravel-rust v0.7.0`'s Laravel Cloud runtime detection (`LARAVEL_CLOUD=1`) so you can deploy a Stoke site repo directly onto a single **Starter container** with **Laravel Serverless Postgres** (scales compute to `$0` when idle) and **Laravel Cloud Object Storage** (Cloudflare R2) — without installing Rust in your build container, without local `.git` / `openssh-client` binaries, and without hand-editing `config/stoke.yaml`.
 
-Scaffold a Laravel Cloud-ready workspace locally with:
+Every new workspace scaffolded with `stoke new` or `stoke init` is **Laravel Cloud-ready out of the box** (pass `--deploy none` to opt out). To add the Laravel Cloud helpers to an older existing site without touching your content, blueprints, templates, or frontend setup, run:
 
 ```bash
-stoke new my-site --deploy laravel-cloud
-# Or add Laravel Cloud helpers to an existing workspace:
+# New sites are Laravel Cloud-ready automatically:
+stoke new my-site
+
+# Add Laravel Cloud helpers surgically to an existing site:
 stoke init --deploy laravel-cloud
 ```
 
-This adds `scripts/install-stoke.sh` (which downloads and SHA-256-verifies the prebuilt `aarch64-unknown-linux-gnu` / `x86_64-unknown-linux-gnu` `stoke` binary matching `stoke.lock` into `./bin/stoke`), `"build:cloud"` in `package.json`, and `docs/LARAVEL_CLOUD.md`.
+This ensures the repository root has `scripts/install-stoke.sh` (which downloads and SHA-256-verifies the prebuilt `aarch64-unknown-linux-gnu` / `x86_64-unknown-linux-gnu` `stoke` binary matching `stoke.lock` into `./bin/stoke`), a root `package.json` with `"build:cloud"` and `"start"` (plus `"build"` and a zero-dependency `package-lock.json` on `--frontend none` sites so Laravel Cloud auto-detects `/` cleanly as JavaScript without prompting for an application directory and `npm ci --audit false` succeeds immediately), `/bin/stoke` in `.gitignore`, and `docs/LARAVEL_CLOUD.md`.
 
 **Laravel Cloud Application Commands:**
 
-- **Prerequisite (Vite frontend sites):** Run `npm install` locally and commit `package-lock.json` before your first deploy so `npm ci` has a lockfile (or use `npm install && npm run build:cloud` if you do not commit a lockfile). Sites scaffolded with `--frontend none` have zero npm dependencies and only need `npm run build:cloud`.
+- **Prerequisite (Vite frontend sites):** Run `npm install` locally and commit `package-lock.json` before your first deploy so `npm ci` has a lockfile (or use `npm install && npm run build:cloud` if you do not commit a lockfile). Sites scaffolded with `--frontend none` include a zero-dependency `package-lock.json`, so both `npm run build:cloud` and Laravel Cloud's default `npm ci --audit false && npm run build` work immediately.
 - **Build command:** `npm ci && npm run build:cloud` *(or `npm run build:cloud` for `--frontend none`; fetches + verifies `./bin/stoke` in seconds and compiles Vite/Tailwind site assets without Rust/`nasm`/`cmake`)*
 - **Deploy command:** `./bin/stoke migrate --force`
 - **Start command:** `./bin/stoke serve --worker` *(supervises HTTP + `queue:work` + `schedule:work` inside one container with coordinated `SIGTERM` draining)*
 - **Health check path:** `/up` (`200 OK`, zero session or DB overhead)
+
+> **Existing repos without a root `package.json`:** If you import an older repository before running `stoke init --deploy laravel-cloud`, Laravel Cloud may show *"We couldn't find a supported framework at the root"*. Either run `stoke init --deploy laravel-cloud` and push first (recommended), or click **Custom directory >** and select `/`.
 
 > **CRITICAL — Do NOT pass `--host 0.0.0.0` on Laravel Cloud:** Laravel Cloud pods are **IPv6-only**, and platform health probes connect over IPv6. When `LARAVEL_CLOUD=1` is set, `laravel-rust` automatically binds `::` on `$PORT`, trusts Laravel Cloud proxy headers (`X-Forwarded-Proto` / `X-Forwarded-For`), and allows Cloud-routed hosts without needing `STOKE_TRUSTED_PROXIES`.
 

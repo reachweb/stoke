@@ -10,9 +10,10 @@
 use std::path::PathBuf;
 
 use laravel::console::{Console, clap};
+use stoke_core::config::StokeConfig;
 use stoke_core::scaffold::{
     ScaffoldDeployTarget, ScaffoldFrontend, ScaffoldOptions, ScaffoldPreset,
-    init_workspace_with_deploy,
+    apply_laravel_cloud_deploy, init_workspace_with_deploy, workspace_has_vite_frontend,
 };
 
 use crate::console::validate::run_workspace_validation;
@@ -26,18 +27,18 @@ use crate::console::validate::run_workspace_validation;
 )]
 pub struct InitCommand {
     /// Site display name written into config/stoke.yaml, globals, homepage, and AGENTS.md.
-    #[arg(long, default_value = "My Stoke Site")]
-    pub name: String,
+    #[arg(long)]
+    pub name: Option<String>,
 
     /// Starter preset (minimal, editorial, or agency).
     #[arg(long, default_value = "minimal")]
     pub preset: String,
 
     /// Public frontend toolchain (vite for Vite+ + Tailwind CSS v4 + vanilla JS, or none for static CSS).
-    #[arg(long, default_value = "vite")]
-    pub frontend: String,
+    #[arg(long)]
+    pub frontend: Option<String>,
 
-    /// Optional deployment target scaffolding (e.g. `laravel-cloud`).
+    /// Deployment target scaffolding (`laravel-cloud` by default, or `none` to omit cloud helpers).
     #[arg(long, value_name = "TARGET")]
     pub deploy: Option<String>,
 
@@ -61,24 +62,28 @@ impl InitCommand {
             }
         };
 
-        let frontend: ScaffoldFrontend = match self.frontend.parse() {
-            Ok(f) => f,
-            Err(err) => {
-                console.error(err);
-                return Ok(1);
-            }
-        };
-
-        let deploy: ScaffoldDeployTarget = match self.deploy.as_deref() {
+        let explicit_frontend: Option<ScaffoldFrontend> = match self.frontend.as_deref() {
             Some(raw) => match raw.parse() {
-                Ok(target) => target,
+                Ok(f) => Some(f),
                 Err(err) => {
                     console.error(err);
                     return Ok(1);
                 }
             },
-            None => ScaffoldDeployTarget::None,
+            None => None,
         };
+
+        let explicit_deploy: Option<ScaffoldDeployTarget> = match self.deploy.as_deref() {
+            Some(raw) => match raw.parse() {
+                Ok(target) => Some(target),
+                Err(err) => {
+                    console.error(err);
+                    return Ok(1);
+                }
+            },
+            None => None,
+        };
+        let deploy = explicit_deploy.unwrap_or_default();
 
         let target_root = match self.path {
             Some(dir) => dir,
@@ -87,10 +92,90 @@ impl InitCommand {
             })?,
         };
 
+        // When adding `--deploy laravel-cloud` to an existing Stoke workspace (`config/stoke.yaml`
+        // already present) without `--force`, apply only the Laravel Cloud deployment files instead
+        // of running the full starter scaffold (which would resurrect deleted content or drop Vite
+        // files into a static-CSS site).
+        let is_existing_workspace = target_root.join("config/stoke.yaml").is_file();
+        if explicit_deploy == Some(ScaffoldDeployTarget::LaravelCloud)
+            && is_existing_workspace
+            && !self.force
+        {
+            let site_name = match self.name {
+                Some(explicit) => explicit,
+                None => StokeConfig::load_from_file_or_default(target_root.join("config/stoke.yaml"))
+                    .ok()
+                    .map(|cfg| cfg.brand.name)
+                    .filter(|name| !name.trim().is_empty())
+                    .unwrap_or_else(|| "My Stoke Site".to_owned()),
+            };
+            let frontend = explicit_frontend.unwrap_or_else(|| {
+                if workspace_has_vite_frontend(&target_root) {
+                    ScaffoldFrontend::Vite
+                } else {
+                    ScaffoldFrontend::None
+                }
+            });
+
+            let report = match apply_laravel_cloud_deploy(&target_root, &site_name, frontend, false)
+            {
+                Ok(r) => r,
+                Err(err) => {
+                    console.error(format!("stoke init --deploy laravel-cloud failed: {err}"));
+                    return Ok(1);
+                }
+            };
+
+            console.info(format!(
+                "Added Laravel Cloud deployment files to existing Stoke workspace '{}' (frontend: {}) at {}",
+                site_name,
+                frontend,
+                target_root.display()
+            ));
+            console.line(format!(
+                "Files: {} created, {} updated, {} unchanged, {} skipped",
+                report.created.len(),
+                report.overwritten.len(),
+                report.unchanged.len(),
+                report.skipped.len()
+            ));
+            let pkg_skipped = report.skipped.iter().any(|p| p == "package.json");
+            let gitignore_skipped = report.skipped.iter().any(|p| p == ".gitignore");
+            if pkg_skipped || gitignore_skipped {
+                console.warn(
+                    "Laravel Cloud files created (`scripts/install-stoke.sh`, `docs/LARAVEL_CLOUD.md`), but existing `package.json` or `.gitignore` could not be auto-updated. Ensure `package.json` defines `\"build:cloud\"` and `.gitignore` excludes `/bin/stoke`.",
+                );
+            } else {
+                console.info(
+                    "Laravel Cloud scaffolding ready (`scripts/install-stoke.sh`, root `package.json`, `docs/LARAVEL_CLOUD.md`).",
+                );
+            }
+
+            let validation = run_workspace_validation(&target_root, false, false).await;
+            if validation.valid {
+                console.info(format!(
+                    "Automatic stoke validate PASSED ({} routes checked, 0 errors, {} warnings).",
+                    validation.checked_routes, validation.warning_count
+                ));
+                return Ok(0);
+            }
+            console.error(format!(
+                "Automatic stoke validate FAILED ({} errors, {} warnings):",
+                validation.error_count, validation.warning_count
+            ));
+            for diag in &validation.diagnostics {
+                console.error(format!(
+                    "  [{:?}] {} ({}): {}",
+                    diag.severity, diag.file, diag.rule, diag.message
+                ));
+            }
+            return Ok(1);
+        }
+
         let options = ScaffoldOptions {
-            name: self.name,
+            name: self.name.unwrap_or_else(|| "My Stoke Site".to_owned()),
             preset,
-            frontend,
+            frontend: explicit_frontend.unwrap_or_default(),
             force: self.force,
         };
 

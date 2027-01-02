@@ -401,11 +401,41 @@ async fn stoke_init_frontend_none_scaffolds_zero_node_static_css_workspace() {
         .assert_successful()
         .assert_error_output_contains("Automatic stoke validate PASSED");
 
-    assert!(!workspace.path().join("package.json").exists());
+    assert!(workspace.path().join("package.json").is_file());
+    assert!(workspace.path().join("package-lock.json").is_file());
+    assert!(workspace.path().join("scripts/install-stoke.sh").is_file());
     assert!(!workspace.path().join("vite.config.js").exists());
     assert!(!workspace.path().join("public/build/manifest.json").exists());
     assert!(workspace.path().join("public/css/site.css").is_file());
     assert!(workspace.path().join("public/favicon.svg").is_file());
+    assert!(
+        !stoke_core::scaffold::workspace_has_vite_frontend(workspace.path()),
+        "default --frontend none workspace must not be misclassified as Vite"
+    );
+
+    let pkg: serde_json::Value = serde_json::from_str(
+        &fs::read_to_string(workspace.path().join("package.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(pkg["name"], "static-notes");
+    assert_eq!(pkg["scripts"]["build"], "sh scripts/install-stoke.sh");
+    assert_eq!(pkg["scripts"]["build:cloud"], "sh scripts/install-stoke.sh");
+    assert_eq!(pkg["scripts"]["start"], "./bin/stoke serve --worker");
+    assert!(pkg.get("dependencies").is_none());
+    assert!(pkg.get("devDependencies").is_none());
+
+    // Passing `--deploy none` opts out of Laravel Cloud helpers and leaves zero `package.json`.
+    let bare_ws = TempDir::new().expect("bare static workspace");
+    app.command(&format!(
+        "init --name \"Bare Notes\" --preset minimal --frontend none --deploy none --path {}",
+        bare_ws.path().display()
+    ))
+    .await
+    .assert_successful();
+    assert!(!bare_ws.path().join("package.json").exists());
+    assert!(!bare_ws.path().join("package-lock.json").exists());
+    assert!(!bare_ws.path().join("scripts/install-stoke.sh").exists());
+    assert!(!bare_ws.path().join("docs/LARAVEL_CLOUD.md").exists());
 
     let base_html =
         fs::read_to_string(workspace.path().join("templates/layouts/base.html")).unwrap();
@@ -1413,6 +1443,19 @@ async fn stoke_new_compiled_binary_runs_outside_workspace_with_relative_path_and
     assert!(blog_dir.join("config/stoke.yaml").is_file());
     assert!(blog_dir.join("stoke.lock").is_file());
     assert!(blog_dir.join("storage/stoke.sqlite").is_file());
+    // Every `stoke new` site is Laravel Cloud-ready out of the box without extra flags.
+    assert!(blog_dir.join("scripts/install-stoke.sh").is_file());
+    assert!(blog_dir.join("docs/LARAVEL_CLOUD.md").is_file());
+    let blog_pkg: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(blog_dir.join("package.json")).unwrap()).unwrap();
+    assert_eq!(blog_pkg["name"], "my-blog");
+    assert_eq!(
+        blog_pkg["scripts"]["build:cloud"],
+        "sh scripts/install-stoke.sh && npm run build"
+    );
+    assert_eq!(blog_pkg["scripts"]["start"], "./bin/stoke serve --worker");
+    let blog_gitignore = fs::read_to_string(blog_dir.join(".gitignore")).unwrap();
+    assert!(blog_gitignore.contains("/bin/stoke"));
     let blog_lock = stoke_core::lockfile::StokeLockfile::load_from_workspace(&blog_dir)
         .expect("load stoke.lock")
         .expect("stoke new creates stoke.lock");
@@ -1542,7 +1585,16 @@ async fn stoke_init_deploy_laravel_cloud_scaffolds_installer_guide_and_passes_st
         &fs::read_to_string(none_ws.path().join("package.json")).unwrap(),
     )
     .unwrap();
+    assert_eq!(pkg_none["name"], "static-cloud");
+    assert_eq!(pkg_none["scripts"]["build"], "sh scripts/install-stoke.sh");
     assert_eq!(pkg_none["scripts"]["build:cloud"], "sh scripts/install-stoke.sh");
+    assert_eq!(pkg_none["scripts"]["start"], "./bin/stoke serve --worker");
+    let lock_none: serde_json::Value = serde_json::from_str(
+        &fs::read_to_string(none_ws.path().join("package-lock.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(lock_none["name"], "static-cloud");
+    assert_eq!(lock_none["lockfileVersion"], 3);
 
     // Verify `--frontend none --deploy laravel-cloud` is still detected as `ScaffoldFrontend::None`
     // and emits zero `missing_frontend_build` advisories (Finding #24).
@@ -1562,16 +1614,16 @@ async fn stoke_init_deploy_laravel_cloud_scaffolds_installer_guide_and_passes_st
         "static cloud workspace must not emit missing_frontend_build: {none_advisories:?}"
     );
 
-    // 3. Running `stoke init --deploy laravel-cloud` on an EXISTING site surgically merges
-    //    `build:cloud` into `package.json` and `/bin/stoke` into `.gitignore` without clobbering (Finding #24).
+    // 3. Running `stoke init --deploy laravel-cloud` on an EXISTING Vite site surgically merges
+    //    `build:cloud` and `start` into `package.json` and `/bin/stoke` into `.gitignore` without clobbering.
     let existing_ws = TempDir::new().expect("existing site");
     let init_base = format!(
-        "init --name \"Existing Site\" --preset minimal --frontend vite --path {}",
+        "init --name \"Existing Site\" --preset minimal --frontend vite --deploy none --path {}",
         existing_ws.path().display()
     );
     app.command(&init_base).await.assert_successful();
     let init_add_cloud = format!(
-        "init --name \"Existing Site\" --preset minimal --frontend vite --deploy laravel-cloud --path {}",
+        "init --deploy laravel-cloud --path {}",
         existing_ws.path().display()
     );
     app.command(&init_add_cloud).await.assert_successful();
@@ -1579,16 +1631,74 @@ async fn stoke_init_deploy_laravel_cloud_scaffolds_installer_guide_and_passes_st
         &fs::read_to_string(existing_ws.path().join("package.json")).unwrap(),
     )
     .unwrap();
+    assert_eq!(merged_pkg["name"], "existing-site");
     assert_eq!(
         merged_pkg["scripts"]["build:cloud"],
         "sh scripts/install-stoke.sh && npm run build"
     );
-    assert!(
-        merged_pkg["scripts"]["build"].is_string(),
+    assert_eq!(merged_pkg["scripts"]["start"], "./bin/stoke serve --worker");
+    assert_eq!(
+        merged_pkg["scripts"]["build"],
+        "vp build",
         "existing build script must be preserved"
     );
     let merged_ignore = fs::read_to_string(existing_ws.path().join(".gitignore")).unwrap();
     assert!(merged_ignore.contains("/bin/stoke"));
+
+    // 3b. Running `stoke init --deploy laravel-cloud` on an EXISTING customized static-CSS site
+    //     (without `--name` or `--frontend`) auto-detects static frontend, adds root `package.json`
+    //     + `package-lock.json` + `scripts/install-stoke.sh`, and NEVER resurrects deleted starter
+    //     files or drops Vite config into the repo!
+    let existing_static = TempDir::new().expect("existing static site");
+    app.command(&format!(
+        "init --name \"Gale Website\" --preset minimal --frontend none --deploy none --path {}",
+        existing_static.path().display()
+    ))
+    .await
+    .assert_successful();
+    fs::remove_file(existing_static.path().join("content/collections/pages/about.md")).unwrap();
+    fs::write(
+        existing_static.path().join("content/trees/collections/pages.yaml"),
+        "tree: []\n",
+    )
+    .unwrap();
+    fs::write(
+        existing_static.path().join("content/trees/navigations/main.yaml"),
+        "tree:\n  - id: 01JFA000000000000000000901\n    title: Home\n    url: /\n",
+    )
+    .unwrap();
+
+    app.command(&format!(
+        "init --deploy laravel-cloud --path {}",
+        existing_static.path().display()
+    ))
+    .await
+    .assert_successful();
+
+    assert!(existing_static.path().join("scripts/install-stoke.sh").is_file());
+    assert!(existing_static.path().join("docs/LARAVEL_CLOUD.md").is_file());
+    assert!(existing_static.path().join("package.json").is_file());
+    assert!(existing_static.path().join("package-lock.json").is_file());
+    assert!(
+        !existing_static.path().join("content/collections/pages/about.md").exists(),
+        "must not resurrect deleted starter content"
+    );
+    assert!(
+        !existing_static.path().join("vite.config.js").exists(),
+        "must not drop Vite config into static-CSS workspace"
+    );
+    assert!(
+        !existing_static.path().join("resources").exists(),
+        "must not create Vite resources/ in static-CSS workspace"
+    );
+    let static_pkg: serde_json::Value = serde_json::from_str(
+        &fs::read_to_string(existing_static.path().join("package.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(static_pkg["name"], "gale-website");
+    assert_eq!(static_pkg["scripts"]["build"], "sh scripts/install-stoke.sh");
+    assert_eq!(static_pkg["scripts"]["build:cloud"], "sh scripts/install-stoke.sh");
+    assert_eq!(static_pkg["scripts"]["start"], "./bin/stoke serve --worker");
 
     // 4. In-workspace symlinks (e.g. `.gitignore -> .env`) MUST be rejected fail-closed by
     //    `stoke init --deploy laravel-cloud` so `.env` can never be overwritten or chmod'd.
@@ -1819,5 +1929,22 @@ fn install_stoke_sh_verifies_sha256_caches_version_and_fails_closed_on_tamper_or
         fs::read_to_string(site_dir.join("bin/stoke")).unwrap(),
         prev_sentinel,
         "existing ./bin/stoke must remain untouched when replacement fails smoke check"
+    );
+
+    // 6. Directory at `./bin/stoke` fails closed instead of matching `[ -x ]`.
+    fs::remove_file(site_dir.join("bin/stoke")).unwrap();
+    fs::create_dir(site_dir.join("bin/stoke")).unwrap();
+    let dir_bin = std::process::Command::new("/bin/sh")
+        .arg(&script_path)
+        .current_dir(&site_dir)
+        .env("STOKE_TARGET", target)
+        .env("STOKE_RELEASE_BASE_URL", &file_base_url)
+        .output()
+        .expect("run install-stoke.sh with directory at bin/stoke");
+    assert!(!dir_bin.status.success(), "directory at ./bin/stoke must fail closed");
+    assert!(
+        String::from_utf8_lossy(&dir_bin.stderr).contains("is a directory"),
+        "expected directory error, got: {}",
+        String::from_utf8_lossy(&dir_bin.stderr)
     );
 }
