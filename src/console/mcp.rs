@@ -22,16 +22,13 @@ use stoke_mcp::{
 use tracing_subscriber::EnvFilter;
 
 use crate::compat::ai::build_ai_config_for_workspace;
-use crate::console::workspace_db::{
-    is_same_workspace, parse_dotenv_file, probe_workspace_sql_connection,
-    resolve_workspace_asset_url, resolve_workspace_signing_key,
-};
+use crate::console::workspace_db::{is_same_workspace, probe_workspace_sql_connection};
 use crate::services::mcp_sinks::{
     ReverbMcpEventHook, SqlAssetMetaReviewSink, SqlAuditSink, SqlEditorialReviewSink,
     SqlFormSubmissionMcpSink,
 };
 use crate::services::semantic_search::LaravelSemanticSearch;
-use crate::state::{AppState, AppStateOptions};
+use crate::state::AppState;
 
 const STDIO_CONN_PREFIX: &str = "stoke_mcp_stdio";
 
@@ -376,7 +373,7 @@ pub async fn build_mcp_server_from_state_with_options(
                     let mut sql_subs = SqlFormSubmissionMcpSink::new(
                         ctx,
                         Arc::clone(&state.content_store),
-                        state.root().to_path_buf(),
+                        Arc::clone(&state.form_uploads),
                     );
                     if let Some(ref conn_name) = connection_opt {
                         sql_subs = sql_subs.with_connection(conn_name.clone());
@@ -413,27 +410,7 @@ pub async fn build_mcp_server_for_workspace_with_options(
     draft_only: bool,
     allow_submissions: bool,
 ) -> Result<StokeMcpServer, String> {
-    let dotenv = parse_dotenv_file(&root.join(".env"));
-    let config_path = root.join("config/stoke.yaml");
-    let config = stoke_core::config::StokeConfig::load_from_file_or_default_with_env(
-        &config_path,
-        |key| std::env::var(key).ok().or_else(|| dotenv.get(key).cloned()),
-    )
-    .map_err(|err| format!("failed to load Stoke workspace at '{}': {err}", root.display()))?;
-    let signing_key = resolve_workspace_signing_key(&dotenv);
-    let asset_url = resolve_workspace_asset_url(&dotenv);
-    let state = AppState::try_from_config_with_options(
-        root.to_path_buf(),
-        config,
-        signing_key,
-        AppStateOptions::default().with_asset_url(asset_url),
-    )
-    .map_err(|err| {
-            format!(
-                "failed to initialize Stoke workspace at '{}': {err}",
-                root.display()
-            )
-        })?;
+    let state = crate::console::load_cli_workspace_state_async(root).await?;
     build_mcp_server_from_state_with_options(&state, read_only, draft_only, allow_submissions).await
 }
 
@@ -448,6 +425,7 @@ mod tests {
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
     use super::*;
+    use crate::console::workspace_db::parse_dotenv_file;
 
     fn write_file(root: &Path, rel: &str, content: &str) {
         let path = root.join(rel);

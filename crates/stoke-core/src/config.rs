@@ -379,6 +379,10 @@ impl SiteConfig {
 pub struct StorageConfig {
     /// Default disk handle in [`Self::disks`].
     pub default_disk: String,
+    /// Optional explicit private disk handle used for visitor form file uploads (`storage_mode: private`).
+    /// Must reference a private disk (`visibility: private` / private Laravel Cloud bucket).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub private_uploads_disk: Option<String>,
     /// Root path for public uploaded assets.
     pub asset_root: String,
     /// Directory for transformed/resized image cache artifacts.
@@ -461,6 +465,7 @@ impl Default for StorageConfig {
     fn default() -> Self {
         Self {
             default_disk: "public".to_string(),
+            private_uploads_disk: None,
             asset_root: "storage/app/public/assets".to_string(),
             image_cache_dir: "storage/cache/images".to_string(),
             html_cache_dir: "storage/cache/html".to_string(),
@@ -469,7 +474,7 @@ impl Default for StorageConfig {
     }
 }
 
-/// Settings for an individual asset storage disk (`local` or `s3`).
+/// Settings for an individual asset storage disk (`local`, `s3`, or `laravel_cloud`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct DiskSettings {
@@ -644,6 +649,32 @@ impl GitPushMode {
     }
 }
 
+/// Transport mechanism used to commit and push flat-file content changes (`T12.5`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GitTransport {
+    /// Prefer local `.git` CLI when the workspace is a Git repository, falling back to the
+    /// pure-HTTPS GitHub Git Data API when `.git` is absent and `git.repository` is configured.
+    #[default]
+    Auto,
+    /// Use the local `.git` repository (`gix` reads + hardened `git` CLI writes).
+    LocalCli,
+    /// Commit and push directly over HTTPS via GitHub's Git Data REST API (zero `.git` / `git` CLI).
+    GithubApi,
+}
+
+impl GitTransport {
+    /// Canonical lowercase configuration string for this transport mode.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::LocalCli => "local_cli",
+            Self::GithubApi => "github_api",
+        }
+    }
+}
+
 /// Strategy used when a push is rejected as non-fast-forward because the remote branch advanced.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -770,6 +801,12 @@ impl Default for GitAuthConfig {
 pub struct GitConfig {
     /// Whether Git integration is active.
     pub enabled: bool,
+    /// Transport backend (`auto` | `local_cli` | `github_api`).
+    pub transport: GitTransport,
+    /// Optional GitHub repository slug (`owner/repo`) used by `github_api` (or `auto` fallback
+    /// when no local `.git` directory exists, e.g. on Laravel Cloud).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repository: Option<String>,
     /// Target publication branch for content commits and pushes.
     pub branch: String,
     /// Git remote name used for fetch and push operations (default `"origin"`).
@@ -808,6 +845,8 @@ impl Default for GitConfig {
     fn default() -> Self {
         Self {
             enabled: false,
+            transport: GitTransport::Auto,
+            repository: None,
             branch: "main".to_string(),
             remote: "origin".to_string(),
             auto_commit: false,
@@ -1204,8 +1243,96 @@ impl StokeConfig {
             self.brand.cp_prefix = val;
         }
 
+        if let Some(val) = env("STOKE_STORAGE_DISK") {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                if !is_valid_disk_name(trimmed) {
+                    return Err(ConfigError::InvalidEnvOverride {
+                        var: "STOKE_STORAGE_DISK",
+                        value: val,
+                        expected: "a valid disk handle matching [a-zA-Z0-9_-]{1,64}",
+                    });
+                }
+                if !self.storage.disks.contains_key(trimmed) {
+                    if trimmed == "s3"
+                        && let Some(bucket) = env("AWS_BUCKET")
+                            .map(|v| v.trim().to_owned())
+                            .filter(|v| !v.is_empty())
+                    {
+                        let region = env("AWS_DEFAULT_REGION")
+                            .or_else(|| env("AWS_REGION"))
+                            .map(|v| v.trim().to_owned())
+                            .filter(|v| !v.is_empty());
+                        let endpoint = env("AWS_ENDPOINT")
+                            .or_else(|| env("AWS_ENDPOINT_URL"))
+                            .map(|v| v.trim().to_owned())
+                            .filter(|v| !v.is_empty());
+                        let url = env("AWS_URL")
+                            .map(|v| v.trim().to_owned())
+                            .filter(|v| !v.is_empty());
+                        let prefix = env("AWS_PREFIX")
+                            .map(|v| v.trim().to_owned())
+                            .filter(|v| !v.is_empty());
+                        let path_style = env("AWS_USE_PATH_STYLE_ENDPOINT")
+                            .as_deref()
+                            .is_some_and(|v| {
+                                matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes")
+                            });
+                        self.storage.disks.insert(
+                            "s3".to_owned(),
+                            DiskSettings {
+                                driver: "s3".to_owned(),
+                                bucket: Some(bucket),
+                                region,
+                                endpoint,
+                                url,
+                                prefix,
+                                path_style,
+                                visibility: "public".to_owned(),
+                                ..DiskSettings::default()
+                            },
+                        );
+                    } else if env("LARAVEL_CLOUD_DISK_CONFIG")
+                        .is_some_and(|v| !v.trim().is_empty())
+                    {
+                        self.storage.disks.insert(
+                            trimmed.to_owned(),
+                            DiskSettings {
+                                driver: "laravel_cloud".to_owned(),
+                                visibility: "public".to_owned(),
+                                ..DiskSettings::default()
+                            },
+                        );
+                    }
+                }
+                self.storage.default_disk = trimmed.to_owned();
+            }
+        }
+        if let Some(val) = env("STOKE_FORMS_UPLOAD_DISK") {
+            let trimmed = val.trim();
+            if trimmed.is_empty() {
+                self.storage.private_uploads_disk = None;
+            } else {
+                if !is_valid_disk_name(trimmed) {
+                    return Err(ConfigError::InvalidEnvOverride {
+                        var: "STOKE_FORMS_UPLOAD_DISK",
+                        value: val,
+                        expected: "a valid disk handle matching [a-zA-Z0-9_-]{1,64}",
+                    });
+                }
+                self.storage.private_uploads_disk = Some(trimmed.to_owned());
+            }
+        }
+
         if let Some(val) = env("STOKE_GIT_ENABLED") {
             self.git.enabled = parse_env_bool("STOKE_GIT_ENABLED", &val)?;
+        }
+        if let Some(val) = env("STOKE_GIT_TRANSPORT") {
+            self.git.transport = parse_env_git_transport("STOKE_GIT_TRANSPORT", &val)?;
+        }
+        if let Some(val) = env("STOKE_GIT_REPOSITORY") {
+            let trimmed = val.trim();
+            self.git.repository = (!trimmed.is_empty()).then(|| trimmed.to_string());
         }
         if let Some(val) = env("STOKE_GIT_BRANCH") {
             self.git.branch = val;
@@ -1585,6 +1712,26 @@ impl StokeConfig {
                 ),
             });
         }
+        if let Some(ref private_disk_name) = self.storage.private_uploads_disk {
+            if !is_valid_disk_name(private_disk_name) {
+                errors.push(ConfigError::InvalidField {
+                    field: "storage.private_uploads_disk",
+                    message: format!(
+                        "private uploads disk '{private_disk_name}' must match [a-zA-Z0-9_-]{{1,64}}"
+                    ),
+                });
+            } else if let Some(disk) = self.storage.disks.get(private_disk_name)
+                && !disk.visibility.eq_ignore_ascii_case("private")
+            {
+                errors.push(ConfigError::InvalidField {
+                    field: "storage.private_uploads_disk",
+                    message: format!(
+                        "private uploads disk '{private_disk_name}' must have visibility 'private' (got '{}')",
+                        disk.visibility
+                    ),
+                });
+            }
+        }
         for (disk_name, disk) in &self.storage.disks {
             if disk_name.trim().is_empty() {
                 errors.push(ConfigError::InvalidField {
@@ -1710,11 +1857,25 @@ impl StokeConfig {
                         });
                     }
                 }
+                "laravel_cloud" => {
+                    if let Some(prefix) = disk.prefix.as_deref()
+                        && (prefix.contains("..")
+                            || prefix.contains('\\')
+                            || prefix.chars().any(char::is_control))
+                    {
+                        errors.push(ConfigError::InvalidField {
+                            field: "storage.disks[].prefix",
+                            message: format!(
+                                "laravel_cloud disk '{disk_name}' prefix must not contain '..', backslashes, or control characters"
+                            ),
+                        });
+                    }
+                }
                 other => {
                     errors.push(ConfigError::InvalidField {
                         field: "storage.disks[].driver",
                         message: format!(
-                            "disk '{disk_name}' has unsupported driver '{other}' (expected 'local' or 's3')"
+                            "disk '{disk_name}' has unsupported driver '{other}' (expected 'local', 's3', or 'laravel_cloud')"
                         ),
                     });
                 }
@@ -1855,6 +2016,36 @@ impl StokeConfig {
             }
         }
 
+        if let Some(ref repo) = self.git.repository
+            && !is_valid_github_repository_slug(repo)
+        {
+            errors.push(ConfigError::InvalidField {
+                field: "git.repository",
+                message: format!(
+                    "invalid GitHub repository slug '{repo}' (expected 'owner/repo' using [A-Za-z0-9._-], no '..', no leading '-', max 200 chars)"
+                ),
+            });
+        }
+        if self.git.transport == GitTransport::GithubApi {
+            if self.git.enabled
+                && self
+                    .git
+                    .repository
+                    .as_deref()
+                    .is_none_or(|s| s.trim().is_empty())
+            {
+                errors.push(ConfigError::InvalidField {
+                    field: "git.repository",
+                    message: "git.repository ('owner/repo') is required when git.enabled is true and git.transport is 'github_api'".to_string(),
+                });
+            }
+            if self.git.auth.method == GitAuthMethod::SshDeployKey {
+                errors.push(ConfigError::InvalidField {
+                    field: "git.auth.method",
+                    message: "SSH deploy keys cannot be used with `git.transport: github_api`; use `github_app` or `pat`".to_string(),
+                });
+            }
+        }
         if !is_valid_git_branch_name(&self.git.branch) {
             errors.push(ConfigError::InvalidField {
                 field: "git.branch",
@@ -2119,6 +2310,14 @@ fn default_sites() -> Vec<SiteConfig> {
     vec![SiteConfig::default()]
 }
 
+fn is_valid_disk_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 64
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+}
+
 fn default_disks() -> IndexMap<String, DiskSettings> {
     let mut disks = IndexMap::new();
     disks.insert(
@@ -2323,6 +2522,7 @@ fn find_unknown_config_key(
     ];
     const STORAGE_KEYS: &[&str] = &[
         "default_disk",
+        "private_uploads_disk",
         "asset_root",
         "image_cache_dir",
         "html_cache_dir",
@@ -2356,6 +2556,8 @@ fn find_unknown_config_key(
     const MEDIA_PRESET_KEYS: &[&str] = &["width", "height", "fit", "quality", "format"];
     const GIT_KEYS: &[&str] = &[
         "enabled",
+        "transport",
+        "repository",
         "branch",
         "remote",
         "auto_commit",
@@ -2682,6 +2884,41 @@ pub fn is_valid_git_branch_prefix(prefix: &str) -> bool {
     is_valid_git_branch_name(trimmed)
 }
 
+/// Validates a GitHub `owner/repo` slug (`[A-Za-z0-9._-]+/[A-Za-z0-9._-]+`, max 200 chars,
+/// no `..`, no leading `-` or `.`, no scheme/userinfo/query/fragment).
+#[must_use]
+pub fn is_valid_github_repository_slug(raw: &str) -> bool {
+    if raw.is_empty()
+        || raw.len() > 200
+        || raw.chars().any(|c| c.is_whitespace() || c.is_control())
+        || raw.contains("://")
+        || raw.contains('@')
+        || raw.contains('?')
+        || raw.contains('#')
+        || raw.contains("..")
+    {
+        return false;
+    }
+    let Some((owner, repo)) = raw.split_once('/') else {
+        return false;
+    };
+    if repo.contains('/') {
+        return false;
+    }
+    let valid_part = |part: &str| {
+        !part.is_empty()
+            && !part.starts_with('-')
+            && !part.starts_with('.')
+            && !part.ends_with('.')
+            && part != "."
+            && part != ".."
+            && part
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    };
+    valid_part(owner) && valid_part(repo)
+}
+
 /// Validates a Git remote name (`^[A-Za-z0-9._-]+$`, not starting with `-` or `.`, no `..`).
 #[must_use]
 pub fn is_valid_git_remote_name(remote: &str) -> bool {
@@ -2793,6 +3030,19 @@ where
                 Ok(Some(trimmed.to_string()))
             }
         }
+    }
+}
+
+fn parse_env_git_transport(var: &'static str, raw: &str) -> Result<GitTransport, ConfigError> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "auto" => Ok(GitTransport::Auto),
+        "local_cli" | "local" | "cli" => Ok(GitTransport::LocalCli),
+        "github_api" | "api" => Ok(GitTransport::GithubApi),
+        _ => Err(ConfigError::InvalidEnvOverride {
+            var,
+            value: raw.to_string(),
+            expected: "git transport (auto/local_cli/github_api)",
+        }),
     }
 }
 
@@ -3924,6 +4174,72 @@ git:
             }
         ));
 
+        // `laravel_cloud` driver and `private_uploads_disk` validate cleanly and reject public private disk.
+        let cloud_cfg = StokeConfig::load_from_str_with_env(
+            r#"
+storage:
+  default_disk: cloud_media
+  private_uploads_disk: cloud_private
+  disks:
+    cloud_media:
+      driver: laravel_cloud
+      visibility: public
+    cloud_private:
+      driver: laravel_cloud
+      visibility: private
+"#,
+            no_env(),
+        )
+        .expect("laravel_cloud driver and private_uploads_disk should validate");
+        assert_eq!(cloud_cfg.storage.default_disk, "cloud_media");
+        assert_eq!(
+            cloud_cfg.storage.private_uploads_disk.as_deref(),
+            Some("cloud_private")
+        );
+        assert_eq!(cloud_cfg.storage.active_local_asset_root(), None);
+        assert_eq!(cloud_cfg.storage.active_local_public_url_prefix(), None);
+
+        let public_private_err = StokeConfig::load_from_str_with_env(
+            r#"
+storage:
+  default_disk: cloud_media
+  private_uploads_disk: cloud_media
+  disks:
+    cloud_media:
+      driver: laravel_cloud
+      visibility: public
+"#,
+            no_env(),
+        )
+        .expect_err("private_uploads_disk pointing to public disk must fail");
+        assert!(matches!(
+            public_private_err,
+            ConfigError::InvalidField {
+                field: "storage.private_uploads_disk",
+                ..
+            }
+        ));
+
+        // STOKE_STORAGE_DISK=s3 + AWS_BUCKET synthesizes remote s3 disk without editing stoke.yaml.
+        let s3_env_cfg = StokeConfig::load_from_str_with_env("", |k| match k {
+            "STOKE_STORAGE_DISK" => Some("s3".to_owned()),
+            "AWS_BUCKET" => Some("my-bucket".to_owned()),
+            "AWS_REGION" => Some("eu-central-1".to_owned()),
+            "AWS_ENDPOINT_URL" => Some("https://r2.example.com".to_owned()),
+            _ => None,
+        })
+        .expect("STOKE_STORAGE_DISK=s3 with AWS_BUCKET should succeed");
+        assert_eq!(s3_env_cfg.storage.default_disk, "s3");
+        assert_eq!(s3_env_cfg.storage.active_local_asset_root(), None);
+        assert_eq!(
+            s3_env_cfg.storage.disks["s3"].endpoint.as_deref(),
+            Some("https://r2.example.com")
+        );
+        assert_eq!(
+            s3_env_cfg.storage.disks["s3"].region.as_deref(),
+            Some("eu-central-1")
+        );
+
         // Local disk missing root.
         let missing_root = StokeConfig::load_from_str_with_env(
             "storage:\n  disks:\n    public:\n      driver: local\n",
@@ -4882,5 +5198,95 @@ sites:
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn git_transport_and_repository_validate_round_trip_and_fail_closed() {
+        let yaml = r#"
+git:
+  enabled: true
+  transport: github_api
+  repository: fieldnotes/journal
+  branch: main
+  auth:
+    method: github_app
+    github_app_id: "12345"
+    github_installation_id: "67890"
+"#;
+        let cfg = StokeConfig::load_from_str_with_env(yaml, no_env())
+            .expect("valid github_api config");
+        assert_eq!(cfg.git.transport, GitTransport::GithubApi);
+        assert_eq!(cfg.git.repository.as_deref(), Some("fieldnotes/journal"));
+
+        // Env overrides work cleanly.
+        let env_cfg = StokeConfig::load_from_str_with_env("", |k| match k {
+            "STOKE_GIT_ENABLED" => Some("true".to_owned()),
+            "STOKE_GIT_TRANSPORT" => Some("github_api".to_owned()),
+            "STOKE_GIT_REPOSITORY" => Some("acme/site.web".to_owned()),
+            "STOKE_GIT_AUTH_METHOD" => Some("pat".to_owned()),
+            _ => None,
+        })
+        .expect("env overrides should produce valid github_api config");
+        assert_eq!(env_cfg.git.transport, GitTransport::GithubApi);
+        assert_eq!(env_cfg.git.repository.as_deref(), Some("acme/site.web"));
+
+        // Enabled `github_api` without `repository` fails closed.
+        let missing_repo = StokeConfig::load_from_str_with_env(
+            "git:\n  enabled: true\n  transport: github_api\n",
+            no_env(),
+        )
+        .expect_err("github_api requires repository when enabled");
+        assert!(matches!(
+            missing_repo,
+            ConfigError::InvalidField {
+                field: "git.repository",
+                ..
+            }
+        ));
+
+        // `github_api` + `ssh_deploy_key` fails closed.
+        let ssh_err = StokeConfig::load_from_str_with_env(
+            "git:\n  enabled: true\n  transport: github_api\n  repository: acme/site\n  auth:\n    method: ssh_deploy_key\n",
+            no_env(),
+        )
+        .expect_err("ssh_deploy_key must be rejected under github_api");
+        assert!(matches!(
+            ssh_err,
+            ConfigError::InvalidField {
+                field: "git.auth.method",
+                ..
+            }
+        ));
+
+        // Malformed / injection repository slugs fail closed.
+        for bad in [
+            "noslash",
+            "a/b/c",
+            "../evil/repo",
+            "owner/..repo",
+            "-owner/repo",
+            "owner/-repo",
+            "https://github.com/owner/repo",
+            "user@github.com/owner/repo",
+            "owner/repo?foo=1",
+            "owner/repo#frag",
+            "owner/repo with space",
+        ] {
+            let err = StokeConfig::load_from_str_with_env(
+                &format!("git:\n  repository: \"{bad}\"\n"),
+                no_env(),
+            )
+            .expect_err("malformed repository slug must fail closed");
+            assert!(
+                matches!(
+                    err,
+                    ConfigError::InvalidField {
+                        field: "git.repository",
+                        ..
+                    }
+                ),
+                "unexpected error for {bad:?}: {err:?}"
+            );
+        }
     }
 }

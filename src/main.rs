@@ -4,6 +4,7 @@ use std::process::ExitCode;
 use laravel::console::Verbosity;
 
 fn main() -> ExitCode {
+    app::console::capture_inherited_process_env();
     let args: Vec<OsString> = std::env::args_os().collect();
 
     if app::console::is_git_cred_invocation(&args) {

@@ -49,7 +49,7 @@ use crate::services::form_spam::{
 use crate::services::form_submissions::{
     CreateSubmissionInput, FormSubmissionError, FormSubmissionService,
 };
-use crate::services::form_uploads::{FormUploadError, FormUploadService, FormUploadStorageMode};
+use crate::services::form_uploads::{FormUploadError, FormUploadStorageMode};
 use crate::services::webhooks::WebhookDispatcher;
 use crate::state::AppState;
 
@@ -899,12 +899,13 @@ async fn handle_submission(
     let mut stored_file_ids: Vec<String> = Vec::new();
     let mut upload_records = Vec::new();
     if !is_spam && !parsed.files.is_empty() {
-        let upload_svc = FormUploadService::new(state.root_dir.as_ref());
+        let upload_svc = state.form_uploads.as_ref();
         let visible_file_fields = collect_visible_file_fields(&graph, &blueprint, &coerced_data);
 
         let mut counts_per_field: HashMap<String, usize> = HashMap::new();
         let mut stored_ids_per_field: HashMap<String, Vec<String>> = HashMap::new();
         let mut internal_upload_error = false;
+        let mut private_storage_unavailable = false;
 
         for part in &parsed.files {
             let Some(visible_def) = visible_file_fields.get(&part.field_handle) else {
@@ -960,6 +961,16 @@ async fn handle_submission(
                         .push(err.to_string());
                     break;
                 }
+                Err(FormUploadError::PrivateStorageUnavailable(reason)) => {
+                    tracing::error!(
+                        reason = %reason,
+                        form = %form.handle,
+                        field = %part.field_handle,
+                        "rejecting form upload because no private Object Storage bucket is configured on Laravel Cloud"
+                    );
+                    private_storage_unavailable = true;
+                    break;
+                }
                 Err(err) => {
                     // Never leak filesystem paths, OS errors, or DB internals to public visitors.
                     tracing::error!(
@@ -974,11 +985,17 @@ async fn handle_submission(
             }
         }
 
-        if internal_upload_error || !field_errors.is_empty() {
+        if private_storage_unavailable || internal_upload_error || !field_errors.is_empty() {
             for rec in &upload_records {
                 let _ = upload_svc.rollback_unbound_upload(rec).await;
             }
-            let (status, code, msg) = if internal_upload_error {
+            let (status, code, msg) = if private_storage_unavailable {
+                (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "private_upload_storage_unavailable",
+                    "File uploads are temporarily unavailable for this form.",
+                )
+            } else if internal_upload_error {
                 (
                     StatusCode::INTERNAL_SERVER_ERROR,
                     "upload_storage_error",
@@ -1032,9 +1049,8 @@ async fn handle_submission(
         && let Some(ref tok) = verified_token
         && !spam_cfg.redeem_form_token_nonce(tok, now).await
     {
-        let upload_svc = FormUploadService::new(state.root_dir.as_ref());
         for rec in &upload_records {
-            let _ = upload_svc.rollback_unbound_upload(rec).await;
+            let _ = state.form_uploads.rollback_unbound_upload(rec).await;
         }
         return error_response(
             wants_json,
@@ -1083,9 +1099,8 @@ async fn handle_submission(
         let submission = match create_res {
             Ok(sub) => sub,
             Err(FormSubmissionError::LimitReached { .. }) => {
-                let upload_svc = FormUploadService::new(state.root_dir.as_ref());
                 for rec in &upload_records {
-                    let _ = upload_svc.rollback_unbound_upload(rec).await;
+                    let _ = state.form_uploads.rollback_unbound_upload(rec).await;
                 }
                 let msg = form
                     .limits
@@ -1112,9 +1127,8 @@ async fn handle_submission(
                 );
             }
             Err(err) => {
-                let upload_svc = FormUploadService::new(state.root_dir.as_ref());
                 for rec in &upload_records {
-                    let _ = upload_svc.rollback_unbound_upload(rec).await;
+                    let _ = state.form_uploads.rollback_unbound_upload(rec).await;
                 }
                 tracing::error!(error = %err, form = %form.handle, "failed to store form submission");
                 return error_response(
@@ -1155,8 +1169,8 @@ async fn handle_submission(
             };
             // Clean up `ephemeral_email_only` files immediately when zero email rules were queued.
             if emails_queued == 0 && !upload_records.is_empty() {
-                let upload_svc = FormUploadService::new(state.root_dir.as_ref());
-                let _ = upload_svc
+                let _ = state
+                    .form_uploads
                     .cleanup_ephemeral_if_settled(Some(submission.id), &[])
                     .await;
             }
@@ -1211,9 +1225,8 @@ async fn handle_submission(
                 }
             };
             if emails_queued == 0 && !upload_records.is_empty() {
-                let upload_svc = FormUploadService::new(state.root_dir.as_ref());
                 for rec in &upload_records {
-                    let _ = upload_svc.rollback_unbound_upload(rec).await;
+                    let _ = state.form_uploads.rollback_unbound_upload(rec).await;
                 }
             }
             let _ = webhooks
@@ -1231,9 +1244,8 @@ async fn handle_submission(
                 )
                 .await;
         } else {
-            let upload_svc = FormUploadService::new(state.root_dir.as_ref());
             for rec in &upload_records {
-                let _ = upload_svc.rollback_unbound_upload(rec).await;
+                let _ = state.form_uploads.rollback_unbound_upload(rec).await;
             }
         }
     }

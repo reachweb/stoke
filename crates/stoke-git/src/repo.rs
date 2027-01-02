@@ -795,6 +795,16 @@ fn normalize_and_check_lexical_with_media(
     Ok(normalized)
 }
 
+/// Lexically validates and normalizes `raw_path` against Stoke's Git allowlist and blocklist
+/// without touching the host filesystem (used by pure-HTTPS GitHub API sync and inbound sync
+/// webhooks where worker pods may not hold the edited file locally).
+pub fn validate_allowlisted_path_lexical_with_media(
+    raw_path: &str,
+    media_prefix: Option<&str>,
+) -> Result<String, GitError> {
+    normalize_and_check_lexical_with_media(raw_path, media_prefix)
+}
+
 /// Strictly validates `raw_path` against the Stoke Git allowlist, blocklist, `SafePath` sandbox,
 /// and per-component symlink rejection (`R5.1 §3.2`).
 ///

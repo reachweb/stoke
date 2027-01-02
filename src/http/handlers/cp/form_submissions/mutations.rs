@@ -186,8 +186,11 @@ pub async fn bulk(
             )
             .await);
         }
-        let deleted =
-            FormSubmissionService::bulk_delete(state.root_dir.as_ref(), &handle, &clean_ids)
+        let deleted = FormSubmissionService::bulk_delete(
+            state.form_uploads.as_ref(),
+            &handle,
+            &clean_ids,
+        )
                 .await
                 .map_err(|e| io::Error::other(e.to_string()))?;
 
@@ -374,7 +377,7 @@ pub async fn empty_spam(
         .await);
     }
 
-    let deleted = FormSubmissionService::empty_spam(state.root_dir.as_ref(), &handle)
+    let deleted = FormSubmissionService::empty_spam(state.form_uploads.as_ref(), &handle)
         .await
         .map_err(|e| io::Error::other(e.to_string()))?;
 
@@ -417,8 +420,11 @@ pub async fn destroy(
         .await);
     }
 
-    let deleted =
-        FormSubmissionService::delete_submission(state.root_dir.as_ref(), &handle, &submission_id)
+    let deleted = FormSubmissionService::delete_submission(
+        state.form_uploads.as_ref(),
+        &handle,
+        &submission_id,
+    )
             .await
             .map_err(|e| io::Error::other(e.to_string()))?;
 

@@ -500,14 +500,23 @@ export default function GitIndexPage() {
         (activePath ? diffCache[activePath] : null) ??
         (activePath && freshInitialDiff?.path === activePath ? freshInitialDiff : null);
 
-    const hasRemote = Boolean(remote);
+    const isGithubApi =
+        summary.resolvedTransport === 'github_api' ||
+        pushConfig?.resolvedTransport === 'github_api';
+    const isGitActive = summary.isRepo || isGithubApi;
+    const apiRepository = summary.repository || pushConfig?.repository || null;
+    const hasRemote = Boolean(remote) || (isGithubApi && Boolean(apiRepository));
     const authReady = pushConfig ? pushConfig.authReady : true;
     const isPullRequestMode = pushConfig?.pushMode === 'pull_request';
-    const remoteName = remote?.name || pushConfig?.remote || 'origin';
-    const canShowRemoteActions = summary.isRepo && canPush && hasRemote && Boolean(pushUrl);
+    const remoteName = isGithubApi
+        ? apiRepository || 'GitHub API'
+        : remote?.name || pushConfig?.remote || 'origin';
+    const canShowRemoteActions =
+        isGitActive && canPush && (!isGithubApi || canCommit) && hasRemote && Boolean(pushUrl);
 
     const canSubmitCommit =
         summary.isRepo &&
+        !isGithubApi &&
         canCommit &&
         !committing &&
         selectedPaths.length > 0 &&
@@ -519,8 +528,10 @@ export default function GitIndexPage() {
         !pushing &&
         !committing &&
         !fetching &&
-        !summary.unborn &&
-        (summary.ahead > 0 || !summary.hasUpstream || isPullRequestMode);
+        (isGithubApi
+            ? pendingMutationsCount > 0 || changes.length > 0 || isPullRequestMode
+            : !summary.unborn &&
+              (summary.ahead > 0 || !summary.hasUpstream || isPullRequestMode));
 
     const handleRefresh = () => {
         if (refreshing) return;
@@ -1097,12 +1108,13 @@ export default function GitIndexPage() {
         selectedPaths.length === 1
             ? 'Commit & push 1 change'
             : `Commit & push ${selectedPaths.length} changes`;
-    const pushCountLabel =
-        summary.ahead > 0
-            ? `Push ${summary.ahead} ${summary.ahead === 1 ? 'commit' : 'commits'}`
-            : isPullRequestMode
-              ? 'Push PR'
-              : 'Push';
+    const pushCountLabel = isGithubApi
+        ? 'Sync now'
+        : summary.ahead > 0
+          ? `Push ${summary.ahead} ${summary.ahead === 1 ? 'commit' : 'commits'}`
+          : isPullRequestMode
+            ? 'Push PR'
+            : 'Push';
 
     const autoSyncPillLabel = React.useMemo(() => {
         if (pushConfig?.autoPush && pushConfig.queueEnabled) {
@@ -1121,7 +1133,7 @@ export default function GitIndexPage() {
     }, [pushConfig, summary.autoCommit]);
 
     const showSyncActivityCard =
-        summary.isRepo &&
+        isGitActive &&
         (syncRuns !== undefined ||
             Boolean(workerHealth?.workerLikelyIdle) ||
             pendingMutationsCount > 0 ||
@@ -1144,11 +1156,11 @@ export default function GitIndexPage() {
                             <h1 className="text-[24px] font-semibold tracking-[-0.02em] text-ink leading-tight">
                                 Git
                             </h1>
-                            {(summary.isRepo ||
+                            {(isGitActive ||
                                 Boolean(autoSyncPillLabel) ||
                                 pendingMutationsCount > 0) && (
                                 <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1.5 pt-0.5 text-[12.5px] text-ink-secondary">
-                                    {summary.isRepo && (
+                                    {isGitActive && (
                                         <span className="inline-flex items-center gap-1.5 rounded-sm border border-border bg-surface px-2 py-0.5 font-mono text-[12px] font-medium text-ink">
                                             <GitBranch
                                                 className="h-3.5 w-3.5 text-signal-strong"
@@ -1159,7 +1171,24 @@ export default function GitIndexPage() {
                                         </span>
                                     )}
 
-                                    {summary.isRepo && remote && (
+                                    {isGithubApi && (
+                                        <span
+                                            data-testid="git-transport-badge"
+                                            className="inline-flex items-center gap-1.5 rounded-sm border border-border bg-subtle px-2 py-0.5 font-mono text-[12px] text-ink-secondary"
+                                        >
+                                            <GitHubIcon
+                                                className="h-3.5 w-3.5 shrink-0 text-ink-muted"
+                                                strokeWidth={1.75}
+                                                aria-hidden="true"
+                                            />
+                                            <span>
+                                                GitHub API
+                                                {apiRepository ? ` · ${apiRepository}` : ''}
+                                            </span>
+                                        </span>
+                                    )}
+
+                                    {summary.isRepo && !isGithubApi && remote && (
                                         <span
                                             data-testid="git-remote-badge"
                                             className="inline-flex items-center gap-1.5 rounded-sm border border-border bg-subtle px-2 py-0.5 font-mono text-[12px] text-ink-secondary"
@@ -1221,14 +1250,22 @@ export default function GitIndexPage() {
                                         </span>
                                     )}
 
-                                    {summary.isRepo && summary.lastCommitRelative && (
-                                        <span className="text-ink-muted">
-                                            · Last committed {summary.lastCommitRelative}
-                                            {summary.lastCommitAuthor
-                                                ? ` by ${summary.lastCommitAuthor}`
-                                                : ''}
-                                        </span>
-                                    )}
+                                    {isGitActive &&
+                                        (summary.lastCommitRelative ||
+                                            commits?.[0]?.committedRelative) && (
+                                            <span className="text-ink-muted">
+                                                · Last committed{' '}
+                                                {summary.lastCommitRelative ||
+                                                    commits?.[0]?.committedRelative}
+                                                {summary.lastCommitAuthor ||
+                                                commits?.[0]?.authorName
+                                                    ? ` by ${
+                                                          summary.lastCommitAuthor ||
+                                                          commits?.[0]?.authorName
+                                                      }`
+                                                    : ''}
+                                            </span>
+                                        )}
 
                                     {autoSyncPillLabel && (
                                         <span
@@ -1266,7 +1303,7 @@ export default function GitIndexPage() {
                         </div>
 
                         <div className="flex flex-wrap items-center gap-2">
-                            {summary.isRepo && !hasRemote && canManageGit && gitSettingsUrl && (
+                            {!hasRemote && canManageGit && gitSettingsUrl && (
                                 <Button
                                     asChild
                                     variant="outline"
@@ -1280,7 +1317,7 @@ export default function GitIndexPage() {
                                 </Button>
                             )}
 
-                            {canShowRemoteActions && fetchUrl ? (
+                            {canShowRemoteActions && !isGithubApi && fetchUrl ? (
                                 <Button
                                     type="button"
                                     variant="outline"
@@ -1440,7 +1477,7 @@ export default function GitIndexPage() {
                     </header>
 
                     {/* Conflict & Protected-Branch Recovery Banner (`frame:sd4lldpdzn`) */}
-                    {summary.isRepo && activeConflict && (
+                    {isGitActive && activeConflict && (
                         <section
                             role="alert"
                             data-testid="git-recovery-banner"
@@ -1559,7 +1596,7 @@ export default function GitIndexPage() {
                     )}
 
                     {/* Non-Git Workspace Empty State */}
-                    {!summary.isRepo && (
+                    {!isGitActive && (
                         <section
                             className="rounded-xl border border-border bg-surface px-6 py-12 text-center"
                             data-testid="git-not-repo-state"
@@ -1578,14 +1615,123 @@ export default function GitIndexPage() {
                                     <code className="rounded-xs bg-subtle px-1.5 py-0.5 font-mono text-[12px] text-ink">
                                         git init -b main
                                     </code>{' '}
-                                    to enable status, diffing, and commits from Stoke.
+                                    or configure GitHub API transport in Settings to sync edits.
+                                </p>
+                                {canManageGit && gitSettingsUrl && (
+                                    <Button
+                                        asChild
+                                        variant="outline"
+                                        size="sm"
+                                        className="mt-2 h-9 gap-1.5 px-3 text-[13px]"
+                                    >
+                                        <Link href={gitSettingsUrl}>
+                                            <Settings className="h-3.5 w-3.5" strokeWidth={1.75} />
+                                            <span>Configure GitHub API in Settings</span>
+                                        </Link>
+                                    </Button>
+                                )}
+                            </div>
+                        </section>
+                    )}
+
+                    {/* GitHub API Stateless Pending Queue / Synced State */}
+                    {isGithubApi && changes.length === 0 && (
+                        <section
+                            className="rounded-xl border border-border bg-surface px-6 py-10 text-center"
+                            data-testid="git-api-synced-state"
+                        >
+                            <div className="mx-auto flex max-w-md flex-col items-center gap-2.5">
+                                <span className="grid h-10 w-10 place-items-center rounded-full bg-published-soft text-published">
+                                    <CheckCircle2 className="h-5 w-5" strokeWidth={1.75} />
+                                </span>
+                                <h2 className="text-[15px] font-semibold text-ink">
+                                    Synced via GitHub API
+                                </h2>
+                                <p className="text-[13px] text-ink-secondary">
+                                    No pending content edits are waiting to commit to{' '}
+                                    <code className="font-mono text-[12px] text-ink">
+                                        {apiRepository || 'GitHub'}
+                                    </code>{' '}
+                                    (<code className="font-mono text-[12px] text-ink">{summary.branch}</code>).
                                 </p>
                             </div>
                         </section>
                     )}
 
+                    {isGithubApi && changes.length > 0 && (
+                        <section
+                            data-testid="git-api-pending-card"
+                            className="overflow-hidden rounded-xl border border-border bg-surface"
+                        >
+                            <div className="flex flex-wrap items-center justify-between gap-3 border-b border-border px-5 py-3">
+                                <div className="flex items-baseline gap-2">
+                                    <h2 className="text-[13.5px] font-semibold text-ink">
+                                        Pending sync queue
+                                    </h2>
+                                    <span className="text-[12px] text-ink-muted tabular-nums">
+                                        {changes.length} {changes.length === 1 ? 'file' : 'files'}
+                                    </span>
+                                </div>
+                                {canShowRemoteActions && (
+                                    <Button
+                                        type="button"
+                                        size="sm"
+                                        disabled={!canPushNow}
+                                        data-testid="git-api-sync-now-btn"
+                                        onClick={() => void handlePush()}
+                                        className="h-8 gap-1.5 px-3 text-[12.5px]"
+                                    >
+                                        {pushing ? (
+                                            <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                                        ) : (
+                                            <ArrowUpFromLine
+                                                className="h-3.5 w-3.5"
+                                                strokeWidth={1.75}
+                                            />
+                                        )}
+                                        <span>{pushing ? 'Syncing…' : 'Sync now'}</span>
+                                    </Button>
+                                )}
+                            </div>
+
+                            <ul className="divide-y divide-border-row">
+                                {changes.map((file) => (
+                                    <li
+                                        key={file.path}
+                                        className="flex items-center justify-between gap-3 px-5 py-2.5 text-[12.5px]"
+                                    >
+                                        <div className="flex min-w-0 flex-1 items-center gap-2.5">
+                                            <span
+                                                className={cn(
+                                                    'grid h-5 w-5 shrink-0 place-items-center rounded-[4px] border font-mono text-[11px] font-semibold',
+                                                    statusBadgeTone(file.statusCode),
+                                                )}
+                                            >
+                                                {file.statusCode}
+                                            </span>
+                                            <span className="min-w-0 truncate font-mono text-[12px] text-ink">
+                                                {file.path}
+                                            </span>
+                                        </div>
+                                        <div className="flex shrink-0 items-center gap-2">
+                                            {file.byMcp && (
+                                                <span className="inline-flex items-center gap-1 rounded-xs border border-ai-border bg-ai-soft px-1.5 py-0.5 text-[10.5px] font-medium text-ai">
+                                                    <AiIcon className="h-2.5 w-2.5" />
+                                                    <span>MCP</span>
+                                                </span>
+                                            )}
+                                            <span className="rounded-xs border border-border bg-subtle px-1.5 py-0.5 text-[11px] text-ink-muted">
+                                                {file.status === 'deleted' ? 'Delete' : 'Upsert'}
+                                            </span>
+                                        </div>
+                                    </li>
+                                ))}
+                            </ul>
+                        </section>
+                    )}
+
                     {/* Clean Working Tree Empty State */}
-                    {summary.isRepo && changes.length === 0 && (
+                    {summary.isRepo && !isGithubApi && changes.length === 0 && (
                         <section
                             className="rounded-xl border border-border bg-surface px-6 py-12 text-center"
                             data-testid="git-clean-state"
@@ -1610,7 +1756,7 @@ export default function GitIndexPage() {
                     )}
 
                     {/* Split Workspace: Changed Files + Commit Composer | Diff Viewer */}
-                    {summary.isRepo && changes.length > 0 && (
+                    {summary.isRepo && !isGithubApi && changes.length > 0 && (
                         <div className="grid items-start gap-5 lg:grid-cols-[minmax(320px,388px)_minmax(0,1fr)]">
                             {/* Left Column: Changes list + Commit message */}
                             <div className="space-y-4">
@@ -1954,7 +2100,7 @@ export default function GitIndexPage() {
                     )}
 
                     {/* Recent Commits Log (Inertia Deferred + Live Prop) */}
-                    {summary.isRepo && (
+                    {isGitActive && (
                         <section className="overflow-hidden rounded-xl border border-border bg-surface">
                             <div className="flex items-center justify-between border-b border-border px-5 py-3">
                                 <div className="flex items-baseline gap-2">

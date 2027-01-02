@@ -8,16 +8,17 @@ use std::path::PathBuf;
 use laravel::console::{Console, clap};
 use serde::{Deserialize, Serialize};
 use stoke_git::{
-    GitRemoteInfo, GitSecretPresence, GitSummary, PushOutcome, sanitize_git_error_message,
+    EffectiveGitTransport, GitRemoteInfo, GitSecretPresence, GitSummary, PushOutcome,
+    sanitize_git_error_message,
 };
 
-use crate::console::load_cli_workspace_state;
+use crate::console::load_cli_workspace_state_async;
 use crate::console::workspace_db::is_same_workspace;
 use crate::models::GitSyncRun;
 use crate::services::git_automation::{
     GitAutomationService, GitSyncMode, GitSyncTrigger, GitWorkerHealth, check_git_worker_health,
     count_pending_mutations, create_sync_run_row, effective_sync_branches,
-    resolve_optional_bot_committer, sync_status_for_error,
+    resolve_effective_transport_for_state, resolve_optional_bot_committer, sync_status_for_error,
 };
 use crate::state::AppState;
 
@@ -26,6 +27,9 @@ use crate::state::AppState;
 #[serde(rename_all = "camelCase")]
 pub struct GitStatusCliReport {
     pub ok: bool,
+    pub transport: String,
+    pub resolved_transport: String,
+    pub repository: Option<String>,
     pub summary: GitSummary,
     pub remote: Option<GitRemoteInfo>,
     pub enabled: bool,
@@ -118,13 +122,24 @@ impl GitStatusCommand {
 
         let automation = resolve_git_automation().await;
         let git_cfg = state.content_store.config().git.clone();
-        let summary = state.git_service.summary(&git_cfg.branch).await;
-        let remote = state
-            .git_service
-            .inspect_remote(&git_cfg.remote)
-            .await
-            .ok()
-            .flatten();
+        let resolved_transport = resolve_effective_transport_for_state(&state, &git_cfg).await;
+        let summary = if using_default_workspace {
+            automation.summary_for_transport(&state).await
+        } else if resolved_transport == EffectiveGitTransport::GithubApi {
+            let opts = automation.build_remote_options(&state.root_dir, git_cfg.clone());
+            stoke_git::summary_api(&opts, 0).await
+        } else {
+            state.git_service.summary(&git_cfg.branch).await
+        };
+        let remote = match resolved_transport {
+            EffectiveGitTransport::LocalCli => state
+                .git_service
+                .inspect_remote(&git_cfg.remote)
+                .await
+                .ok()
+                .flatten(),
+            EffectiveGitTransport::GithubApi => None,
+        };
         let secrets = automation.resolve_secrets(&state.root_dir).presence();
 
         let (pending_mutations, worker_health, recent_runs) = if using_default_workspace {
@@ -156,6 +171,9 @@ impl GitStatusCommand {
 
         let report = GitStatusCliReport {
             ok: true,
+            transport: git_cfg.transport.as_str().to_owned(),
+            resolved_transport: resolved_transport.as_str().to_owned(),
+            repository: git_cfg.repository.clone(),
             summary,
             remote,
             enabled: git_cfg.enabled,
@@ -228,6 +246,15 @@ impl GitSyncCommand {
             };
         let automation = resolve_git_automation().await;
         let git_cfg = state.content_store.config().git.clone();
+        let resolved_transport = resolve_effective_transport_for_state(&state, &git_cfg).await;
+
+        if self.commit_only && resolved_transport == EffectiveGitTransport::GithubApi {
+            return emit_cli_error(
+                console,
+                self.json,
+                "Cannot use '--commit-only' with 'git.transport: github_api' (no local Git repository exists; omit '--commit-only' to commit and push directly via GitHub API).",
+            );
+        }
 
         let mode = if self.commit_only {
             GitSyncMode::CommitOnly
@@ -386,6 +413,15 @@ impl GitPushCommand {
         }
 
         // Isolated push against an external `--path <OTHER_DIR>` workspace.
+        if resolve_effective_transport_for_state(&state, &git_cfg).await
+            == EffectiveGitTransport::GithubApi
+        {
+            return emit_cli_error(
+                console,
+                self.json,
+                "Cannot run `stoke git:push --path <OTHER_DIR>` with `github_api` transport because pending mutations live in that workspace's database; run `stoke git:push` from that workspace directory.",
+            );
+        }
         let mut opts = automation.build_remote_options(&state.root_dir, git_cfg.clone());
         opts.committer = resolve_optional_bot_committer(&state.git_service, &opts).await;
         let secret_vals_owned: Vec<String> = opts
@@ -519,6 +555,15 @@ async fn run_isolated_cli_sync(
     should_push: bool,
 ) -> laravel::Result<u8> {
     let git_cfg = state.content_store.config().git.clone();
+    if resolve_effective_transport_for_state(state, &git_cfg).await
+        == EffectiveGitTransport::GithubApi
+    {
+        return emit_cli_error(
+            console,
+            as_json,
+            "Cannot run `stoke git:sync --path <OTHER_DIR>` with `github_api` transport because pending mutations live in that workspace's database; run `stoke git:sync` from that workspace directory.",
+        );
+    }
     let mut opts = automation.build_remote_options(&state.root_dir, git_cfg.clone());
     let committer = resolve_optional_bot_committer(&state.git_service, &opts).await;
     opts.committer = committer.clone();
@@ -752,7 +797,7 @@ async fn resolve_workspace_state(path: Option<&std::path::Path>) -> Result<(AppS
         {
             return Ok(((*state).clone(), true));
         }
-        let state = load_cli_workspace_state(dir)?;
+        let state = load_cli_workspace_state_async(dir).await?;
         return Ok((state, false));
     }
     match laravel::resolve::<AppState>().await {
@@ -760,7 +805,7 @@ async fn resolve_workspace_state(path: Option<&std::path::Path>) -> Result<(AppS
         Err(_) => {
             let cwd = std::env::current_dir()
                 .map_err(|err| format!("failed to determine current directory: {err}"))?;
-            let state = load_cli_workspace_state(&cwd)?;
+            let state = load_cli_workspace_state_async(&cwd).await?;
             Ok((state, false))
         }
     }
@@ -906,6 +951,13 @@ fn print_sync_report(
 
 fn render_human_status(console: &mut Console, report: &GitStatusCliReport) {
     console.line("Stoke Git Status");
+    console.line(format!(
+        "  Transport:          {} (resolved: {})",
+        report.transport, report.resolved_transport
+    ));
+    if let Some(ref repo) = report.repository {
+        console.line(format!("  Repository:         {repo}"));
+    }
     console.line(format!(
         "  Git repository:     {}",
         if report.summary.is_repo { "yes" } else { "no" }

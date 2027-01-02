@@ -17,10 +17,10 @@ pub use disk::{
 };
 pub use stoke_core::media::LocalizedText;
 pub use metadata::{
-    AssetMeta, AssetMetaUpdate, DEFAULT_FOCAL_POINT, MAX_SIDECAR_BYTES, SIDECAR_DIR_NAME,
-    asset_meta_etag, is_sidecar_path, normalize_asset_rel_path, parse_sidecar_yaml,
-    serialize_sidecar_yaml, sidecar_parse_options, sidecar_path_for, sidecar_serializer_options,
-    validate_focal_point,
+    AssetMeta, AssetMetaUpdate, DEFAULT_FOCAL_POINT, MAX_SIDECAR_BYTES, PRIVATE_RESERVED_DIR_NAME,
+    SIDECAR_DIR_NAME, asset_meta_etag, is_reserved_private_path, is_sidecar_path,
+    normalize_asset_rel_path, parse_sidecar_yaml, serialize_sidecar_yaml, sidecar_parse_options,
+    sidecar_path_for, sidecar_serializer_options, validate_focal_point,
 };
 pub use signer::{
     DEFAULT_TRANSFORM_QUALITY, OutputFormat, TransformParams, preset_url, sign_transform,

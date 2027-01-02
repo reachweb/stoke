@@ -3,7 +3,7 @@
 
 use std::collections::HashMap;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use laravel::config::database::{ConnectionConfig as DbConnectionConfig, SqliteOptions};
 use laravel::context::Context;
@@ -11,6 +11,58 @@ use laravel::db;
 
 use crate::app::connection_source_ready;
 use crate::state::{AppState, generate_ephemeral_signing_key};
+
+/// Snapshot of the process's true inherited environment captured at binary startup before
+/// `laravel::Application::run()` calls `dotenv::export` on CWD's `.env`.
+static INHERITED_PROCESS_ENV: OnceLock<HashMap<String, String>> = OnceLock::new();
+
+/// Captures the true inherited process environment once at CLI startup before Laravel exports
+/// CWD's `.env` into `std::env`, preventing host CWD `.env` credentials/buckets from leaking into
+/// `--path <OTHER_DIR>` commands.
+pub(crate) fn capture_inherited_process_env() {
+    let _ = INHERITED_PROCESS_ENV.get_or_init(|| std::env::vars().collect());
+}
+
+/// Returns the effective inherited process environment for `target_root`, excluding host CWD
+/// `.env` variables exported into `std::env` by `Application::run()`.
+///
+/// When [`capture_inherited_process_env`] ran at startup (real CLI binary), returns that exact
+/// pre-dotenv snapshot. Otherwise (unit/integration tests), reads `std::env::vars()` and strips
+/// entries matching CWD's `.env` whenever `target_root` differs from CWD.
+fn strip_exported_cwd_dotenv(
+    env_map: &mut HashMap<String, String>,
+    cwd_dotenv: &HashMap<String, String>,
+) {
+    env_map.retain(|k, v| cwd_dotenv.get(k) != Some(v));
+}
+
+pub(crate) fn inherited_process_env_for_workspace(target_root: &Path) -> HashMap<String, String> {
+    if let Some(snapshot) = INHERITED_PROCESS_ENV.get() {
+        return snapshot.clone();
+    }
+    let mut env_map: HashMap<String, String> = std::env::vars().collect();
+    if let Ok(cwd) = std::env::current_dir()
+        && !paths_match(&cwd, target_root)
+    {
+        let cwd_dotenv = parse_dotenv_file(&cwd.join(".env"));
+        strip_exported_cwd_dotenv(&mut env_map, &cwd_dotenv);
+    }
+    env_map
+}
+
+/// Builds the isolated environment map for an external `--path <DIR>` workspace by starting from
+/// `<DIR>/.env` and overlaying true inherited process environment variables (excluding host CWD's
+/// exported `.env`).
+pub(crate) fn merge_workspace_env(
+    target_root: &Path,
+    target_dotenv: &HashMap<String, String>,
+) -> HashMap<String, String> {
+    let mut merged = target_dotenv.clone();
+    for (k, v) in inherited_process_env_for_workspace(target_root) {
+        merged.insert(k, v);
+    }
+    merged
+}
 
 /// Compares two workspace paths after canonicalization, falling back to lexical equality when
 /// either path does not yet exist on disk.
@@ -357,6 +409,41 @@ fn parse_dotenv_str(contents: &str, map: &mut HashMap<String, String>) {
     }
 }
 
+pub(crate) fn resolve_workspace_signing_key_with_env(
+    merged_env: &HashMap<String, String>,
+) -> Arc<[u8]> {
+    for key in ["STOKE_MEDIA_SIGNING_KEY", "APP_KEY"] {
+        if let Some(val) = merged_env
+            .get(key)
+            .map(|v| v.trim().to_owned())
+            .filter(|v| !v.is_empty())
+        {
+            return Arc::from(val.as_bytes());
+        }
+    }
+    generate_ephemeral_signing_key()
+}
+
+pub(crate) fn resolve_workspace_asset_url_with_env(
+    merged_env: &HashMap<String, String>,
+) -> Option<String> {
+    let raw = merged_env
+        .get("ASSET_URL")
+        .map(|v| v.trim().to_owned())
+        .filter(|v| !v.is_empty())?;
+    match stoke_templates::sanitize_asset_base_url(&raw) {
+        Some(valid) => Some(valid),
+        None => {
+            tracing::warn!(
+                target: "stoke::config",
+                "ignoring invalid ASSET_URL (expected clean http:// or https:// base URL without credentials, query, fragment, or traversal)"
+            );
+            None
+        }
+    }
+}
+
+#[allow(dead_code)]
 pub(crate) fn resolve_workspace_signing_key(dotenv: &HashMap<String, String>) -> Arc<[u8]> {
     for key in ["STOKE_MEDIA_SIGNING_KEY", "APP_KEY"] {
         if let Some(val) = std::env::var(key)
@@ -371,6 +458,7 @@ pub(crate) fn resolve_workspace_signing_key(dotenv: &HashMap<String, String>) ->
     generate_ephemeral_signing_key()
 }
 
+#[allow(dead_code)]
 pub(crate) fn resolve_workspace_asset_url(dotenv: &HashMap<String, String>) -> Option<String> {
     let raw = std::env::var("ASSET_URL")
         .ok()
@@ -435,6 +523,38 @@ mod tests {
         assert_eq!(
             parsed.get("STOKE_GIT_TOKEN").map(String::as_str),
             Some("ghp_after_multiline")
+        );
+    }
+
+    #[test]
+    fn strip_exported_cwd_dotenv_prevents_host_bucket_leakage_while_keeping_explicit_overrides() {
+        let mut simulated_std_env = HashMap::from([
+            ("AWS_BUCKET".to_owned(), "prod-bucket".to_owned()),
+            ("AWS_ACCESS_KEY_ID".to_owned(), "prod-key".to_owned()),
+            ("STOKE_GIT_TOKEN".to_owned(), "explicit-shell-override".to_owned()),
+        ]);
+        let host_cwd_dotenv = HashMap::from([
+            ("AWS_BUCKET".to_owned(), "prod-bucket".to_owned()),
+            ("AWS_ACCESS_KEY_ID".to_owned(), "prod-key".to_owned()),
+            ("STOKE_GIT_TOKEN".to_owned(), "prod-dotenv-token".to_owned()),
+        ]);
+        strip_exported_cwd_dotenv(&mut simulated_std_env, &host_cwd_dotenv);
+
+        let target_dotenv = HashMap::from([
+            ("AWS_BUCKET".to_owned(), "staging-bucket".to_owned()),
+            ("AWS_ACCESS_KEY_ID".to_owned(), "staging-key".to_owned()),
+            ("STOKE_GIT_TOKEN".to_owned(), "staging-dotenv-token".to_owned()),
+        ]);
+        let mut merged = target_dotenv;
+        for (k, v) in simulated_std_env {
+            merged.insert(k, v);
+        }
+
+        assert_eq!(merged.get("AWS_BUCKET").map(String::as_str), Some("staging-bucket"));
+        assert_eq!(merged.get("AWS_ACCESS_KEY_ID").map(String::as_str), Some("staging-key"));
+        assert_eq!(
+            merged.get("STOKE_GIT_TOKEN").map(String::as_str),
+            Some("explicit-shell-override")
         );
     }
 }

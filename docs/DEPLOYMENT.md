@@ -23,7 +23,9 @@ Never commit `.env` or bake secrets into container images. Outside `APP_ENV=loca
 | `APP_LOCALE` / `APP_FALLBACK_LOCALE` | Optional | Default application locale and fallback locale (default `en`) used by `laravel::lang`, `stoke lang:publish <locale>`, and public template `__(...)` / `trans_choice(...)` helpers. |
 | `STOKE_MEDIA_SIGNING_KEY` | Recommended | Dedicated HMAC-SHA256 key for `/img/custom/*` signed image URLs. Falls back to `APP_KEY` if unset; keeping it separate lets you rotate it without invalidating sessions. |
 | `DB_CONNECTION` | Yes | `sqlite` (default single-node) or `pgsql` (multi-node). |
-| `DB_DATABASE` / `DATABASE_URL` | Yes | Path to SQLite file (e.g. `/var/lib/stoke/storage/stoke.sqlite`) or Postgres connection URI. |
+| `DB_DATABASE` / `DATABASE_URL` | Yes | Path to SQLite file (e.g. `/var/lib/stoke/storage/stoke.sqlite`) or Postgres connection URI. Split `DB_HOST`/`DB_PORT`/`DB_DATABASE`/`DB_USERNAME`/`DB_PASSWORD`/`DB_SSLMODE`/`DB_SSLROOTCERT` variables are also bridged when `DATABASE_URL` is absent. |
+| `STOKE_DB_STATEMENT_CACHE_CAPACITY` / `DB_STATEMENT_CACHE_CAPACITY` | Optional | PostgreSQL prepared-statement cache capacity (set `0` when using PgBouncer / Neon transaction poolers; applies to both `DATABASE_URL` and split `DB_*` configs). |
+| `STOKE_EMBEDDED_WORKER`, `STOKE_WORKER_QUEUES`, `STOKE_EMBEDDED_SCHEDULER` | Optional (Cloud / single-container) | Enable single-container supervision inside `stoke serve` (`queue:work` + `schedule:work` by default when `STOKE_EMBEDDED_WORKER=true`; default queues `default,workflows,webhooks,mail,ai,git`). Automatically skipped on `QUEUE_CONNECTION=sync` or `discard`. |
 | `BROADCAST_CONNECTION` | Optional | `reverb` for split-screen Live Preview, co-editor presence, and `.live()` AI Inbox; `discard` to fall back to HTTP polling. |
 | `REVERB_APP_ID`, `REVERB_APP_KEY`, `REVERB_APP_SECRET`, `REVERB_HOST`, `REVERB_PORT`, `REVERB_SCHEME`, `REVERB_APP_ALLOWED_ORIGINS` | When `BROADCAST_CONNECTION=reverb` | Reverb WebSocket credentials, internal server-to-Reverb endpoint (`REVERB_HOST=127.0.0.1` behind a proxy or `REVERB_HOST=reverb` in Compose), and allowed browser origins (`reverb:start` defaults `REVERB_APP_ALLOWED_ORIGINS` to `*`, so restrict it to your CP hostname in production). `REVERB_APP_SECRET` and `REVERB_APP_ID` are never sent to browsers. |
 | `STOKE_REVERB_PUBLIC_URL` | Optional (Recommended with proxy/Docker) | Browser-facing Reverb origin (`ws://`, `wss://`, `http://`, or `https://`, e.g. `wss://cms.example.com` behind Caddy/Nginx or `ws://localhost:8080` in Compose). Separates browser WebSockets and CP CSP `connect-src` from internal `REVERB_HOST`. Fails closed if malformed. |
@@ -32,9 +34,10 @@ Never commit `.env` or bake secrets into container images. Outside `APP_ENV=loca
 | `STOKE_TRUSTED_FORWARDED_HEADERS` | Optional | Comma-separated allowlist of forwarded headers passed to `middleware.trust_forwarded_headers(...)` (`laravel-rust v0.6.0`, e.g. `X-Forwarded-For,X-Forwarded-Proto`). Restricts which `X-Forwarded-*` headers a trusted proxy may set so proxies that pass client `X-Forwarded-Host` verbatim cannot spoof request hosts. Fails closed at boot on unknown header names. |
 | `STOKE_AUTH_REMEMBER_DAYS` | Optional | Override `auth.remember_days` (default `30` days, max `400`). |
 | `STOKE_PRUNE_AUTOSAVES_DAYS`, `STOKE_PRUNE_WEBHOOK_DELIVERIES_DAYS`, `STOKE_PRUNE_AUDIT_LOGS_DAYS`, `STOKE_PRUNE_AI_CONVERSATIONS_DAYS`, `STOKE_PRUNE_GIT_SYNCS_DAYS` | Optional | Retention windows in days for daily `stoke maintenance:prune` (`30`, `30`, `90`, `30`, `30` by default; `0` disables pruning for that table). |
+| `STOKE_STORAGE_DISK`, `STOKE_MEDIA_DISK`, `STOKE_FORMS_UPLOAD_DISK` | Optional | Select default storage disk, media disk (Laravel Cloud R2 or S3 without editing `config/stoke.yaml`), and private form uploads disk (fails closed if pointed at a public bucket). |
 | `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_SESSION_TOKEN`, `AWS_DEFAULT_REGION`, `AWS_PREFIX`, `AWS_ENDPOINT`, `AWS_URL`, `AWS_USE_PATH_STYLE_ENDPOINT`, `AWS_CONNECT_TIMEOUT_MS`, `AWS_TIMEOUT_MS` | When `storage.disks.*.driver: s3` | S3/R2/MinIO credentials, prefix, path-style, and timeout fallbacks mapped into `S3Disk` alongside `config/stoke.yaml` (`STOKE_S3_CONNECT_TIMEOUT_MS` and `STOKE_S3_TIMEOUT_MS` also supported). |
 | `STOKE_CACHE_ENABLED` / `STOKE_CACHE_TTL_SECONDS` | Optional | In-memory tag-invalidated static HTML cache (`true`, default TTL `3600` seconds). |
-| `STOKE_GIT_ENABLED`, `STOKE_GIT_BRANCH`, `STOKE_GIT_REMOTE`, `STOKE_GIT_AUTO_COMMIT`, `STOKE_GIT_AUTO_PUSH`, `STOKE_GIT_TRACK_MEDIA`, `STOKE_GIT_QUEUE_ENABLED`, `STOKE_GIT_DISPATCH_DELAY_SECONDS`, `STOKE_GIT_IN_PROCESS_FALLBACK`, `STOKE_GIT_PUSH_MODE`, `STOKE_GIT_PR_BRANCH`, `STOKE_GIT_PR_BRANCH_PREFIX`, `STOKE_GIT_PR_DRAFT`, `STOKE_GIT_CONFLICT_STRATEGY`, `STOKE_GIT_COMMIT_CI_SKIP`, `STOKE_GIT_AUTH_METHOD`, `STOKE_GIT_GITHUB_APP_ID`, `STOKE_GIT_GITHUB_INSTALLATION_ID`, `STOKE_GIT_GITHUB_API_BASE_URL`, `STOKE_GIT_USERNAME`, `STOKE_GIT_BOT_NAME`, `STOKE_GIT_BOT_EMAIL`, `STOKE_GIT_SSH_KNOWN_HOSTS_PATH` | Optional | Override non-secret `git.*` settings from `config/stoke.yaml`. `git.track_media` defaults to `true` for local disks (no effect on S3). `git.auth.github_api_base_url` and `git.auth.ssh_known_hosts_path` are config/env-only (read-only in Control Panel Settings). |
+| `STOKE_GIT_ENABLED`, `STOKE_GIT_TRANSPORT`, `STOKE_GIT_REPOSITORY`, `STOKE_GIT_BRANCH`, `STOKE_GIT_REMOTE`, `STOKE_GIT_AUTO_COMMIT`, `STOKE_GIT_AUTO_PUSH`, `STOKE_GIT_TRACK_MEDIA`, `STOKE_GIT_QUEUE_ENABLED`, `STOKE_GIT_DISPATCH_DELAY_SECONDS`, `STOKE_GIT_IN_PROCESS_FALLBACK`, `STOKE_GIT_PUSH_MODE`, `STOKE_GIT_PR_BRANCH`, `STOKE_GIT_PR_BRANCH_PREFIX`, `STOKE_GIT_PR_DRAFT`, `STOKE_GIT_CONFLICT_STRATEGY`, `STOKE_GIT_COMMIT_CI_SKIP`, `STOKE_GIT_AUTH_METHOD`, `STOKE_GIT_GITHUB_APP_ID`, `STOKE_GIT_GITHUB_INSTALLATION_ID`, `STOKE_GIT_GITHUB_API_BASE_URL`, `STOKE_GIT_USERNAME`, `STOKE_GIT_BOT_NAME`, `STOKE_GIT_BOT_EMAIL`, `STOKE_GIT_SSH_KNOWN_HOSTS_PATH`, `STOKE_GIT_WEBHOOK_SECRET`, `STOKE_GIT_SYNC_ON_BOOT` | Optional | Override non-secret `git.*` settings from `config/stoke.yaml` (`STOKE_GIT_TRANSPORT=auto|local_cli|github_api`, `STOKE_GIT_REPOSITORY=owner/repo`), enable the signed inbound sync webhook (`STOKE_GIT_WEBHOOK_SECRET`), or refresh allowlisted flat files on container start (`STOKE_GIT_SYNC_ON_BOOT=true`). `git.track_media` defaults to `true` for local disks (no effect on S3). `git.auth.github_api_base_url` and `git.auth.ssh_known_hosts_path` are config/env-only (read-only in Control Panel Settings). |
 | `STOKE_GIT_GITHUB_APP_PRIVATE_KEY`, `STOKE_GIT_GITHUB_APP_PRIVATE_KEY_PATH`, `STOKE_GIT_TOKEN`, `STOKE_GIT_SSH_PRIVATE_KEY`, `STOKE_GIT_SSH_PRIVATE_KEY_PATH` | When pushing to a Git remote | `.env`-only credentials for GitHub App, fine-grained PAT, or SSH deploy key authentication. Read lazily at push time and never serialized to `config/stoke.yaml`, `.git/config`, SQL, queue payloads, or CP responses. |
 | `STOKE_MCP_ENABLED` | Optional | Enable or disable the embedded MCP server (`true` / `false`). |
 | `STOKE_MCP_HTTP_PATH` | Optional | Streamable HTTP mount path (default `/mcp`). |
@@ -407,13 +410,46 @@ BROADCAST_CONNECTION=reverb \
 
 ## 4. Laravel Cloud & managed PaaS
 
-Stoke uses the standard `laravel-rust` crate layout (`Cargo.toml`, `src/main.rs`, `src/app.rs`, `database/migrations/`, `public/vendor/stoke-cp/` for the CP, `public/build/` for your site frontend, and `/up` for health checks). For Laravel Cloud, Fly.io, Railway, or Render:
+### One-Click Deployment on Laravel Cloud
 
-- **Build command:** `npm ci && npm run build && cargo build --release --locked --bin stoke` (or build from `Dockerfile`).
-- **Pre-deploy command:** `stoke migrate --force`.
-- **Start command:** `stoke serve --host 0.0.0.0 --port ${PORT:-8000}`.
-- **Health check:** `GET /up` (`200 OK`, no session or DB overhead).
-- **Multi-replica / ephemeral disks:** Keep flat-file content in Git, use PostgreSQL (`DB_CONNECTION=pgsql`) for operational tables, and configure an S3-compatible disk (`storage.disks.*.driver: s3`) for uploads.
+Stoke integrates natively with `laravel-rust v0.7.0`'s Laravel Cloud runtime detection (`LARAVEL_CLOUD=1`) so you can deploy a Stoke site repo directly onto a single **Starter container** with **Laravel Serverless Postgres** (scales compute to `$0` when idle) and **Laravel Cloud Object Storage** (Cloudflare R2) — without installing Rust in your build container, without local `.git` / `openssh-client` binaries, and without hand-editing `config/stoke.yaml`.
+
+Scaffold a Laravel Cloud-ready workspace locally with:
+
+```bash
+stoke new my-site --deploy laravel-cloud
+# Or add Laravel Cloud helpers to an existing workspace:
+stoke init --deploy laravel-cloud
+```
+
+This adds `scripts/install-stoke.sh` (which downloads and SHA-256-verifies the prebuilt `aarch64-unknown-linux-gnu` / `x86_64-unknown-linux-gnu` `stoke` binary matching `stoke.lock` into `./bin/stoke`), `"build:cloud"` in `package.json`, and `docs/LARAVEL_CLOUD.md`.
+
+**Laravel Cloud Application Commands:**
+
+- **Prerequisite (Vite frontend sites):** Run `npm install` locally and commit `package-lock.json` before your first deploy so `npm ci` has a lockfile (or use `npm install && npm run build:cloud` if you do not commit a lockfile). Sites scaffolded with `--frontend none` have zero npm dependencies and only need `npm run build:cloud`.
+- **Build command:** `npm ci && npm run build:cloud` *(or `npm run build:cloud` for `--frontend none`; fetches + verifies `./bin/stoke` in seconds and compiles Vite/Tailwind site assets without Rust/`nasm`/`cmake`)*
+- **Deploy command:** `./bin/stoke migrate --force`
+- **Start command:** `./bin/stoke serve --worker` *(supervises HTTP + `queue:work` + `schedule:work` inside one container with coordinated `SIGTERM` draining)*
+- **Health check path:** `/up` (`200 OK`, zero session or DB overhead)
+
+> **CRITICAL — Do NOT pass `--host 0.0.0.0` on Laravel Cloud:** Laravel Cloud pods are **IPv6-only**, and platform health probes connect over IPv6. When `LARAVEL_CLOUD=1` is set, `laravel-rust` automatically binds `::` on `$PORT`, trusts Laravel Cloud proxy headers (`X-Forwarded-Proto` / `X-Forwarded-For`), and allows Cloud-routed hosts without needing `STOKE_TRUSTED_PROXIES`.
+
+**Recommended Laravel Cloud Canvas Resources:**
+
+1. **Laravel Serverless Postgres** — Operational tables (`users`, `sessions`, `jobs`, `revisions`, `git_pending_mutations`, `git_sync_runs`, `form_submissions`). Stoke bridges both `DATABASE_URL` and split `DB_HOST`/`DB_PORT`/`DB_DATABASE`/`DB_USERNAME`/`DB_PASSWORD` variables with `sslmode=require` (set `STOKE_DB_STATEMENT_CACHE_CAPACITY=0` if using a PgBouncer transaction pooler without prepared-statement support). SQLite is not supported on ephemeral Cloud disks.
+2. **Laravel Cloud Object Storage (`LaravelCloudDisk`)** — Attach a **Public bucket** for CMS media assets; Stoke auto-detects `LARAVEL_CLOUD_DISK_CONFIG`, switches media storage to `LaravelStorageDisk` automatically, and appends the bucket's public origin to Control Panel CSP `img-src` / `media-src`. If your site accepts private visitor form uploads (`storage_mode: private`), attach a separate **Private bucket** and set `STOKE_FORMS_UPLOAD_DISK=<private-disk-name>` — Stoke fails closed (`503`) rather than storing private PII uploads on a public bucket or ephemeral local disk.
+3. **Pure-HTTPS GitHub API Content Sync (`git.transport: github_api`)** — Set `STOKE_GIT_ENABLED=true`, `STOKE_GIT_TRANSPORT=github_api`, `STOKE_GIT_REPOSITORY=owner/repo`, `STOKE_GIT_AUTO_COMMIT=true`, `STOKE_GIT_AUTO_PUSH=true`, and GitHub App or fine-grained PAT credentials (`STOKE_GIT_AUTH_METHOD=github_app` or `pat`). Edits snapshot allowlisted files durably into Postgres (`git_pending_mutations`) and commit atomically via GitHub's Git Data REST API with `"force": false`, `Co-authored-by:` trailers, and zero `.git` directory or shared volume needed between web and worker pods. *(If your repo enforces "Require signed commits" on `main`, set `STOKE_GIT_PUSH_MODE=pull_request` and squash-merge from GitHub.)*
+4. **Optional Managed Add-ons** — Attach **Managed Reverb** (`BROADCAST_CONNECTION=reverb`), **Managed Queues** (`QUEUE_CONNECTION=cloud`), or **Valkey / Redis** (`CACHE_STORE=redis`) when scaling out to `>= 2` web replicas.
+5. **Multi-Replica Scale-Out (`>= 2` Web Replicas)** — When `CACHE_STORE` is `redis` or `database`, Stoke automatically mirrors Split-Screen Live Preview snapshots (`stoke:preview:{token_id}`) in the shared cache (preserving owner & session constant-time verification) and synchronizes static HTML cache invalidations across replicas via a lightweight `stoke:html_cache:epoch` token. For zero-rebuild content sync into a running instance after GitHub commits, set `STOKE_GIT_WEBHOOK_SECRET` and point a GitHub `push` webhook at `POST /api/v1/webhooks/github-content-sync`, and set `STOKE_GIT_SYNC_ON_BOOT=true` so newly scaled replicas refresh allowlisted flat files on container start. *(Topology note: on ephemeral-disk multi-replica clusters without shared content storage, a single GitHub webhook POST updates the receiving replica's local disk only; rely on platform rolling redeploys triggered by GitHub push — or shared content storage — so every replica serves identical flat-file content.)*
+
+### Other managed PaaS (Fly.io, Railway, Render)
+
+For container-based PaaS providers using [`Dockerfile`](../Dockerfile) or `ghcr.io/reachweb/stoke`:
+
+- **Pre-deploy command:** `stoke migrate --force`
+- **Start command:** `stoke serve --worker --host 0.0.0.0 --port ${PORT:-8000}`
+- **Health check:** `GET /up`
+- **Multi-replica / ephemeral disks:** Use PostgreSQL (`DB_CONNECTION=pgsql`), an S3/R2 disk (`storage.disks.*.driver: s3`), and `STOKE_GIT_TRANSPORT=github_api`.
 
 ## 5. Static export (`stoke build --static`) + private Control Panel
 
@@ -510,9 +546,9 @@ Never store tokens or private keys in `config/stoke.yaml` or `.git/config` remot
 - **Conflict recovery (`conflict_strategy`):** Choose `fail_fast`, `rebase_or_fail`, or `rebase_then_pr`. Any rebase conflict immediately runs `git rebase --abort` so conflict markers are never left in Markdown/YAML; with `rebase_then_pr` (or the one-click **Push to branch & open PR** button in `/cp/git`), Stoke pushes `HEAD` to `<pr_branch_prefix>conflict-<ulid>` and opens a PR listing conflicted files.
 - **CI loop prevention:** `git.commit_ci_skip` defaults to `false` because GitHub Actions skips required status checks on `[skip ci]` commits, leaving Pull Requests permanently stuck in `"Pending"`. Enable `commit_ci_skip: true` only for direct-push workflows without required PR checks; otherwise filter workflows in `.github/workflows/*.yml` with `if: github.actor != 'stoke-cms[bot]'` (matching your App slug) or `paths-ignore: ['content/**']`.
 
-### Persistent working-tree & multi-node caveats
+### Persistent working-tree & multi-node caveats (`git.transport: local_cli`)
 
-Local working-tree Git automation requires a persistent `.git` directory writable by both `stoke serve` and `stoke queue:work` on a single writer node. When running with Docker Compose, build with `STOKE_DOCKER_INCLUDE_GIT=true` and layer `docker-compose.git.yml` so `./.git` is mounted into both `stoke` and `worker` (`STOKE_DOCKER_INCLUDE_GIT=true docker compose -f docker-compose.yml -f docker-compose.git.yml --profile worker up -d --build`) and ensure `./.git` is writable by the runtime UID (`10001`). On zero-downtime symlinked deploy setups (timestamped `releases/` folders), keep the Git working tree in a persistent directory outside ephemeral release snapshots. On multi-replica or ephemeral-disk PaaS environments (such as Laravel Cloud or horizontally scaled containers), run Git sync only from a single persistent editorial node rather than ephemeral web replicas.
+Local working-tree Git automation (`git.transport: local_cli`) requires a persistent `.git` directory writable by both `stoke serve` and `stoke queue:work` on a single writer node. When running with Docker Compose, build with `STOKE_DOCKER_INCLUDE_GIT=true` and layer `docker-compose.git.yml` so `./.git` is mounted into both `stoke` and `worker` (`STOKE_DOCKER_INCLUDE_GIT=true docker compose -f docker-compose.yml -f docker-compose.git.yml --profile worker up -d --build`) and ensure `./.git` is writable by the runtime UID (`10001`). On zero-downtime symlinked deploy setups (timestamped `releases/` folders), keep the Git working tree in a persistent directory outside ephemeral release snapshots. On multi-replica or ephemeral-disk PaaS environments (such as Laravel Cloud or horizontally scaled containers), use **`git.transport: github_api`** (see §4 above) instead of `local_cli`, as it commits durably from PostgreSQL via GitHub's Git Data REST API without requiring a local `.git` directory or shared disk.
 
 ## 7. Forms Engine, Connect mailers, anti-spam & retention
 

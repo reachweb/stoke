@@ -221,6 +221,42 @@ async fn jobs_queue_id_index_migration_upgrades_legacy_0_1_5_schema_idempotently
     Ok(())
 }
 
+#[laravel::test(app = db_test_app)]
+async fn git_mutation_payloads_migration_is_idempotent(app: Application) -> laravel::Result<()> {
+    let conn = db::default_connection()?;
+
+    for col in [
+        "operation",
+        "content_base64",
+        "content_storage_key",
+        "content_sha256",
+    ] {
+        assert!(
+            conn.schema().has_column("git_pending_mutations", col).await?,
+            "expected column `{col}` on `git_pending_mutations`"
+        );
+    }
+
+    // Re-running migration 000019 on an already-upgraded DB must be a safe no-op.
+    db::query!(
+        "DELETE FROM migrations WHERE migration = '2027_01_01_000019_add_git_mutation_payloads'"
+    )
+    .delete()
+    .await?;
+    app.command("migrate --force").await.assert_successful();
+
+    for col in [
+        "operation",
+        "content_base64",
+        "content_storage_key",
+        "content_sha256",
+    ] {
+        assert!(conn.schema().has_column("git_pending_mutations", col).await?);
+    }
+
+    Ok(())
+}
+
 // ---------------------------------------------------------------------------
 // 2. CRUD on User, Role, user_roles attachment & serialization safety
 // ---------------------------------------------------------------------------

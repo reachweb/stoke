@@ -10,37 +10,20 @@ use chrono::Utc;
 use laravel::console::{Console, clap};
 use serde::Serialize;
 use serde_json::json;
-use stoke_core::config::StokeConfig;
 use stoke_core::models::validate_form_handle;
 
-use crate::console::workspace_db::{
-    parse_dotenv_file, probe_workspace_sql_connection, resolve_workspace_asset_url,
-    resolve_workspace_signing_key,
-};
+use crate::console::load_cli_workspace_state_async;
+use crate::console::workspace_db::probe_workspace_sql_connection;
 use crate::services::form_submissions::{
     FormPruneSummary, FormSubmissionCounts, FormSubmissionService, SubmissionQueryParams,
 };
-use crate::state::{AppState, AppStateOptions};
+use crate::state::AppState;
 
 const FORMS_CLI_CONN_PREFIX: &str = "stoke_forms_cli";
 
 async fn resolve_state_for_path(path: Option<&Path>) -> Result<AppState, String> {
     if let Some(root) = path {
-        let dotenv = parse_dotenv_file(&root.join(".env"));
-        let config_path = root.join("config/stoke.yaml");
-        let config = StokeConfig::load_from_file_or_default_with_env(&config_path, |key| {
-            std::env::var(key).ok().or_else(|| dotenv.get(key).cloned())
-        })
-        .map_err(|err| format!("failed to load workspace config at '{}': {err}", root.display()))?;
-        let signing_key = resolve_workspace_signing_key(&dotenv);
-        let asset_url = resolve_workspace_asset_url(&dotenv);
-        return AppState::try_from_config_with_options(
-            root.to_path_buf(),
-            config,
-            signing_key,
-            AppStateOptions::default().with_asset_url(asset_url),
-        )
-        .map_err(|err| format!("failed to load content store at '{}': {err}", root.display()));
+        return load_cli_workspace_state_async(root).await;
     }
 
     if let Ok(state) = laravel::resolve::<AppState>().await {
@@ -48,21 +31,7 @@ async fn resolve_state_for_path(path: Option<&Path>) -> Result<AppState, String>
     }
 
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-    let dotenv = parse_dotenv_file(&cwd.join(".env"));
-    let config_path = cwd.join("config/stoke.yaml");
-    let config = StokeConfig::load_from_file_or_default_with_env(&config_path, |key| {
-        std::env::var(key).ok().or_else(|| dotenv.get(key).cloned())
-    })
-    .map_err(|err| format!("failed to load workspace config at '{}': {err}", cwd.display()))?;
-    let signing_key = resolve_workspace_signing_key(&dotenv);
-    let asset_url = resolve_workspace_asset_url(&dotenv);
-    AppState::try_from_config_with_options(
-        cwd,
-        config,
-        signing_key,
-        AppStateOptions::default().with_asset_url(asset_url),
-    )
-    .map_err(|err| format!("failed to load content store: {err}"))
+    load_cli_workspace_state_async(&cwd).await
 }
 
 async fn run_on_workspace_db<T, F, Fut>(
@@ -445,13 +414,13 @@ impl FormsPruneCommand {
         let summary = if let Some((conn_opt, probes)) = db_probe
             && probes[0]
         {
-            let root = state.root().to_path_buf();
+            let uploads = std::sync::Arc::clone(&state.form_uploads);
             let graph_arc = std::sync::Arc::clone(&graph);
             let form_filter = self.form.clone();
             let dry_run = self.dry_run;
             match run_on_workspace_db(state.root(), conn_opt, move || async move {
                 FormSubmissionService::prune_retention_for_form(
-                    &root,
+                    uploads.as_ref(),
                     &graph_arc,
                     form_filter.as_deref(),
                     dry_run,

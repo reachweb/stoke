@@ -17,7 +17,7 @@ use chrono::Utc;
 use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
 use stoke_core::config::MediaConfig;
-use stoke_core::fs::{SafePath, SafePathError, atomic_write_bytes};
+use stoke_core::fs::{SafePath, SafePathError, atomic_write_bytes, atomic_write_bytes_private};
 use stoke_core::store::ContentGraph;
 use thiserror::Error;
 use tokio::sync::Mutex;
@@ -25,8 +25,8 @@ use tracing::warn;
 
 use crate::metadata::{
     AssetMeta, AssetMetaUpdate, DEFAULT_FOCAL_POINT, MAX_SIDECAR_BYTES, asset_meta_etag,
-    is_reserved_temp_name, is_sidecar_path, normalize_asset_rel_path, parse_sidecar_yaml,
-    serialize_sidecar_yaml, sidecar_path_for, validate_focal_point,
+    is_reserved_private_path, is_reserved_temp_name, is_sidecar_path, normalize_asset_rel_path,
+    parse_sidecar_yaml, serialize_sidecar_yaml, sidecar_path_for, validate_focal_point,
 };
 use crate::sniff::{guess_content_type, is_raster_image_mime, normalize_declared_mime};
 
@@ -243,6 +243,7 @@ pub trait MediaDisk: Send + Sync {
 pub struct LocalMediaDisk {
     root: PathBuf,
     url_prefix: String,
+    private_permissions: bool,
 }
 
 impl LocalMediaDisk {
@@ -252,7 +253,16 @@ impl LocalMediaDisk {
         Self {
             root: root.into(),
             url_prefix: "/assets".to_owned(),
+            private_permissions: false,
         }
+    }
+
+    /// When enabled, writes files via [`atomic_write_bytes_private`] (`0o600` owner-only
+    /// permissions on Unix) — used for private visitor form uploads (`T12.3`).
+    #[must_use]
+    pub const fn with_private_permissions(mut self, private: bool) -> Self {
+        self.private_permissions = private;
+        self
     }
 
     /// Override the URL prefix returned by [`MediaDisk::public_url`] (e.g. `"/media"`).
@@ -290,14 +300,19 @@ impl MediaDisk for LocalMediaDisk {
     fn put<'a>(&'a self, path: &'a str, bytes: Vec<u8>) -> BoxFuture<'a, Result<(), MediaError>> {
         let root = self.root.clone();
         let path = path.to_owned();
+        let private_permissions = self.private_permissions;
         Box::pin(async move {
             run_blocking(move || {
                 validate_storage_segments(&path)?;
                 fs::create_dir_all(&root)?;
                 let safe = SafePath::resolve(&root, &path).map_err(map_safe_path_error)?;
                 ensure_no_reserved_temp_segments(safe.relative(), &path)?;
-                atomic_write_bytes(safe.as_path(), &bytes)
-                    .map_err(|err| MediaError::Storage(err.to_string()))?;
+                let write_res = if private_permissions {
+                    atomic_write_bytes_private(safe.as_path(), &bytes)
+                } else {
+                    atomic_write_bytes(safe.as_path(), &bytes)
+                };
+                write_res.map_err(|err| MediaError::Storage(err.to_string()))?;
                 Ok(())
             })
             .await
@@ -1247,7 +1262,13 @@ impl MediaService {
     ) -> Result<Vec<AssetItem>, MediaError> {
         let normalized_dir = normalize_dir_rel_path(dir)?;
         let mut files = self.disk.list_files(&normalized_dir, recursive).await?;
-        files.retain(|path| !path.is_empty() && !path.ends_with('/') && !is_sidecar_path(path));
+        files.retain(|path| {
+            !path.is_empty()
+                && !path.ends_with('/')
+                && !is_sidecar_path(path)
+                && !is_reserved_private_path(path)
+                && !has_hidden_path_segment(path)
+        });
         files.sort();
 
         if files.is_empty() {
@@ -1834,7 +1855,7 @@ impl MediaService {
 }
 
 fn has_hidden_path_segment(path: &str) -> bool {
-    path.split('/').any(|seg| seg.starts_with('.'))
+    path.split('/').any(|seg| seg.starts_with('.')) || is_reserved_private_path(path)
 }
 
 fn asset_path_from_sidecar(sidecar_path: &str) -> Option<String> {

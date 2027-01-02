@@ -31,6 +31,8 @@ const HEADER_X_FORWARDED_HOST: HeaderName = HeaderName::from_static("x-forwarded
 #[derive(Clone)]
 struct TrailingSlashLayerState {
     app_state: Arc<AppState>,
+    /// Whether `LARAVEL_CLOUD=1` is active (mirrors `laravel-rust`'s `TrustHosts::is_off`).
+    is_laravel_cloud: bool,
     /// Allowed host patterns enforced in non-local/non-testing environments (mirrors `TrustHosts`).
     trusted_hosts: Option<Vec<String>>,
     /// Parsed trusted proxy IP/CIDR/wildcard entries mirroring `TrustProxies` & `ReverbHardeningMiddleware`.
@@ -41,6 +43,7 @@ struct TrailingSlashLayerState {
 
 impl TrailingSlashLayerState {
     fn from_state(app_state: Arc<AppState>, app_config: Option<&Config>) -> Self {
+        let is_laravel_cloud = app_config.is_some_and(|cfg| cfg.app.laravel_cloud);
         let trusted_hosts = app_config.and_then(|cfg| {
             if matches!(cfg.app.env, Environment::Local | Environment::Testing) {
                 return None;
@@ -63,16 +66,18 @@ impl TrailingSlashLayerState {
                     }
                 }
             }
-            for site in &app_state.config.sites {
-                if let Ok(parsed) = url::Url::parse(&site.url)
-                    && let Some(host) = parsed.host_str()
-                {
-                    let lower = host
-                        .trim_start_matches('[')
-                        .trim_end_matches(']')
-                        .to_ascii_lowercase();
-                    if !lower.is_empty() && !hosts.contains(&lower) {
-                        hosts.push(lower);
+            if !is_laravel_cloud {
+                for site in &app_state.config.sites {
+                    if let Ok(parsed) = url::Url::parse(&site.url)
+                        && let Some(host) = parsed.host_str()
+                    {
+                        let lower = host
+                            .trim_start_matches('[')
+                            .trim_end_matches(']')
+                            .to_ascii_lowercase();
+                        if !lower.is_empty() && !hosts.contains(&lower) {
+                            hosts.push(lower);
+                        }
                     }
                 }
             }
@@ -80,33 +85,18 @@ impl TrailingSlashLayerState {
         });
 
         let boot_settings = app_state.trusted_proxy_settings();
-        let proxy_tokens: Vec<String> = if !boot_settings.proxies.is_empty() {
-            boot_settings.proxies.clone()
-        } else {
-            std::env::var("STOKE_TRUSTED_PROXIES")
-                .unwrap_or_default()
-                .split(',')
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned)
-                .collect()
-        };
-        let trusted_proxies: Vec<TrustedProxyEntry> = proxy_tokens
+        let mut trusted_proxies: Vec<TrustedProxyEntry> = boot_settings
+            .proxies
             .iter()
             .filter_map(|tok| TrustedProxyEntry::parse(tok))
             .collect();
+        // Mirror `laravel-rust`'s native Laravel Cloud load-balancer proxy trust when
+        // `LARAVEL_CLOUD=1` and the application has not configured custom trusted proxies.
+        if trusted_proxies.is_empty() && is_laravel_cloud {
+            trusted_proxies.push(TrustedProxyEntry::All);
+        }
 
-        let header_tokens: Vec<String> = if !boot_settings.forwarded_headers.is_empty() {
-            boot_settings.forwarded_headers.clone()
-        } else {
-            std::env::var("STOKE_TRUSTED_FORWARDED_HEADERS")
-                .unwrap_or_default()
-                .split(',')
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned)
-                .collect()
-        };
+        let header_tokens = &boot_settings.forwarded_headers;
         let trust_forwarded_host = !trusted_proxies.is_empty()
             && (header_tokens.is_empty()
                 || header_tokens
@@ -115,6 +105,7 @@ impl TrailingSlashLayerState {
 
         Self {
             app_state,
+            is_laravel_cloud,
             trusted_hosts,
             trusted_proxies,
             trust_forwarded_host,
@@ -125,6 +116,11 @@ impl TrailingSlashLayerState {
         if !self.trust_forwarded_host || self.trusted_proxies.is_empty() {
             return false;
         }
+        // Match `laravel-rust`'s `TrustProxies::apply`: require a verified peer `ConnectInfo`
+        // before honoring forwarded headers even when `TrustedProxyEntry::All` is configured.
+        let Some(ci) = request.extensions().get::<ConnectInfo<SocketAddr>>() else {
+            return false;
+        };
         if self
             .trusted_proxies
             .iter()
@@ -132,34 +128,85 @@ impl TrailingSlashLayerState {
         {
             return true;
         }
-        request
-            .extensions()
-            .get::<ConnectInfo<SocketAddr>>()
-            .is_some_and(|ci| {
-                let canonical = ci.0.ip().to_canonical();
-                self.trusted_proxies
-                    .iter()
-                    .any(|entry| entry.contains(canonical))
-            })
+        let canonical = ci.0.ip().to_canonical();
+        self.trusted_proxies
+            .iter()
+            .any(|entry| entry.contains(canonical))
     }
 
+    #[cfg(test)]
     fn host_is_trusted(&self, host_with_optional_port: &str) -> bool {
+        self.host_is_trusted_for_request(None, host_with_optional_port)
+    }
+
+    fn host_is_trusted_for_request(
+        &self,
+        request: Option<&AxumRequest>,
+        host_with_optional_port: &str,
+    ) -> bool {
+        let has_any_forwarded_host = request.is_some_and(|req| {
+            req.headers()
+                .get_all(&HEADER_X_FORWARDED_HOST)
+                .iter()
+                .any(|val| !val.as_bytes().iter().all(u8::is_ascii_whitespace))
+        });
+
+        // Mirror `laravel-rust`'s `TrustHosts::is_off`: on Laravel Cloud, platform ingress only
+        // routes the environment's own domains, so bypass host allowlist ONLY when EVERY
+        // `X-Forwarded-Host` header line is absent or blank (preventing duplicate-header bypass).
+        if self.is_laravel_cloud && !has_any_forwarded_host {
+            return true;
+        }
         let Some(ref allowed) = self.trusted_hosts else {
             return true;
         };
-        let Some((host, _port)) = parse_authority(host_with_optional_port) else {
-            return false;
-        };
-        if host.is_empty() {
-            return false;
-        }
-        allowed.iter().any(|pattern| {
-            if let Some(suffix) = pattern.strip_prefix("*.") {
-                host.ends_with(&format!(".{suffix}")) && host.len() > suffix.len() + 1
-            } else {
-                host == *pattern
+
+        let host_matches_allowed = |candidate: &str| -> bool {
+            let Some((host, _port)) = parse_authority(candidate) else {
+                return false;
+            };
+            if host.is_empty() {
+                return false;
             }
-        })
+            allowed.iter().any(|pattern| {
+                if let Some(suffix) = pattern.strip_prefix("*.") {
+                    host.ends_with(&format!(".{suffix}")) && host.len() > suffix.len() + 1
+                } else {
+                    host == *pattern
+                }
+            })
+        };
+
+        // When a trusted proxy forwards `X-Forwarded-Host`, also verify the leftmost non-empty
+        // token (matching `laravel-rust`'s `TrustHosts` / `request::lazy_origin` parsing) and
+        // reject non-UTF-8 / disagreeing forwarded headers so we never emit a `301` for a request
+        // that `TrustHosts` would reject with `400 Bad Request`.
+        if let Some(req) = request
+            && has_any_forwarded_host
+            && self.peer_is_trusted_proxy(req)
+        {
+            let mut first_non_empty: Option<&str> = None;
+            for raw_hdr in req.headers().get_all(&HEADER_X_FORWARDED_HOST) {
+                let Ok(hdr_str) = raw_hdr.to_str() else {
+                    return false;
+                };
+                for token in hdr_str.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                    if token.chars().any(|c| c.is_control() || c.is_whitespace()) {
+                        return false;
+                    }
+                    if first_non_empty.is_none() {
+                        first_non_empty = Some(token);
+                    }
+                }
+            }
+            if let Some(leftmost) = first_non_empty
+                && !host_matches_allowed(leftmost)
+            {
+                return false;
+            }
+        }
+
+        host_matches_allowed(host_with_optional_port)
     }
 }
 
@@ -231,7 +278,9 @@ async fn redirect_non_canonical_trailing_slash(
     // Use boot-time `state.config` for mounted system prefixes (matching Axum's actual mounts).
     let cp_prefix = state.config.brand.cp_prefix.as_str();
     let mcp_path = state.config.mcp.http_path.as_str();
-    let asset_prefix = state.config.storage.active_local_public_url_prefix();
+    let asset_prefix = (!state.uses_remote_storage())
+        .then(|| state.config.storage.active_local_public_url_prefix())
+        .flatten();
 
     if is_reserved_or_non_cms_path(raw_path, cp_prefix, mcp_path, asset_prefix.as_deref()) {
         return next.run(request).await;
@@ -245,7 +294,7 @@ async fn redirect_non_canonical_trailing_slash(
     // Respect `TrustProxies` (`X-Forwarded-Host`) and `TrustHosts` before issuing redirects so
     // untrusted hosts fall through to `TrustHosts` (`400 Bad Request`) instead of getting a 301.
     let host = extract_effective_host(&request, &layer_state);
-    if !layer_state.host_is_trusted(&host) {
+    if !layer_state.host_is_trusted_for_request(Some(&request), &host) {
         return next.run(request).await;
     }
 
@@ -532,5 +581,36 @@ mod tests {
         assert!(strict_layer.host_is_trusted("fieldnotes.dev:443"));
         assert!(!strict_layer.host_is_trusted("[fieldnotes.dev]evil.com"));
         assert!(!strict_layer.host_is_trusted("fieldnotes.dev:"));
+
+        // 5. On Laravel Cloud, duplicate empty + attacker `X-Forwarded-Host` MUST NOT bypass
+        //    host allowlist, and leftmost untrusted token MUST fail closed to match `TrustHosts`.
+        let mut cloud_layer = strict_layer.clone();
+        cloud_layer.is_laravel_cloud = true;
+        cloud_layer.trusted_proxies = vec![TrustedProxyEntry::All];
+        cloud_layer.trust_forwarded_host = true;
+
+        let mut dup_xfh_req = AxumRequest::builder()
+            .uri("/about/")
+            .header(HOST, "fieldnotes.dev")
+            .header(&HEADER_X_FORWARDED_HOST, "")
+            .header(&HEADER_X_FORWARDED_HOST, "attacker.example")
+            .body(laravel::axum::body::Body::empty())
+            .unwrap();
+        dup_xfh_req
+            .extensions_mut()
+            .insert(ConnectInfo(SocketAddr::new(mapped_v6, 51234)));
+        let dup_host = extract_effective_host(&dup_xfh_req, &cloud_layer);
+        assert_eq!(dup_host, "attacker.example");
+        assert!(
+            !cloud_layer.host_is_trusted_for_request(Some(&dup_xfh_req), &dup_host),
+            "empty first X-Forwarded-Host + attacker second X-Forwarded-Host must NOT bypass Laravel Cloud host check"
+        );
+
+        let leftmost_spoof_host = extract_effective_host(&req_mapped_v6, &cloud_layer);
+        assert_eq!(leftmost_spoof_host, "fieldnotes.dev");
+        assert!(
+            !cloud_layer.host_is_trusted_for_request(Some(&req_mapped_v6), &leftmost_spoof_host),
+            "leftmost untrusted X-Forwarded-Host token must fail closed to align with laravel-rust TrustHosts"
+        );
     }
 }

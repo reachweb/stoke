@@ -21,7 +21,8 @@ use crate::fs::{
 };
 use crate::lockfile::{LOCKFILE_FILENAME, LockfileVersionComparison, StokeLockfile};
 use crate::scaffold::skills::sync_skills;
-use crate::scaffold::templates::{build_starter_files, render_local_env};
+use crate::scaffold::templates::{build_starter_files_with_deploy, render_local_env};
+pub use crate::scaffold::upgrade::workspace_has_vite_frontend;
 
 /// Supported starter site presets for `stoke init --preset <preset>`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -138,6 +139,51 @@ impl FromStr for ScaffoldFrontend {
             "none" | "static" | "zero-js" => Ok(Self::None),
             other => Err(format!(
                 "invalid frontend '{other}': expected one of vite, none"
+            )),
+        }
+    }
+}
+
+/// Optional deployment target scaffolding for `stoke new/init --deploy <target>`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ScaffoldDeployTarget {
+    /// Standard local/VPS workspace without platform-specific build helper scripts.
+    #[default]
+    None,
+    /// Laravel Cloud one-click scaffolding (`scripts/install-stoke.sh`, `build:cloud`, `docs/LARAVEL_CLOUD.md`).
+    LaravelCloud,
+}
+
+impl ScaffoldDeployTarget {
+    /// Canonical lowercase CLI name for this deploy target.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::LaravelCloud => "laravel-cloud",
+        }
+    }
+
+    /// All supported deploy targets in canonical order.
+    pub const ALL: [Self; 2] = [Self::None, Self::LaravelCloud];
+}
+
+impl fmt::Display for ScaffoldDeployTarget {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for ScaffoldDeployTarget {
+    type Err = String;
+
+    fn from_str(raw: &str) -> Result<Self, Self::Err> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "" | "none" => Ok(Self::None),
+            "laravel-cloud" | "laravel_cloud" | "cloud" => Ok(Self::LaravelCloud),
+            other => Err(format!(
+                "invalid deploy target '{other}': expected one of none, laravel-cloud"
             )),
         }
     }
@@ -270,6 +316,16 @@ pub fn init_workspace(
     root: &Path,
     options: &ScaffoldOptions,
 ) -> Result<ScaffoldReport, ScaffoldError> {
+    init_workspace_with_deploy(root, options, ScaffoldDeployTarget::None)
+}
+
+/// Scaffolds a complete Stoke CMS workspace at `root` using `options` and an optional
+/// [`ScaffoldDeployTarget`] (such as `ScaffoldDeployTarget::LaravelCloud`).
+pub fn init_workspace_with_deploy(
+    root: &Path,
+    options: &ScaffoldOptions,
+    deploy: ScaffoldDeployTarget,
+) -> Result<ScaffoldReport, ScaffoldError> {
     std::fs::create_dir_all(root).map_err(|source| ScaffoldError::Io {
         path: root.to_path_buf(),
         source,
@@ -284,10 +340,11 @@ pub fn init_workspace(
 
     let mut report = ScaffoldReport::default();
 
-    for file in build_starter_files(&options.name, options.preset, options.frontend) {
-        let safe = SafePath::resolve(root, &file.rel_path)?;
+    for file in build_starter_files_with_deploy(&options.name, options.preset, options.frontend, deploy) {
+        let safe = resolve_non_symlink_scaffold_path(root, &file.rel_path)?;
         let path = safe.as_path();
 
+        let mut wrote = false;
         if path.exists() {
             if options.force {
                 let existing =
@@ -296,18 +353,62 @@ pub fn init_workspace(
                         source,
                     })?;
                 if existing == file.content {
-                    report.unchanged.push(file.rel_path);
+                    report.unchanged.push(file.rel_path.clone());
                 } else {
                     atomic_write_string(safe.as_path(), &file.content)?;
-                    report.overwritten.push(file.rel_path);
+                    report.overwritten.push(file.rel_path.clone());
+                    wrote = true;
+                }
+            } else if deploy == ScaffoldDeployTarget::LaravelCloud
+                && file.rel_path == "package.json"
+            {
+                match merge_cloud_build_script_into_package_json(safe.as_path())? {
+                    CloudMergeOutcome::Updated => {
+                        report.overwritten.push(file.rel_path.clone());
+                        wrote = true;
+                    }
+                    CloudMergeOutcome::AlreadyPresent => {
+                        report.unchanged.push(file.rel_path.clone());
+                    }
+                    CloudMergeOutcome::Skipped => {
+                        report.skipped.push(file.rel_path.clone());
+                    }
+                }
+            } else if deploy == ScaffoldDeployTarget::LaravelCloud
+                && file.rel_path == ".gitignore"
+            {
+                match merge_cloud_bin_ignore_into_gitignore(safe.as_path())? {
+                    CloudMergeOutcome::Updated => {
+                        report.overwritten.push(file.rel_path.clone());
+                        wrote = true;
+                    }
+                    CloudMergeOutcome::AlreadyPresent => {
+                        report.unchanged.push(file.rel_path.clone());
+                    }
+                    CloudMergeOutcome::Skipped => {
+                        report.skipped.push(file.rel_path.clone());
+                    }
                 }
             } else {
-                report.skipped.push(file.rel_path);
+                report.skipped.push(file.rel_path.clone());
             }
         } else {
             atomic_write_string(safe.as_path(), &file.content)?;
-            report.created.push(file.rel_path);
+            report.created.push(file.rel_path.clone());
+            wrote = true;
         }
+
+        #[cfg(unix)]
+        if (wrote || options.force) && file.rel_path.ends_with(".sh") && safe.as_path().is_file() {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(safe.as_path(), std::fs::Permissions::from_mode(0o755))
+                .map_err(|source| ScaffoldError::Io {
+                    path: safe.as_path().to_path_buf(),
+                    source,
+                })?;
+        }
+        #[cfg(not(unix))]
+        let _ = wrote;
     }
 
     let skills_report = sync_skills(root, options.force, false)?;
@@ -385,7 +486,7 @@ pub fn init_workspace(
     // Create a local `.env` with a fresh CSPRNG `APP_KEY` and SQLite defaults so
     // `stoke migrate --force` and `stoke serve` work immediately after `stoke init`.
     // Never overwrite an existing `.env` (even when `--force` is passed) to protect secrets.
-    let env_safe = SafePath::resolve(root, ".env")?;
+    let env_safe = resolve_non_symlink_scaffold_path(root, ".env")?;
     if env_safe.as_path().exists() {
         report.skipped.push(".env".to_owned());
     } else {
@@ -396,6 +497,83 @@ pub fn init_workspace(
     }
 
     Ok(report)
+}
+
+enum CloudMergeOutcome {
+    Updated,
+    AlreadyPresent,
+    Skipped,
+}
+
+fn merge_cloud_build_script_into_package_json(
+    pkg_path: &Path,
+) -> Result<CloudMergeOutcome, ScaffoldError> {
+    let raw = std::fs::read_to_string(pkg_path).map_err(|source| ScaffoldError::Io {
+        path: pkg_path.to_path_buf(),
+        source,
+    })?;
+    let Ok(mut doc) = serde_json::from_str::<serde_json::Value>(&raw) else {
+        return Ok(CloudMergeOutcome::Skipped);
+    };
+    let Some(root_obj) = doc.as_object_mut() else {
+        return Ok(CloudMergeOutcome::Skipped);
+    };
+    let has_build_script = root_obj
+        .get("scripts")
+        .and_then(serde_json::Value::as_object)
+        .is_some_and(|scripts| scripts.contains_key("build"));
+    let scripts_entry = root_obj
+        .entry("scripts")
+        .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()));
+    let Some(scripts_map) = scripts_entry.as_object_mut() else {
+        return Ok(CloudMergeOutcome::Skipped);
+    };
+    if scripts_map.contains_key("build:cloud") {
+        return Ok(CloudMergeOutcome::AlreadyPresent);
+    }
+    let cloud_cmd = if has_build_script {
+        "sh scripts/install-stoke.sh && npm run build"
+    } else {
+        "sh scripts/install-stoke.sh"
+    };
+    scripts_map.insert(
+        "build:cloud".to_owned(),
+        serde_json::Value::String(cloud_cmd.to_owned()),
+    );
+    let mut rendered = serde_json::to_string_pretty(&doc).map_err(|err| ScaffoldError::Io {
+        path: pkg_path.to_path_buf(),
+        source: std::io::Error::other(format!("failed serializing package.json: {err}")),
+    })?;
+    rendered.push('\n');
+    atomic_write_string(pkg_path, &rendered)?;
+    Ok(CloudMergeOutcome::Updated)
+}
+
+fn merge_cloud_bin_ignore_into_gitignore(
+    gitignore_path: &Path,
+) -> Result<CloudMergeOutcome, ScaffoldError> {
+    let raw = std::fs::read_to_string(gitignore_path).map_err(|source| ScaffoldError::Io {
+        path: gitignore_path.to_path_buf(),
+        source,
+    })?;
+    let already_ignored = raw.lines().any(|line| {
+        matches!(
+            line.trim(),
+            "/bin/stoke" | "bin/stoke" | "/bin/" | "bin/" | "/bin/*" | "bin/*"
+        )
+    });
+    if already_ignored {
+        return Ok(CloudMergeOutcome::AlreadyPresent);
+    }
+    let mut updated = raw;
+    if !updated.is_empty() && !updated.ends_with('\n') {
+        updated.push('\n');
+    }
+    updated.push_str(
+        "\n# Prebuilt Stoke Binary (installed during cloud build via scripts/install-stoke.sh)\n/bin/stoke\n",
+    );
+    atomic_write_string(gitignore_path, &updated)?;
+    Ok(CloudMergeOutcome::Updated)
 }
 
 /// Generates a 32-byte CSPRNG `APP_KEY` formatted identically to `stoke key:generate`

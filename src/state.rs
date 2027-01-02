@@ -29,10 +29,12 @@ use stoke_templates::{
 use subtle::ConstantTimeEq;
 use tokio::sync::OnceCell;
 
+use crate::compat::cloud::{MediaStorageTarget, ResolvedStorageTopology};
 use crate::compat::storage::{LaravelStorageDisk, LocalFsDisk, StokeDisk, into_media_disk};
 use crate::http::handlers::media::MediaTransformState;
 use crate::http::middleware::html_cache::StaticHtmlCache;
 use crate::services::form_spam::HmacFormTokenSigner;
+use crate::services::form_uploads::FormUploadService;
 use crate::services::preview_store::PreviewStore;
 
 /// Maximum number of concurrent transient draft preview overlays retained in memory.
@@ -261,6 +263,190 @@ impl PreviewOverlayStore {
         Some(overlay.clone())
     }
 
+    /// Mirrors `overlay` to `laravel::cache` (`stoke:preview_overlay:{token_id}`) when a shared
+    /// cache store (`redis` or `database`) is configured (`T12.12`).
+    pub async fn mirror_to_shared_cache(&self, overlay: &PreviewOverlay) {
+        use laravel::time::ToSpan as _;
+        if !crate::services::preview_store::is_shared_cache_store()
+            || !is_valid_preview_channel_token(&overlay.token_id)
+        {
+            return;
+        }
+        let ttl_secs = (overlay.expires_at - Utc::now()).num_seconds().clamp(1, 3600);
+        let key = format!("stoke:preview_overlay:{}", overlay.token_id);
+        let wire = CachedPreviewOverlay::from_overlay(overlay);
+        if let Err(err) = laravel::cache::put(&key, &wire, ttl_secs.seconds()).await {
+            tracing::warn!(
+                target: "stoke::cp::preview",
+                error = %err,
+                "failed to mirror preview overlay to shared cache"
+            );
+        }
+    }
+
+    /// Looks up a non-expired [`PreviewOverlay`] by `token_id`, consulting the shared cache
+    /// when configured so cross-replica revocations (`Ok(None)`) take effect immediately.
+    pub async fn get_shared(&self, token_id: &str, now: DateTime<Utc>) -> Option<PreviewOverlay> {
+        if !is_valid_preview_channel_token(token_id) {
+            return None;
+        }
+        if !crate::services::preview_store::is_shared_cache_store() {
+            return self.get(token_id, now);
+        }
+        let key = format!("stoke:preview_overlay:{token_id}");
+        match laravel::cache::get::<CachedPreviewOverlay>(&key).await {
+            Ok(Some(wire)) => {
+                let remote = wire.into_overlay();
+                if remote.expires_at <= now {
+                    let _ = self.remove(token_id);
+                    return None;
+                }
+                self.insert(remote.clone());
+                Some(remote)
+            }
+            Ok(None) => {
+                let _ = self.remove(token_id);
+                None
+            }
+            Err(err) => {
+                // Fail closed when shared cache is unavailable so a sibling replica's revocation
+                // can never be bypassed by stale local RAM.
+                tracing::warn!(
+                    target: "stoke::cp::preview",
+                    error = %err,
+                    "failed reading preview overlay from shared cache; failing closed"
+                );
+                None
+            }
+        }
+    }
+
+    /// Authorizes `(user_id, session_id)` against local memory or shared cache (`T12.12`),
+    /// enforcing constant-time `owner_session_hash` and `owner_user_id` verification fail-closed
+    /// and respecting cross-replica revocations (`Ok(None)`).
+    pub async fn authorize_owner_shared(
+        &self,
+        token_id: &str,
+        user_id: i64,
+        session_id: Option<&str>,
+        now: DateTime<Utc>,
+    ) -> Option<PreviewOverlay> {
+        if !is_valid_preview_channel_token(token_id) {
+            return None;
+        }
+        if !crate::services::preview_store::is_shared_cache_store() {
+            return self.authorize_owner(token_id, user_id, session_id, now);
+        }
+        let key = format!("stoke:preview_overlay:{token_id}");
+        match laravel::cache::get::<CachedPreviewOverlay>(&key).await {
+            Ok(Some(wire)) => {
+                let remote = wire.into_overlay();
+                if remote.expires_at <= now || remote.owner_user_id != Some(user_id) {
+                    return None;
+                }
+                if let Some(expected_hash) = remote.owner_session_hash {
+                    let actual_sid = session_id.map(str::trim).filter(|s| !s.is_empty())?;
+                    let actual_hash = hash_preview_session_id(actual_sid);
+                    if !bool::from(actual_hash.ct_eq(&expected_hash)) {
+                        return None;
+                    }
+                }
+                self.insert(remote.clone());
+                Some(remote)
+            }
+            Ok(None) => {
+                let _ = self.remove_owned(token_id, user_id, session_id, now);
+                None
+            }
+            Err(err) => {
+                // Fail closed when shared cache is unavailable so revoked sessions can never be
+                // authorized or resurrected via stale local RAM.
+                tracing::warn!(
+                    target: "stoke::cp::preview",
+                    error = %err,
+                    "failed authorizing preview overlay from shared cache; failing closed"
+                );
+                None
+            }
+        }
+    }
+
+    /// Updates a CP preview session in memory (verifying live existence in shared cache first so
+    /// concurrent revocations on sibling replicas are never resurrected) and mirrors the updated
+    /// overlay back to shared cache.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn update_cp_session_shared(
+        &self,
+        token_id: &str,
+        user_id: i64,
+        session_id: Option<&str>,
+        entry: Option<Arc<Entry>>,
+        uri: Option<String>,
+        ttl: chrono::Duration,
+        now: DateTime<Utc>,
+    ) -> Option<PreviewOverlay> {
+        if crate::services::preview_store::is_shared_cache_store() {
+            let _ = self
+                .authorize_owner_shared(token_id, user_id, session_id, now)
+                .await?;
+        } else if self.authorize_owner(token_id, user_id, session_id, now).is_none() {
+            return None;
+        }
+        let updated =
+            self.update_cp_session(token_id, user_id, session_id, entry, uri, ttl, now)?;
+        self.mirror_to_shared_cache(&updated).await;
+        Some(updated)
+    }
+
+    /// Removes an owned preview overlay from both local memory and shared cache (verifying
+    /// ownership fail-closed BEFORE forgetting shared cache, and propagating shared-cache forget
+    /// errors so callers never report false revocation success).
+    pub async fn remove_owned_shared(
+        &self,
+        token_id: &str,
+        user_id: i64,
+        session_id: Option<&str>,
+        now: DateTime<Utc>,
+    ) -> Result<bool, laravel::Error> {
+        if !is_valid_preview_channel_token(token_id) {
+            return Ok(false);
+        }
+        let removed_local = self.remove_owned(token_id, user_id, session_id, now);
+        if !crate::services::preview_store::is_shared_cache_store() {
+            return Ok(removed_local);
+        }
+        let key = format!("stoke:preview_overlay:{token_id}");
+        if removed_local {
+            laravel::cache::forget(&key).await?;
+            return Ok(true);
+        }
+        let owned_remotely = laravel::cache::get::<CachedPreviewOverlay>(&key)
+            .await?
+            .map(CachedPreviewOverlay::into_overlay)
+            .is_some_and(|remote| {
+                if remote.expires_at <= now || remote.owner_user_id != Some(user_id) {
+                    return false;
+                }
+                if let Some(expected_hash) = remote.owner_session_hash {
+                    let Some(actual_sid) = session_id.map(str::trim).filter(|s| !s.is_empty())
+                    else {
+                        return false;
+                    };
+                    let actual_hash = hash_preview_session_id(actual_sid);
+                    if !bool::from(actual_hash.ct_eq(&expected_hash)) {
+                        return false;
+                    }
+                }
+                true
+            });
+        if owned_remotely {
+            let _ = self.remove(token_id);
+            laravel::cache::forget(&key).await?;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
     /// Removes a CP preview session only if owned by `(user_id, session_id)`.
     pub fn remove_owned(
         &self,
@@ -303,6 +489,271 @@ impl PreviewOverlayStore {
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         guard.clear();
+    }
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(tag = "t", content = "v", rename_all = "snake_case")]
+enum CachedFieldValue {
+    Null,
+    Bool(bool),
+    Integer(i64),
+    Float(f64),
+    Date(chrono::NaiveDate),
+    DateTime(DateTime<Utc>),
+    String(String),
+    Aesop(Vec<CachedAesopNode>),
+    Replicator(Vec<CachedReplicatorBlock>),
+    List(Vec<CachedFieldValue>),
+    Map(indexmap::IndexMap<String, CachedFieldValue>),
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+enum CachedAesopNode {
+    Prose {
+        node: serde_json::Value,
+    },
+    Set {
+        id: String,
+        #[serde(rename = "type")]
+        block_type: String,
+        enabled: bool,
+        values: indexmap::IndexMap<String, CachedFieldValue>,
+    },
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+struct CachedReplicatorBlock {
+    id: String,
+    #[serde(rename = "type")]
+    block_type: String,
+    enabled: bool,
+    values: indexmap::IndexMap<String, CachedFieldValue>,
+}
+
+impl CachedFieldValue {
+    fn from_value(value: &stoke_core::schema::FieldValue) -> Self {
+        use stoke_core::schema::{AesopNode, FieldValue};
+        match value {
+            FieldValue::Null => Self::Null,
+            FieldValue::Bool(b) => Self::Bool(*b),
+            FieldValue::Integer(i) => Self::Integer(*i),
+            FieldValue::Float(f) => Self::Float(*f),
+            FieldValue::Date(d) => Self::Date(*d),
+            FieldValue::DateTime(dt) => Self::DateTime(*dt),
+            FieldValue::String(s) => Self::String(s.clone()),
+            FieldValue::Aesop(nodes) => Self::Aesop(
+                nodes
+                    .iter()
+                    .map(|n| match n {
+                        AesopNode::Prose { node } => CachedAesopNode::Prose { node: node.clone() },
+                        AesopNode::Set {
+                            id,
+                            block_type,
+                            enabled,
+                            values,
+                        } => CachedAesopNode::Set {
+                            id: id.clone(),
+                            block_type: block_type.clone(),
+                            enabled: *enabled,
+                            values: values
+                                .iter()
+                                .map(|(k, v)| (k.clone(), Self::from_value(v)))
+                                .collect(),
+                        },
+                    })
+                    .collect(),
+            ),
+            FieldValue::Replicator(blocks) => Self::Replicator(
+                blocks
+                    .iter()
+                    .map(|b| CachedReplicatorBlock {
+                        id: b.id.clone(),
+                        block_type: b.block_type.clone(),
+                        enabled: b.enabled,
+                        values: b
+                            .values
+                            .iter()
+                            .map(|(k, v)| (k.clone(), Self::from_value(v)))
+                            .collect(),
+                    })
+                    .collect(),
+            ),
+            FieldValue::List(items) => Self::List(items.iter().map(Self::from_value).collect()),
+            FieldValue::Map(map) => Self::Map(
+                map.iter()
+                    .map(|(k, v)| (k.clone(), Self::from_value(v)))
+                    .collect(),
+            ),
+        }
+    }
+
+    fn into_value(self) -> stoke_core::schema::FieldValue {
+        use stoke_core::schema::{AesopNode, FieldValue, ReplicatorBlock};
+        match self {
+            Self::Null => FieldValue::Null,
+            Self::Bool(b) => FieldValue::Bool(b),
+            Self::Integer(i) => FieldValue::Integer(i),
+            Self::Float(f) => FieldValue::Float(f),
+            Self::Date(d) => FieldValue::Date(d),
+            Self::DateTime(dt) => FieldValue::DateTime(dt),
+            Self::String(s) => FieldValue::String(s),
+            Self::Aesop(nodes) => FieldValue::Aesop(
+                nodes
+                    .into_iter()
+                    .map(|n| match n {
+                        CachedAesopNode::Prose { node } => AesopNode::Prose { node },
+                        CachedAesopNode::Set {
+                            id,
+                            block_type,
+                            enabled,
+                            values,
+                        } => AesopNode::Set {
+                            id,
+                            block_type,
+                            enabled,
+                            values: values
+                                .into_iter()
+                                .map(|(k, v)| (k, v.into_value()))
+                                .collect(),
+                        },
+                    })
+                    .collect(),
+            ),
+            Self::Replicator(blocks) => FieldValue::Replicator(
+                blocks
+                    .into_iter()
+                    .map(|b| ReplicatorBlock {
+                        id: b.id,
+                        block_type: b.block_type,
+                        enabled: b.enabled,
+                        values: b
+                            .values
+                            .into_iter()
+                            .map(|(k, v)| (k, v.into_value()))
+                            .collect(),
+                    })
+                    .collect(),
+            ),
+            Self::List(items) => {
+                FieldValue::List(items.into_iter().map(Self::into_value).collect())
+            }
+            Self::Map(map) => FieldValue::Map(
+                map.into_iter()
+                    .map(|(k, v)| (k, v.into_value()))
+                    .collect(),
+            ),
+        }
+    }
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+struct CachedEntry {
+    id: String,
+    collection: String,
+    blueprint: String,
+    site: String,
+    origin_id: Option<String>,
+    slug: String,
+    uri: Option<String>,
+    status: stoke_core::schema::EntryStatus,
+    published_at: Option<DateTime<Utc>>,
+    updated_at: DateTime<Utc>,
+    updated_by: Option<String>,
+    data: indexmap::IndexMap<String, CachedFieldValue>,
+    body_markdown: Option<String>,
+    source_path: PathBuf,
+    content_hash: String,
+}
+
+impl CachedEntry {
+    fn from_entry(entry: &Entry) -> Self {
+        Self {
+            id: entry.id.clone(),
+            collection: entry.collection.clone(),
+            blueprint: entry.blueprint.clone(),
+            site: entry.site.clone(),
+            origin_id: entry.origin_id.clone(),
+            slug: entry.slug.clone(),
+            uri: entry.uri.clone(),
+            status: entry.status,
+            published_at: entry.published_at,
+            updated_at: entry.updated_at,
+            updated_by: entry.updated_by.clone(),
+            data: entry
+                .data
+                .iter()
+                .map(|(k, v)| (k.clone(), CachedFieldValue::from_value(v)))
+                .collect(),
+            body_markdown: entry.body_markdown.clone(),
+            source_path: entry.source_path.clone(),
+            content_hash: entry.content_hash.clone(),
+        }
+    }
+
+    fn into_entry(self) -> Entry {
+        Entry {
+            id: self.id,
+            collection: self.collection,
+            blueprint: self.blueprint,
+            site: self.site,
+            origin_id: self.origin_id,
+            slug: self.slug,
+            uri: self.uri,
+            status: self.status,
+            published_at: self.published_at,
+            updated_at: self.updated_at,
+            updated_by: self.updated_by,
+            data: self
+                .data
+                .into_iter()
+                .map(|(k, v)| (k, v.into_value()))
+                .collect(),
+            body_markdown: self.body_markdown,
+            source_path: self.source_path,
+            content_hash: self.content_hash,
+        }
+    }
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+struct CachedPreviewOverlay {
+    token_id: String,
+    owner_user_id: Option<i64>,
+    owner_session_hash: Option<[u8; 32]>,
+    collection: Option<String>,
+    site: Option<String>,
+    uri: Option<String>,
+    entry: Option<CachedEntry>,
+    expires_at: DateTime<Utc>,
+}
+
+impl CachedPreviewOverlay {
+    fn from_overlay(overlay: &PreviewOverlay) -> Self {
+        Self {
+            token_id: overlay.token_id.clone(),
+            owner_user_id: overlay.owner_user_id,
+            owner_session_hash: overlay.owner_session_hash,
+            collection: overlay.collection.clone(),
+            site: overlay.site.clone(),
+            uri: overlay.uri.clone(),
+            entry: overlay.entry.as_deref().map(CachedEntry::from_entry),
+            expires_at: overlay.expires_at,
+        }
+    }
+
+    fn into_overlay(self) -> PreviewOverlay {
+        PreviewOverlay {
+            token_id: self.token_id,
+            owner_user_id: self.owner_user_id,
+            owner_session_hash: self.owner_session_hash,
+            collection: self.collection,
+            site: self.site,
+            uri: self.uri,
+            entry: self.entry.map(|e| Arc::new(e.into_entry())),
+            expires_at: self.expires_at,
+        }
     }
 }
 
@@ -1607,10 +2058,25 @@ pub struct AppState {
     /// Optional fallback `laravel::context::Context` cell shared with [`LaravelStorageDisk`] so
     /// S3-backed media operations succeed inside spawned tasks (e.g. `rmcp::LocalSessionManager`).
     storage_fallback_context: Arc<OnceLock<laravel::context::Context>>,
+    /// Optional pinned `laravel::context::Context` cell for isolated CLI `--path <DIR>` commands
+    /// targeting a different workspace's remote buckets (overrides ambient `Context::current()`).
+    storage_pinned_context: Arc<OnceLock<laravel::context::Context>>,
     /// Lazily initialized, auto-synced SQLite FTS5 search index backing `/cp/api/search`.
     search_index: Arc<OnceCell<Arc<SqliteFts5Search>>>,
     /// Validated trusted proxy / forwarded-header settings resolved from `.env` + environment.
     trusted_proxies: Arc<TrustedProxySettings>,
+    /// Unified boot-time storage topology (`LaravelCloudDisk`, `S3Disk`, or `LocalFsDisk`).
+    pub storage_topology: Arc<ResolvedStorageTopology>,
+    /// Private & ephemeral visitor form-upload storage service (`T12.3`/`T12.4`).
+    pub form_uploads: Arc<FormUploadService>,
+    /// Pre-resolved `STOKE_GIT_WEBHOOK_SECRET` (avoiding blocking `.env` disk reads on HTTP requests).
+    git_webhook_secret: Arc<Option<String>>,
+    /// Async mutex serializing inbound GitHub content-sync webhooks & boot refreshes.
+    webhook_sync_lock: Arc<tokio::sync::Mutex<()>>,
+    /// Per-replica local-disk commit tip map (`(repo_lower, branch) -> tip_sha`) updated strictly
+    /// after THIS replica's disk + `ContentStore` sync completes (never stored in cluster-shared
+    /// cache so multi-replica pods and restarted containers cannot split-brain or skip commits).
+    webhook_last_synced_tips: Arc<RwLock<HashMap<(String, String), String>>>,
 }
 
 /// Lightweight on-disk metadata fingerprint used to cache BLAKE3 ETags for local media files
@@ -1685,6 +2151,10 @@ pub struct AppStateOptions {
     /// Validated `.env`-backed trusted proxy configuration (`STOKE_TRUSTED_PROXIES` /
     /// `STOKE_TRUSTED_FORWARDED_HEADERS`) shared with outer HTTP layers.
     pub trusted_proxies: TrustedProxySettings,
+    /// Optional resolved storage topology computed during `StokeCoreProvider::config`.
+    pub storage_topology: Option<ResolvedStorageTopology>,
+    /// Optional pre-resolved `STOKE_GIT_WEBHOOK_SECRET` from `.env` + process environment.
+    pub git_webhook_secret: Option<String>,
 }
 
 impl AppStateOptions {
@@ -1706,6 +2176,22 @@ impl AppStateOptions {
     #[must_use]
     pub fn with_trusted_proxies(mut self, settings: TrustedProxySettings) -> Self {
         self.trusted_proxies = settings;
+        self
+    }
+
+    /// Sets the unified boot-time storage topology (`LaravelCloudDisk` / `S3Disk` / `LocalFsDisk`).
+    #[must_use]
+    pub fn with_storage_topology(mut self, topology: ResolvedStorageTopology) -> Self {
+        self.storage_topology = Some(topology);
+        self
+    }
+
+    /// Sets the pre-resolved `STOKE_GIT_WEBHOOK_SECRET` shared secret (if configured).
+    #[must_use]
+    pub fn with_git_webhook_secret(mut self, secret: Option<String>) -> Self {
+        self.git_webhook_secret = secret
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty());
         self
     }
 }
@@ -1783,32 +2269,43 @@ impl AppState {
 
         let cache_dir = root_dir.join(&config.storage.image_cache_dir);
         let storage_fallback_context = Arc::new(OnceLock::new());
-        let active_disk_settings = config.storage.disks.get(&config.storage.default_disk);
-        let stoke_disk: Arc<dyn StokeDisk> =
-            if let Some(local_root_rel) = config.storage.active_local_asset_root() {
-                let asset_root = if Path::new(local_root_rel).is_absolute() {
-                    PathBuf::from(local_root_rel)
+        let storage_pinned_context = Arc::new(OnceLock::new());
+        let storage_topology = Arc::new(
+            options
+                .storage_topology
+                .unwrap_or_else(|| ResolvedStorageTopology::from_stoke_config_only(&config)),
+        );
+        let active_media_disk_name = storage_topology.media.disk_name().to_owned();
+        let stoke_disk: Arc<dyn StokeDisk> = match &storage_topology.media {
+            MediaStorageTarget::Local {
+                root_rel,
+                url_prefix,
+                ..
+            } => {
+                let asset_root = if Path::new(root_rel).is_absolute() {
+                    PathBuf::from(root_rel)
                 } else {
-                    root_dir.join(local_root_rel)
+                    root_dir.join(root_rel)
                 };
-                let url_prefix = active_disk_settings
-                    .and_then(|d| d.url.clone())
-                    .unwrap_or_else(|| "/assets".to_owned());
-                Arc::new(LocalFsDisk::new(&asset_root).with_url_prefix(url_prefix))
-            } else {
-                // Non-local disks (e.g. `driver: s3`) resolve lazily through Laravel's configured
-                // storage manager (`LaravelStorageDisk` -> `StokeDiskMediaAdapter`), with a fallback
-                // `Context` cell populated at boot for spawned MCP tasks.
-                Arc::new(LaravelStorageDisk::with_fallback_context(
-                    &config.storage.default_disk,
+                Arc::new(LocalFsDisk::new(&asset_root).with_url_prefix(url_prefix.clone()))
+            }
+            MediaStorageTarget::Remote { disk_name, .. } => {
+                // Non-local disks (`LaravelCloudDisk` or `S3Disk`) resolve lazily through
+                // Laravel's configured storage manager (`LaravelStorageDisk` ->
+                // `StokeDiskMediaAdapter`), with fallback/pinned `Context` cells for spawned
+                // tasks and external CLI `--path` workspaces.
+                Arc::new(LaravelStorageDisk::with_contexts(
+                    disk_name.clone(),
                     Arc::clone(&storage_fallback_context),
+                    Arc::clone(&storage_pinned_context),
                 ))
-            };
+            }
+        };
 
         let disk = into_media_disk(stoke_disk);
         let media_service = Arc::new(
             MediaService::new(
-                config.storage.default_disk.clone(),
+                active_media_disk_name,
                 Arc::clone(&disk),
                 config.media.clone(),
             )
@@ -1819,35 +2316,19 @@ impl AppState {
             cache_dir,
             config.media.clone(),
         ));
-        let is_public_disk = config
-            .storage
-            .disks
-            .get(&config.storage.default_disk)
-            .is_none_or(|d| d.visibility.eq_ignore_ascii_case("public"));
         let media_transform_state = MediaTransformState::with_public_visibility(
             Arc::clone(&image_transformer),
             signing_key.as_ref(),
-            is_public_disk,
+            storage_topology.media_is_public,
         );
 
-        let raw_url_prefix = config
-            .storage
-            .active_local_public_url_prefix()
-            .or_else(|| {
-                config
-                    .storage
-                    .disks
-                    .get(&config.storage.default_disk)
-                    .and_then(|d| d.url.clone())
-            })
-            .unwrap_or_else(|| "/assets".to_owned());
         let media_resolver = Arc::new(
             SignedMediaUrlResolver::with_disk(
                 disk,
                 Arc::new(config.media.clone()),
                 Arc::clone(&signing_key),
             )
-            .with_raw_url_prefix(raw_url_prefix),
+            .with_raw_url_prefix(storage_topology.raw_url_prefix.clone()),
         );
         let template_config = TemplateEngineConfig::default()
             .with_media_resolver(Arc::clone(&media_resolver) as Arc<dyn MediaUrlResolver>)
@@ -1869,7 +2350,12 @@ impl AppState {
         let sitemap_cache = Arc::new(RwLock::new(HashMap::new()));
         let rss_cache = Arc::new(RwLock::new(HashMap::new()));
         let html_cache = Arc::new(StaticHtmlCache::from_config(&config.cache));
-        let git_service = build_git_service(&root_dir, &config.storage, &content_store);
+        let git_service = build_git_service(
+            &root_dir,
+            &config.storage,
+            storage_topology.media_is_remote,
+            &content_store,
+        );
         let git_summary_cache = Arc::new(RwLock::new(None));
         let git_summary_epoch = Arc::new(AtomicU64::new(0));
         let git_summary_refresh_lock = Arc::new(tokio::sync::Mutex::new(()));
@@ -1879,6 +2365,15 @@ impl AppState {
         let asset_etag_cache = Arc::new(RwLock::new(HashMap::new()));
         let search_index = Arc::new(OnceCell::new());
         let trusted_proxies = Arc::new(options.trusted_proxies);
+        let form_uploads = Arc::new(FormUploadService::from_topology(
+            &root_dir,
+            &storage_topology,
+            Arc::clone(&storage_fallback_context),
+            Arc::clone(&storage_pinned_context),
+        ));
+        let git_webhook_secret = Arc::new(options.git_webhook_secret);
+        let webhook_sync_lock = Arc::new(tokio::sync::Mutex::new(()));
+        let webhook_last_synced_tips = Arc::new(RwLock::new(HashMap::new()));
 
         Ok(Self {
             root_dir: Arc::new(root_dir),
@@ -1905,9 +2400,55 @@ impl AppState {
             assets_count_epoch,
             asset_etag_cache,
             storage_fallback_context,
+            storage_pinned_context,
             search_index,
             trusted_proxies,
+            storage_topology,
+            form_uploads,
+            git_webhook_secret,
+            webhook_sync_lock,
+            webhook_last_synced_tips,
         })
+    }
+
+    /// Returns the pre-resolved `STOKE_GIT_WEBHOOK_SECRET` (if configured at boot).
+    #[must_use]
+    pub fn git_webhook_secret(&self) -> Option<&str> {
+        self.git_webhook_secret.as_deref()
+    }
+
+    /// Returns the async mutex serializing inbound GitHub content-sync webhooks & boot refreshes.
+    #[must_use]
+    pub fn webhook_sync_lock(&self) -> &Arc<tokio::sync::Mutex<()>> {
+        &self.webhook_sync_lock
+    }
+
+    /// Returns the last commit SHA synced onto THIS replica's local disk for `(repo, branch)`.
+    #[must_use]
+    pub fn last_synced_tip(&self, repo_key: &str, branch: &str) -> Option<String> {
+        let key = (
+            repo_key.trim().to_ascii_lowercase(),
+            branch.trim().to_owned(),
+        );
+        self.webhook_last_synced_tips
+            .read()
+            .ok()
+            .and_then(|map| map.get(&key).cloned())
+    }
+
+    /// Records the latest commit SHA synced onto THIS replica's local disk for `(repo, branch)`.
+    pub fn record_last_synced_tip(&self, repo_key: &str, branch: &str, tip_sha: &str) {
+        let trimmed_tip = tip_sha.trim();
+        if trimmed_tip.is_empty() {
+            return;
+        }
+        let key = (
+            repo_key.trim().to_ascii_lowercase(),
+            branch.trim().to_owned(),
+        );
+        if let Ok(mut map) = self.webhook_last_synced_tips.write() {
+            map.insert(key, trimmed_tip.to_owned());
+        }
     }
 
     /// Returns the validated trusted proxy & forwarded-header settings resolved at boot.
@@ -1916,23 +2457,36 @@ impl AppState {
         &self.trusted_proxies
     }
 
-    /// Returns `true` when the active default media disk uses a non-local storage driver (e.g. S3).
+    /// Returns `true` when the active default media disk uses a non-local storage driver
+    /// (Laravel Cloud Object Storage or S3).
     #[must_use]
     pub fn uses_remote_storage(&self) -> bool {
-        self.config
-            .storage
-            .disks
-            .get(&self.config.storage.default_disk)
-            .is_some_and(|disk| disk.driver != "local")
+        self.storage_topology.media_is_remote
+    }
+
+    /// Returns `true` when either media assets or private form uploads use remote object storage.
+    #[must_use]
+    pub fn uses_any_remote_storage(&self) -> bool {
+        self.storage_topology.media_is_remote || self.storage_topology.private_uploads_is_remote
     }
 
     /// Attaches a booted [`laravel::context::Context`] fallback for non-local storage adapters
-    /// (such as S3) invoked from spawned tasks that do not inherit task-local request context.
+    /// (such as Laravel Cloud R2 or S3) invoked from spawned tasks that do not inherit task-local
+    /// request context.
     ///
-    /// No-op on local disks so `AppState` never retains an unnecessary `Context` reference.
+    /// No-op on purely local workspaces so `AppState` never retains an unnecessary `Context` ref.
     pub fn attach_storage_context(&self, ctx: laravel::context::Context) {
-        if self.uses_remote_storage() {
+        if self.uses_any_remote_storage() {
             let _ = self.storage_fallback_context.set(ctx);
+        }
+    }
+
+    /// Pins an isolated [`laravel::context::Context`] for external CLI `--path <DIR>` commands so
+    /// remote storage operations ALWAYS resolve disks against the target workspace's `filesystems`
+    /// rather than host CWD's active `Context::current()`.
+    pub fn pin_storage_context(&self, ctx: laravel::context::Context) {
+        if self.uses_any_remote_storage() {
+            let _ = self.storage_pinned_context.set(ctx);
         }
     }
 
@@ -1962,7 +2516,12 @@ impl AppState {
     /// Overrides the [`ContentStore`] instance (useful in integration tests).
     #[must_use]
     pub fn with_content_store(mut self, content_store: Arc<ContentStore>) -> Self {
-        self.git_service = build_git_service(&self.root_dir, &self.config.storage, &content_store);
+        self.git_service = build_git_service(
+            &self.root_dir,
+            &self.config.storage,
+            self.storage_topology.media_is_remote,
+            &content_store,
+        );
         self.content_store = content_store;
         self.search_index = Arc::new(OnceCell::new());
         self
@@ -2104,6 +2663,8 @@ impl AppState {
                         !path.is_empty()
                             && !path.ends_with('/')
                             && !stoke_media::is_sidecar_path(path)
+                            && !stoke_media::is_reserved_private_path(path)
+                            && !path.split('/').any(|seg| seg.starts_with('.'))
                     })
                     .count();
                 self.set_assets_count_cache_if_epoch(count, epoch_before);
@@ -2153,7 +2714,16 @@ impl AppState {
         );
         let items = Arc::new(items_res?);
         let dirs_ok = dirs_res.is_ok();
-        let dirs = Arc::new(dirs_res.unwrap_or_default());
+        let filtered_dirs: Vec<String> = dirs_res
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|dir| {
+                !stoke_media::is_sidecar_path(dir)
+                    && !stoke_media::is_reserved_private_path(dir)
+                    && !dir.split('/').any(|seg| seg.starts_with('.'))
+            })
+            .collect();
+        let dirs = Arc::new(filtered_dirs);
 
         self.set_assets_count_cache_if_epoch(items.len(), current_epoch);
         if dirs_ok
@@ -2299,7 +2869,12 @@ impl AppState {
             return;
         }
 
-        let use_automation = git_cfg.queue.enabled || git_cfg.auto_push;
+        let resolved_transport =
+            crate::services::git_automation::resolve_effective_transport_for_state(self, &git_cfg)
+                .await;
+        let use_automation = git_cfg.queue.enabled
+            || git_cfg.auto_push
+            || resolved_transport == stoke_git::EffectiveGitTransport::GithubApi;
 
         if use_automation
             && laravel::context::Context::current().is_some()
@@ -2307,18 +2882,17 @@ impl AppState {
                 laravel::resolve::<crate::services::git_automation::GitAutomationService>().await
         {
             let actor_type = crate::services::git_automation::infer_actor_type(author);
-            match automation
-                .enqueue_auto_mutation(
-                    self,
-                    &git_cfg,
-                    paths,
-                    collection,
-                    action,
-                    slug,
-                    author,
-                    actor_type,
-                )
-                .await
+            match Box::pin(automation.enqueue_auto_mutation(
+                self,
+                &git_cfg,
+                paths,
+                collection,
+                action,
+                slug,
+                author,
+                actor_type,
+            ))
+            .await
             {
                 Ok(_) => {
                     self.invalidate_git_summary_cache();
@@ -2332,6 +2906,10 @@ impl AppState {
                     );
                 }
             }
+        }
+
+        if resolved_transport == stoke_git::EffectiveGitTransport::GithubApi {
+            return;
         }
 
         if self
@@ -2348,6 +2926,7 @@ impl AppState {
 fn build_git_service(
     root_dir: &Path,
     boot_storage: &stoke_core::config::StorageConfig,
+    media_is_remote: bool,
     content_store: &Arc<ContentStore>,
 ) -> Arc<GitService> {
     let git_root = root_dir.to_path_buf();
@@ -2356,6 +2935,9 @@ fn build_git_service(
     Arc::new(GitService::with_media_prefix_resolver(
         root_dir.to_path_buf(),
         Arc::new(move || {
+            if media_is_remote {
+                return None;
+            }
             // Keep `storage` anchored to boot-time `AppState::media_service` while honoring live
             // hot-reloads of `git.track_media` from `ContentStore`.
             let mut effective = (*store_for_git.config()).clone();

@@ -13,6 +13,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, OnceLock, PoisonError, RwLock};
+use std::time::{Duration as StdDuration, Instant};
 
 use chrono::{DateTime, Duration, Utc};
 use laravel::axum::body::{Body, Bytes, HttpBody as _, to_bytes};
@@ -23,6 +24,7 @@ use laravel::http::header::{
     X_CONTENT_TYPE_OPTIONS,
 };
 use laravel::http::{IntoResponse, Method, Middleware, Next, Request, Response, StatusCode};
+use laravel::time::ToSpan as _;
 use stoke_core::config::CacheConfig;
 use stoke_core::store::{ContentGraph, ContentStore, StoreEvent, normalize_uri};
 use stoke_templates::{RouteMatch, SiteRouter};
@@ -33,7 +35,14 @@ use crate::http::handlers::http_utils::{extract_host, if_none_match_matches};
 use crate::http::middleware::response_optimization::{
     accept_encoding_headers_allow_gzip, gzip_compress,
 };
+use crate::services::preview_store::is_shared_cache_store;
 use crate::state::AppState;
+
+/// Shared cache key holding the cross-replica static HTML cache invalidation epoch (`T12.12`).
+pub const DISTRIBUTED_HTML_CACHE_EPOCH_KEY: &str = "stoke:html_cache:epoch";
+
+/// Default local memoization window before polling [`DISTRIBUTED_HTML_CACHE_EPOCH_KEY`] again.
+const DEFAULT_EPOCH_POLL_INTERVAL: StdDuration = StdDuration::from_secs(2);
 
 /// Default maximum number of HTML responses retained in [`StaticHtmlCache`].
 pub const DEFAULT_MAX_CACHE_ENTRIES: usize = 4096;
@@ -171,6 +180,9 @@ struct CacheInner {
     total_bytes: usize,
     /// Highest graph generation that performed a global `clear()`.
     cleared_generation: u64,
+    /// Monotonic counter incremented on every global `clear()` (including distributed epoch
+    /// flushes) so mid-render misses cannot re-insert stale HTML after an epoch clear.
+    clear_seq: u64,
     /// Per-tag highest invalidated graph generation (prevents render-vs-invalidation TOCTOU races).
     tag_invalidated_generation: HashMap<String, u64>,
     next_seq: u64,
@@ -241,6 +253,36 @@ impl Drop for HtmlCacheInFlightGuard {
     }
 }
 
+#[derive(Debug, Clone)]
+struct DistributedEpochState {
+    last_seen_epoch: Option<String>,
+    last_checked: Option<Instant>,
+    poll_interval: StdDuration,
+    poll_in_flight: bool,
+}
+
+impl Default for DistributedEpochState {
+    fn default() -> Self {
+        Self {
+            last_seen_epoch: None,
+            last_checked: None,
+            poll_interval: DEFAULT_EPOCH_POLL_INTERVAL,
+            poll_in_flight: false,
+        }
+    }
+}
+
+struct EpochPollGuard {
+    state: Arc<StdMutex<DistributedEpochState>>,
+}
+
+impl Drop for EpochPollGuard {
+    fn drop(&mut self) {
+        let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        guard.poll_in_flight = false;
+    }
+}
+
 /// Thread-safe, bounded, tag-indexed in-memory cache for anonymous public HTML responses.
 #[derive(Debug, Clone)]
 pub struct StaticHtmlCache {
@@ -251,6 +293,7 @@ pub struct StaticHtmlCache {
     max_total_bytes: usize,
     inner: Arc<RwLock<CacheInner>>,
     in_flight: Arc<InFlightCacheMap>,
+    epoch_state: Arc<StdMutex<DistributedEpochState>>,
 }
 
 impl StaticHtmlCache {
@@ -266,7 +309,118 @@ impl StaticHtmlCache {
             max_total_bytes: DEFAULT_MAX_TOTAL_CACHE_BYTES,
             inner: Arc::new(RwLock::new(CacheInner::default())),
             in_flight: Arc::new(StdMutex::new(HashMap::new())),
+            epoch_state: Arc::new(StdMutex::new(DistributedEpochState::default())),
         }
+    }
+
+    /// Overrides the local memoization window before polling [`DISTRIBUTED_HTML_CACHE_EPOCH_KEY`]
+    /// (useful for deterministic cross-replica tests).
+    #[must_use]
+    pub fn with_distributed_epoch_poll_interval(self, poll_interval: StdDuration) -> Self {
+        if let Ok(mut guard) = self.epoch_state.lock() {
+            guard.poll_interval = poll_interval;
+        }
+        self
+    }
+
+    /// Publishes a fresh opaque invalidation token to [`DISTRIBUTED_HTML_CACHE_EPOCH_KEY`] in
+    /// shared `laravel::cache` (refreshing the 30-day TTL on every write) so sibling web replicas
+    /// flush stale local HTML cache entries without stalling after TTL expiry or Redis restarts (`T12.12`).
+    pub async fn bump_distributed_epoch(&self) {
+        if !is_shared_cache_store() {
+            return;
+        }
+        let next_token = ulid::Ulid::generate().to_string();
+        match laravel::cache::put(DISTRIBUTED_HTML_CACHE_EPOCH_KEY, &next_token, 30.days()).await {
+            Ok(()) => {
+                let mut guard = self
+                    .epoch_state
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                guard.last_seen_epoch = Some(next_token);
+                guard.last_checked = Some(Instant::now());
+            }
+            Err(err) => {
+                tracing::debug!(
+                    target: "stoke::html_cache",
+                    error = %err,
+                    "failed to bump distributed HTML cache invalidation epoch"
+                );
+            }
+        }
+    }
+
+    /// Checks [`DISTRIBUTED_HTML_CACHE_EPOCH_KEY`] (throttled locally by `poll_interval` and
+    /// guarded by a single-flight flag to prevent thundering herds) and clears this replica's
+    /// local HTML cache whenever another replica updated the epoch token or the key disappeared
+    /// after a cache flush / Redis restart. Returns `true` if a local flush occurred.
+    pub async fn sync_distributed_epoch(&self) -> bool {
+        if !is_shared_cache_store() {
+            return false;
+        }
+        {
+            let mut guard = self
+                .epoch_state
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if guard.poll_in_flight
+                || guard
+                    .last_checked
+                    .is_some_and(|checked| checked.elapsed() < guard.poll_interval)
+            {
+                return false;
+            }
+            guard.poll_in_flight = true;
+        }
+        let _poll_guard = EpochPollGuard {
+            state: Arc::clone(&self.epoch_state),
+        };
+
+        let remote_res = laravel::cache::get::<String>(DISTRIBUTED_HTML_CACHE_EPOCH_KEY).await;
+
+        let should_clear = {
+            let mut guard = self
+                .epoch_state
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            guard.last_checked = Some(Instant::now());
+            match remote_res {
+                Ok(Some(remote_token)) => {
+                    let changed = guard.last_seen_epoch.as_deref() != Some(remote_token.as_str());
+                    if changed {
+                        guard.last_seen_epoch = Some(remote_token);
+                    }
+                    changed
+                }
+                Ok(None) => {
+                    // Key vanished after TTL expiry, `cache:clear`, or Redis restart: flush once
+                    // if we had previously synced an epoch, and reset local marker cleanly.
+                    guard.last_seen_epoch.take().is_some()
+                }
+                Err(_) => false,
+            }
+        };
+
+        if should_clear {
+            let cleared = self.clear();
+            tracing::debug!(
+                target: "stoke::html_cache",
+                cleared,
+                "flushed local StaticHtmlCache after distributed invalidation epoch changed"
+            );
+            return true;
+        }
+
+        false
+    }
+
+    /// Returns the monotonic global clear sequence number for anti-TOCTOU insert validation.
+    #[must_use]
+    pub fn clear_seq(&self) -> u64 {
+        self.inner
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clear_seq
     }
 
     /// Creates a [`StaticHtmlCache`] configured from [`CacheConfig`].
@@ -366,7 +520,7 @@ impl StaticHtmlCache {
         uri: impl Into<String>,
         entry: CachedHtmlResponse,
     ) {
-        let _ = self.insert_internal(site.into(), uri.into(), entry, None);
+        let _ = self.insert_internal(site.into(), uri.into(), entry, None, None);
     }
 
     /// Inserts `entry` only if neither a global clear nor any of `entry.tags` has been
@@ -380,7 +534,7 @@ impl StaticHtmlCache {
         entry: CachedHtmlResponse,
         snapshot_generation: u64,
     ) -> bool {
-        self.insert_internal(site.into(), uri.into(), entry, Some(snapshot_generation))
+        self.insert_internal(site.into(), uri.into(), entry, Some(snapshot_generation), None)
             .is_some()
     }
 
@@ -390,6 +544,7 @@ impl StaticHtmlCache {
         uri: String,
         mut entry: CachedHtmlResponse,
         snapshot_generation: Option<u64>,
+        expected_clear_seq: Option<u64>,
     ) -> Option<Arc<CachedHtmlResponse>> {
         let now = Utc::now();
         let raw_bytes = entry.body.len();
@@ -403,6 +558,12 @@ impl StaticHtmlCache {
 
         let key = (site, normalize_uri(&uri));
         let mut guard = self.inner.write().unwrap_or_else(PoisonError::into_inner);
+
+        if let Some(seq) = expected_clear_seq
+            && guard.clear_seq != seq
+        {
+            return None;
+        }
 
         if let Some(gen_id) = snapshot_generation {
             if guard.cleared_generation > gen_id {
@@ -528,6 +689,7 @@ impl StaticHtmlCache {
 
     fn clear_at_generation(&self, generation: Option<u64>) -> usize {
         let mut guard = self.inner.write().unwrap_or_else(PoisonError::into_inner);
+        guard.clear_seq = guard.clear_seq.wrapping_add(1);
         if let Some(gen_id) = generation {
             guard.cleared_generation = guard.cleared_generation.max(gen_id);
         }
@@ -603,6 +765,25 @@ impl StaticHtmlCache {
     }
 }
 
+/// Spawns a coalescing background worker inside the booted Laravel `Context` that bumps
+/// [`DISTRIBUTED_HTML_CACHE_EPOCH_KEY`] whenever `rx` is signaled (`stoke serve`).
+///
+/// Handles mutations from BOTH active HTTP requests AND out-of-context tasks (Streamable HTTP
+/// `/mcp`, `ContentWatcher`, detached AI tasks) without calling `context::on_finish_for` on
+/// potentially `Unowned`/`Closed` finish slots.
+pub fn spawn_distributed_epoch_worker(
+    cache: Arc<StaticHtmlCache>,
+    mut rx: watch::Receiver<u64>,
+) -> tokio::task::JoinHandle<()> {
+    laravel::task::spawn(async move {
+        while rx.changed().await.is_ok() {
+            // Drain any bursts by taking the latest observed value before bumping once.
+            let _ = *rx.borrow_and_update();
+            cache.bump_distributed_epoch().await;
+        }
+    })
+}
+
 /// Spawns a background Tokio task subscribing to [`ContentStore::subscribe`] and invalidating
 /// `cache` in real time on every [`StoreEvent`].
 ///
@@ -611,6 +792,44 @@ pub fn spawn_store_invalidation_listener(
     cache: Arc<StaticHtmlCache>,
     store: &ContentStore,
 ) -> tokio::task::JoinHandle<()> {
+    spawn_store_invalidation_listener_with_epoch_tx(cache, store, None)
+}
+
+/// Same as [`spawn_store_invalidation_listener`], optionally forwarding distributed epoch bumps
+/// to a coalescing `watch::Sender<u64>` owned by [`spawn_distributed_epoch_worker`] (active during
+/// `stoke serve` so Streamable HTTP `/mcp` and `ContentWatcher` mutations also invalidate sibling
+/// replicas).
+///
+/// When `epoch_tx` is `None` (standalone CLI/tests), coalesces shared-cache bumps via one-shot
+/// `laravel::task::background` tasks (which allocate their own owned finish queue and never panic
+/// on `Unowned`/`Closed` contexts or create a `Context -> ContentStore` cycle).
+pub fn spawn_store_invalidation_listener_with_epoch_tx(
+    cache: Arc<StaticHtmlCache>,
+    store: &ContentStore,
+    epoch_tx: Option<watch::Sender<u64>>,
+) -> tokio::task::JoinHandle<()> {
+    let hook_cache = Arc::clone(&cache);
+    let bg_bump_pending = Arc::new(AtomicBool::new(false));
+    store.register_event_hook(Arc::new(move |_event, _graph| {
+        if let Some(ref tx) = epoch_tx {
+            tx.send_modify(|seq| *seq = seq.wrapping_add(1));
+        } else if is_shared_cache_store()
+            && bg_bump_pending
+                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+        {
+            let cache_for_bg = Arc::clone(&hook_cache);
+            let pending_flag = Arc::clone(&bg_bump_pending);
+            let _ = laravel::task::background(async move {
+                // Reset the coalescing flag BEFORE performing the async put so any mutation that
+                // lands while `bump_distributed_epoch` is in flight schedules a follow-up bump.
+                pending_flag.store(false, Ordering::Release);
+                cache_for_bg.bump_distributed_epoch().await;
+                Ok(())
+            });
+        }
+    }));
+
     let mut rx = store.subscribe();
     tokio::spawn(async move {
         loop {
@@ -931,6 +1150,8 @@ impl Middleware for StaticHtmlCacheMiddleware {
         }
 
         let now = Utc::now();
+        let _ = deps.cache.sync_distributed_epoch().await;
+        let start_clear_seq = deps.cache.clear_seq();
         let start_graph = deps.store.load();
         let (site, normalized_uri) = SiteRouter::resolve_site(&start_graph, &host, &path);
 
@@ -1079,6 +1300,7 @@ impl Middleware for StaticHtmlCacheMiddleware {
                 normalized_uri,
                 cached,
                 Some(start_graph.generation),
+                Some(start_clear_seq),
             );
         }
 

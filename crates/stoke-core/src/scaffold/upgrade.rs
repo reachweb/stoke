@@ -4,13 +4,14 @@
 //! `herd.yml`, `.env.example`) against the current version's canonical generators without ever
 //! touching `.env`, `config/stoke.yaml`, schemas, content, or templates.
 
+use std::fs;
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
 use crate::config::StokeConfig;
 use crate::fs::atomic_write_string;
-use crate::scaffold::templates::build_editable_scaffold_files;
+use crate::scaffold::templates::{INSTALL_STOKE_SH, build_editable_scaffold_files};
 use crate::scaffold::{
     ScaffoldError, ScaffoldFrontend, ScaffoldPreset, resolve_non_symlink_scaffold_path,
 };
@@ -92,6 +93,47 @@ impl EditableScaffoldReport {
     }
 }
 
+/// Returns `true` when `root` uses a Vite / Vite+ frontend toolchain (as opposed to a static-CSS
+/// `--frontend none` site that only carries a minimal `package.json` with `build:cloud`).
+#[must_use]
+pub fn workspace_has_vite_frontend(root: &Path) -> bool {
+    if root.join("vite.config.js").is_file()
+        || root.join("vite.config.ts").is_file()
+        || root.join("vite.config.mjs").is_file()
+        || root.join("vite.config.cjs").is_file()
+    {
+        return true;
+    }
+
+    let pkg_path = root.join("package.json");
+    let Ok(raw) = fs::read_to_string(&pkg_path) else {
+        return false;
+    };
+    let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&raw) else {
+        return false;
+    };
+
+    let has_frontend_script = parsed
+        .get("scripts")
+        .and_then(serde_json::Value::as_object)
+        .is_some_and(|scripts| scripts.contains_key("build") || scripts.contains_key("dev"));
+    if has_frontend_script {
+        return true;
+    }
+
+    for dep_section in ["dependencies", "devDependencies"] {
+        if parsed
+            .get(dep_section)
+            .and_then(serde_json::Value::as_object)
+            .is_some_and(|deps| deps.contains_key("vite") || deps.contains_key("vite-plus"))
+        {
+            return true;
+        }
+    }
+
+    false
+}
+
 /// Detects `(site_name, preset, frontend)` from an existing Stoke workspace layout and config.
 #[must_use]
 pub fn detect_workspace_profile(
@@ -117,11 +159,7 @@ pub fn detect_workspace_profile(
         ScaffoldPreset::Minimal
     };
 
-    let frontend = if root.join("package.json").is_file()
-        || root.join("vite.config.js").is_file()
-        || root.join("vite.config.ts").is_file()
-        || root.join("vite.config.mjs").is_file()
-    {
+    let frontend = if workspace_has_vite_frontend(root) {
         ScaffoldFrontend::Vite
     } else {
         ScaffoldFrontend::None
@@ -140,8 +178,14 @@ pub fn inspect_or_sync_editable_scaffold(
     dry_run: bool,
 ) -> Result<EditableScaffoldReport, ScaffoldError> {
     let (site_name, detected_preset, detected_frontend) = detect_workspace_profile(root, config);
-    let expected_files =
+    let mut expected_files =
         build_editable_scaffold_files(&site_name, detected_preset, detected_frontend);
+    if root.join("scripts/install-stoke.sh").is_file() {
+        expected_files.push(crate::scaffold::templates::ScaffoldFile {
+            rel_path: "scripts/install-stoke.sh".to_owned(),
+            content: INSTALL_STOKE_SH.to_owned(),
+        });
+    }
 
     let mut report = EditableScaffoldReport {
         site_name,
@@ -203,6 +247,14 @@ pub fn inspect_or_sync_editable_scaffold(
         let action = if sync_scaffold {
             if !dry_run {
                 atomic_write_string(path, &file.content)?;
+                #[cfg(unix)]
+                if file.rel_path.ends_with(".sh") {
+                    use std::os::unix::fs::PermissionsExt as _;
+                    let _ = std::fs::set_permissions(
+                        path,
+                        std::fs::Permissions::from_mode(0o755),
+                    );
+                }
             }
             report.updated.push(file.rel_path.clone());
             EditableFileAction::Updated

@@ -544,6 +544,12 @@ impl StaticImageRenderer for MediaImageRenderer {
         asset_path: &'a str,
     ) -> stoke_templates::static_export::BoxFuture<'a, Result<Option<Vec<u8>>, String>> {
         Box::pin(async move {
+            if stoke_media::is_sidecar_path(asset_path)
+                || stoke_media::is_reserved_private_path(asset_path)
+                || asset_path.split('/').any(|seg| seg.starts_with('.'))
+            {
+                return Ok(None);
+            }
             let max_bytes = self
                 .transformer
                 .config()
@@ -573,6 +579,7 @@ impl StaticImageRenderer for MediaImageRenderer {
                 .into_iter()
                 .filter(|path| {
                     !stoke_media::is_sidecar_path(path)
+                        && !stoke_media::is_reserved_private_path(path)
                         && !path.split('/').any(|seg| seg.starts_with('.'))
                 })
                 .collect())

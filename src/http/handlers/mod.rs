@@ -8,3 +8,4 @@ pub mod http_utils;
 pub mod media;
 pub mod public;
 pub mod seo;
+pub mod webhooks_inbound;

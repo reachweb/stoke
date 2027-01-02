@@ -1329,3 +1329,349 @@ async fn cp_git_retry_never_downgrades_pull_request_to_direct_push_and_keeps_con
 
     Ok(())
 }
+
+// =============================================================================
+// Wave 5 (T12.10) — CP GitHub API Transport Settings & Stateless `/cp/git` Mode
+// =============================================================================
+
+async fn spawn_mock_cp_github_server() -> (String, tokio::task::JoinHandle<()>) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let mut raw = Vec::new();
+                let mut buf = [0u8; 4096];
+                let header_end;
+                loop {
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    if n == 0 {
+                        return;
+                    }
+                    raw.extend_from_slice(&buf[..n]);
+                    if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                        header_end = pos + 4;
+                        break;
+                    }
+                }
+                let head = String::from_utf8_lossy(&raw[..header_end]).into_owned();
+                let mut cl = 0usize;
+                for line in head.lines() {
+                    if let Some((k, v)) = line.split_once(':')
+                        && k.trim().eq_ignore_ascii_case("content-length")
+                    {
+                        cl = v.trim().parse().unwrap_or(0);
+                    }
+                }
+                while raw.len() < header_end + cl {
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    raw.extend_from_slice(&buf[..n]);
+                }
+                let first = head.lines().next().unwrap_or("");
+                let mut parts = first.split_whitespace();
+                let method = parts.next().unwrap_or("");
+                let path = parts.next().unwrap_or("");
+
+                let (status, body) = match (method, path) {
+                    ("GET", "/repos/acme/fieldnotes") => (
+                        "200 OK",
+                        r#"{"full_name":"acme/fieldnotes","html_url":"https://github.com/acme/fieldnotes","default_branch":"main","private":true,"permissions":{"push":true,"pull":true,"admin":false}}"#,
+                    ),
+                    ("GET", "/repos/acme/fieldnotes/git/ref/heads/main") => (
+                        "200 OK",
+                        r#"{"ref":"refs/heads/main","object":{"sha":"tip_sha_1"}}"#,
+                    ),
+                    ("GET", p) if p.starts_with("/repos/acme/fieldnotes/commits?") => (
+                        "200 OK",
+                        r#"[{"sha":"tip_sha_1","commit":{"message":"content(articles): publish launch","author":{"name":"Elena Vance","email":"elena@fieldnotes.dev","date":"2026-12-28T10:00:00Z"}}}]"#,
+                    ),
+                    ("GET", "/repos/acme/fieldnotes/git/commits/tip_sha_1") => (
+                        "200 OK",
+                        r#"{"sha":"tip_sha_1","tree":{"sha":"tree_sha_1"},"parents":[],"message":"init"}"#,
+                    ),
+                    ("GET", "/repos/acme/fieldnotes/git/trees/tree_sha_1?recursive=1") => (
+                        "200 OK",
+                        r#"{"sha":"tree_sha_1","truncated":false,"tree":[]}"#,
+                    ),
+                    ("POST", "/repos/acme/fieldnotes/git/blobs") => {
+                        ("201 Created", r#"{"sha":"blob_sha_2"}"#)
+                    }
+                    ("POST", "/repos/acme/fieldnotes/git/trees") => {
+                        ("201 Created", r#"{"sha":"tree_sha_2"}"#)
+                    }
+                    ("POST", "/repos/acme/fieldnotes/git/commits") => {
+                        ("201 Created", r#"{"sha":"commit_sha_2"}"#)
+                    }
+                    ("PATCH", "/repos/acme/fieldnotes/git/refs/heads/main") => (
+                        "200 OK",
+                        r#"{"ref":"refs/heads/main","object":{"sha":"commit_sha_2"}}"#,
+                    ),
+                    _ => ("404 Not Found", r#"{"message":"not found"}"#),
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+    (format!("http://127.0.0.1:{}", addr.port()), server)
+}
+
+#[laravel::test]
+async fn cp_git_settings_and_index_support_github_api_transport_without_dot_git()
+-> laravel::Result<()> {
+    let (mock_url, server) = spawn_mock_cp_github_server().await;
+
+    // Workspace with NO `.git` directory at all!
+    let ws = TempDir::new().expect("gitless cp workspace");
+    assert!(!ws.path().join(".git").exists());
+    write_file(
+        ws.path(),
+        "config/stoke.yaml",
+        r#"
+brand:
+  name: Fieldnotes Cloud
+  cp_prefix: /cp
+sites:
+  - handle: default
+    name: Fieldnotes Cloud
+    locale: en
+    url_prefix: /
+    url: "http://localhost:8000"
+    default: true
+git:
+  enabled: true
+  transport: auto
+  branch: main
+  auto_commit: true
+  auto_push: false
+  auth:
+    method: pat
+"#,
+    );
+    write_file(
+        ws.path(),
+        "blueprints/collections/articles/article.yaml",
+        "handle: article\nnamespace: collections/articles\ntitle: Article\nsections:\n  main:\n    display: Content\n    placement: main\n    fields:\n      - handle: title\n        display: Title\n        type: text\n        required: true\n",
+    );
+    write_file(
+        ws.path(),
+        "content/collections/articles/collection.yaml",
+        "title: Articles\nroute: /articles/{slug}\ntemplate: articles/show.html\ndefault_blueprint: collections/articles/article\n",
+    );
+
+    let automation = GitAutomationService::new();
+    automation.set_overrides(GitAutomationOverrides {
+        allow_local_remotes_for_tests: false,
+        github_client_override: Some(
+            stoke_git::GitHubClient::for_loopback_test(&mock_url).expect("loopback client"),
+        ),
+        secrets_override: Some(GitAuthSecrets::default().with_token(TEST_SECRET_TOKEN)),
+    });
+
+    let app = app::app::configure_with_root(ws.path())
+        .for_testing(env!("CARGO_MANIFEST_DIR"))
+        .with_envs([
+            ("APP_ENV", "testing"),
+            (
+                "APP_KEY",
+                "base64:dGVzdC1zdG9rZS1naXQtYXV0b21hdGlvbi1rZXktMzI=",
+            ),
+            ("APP_URL", "http://localhost:8000"),
+            ("DB_CONNECTION", "sqlite"),
+            ("DATABASE_URL", "sqlite::memory:"),
+            ("QUEUE_CONNECTION", "sync"),
+            ("CACHE_STORE", "database"),
+        ])
+        .with_services(move |services| {
+            services.instance(automation);
+        })
+        .refresh_database()
+        .create();
+
+    let admin = app.scope(async || create_super_admin().await).await?;
+
+    // 1. Fail-closed validation: `github_api` without `repository` or with `ssh_deploy_key` returns 422.
+    let bad_ssh = app
+        .put("/cp/settings/git")
+        .acting_as(&admin)
+        .header("Accept", "application/json")
+        .json(json!({
+            "transport": "github_api",
+            "repository": "acme/fieldnotes",
+            "authMethod": "ssh_deploy_key",
+        }))
+        .await;
+    assert_eq!(bad_ssh.status(), 422);
+
+    let bad_repo = app
+        .put("/cp/settings/git")
+        .acting_as(&admin)
+        .header("Accept", "application/json")
+        .json(json!({
+            "transport": "github_api",
+            "repository": "https://evil.test/foo/bar",
+        }))
+        .await;
+    assert_eq!(bad_repo.status(), 422);
+
+    // 2. Save valid `transport: github_api` + `repository: acme/fieldnotes`.
+    let save_resp = app
+        .put("/cp/settings/git")
+        .acting_as(&admin)
+        .header("Accept", "application/json")
+        .json(json!({
+            "transport": "github_api",
+            "repository": "acme/fieldnotes",
+        }))
+        .await;
+    save_resp.assert_ok();
+    let save_json: Value = save_resp.json();
+    assert_eq!(save_json["gitSettings"]["transport"], "github_api");
+    assert_eq!(save_json["gitSettings"]["resolvedTransport"], "github_api");
+    assert_eq!(save_json["gitSettings"]["repository"], "acme/fieldnotes");
+    assert_eq!(save_json["gitSettings"]["authReady"], true);
+
+    // 3. `POST /cp/git/test-connection` succeeds via GitHub API with zero `.git` directory.
+    let test_resp = app
+        .post("/cp/git/test-connection")
+        .acting_as(&admin)
+        .header("Accept", "application/json")
+        .await;
+    test_resp.assert_ok();
+    let test_json: Value = test_resp.json();
+    assert_eq!(test_json["ok"], true);
+    assert_eq!(test_json["result"]["remote"], "acme/fieldnotes");
+
+    // 4. Queue a durable flat-file edit -> `GET /cp/git` exposes it in `changes` + remote `commits`.
+    app.scope(async || {
+        let state = laravel::resolve::<app::state::AppState>().await?;
+        write_file(
+            ws.path(),
+            "content/collections/articles/cloud-post.md",
+            "---\nid: 01JCPAPI000000000000000001\nblueprint: article\ntitle: Cloud Post\nslug: cloud-post\nstatus: published\n---\nCloud body.\n",
+        );
+        state
+            .auto_commit_if_enabled(
+                &["content/collections/articles/cloud-post.md".to_owned()],
+                "articles",
+                "create",
+                "cloud-post",
+                &stoke_git::GitAuthor::new("Samira Malik", "samira@fieldnotes.dev"),
+            )
+            .await;
+        Ok::<_, laravel::Error>(())
+    })
+    .await?;
+
+    let index_resp = app
+        .get("/cp/git")
+        .acting_as(&admin)
+        .header("Accept", "application/json")
+        .await;
+    index_resp.assert_ok();
+    let index_json: Value = index_resp.json();
+    assert_eq!(index_json["summary"]["isRepo"], false);
+    assert_eq!(index_json["summary"]["resolvedTransport"], "github_api");
+    assert_eq!(index_json["summary"]["repository"], "acme/fieldnotes");
+    assert!(
+        index_json["changes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|c| c["path"] == "content/collections/articles/cloud-post.md")
+    );
+    assert_eq!(
+        index_json["commits"][0]["summary"],
+        "content(articles): publish launch"
+    );
+
+    // 5. `git.push` WITHOUT `git.commit` MUST be rejected with 403 on `/cp/git/push`,
+    //    `/cp/git/conflict/push-branch`, AND `/cp/git/sync/{run_id}/retry` in `github_api` mode!
+    let push_only_user = app
+        .scope(|| {
+            create_user_with_permissions(
+                "Push Only",
+                "pushonly@fieldnotes.dev",
+                "git_push_only",
+                &["git.view", "git.push"],
+            )
+        })
+        .await?;
+    let failed_run_id = "01JFAILEDAPIRUN00000000001";
+    app.scope(async || {
+        let now_ts = laravel::time::Timestamp::now();
+        let _ = create!(app::models::GitSyncRun {
+            run_id: failed_run_id.to_owned(),
+            job_id: None,
+            trigger: "manual".to_owned(),
+            mode: "push_only".to_owned(),
+            status: "failed".to_owned(),
+            remote: "acme/fieldnotes".to_owned(),
+            branch: "main".to_owned(),
+            target_branch: None,
+            commit_hash: None,
+            commits_pushed: 0,
+            pr_url: None,
+            pr_number: None,
+            conflicted_files: None,
+            triggered_by_user_id: None,
+            attempts: 1,
+            duration_ms: Some(10),
+            error_code: Some("network".to_owned()),
+            error_message: Some("transient".to_owned()),
+            dispatched_at: now_ts,
+            completed_at: Some(now_ts),
+        })
+        .await?;
+        Ok::<_, laravel::Error>(())
+    })
+    .await?;
+
+    for (path, body) in [
+        ("/cp/git/push", json!({ "mode": "push_only" })),
+        ("/cp/git/conflict/push-branch", json!({})),
+        (
+            &format!("/cp/git/sync/{failed_run_id}/retry"),
+            json!({}),
+        ),
+    ] {
+        let denied = app
+            .post(path)
+            .acting_as(&push_only_user)
+            .header("Accept", "application/json")
+            .json(body)
+            .await;
+        assert_eq!(
+            denied.status(),
+            403,
+            "git.push without git.commit must receive 403 on {path} in github_api mode"
+        );
+    }
+
+    // 6. `POST /cp/git/push` syncs pending SQL mutations to GitHub API without `NotARepository`!
+    let push_resp = app
+        .post("/cp/git/push")
+        .acting_as(&admin)
+        .header("Accept", "application/json")
+        .json(json!({ "mode": "push_only" }))
+        .await;
+    push_resp.assert_ok();
+    let push_json: Value = push_resp.json();
+    assert_eq!(push_json["ok"], true);
+    assert_eq!(push_json["status"], "pushed");
+
+    server.abort();
+    Ok(())
+}

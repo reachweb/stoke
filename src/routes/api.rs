@@ -1,11 +1,11 @@
 use laravel::container::Inject;
-use laravel::http::middleware::LimitUploads;
+use laravel::http::middleware::{LimitBody, LimitUploads, Timeout};
 use laravel::http::{Json, Method, Request, Response};
 use laravel::prelude::*;
 use stoke_core::config::DEFAULT_MAX_UPLOAD_BYTES;
 
 use crate::http::errors::JsonErrorEnvelope;
-use crate::http::handlers::{content_api, forms};
+use crate::http::handlers::{content_api, forms, webhooks_inbound};
 use crate::http::middleware::mcp_auth::McpBearerAuth;
 use crate::routes::web::effective_upload_limit_bytes;
 use crate::services::mcp_sinks::McpHttpRuntime;
@@ -49,6 +49,15 @@ pub fn routes_with_upload_limit(route: &mut Router, max_upload_bytes: u64) {
         .post("/v1/forms/{handle}", forms::submit_api)
         .precognitive()
         .middleware(upload_limit);
+
+    route
+        .post(
+            "/v1/webhooks/github-content-sync",
+            webhooks_inbound::github_content_sync,
+        )
+        .middleware(LimitBody::bytes(1024 * 1024))
+        .middleware(LimitUploads::bytes(1024 * 1024))
+        .middleware(Timeout::after(2.minutes()));
 }
 
 /// Mount the authenticated Streamable HTTP MCP endpoint at `http_path` (default `"/mcp"`)

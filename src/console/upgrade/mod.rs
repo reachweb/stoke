@@ -42,7 +42,7 @@ use crate::console::upgrade::migrations::{
 };
 use crate::console::validate::{ValidateCommandReport, run_workspace_validation};
 use crate::console::workspace_db::parse_dotenv_file;
-use crate::console::{load_cli_workspace_state, normalized_lock_id};
+use crate::console::{load_cli_workspace_state_async, normalized_lock_id};
 
 mod generated {
     include!(concat!(env!("OUT_DIR"), "/upgrade_metadata.rs"));
@@ -1035,7 +1035,7 @@ async fn run_search_upgrade(
         });
     }
 
-    let state = load_cli_workspace_state(target_root)?;
+    let state = load_cli_workspace_state_async(target_root).await?;
     state
         .content_store
         .reload_full()

@@ -1,32 +1,42 @@
-//! Private & ephemeral visitor file upload storage for Stoke Forms (`T11.2`, `R11.1 §5.3`).
+//! Private & ephemeral visitor file upload storage for Stoke Forms (`T11.2`, `R11.1 §5.3`, `T12.3`).
 //!
 //! ## Security Invariants
-//! - All visitor uploads are stored strictly under `<workspace>/storage/app/private/form-uploads/`
-//!   with owner-only `0o600` permissions on Unix (never under `public/`, never inside the CMS
-//!   media library, and unconditionally excluded by `stoke-git`).
+//! - All visitor uploads are stored strictly on a private [`StokeDisk`] backend:
+//!   - Local workspaces: `<workspace>/storage/app/private/form-uploads/` via [`LocalFsDisk`] with
+//!     owner-only `0o600` permissions on Unix (never under `public/`, never inside the CMS media
+//!     library, and unconditionally excluded by `stoke-git`).
+//!   - Laravel Cloud / S3: an explicitly private Object Storage bucket (`public_url == None` /
+//!     `visibility: private`) via [`LaravelStorageDisk`] under `_private/form-uploads/`.
+//!   - Ephemeral Laravel Cloud without a private bucket: fails closed with
+//!     [`FormUploadError::PrivateStorageUnavailable`] instead of writing PII to a public bucket or
+//!     ephemeral pod disk.
 //! - File types are verified by magic-byte content sniffing + strict MIME-to-extension checks
 //!   (including ZIP Central Directory structure inspection for OOXML `.docx`/`.xlsx`/`.pptx`).
 //! - Executables (`MZ`, `\x7fELF`, Mach-O, `#!`), active HTML/SVG/XML/PHP/script documents (across
 //!   the full UTF-8 buffer, never just a prefix), and dangerous extensions (`.html`, `.svg`, `.js`,
 //!   `.bat`, `.ps1`, `.exe`, etc.) are unconditionally rejected.
-//! - On-disk storage extensions are derived solely from the sniffed MIME type, never from untrusted
-//!   client filenames.
-//! - Blocking filesystem operations execute on Tokio's blocking pool (`spawn_blocking`).
+//! - On-disk/object storage extensions are derived solely from the sniffed MIME type, never from
+//!   untrusted client filenames.
 
-use std::fs::{self, File};
-use std::io::Read as _;
+use std::fmt;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, OnceLock};
 
 use chrono::{Duration, Utc};
+use laravel::context::Context;
 use laravel::db;
 use laravel::model::{create, update};
+use laravel::storage::{InvalidPath, TooLarge};
 use sha2::{Digest as _, Sha256};
-use stoke_core::fs::{SafePath, atomic_write_bytes_private};
+use stoke_core::fs::SafePath;
 use stoke_core::models::validate_form_handle;
 use stoke_core::schema::FieldDefinition;
+use stoke_media::MediaError;
 use thiserror::Error;
 use ulid::Ulid;
 
+use crate::compat::cloud::{PrivateUploadsTarget, ResolvedStorageTopology};
+use crate::compat::storage::{LaravelStorageDisk, LocalFsDisk, StokeDisk};
 use crate::compat::workflow::chrono_to_jiff;
 use crate::models::{FormDelivery, FormSubmissionFile};
 
@@ -102,7 +112,11 @@ pub enum FormUploadError {
     #[error("unsafe upload path: {0}")]
     UnsafePath(String),
 
-    /// Underlying filesystem I/O failure.
+    /// Private upload storage is not configured on ephemeral cloud infrastructure (fail-closed).
+    #[error("private form upload storage unavailable: {0}")]
+    PrivateStorageUnavailable(String),
+
+    /// Underlying filesystem / object-storage I/O failure.
     #[error("upload storage I/O error: {0}")]
     Io(#[from] std::io::Error),
 
@@ -483,46 +497,253 @@ fn parse_field_max_upload_bytes(field: &FieldDefinition) -> u64 {
     bytes.clamp(1, HARD_MAX_FORM_UPLOAD_BYTES)
 }
 
-fn ensure_private_root_sync(workspace_root: &Path) -> Result<SafePath, FormUploadError> {
-    let root = SafePath::resolve(workspace_root, PRIVATE_FORM_UPLOADS_REL_ROOT)
-        .map_err(|e| FormUploadError::UnsafePath(e.to_string()))?;
-    fs::create_dir_all(root.as_path())?;
-    SafePath::resolve(workspace_root, PRIVATE_FORM_UPLOADS_REL_ROOT)
-        .map_err(|e| FormUploadError::UnsafePath(e.to_string()))
+/// Strict relative storage key validator shared across local and remote (`S3` / `LaravelCloudDisk`)
+/// form-upload backends. Rejects empty paths, leading/trailing slashes, `..`, `.`, backslashes,
+/// NUL/control chars, Windows drive prefixes, and reserved temp names.
+fn validate_stored_rel_path(rel: &str) -> Result<String, FormUploadError> {
+    if rel.is_empty()
+        || rel.starts_with('/')
+        || rel.ends_with('/')
+        || rel.contains('\\')
+        || rel.contains('\0')
+        || rel.chars().any(char::is_control)
+    {
+        return Err(FormUploadError::UnsafePath(format!(
+            "invalid relative upload path '{rel}'"
+        )));
+    }
+    let mut parts = Vec::new();
+    for segment in rel.split('/') {
+        if segment.is_empty()
+            || segment == "."
+            || segment == ".."
+            || segment.contains(':')
+            || segment.starts_with(".stoke-tmp-")
+        {
+            return Err(FormUploadError::UnsafePath(format!(
+                "unsafe path segment '{segment}' in '{rel}'"
+            )));
+        }
+        parts.push(segment);
+    }
+    Ok(parts.join("/"))
 }
 
-fn resolve_stored_file_sync(
-    workspace_root: &Path,
-    rel_inside_uploads: &str,
-) -> Result<SafePath, FormUploadError> {
-    let private_root = ensure_private_root_sync(workspace_root)?;
-    SafePath::resolve(private_root.as_path(), rel_inside_uploads)
-        .map_err(|e| FormUploadError::UnsafePath(e.to_string()))
+fn normalize_key_prefix(prefix: &str) -> String {
+    let trimmed = prefix.trim().trim_matches('/');
+    if trimmed.is_empty() {
+        String::new()
+    } else {
+        format!("{trimmed}/")
+    }
 }
 
-/// Private and ephemeral upload storage service anchored at a workspace root.
+fn map_disk_error(err: laravel::Error, file_name: &str, max_bytes: u64) -> FormUploadError {
+    if err.is::<TooLarge>() {
+        return FormUploadError::FileTooLarge {
+            name: file_name.to_owned(),
+            size: max_bytes.saturating_add(1),
+            max_bytes,
+        };
+    }
+    if err.is::<InvalidPath>() {
+        return FormUploadError::UnsafePath(err.to_string());
+    }
+    if let Some(media_err) = err.downcast_ref::<MediaError>() {
+        match media_err {
+            MediaError::InvalidPath(msg) => return FormUploadError::UnsafePath(msg.clone()),
+            MediaError::FileTooLarge { size, max_bytes } => {
+                return FormUploadError::FileTooLarge {
+                    name: file_name.to_owned(),
+                    size: *size,
+                    max_bytes: *max_bytes,
+                };
+            }
+            _ => {}
+        }
+    }
+    FormUploadError::Io(std::io::Error::other(err.to_string()))
+}
+
+/// Pluggable private storage backend backing [`FormUploadService`].
+#[derive(Clone)]
+pub enum FormUploadBackend {
+    /// Local (`LocalFsDisk` with `0o600` private permissions) or remote private
+    /// (`LaravelStorageDisk` backed by a private `LaravelCloudDisk` or private `S3Disk`).
+    Disk {
+        disk: Arc<dyn StokeDisk>,
+        /// Optional key prefix applied strictly inside the adapter (`""` for dedicated local root;
+        /// `"_private/form-uploads/"` for shared private object-storage buckets).
+        key_prefix: String,
+        is_remote: bool,
+    },
+    /// Fail-closed state on ephemeral Laravel Cloud when no private bucket is attached.
+    UnconfiguredPrivateCloud,
+}
+
+impl fmt::Debug for FormUploadBackend {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Disk {
+                key_prefix,
+                is_remote,
+                ..
+            } => f
+                .debug_struct("FormUploadBackend::Disk")
+                .field("key_prefix", key_prefix)
+                .field("is_remote", is_remote)
+                .finish_non_exhaustive(),
+            Self::UnconfiguredPrivateCloud => {
+                f.write_str("FormUploadBackend::UnconfiguredPrivateCloud")
+            }
+        }
+    }
+}
+
+/// Private and ephemeral upload storage service backed by [`StokeDisk`].
 #[derive(Debug, Clone)]
 pub struct FormUploadService {
-    workspace_root: PathBuf,
+    backend: FormUploadBackend,
 }
 
 impl FormUploadService {
-    /// Creates a [`FormUploadService`] rooted at `workspace_root`.
+    /// Creates a local [`FormUploadService`] rooted at `<workspace_root>/storage/app/private/form-uploads`
+    /// with owner-only `0o600` permissions (convenience constructor for tests and standalone CLI).
     #[must_use]
     pub fn new(workspace_root: impl Into<PathBuf>) -> Self {
+        let root = workspace_root.into().join(PRIVATE_FORM_UPLOADS_REL_ROOT);
+        let disk: Arc<dyn StokeDisk> = Arc::new(LocalFsDisk::new(root).with_private_permissions(true));
+        Self::from_backend(FormUploadBackend::Disk {
+            disk,
+            key_prefix: String::new(),
+            is_remote: false,
+        })
+    }
+
+    /// Creates a [`FormUploadService`] backed by an explicit [`FormUploadBackend`].
+    #[must_use]
+    pub fn from_backend(backend: FormUploadBackend) -> Self {
+        let normalized = match backend {
+            FormUploadBackend::Disk {
+                disk,
+                key_prefix,
+                is_remote,
+            } => FormUploadBackend::Disk {
+                disk,
+                key_prefix: normalize_key_prefix(&key_prefix),
+                is_remote,
+            },
+            FormUploadBackend::UnconfiguredPrivateCloud => {
+                FormUploadBackend::UnconfiguredPrivateCloud
+            }
+        };
         Self {
-            workspace_root: workspace_root.into(),
+            backend: normalized,
         }
     }
 
-    /// Resolves and ensures the private upload base directory exists inside the workspace.
-    pub fn ensure_private_root(&self) -> Result<SafePath, FormUploadError> {
-        ensure_private_root_sync(&self.workspace_root)
+    /// Builds a [`FormUploadService`] from the unified boot-time [`ResolvedStorageTopology`].
+    #[must_use]
+    pub fn from_topology(
+        root_dir: &Path,
+        topology: &ResolvedStorageTopology,
+        fallback_context: Arc<OnceLock<Context>>,
+        pinned_context: Arc<OnceLock<Context>>,
+    ) -> Self {
+        let backend = match &topology.private_uploads {
+            PrivateUploadsTarget::Local { root_rel } => {
+                let abs_root = if Path::new(root_rel).is_absolute() {
+                    PathBuf::from(root_rel)
+                } else {
+                    root_dir.join(root_rel)
+                };
+                FormUploadBackend::Disk {
+                    disk: Arc::new(LocalFsDisk::new(abs_root).with_private_permissions(true)),
+                    key_prefix: String::new(),
+                    is_remote: false,
+                }
+            }
+            PrivateUploadsTarget::Remote {
+                disk_name,
+                key_prefix,
+            } => FormUploadBackend::Disk {
+                disk: Arc::new(LaravelStorageDisk::with_contexts(
+                    disk_name.clone(),
+                    fallback_context,
+                    pinned_context,
+                )),
+                key_prefix: key_prefix.clone(),
+                is_remote: true,
+            },
+            PrivateUploadsTarget::UnavailableOnEphemeralCloud => {
+                FormUploadBackend::UnconfiguredPrivateCloud
+            }
+        };
+        Self::from_backend(backend)
     }
 
-    /// Resolves a stored file's path strictly confined inside `storage/app/private/form-uploads/`.
+    /// Returns `true` when private form uploads target a remote object store.
+    #[must_use]
+    pub const fn is_remote(&self) -> bool {
+        matches!(self.backend, FormUploadBackend::Disk { is_remote: true, .. })
+    }
+
+    /// Returns `true` when running on ephemeral cloud without an attached private bucket.
+    #[must_use]
+    pub const fn is_unconfigured_private_cloud(&self) -> bool {
+        matches!(self.backend, FormUploadBackend::UnconfiguredPrivateCloud)
+    }
+
+    /// Returns the underlying private [`StokeDisk`] handle (if configured) for staging large
+    /// ephemeral operational blobs (such as >512 KiB stateless Git API mutation payloads).
+    #[must_use]
+    pub fn raw_disk(&self) -> Option<Arc<dyn StokeDisk>> {
+        match &self.backend {
+            FormUploadBackend::Disk { disk, .. } => Some(Arc::clone(disk)),
+            FormUploadBackend::UnconfiguredPrivateCloud => None,
+        }
+    }
+
+    fn resolve_disk_and_key(
+        &self,
+        rel_inside_uploads: &str,
+        storage_mode: Option<FormUploadStorageMode>,
+    ) -> Result<(&Arc<dyn StokeDisk>, String), FormUploadError> {
+        let clean_rel = validate_stored_rel_path(rel_inside_uploads)?;
+        match &self.backend {
+            FormUploadBackend::Disk {
+                disk, key_prefix, ..
+            } => Ok((disk, format!("{key_prefix}{clean_rel}"))),
+            FormUploadBackend::UnconfiguredPrivateCloud => {
+                let reason = match storage_mode {
+                    Some(FormUploadStorageMode::EphemeralEmailOnly) => {
+                        "ephemeral email-only form uploads require an attached private Object Storage bucket on Laravel Cloud so queued mail workers can read attachments safely"
+                    }
+                    _ => {
+                        "private visitor form uploads require an attached private Object Storage bucket (without a public URL) on Laravel Cloud, or an explicit private STOKE_FORMS_UPLOAD_DISK"
+                    }
+                };
+                Err(FormUploadError::PrivateStorageUnavailable(reason.to_owned()))
+            }
+        }
+    }
+
+    /// Resolves a stored file's local host path strictly confined inside the private uploads root.
+    ///
+    /// Returns `Err(FormUploadError::UnsafePath(..))` on traversal escapes or when backed by a
+    /// remote object store with no local host path.
     pub fn resolve_stored_file(&self, rel_inside_uploads: &str) -> Result<SafePath, FormUploadError> {
-        resolve_stored_file_sync(&self.workspace_root, rel_inside_uploads)
+        let (disk, key) = self.resolve_disk_and_key(rel_inside_uploads, None)?;
+        let root_path = disk
+            .local_path("")
+            .map_err(|e| FormUploadError::UnsafePath(e.to_string()))?
+            .ok_or_else(|| {
+                FormUploadError::UnsafePath(
+                    "remote private form upload disk has no local filesystem path".to_owned(),
+                )
+            })?;
+        std::fs::create_dir_all(&root_path)?;
+        SafePath::resolve(&root_path, &key).map_err(|e| FormUploadError::UnsafePath(e.to_string()))
     }
 
     /// Validates raw uploaded bytes against `field` constraints (size, magic-byte MIME, allowed
@@ -625,7 +846,7 @@ impl FormUploadService {
 
         let storage_mode = FormUploadStorageMode::from_field(field);
         let file_id = format!("fil_{}", Ulid::generate());
-        // Always derive on-disk extension strictly from sniffed MIME type (never untrusted client ext).
+        // Always derive on-disk/object extension strictly from sniffed MIME type (never untrusted client ext).
         let file_ext = default_extension_for_mime(sniffed_mime);
         let now = Utc::now();
         let rel_inside_uploads = match storage_mode {
@@ -638,19 +859,8 @@ impl FormUploadService {
             }
         };
 
-        let sha256_hex = hex::encode(Sha256::digest(bytes));
-        let write_bytes = bytes.to_vec();
-        let root_clone = self.workspace_root.clone();
-        let rel_for_write = rel_inside_uploads.clone();
-        let target_safe = tokio::task::spawn_blocking(move || -> Result<SafePath, FormUploadError> {
-            let safe = resolve_stored_file_sync(&root_clone, &rel_for_write)?;
-            atomic_write_bytes_private(safe.as_path(), &write_bytes)
-                .map_err(|e| FormUploadError::Io(std::io::Error::other(e.to_string())))?;
-            Ok(safe)
-        })
-        .await
-        .map_err(|e| FormUploadError::Io(std::io::Error::other(e.to_string())))??;
-
+        let (disk, storage_key) =
+            self.resolve_disk_and_key(&rel_inside_uploads, Some(storage_mode))?;
         let ephemeral_expires_at = match storage_mode {
             FormUploadStorageMode::EphemeralEmailOnly => {
                 Some(chrono_to_jiff(now + Duration::hours(EPHEMERAL_TTL_HOURS))
@@ -658,6 +868,10 @@ impl FormUploadService {
             }
             FormUploadStorageMode::Private => None,
         };
+        let sha256_hex = hex::encode(Sha256::digest(bytes));
+        disk.put(&storage_key, bytes.to_vec())
+            .await
+            .map_err(|err| map_disk_error(err, &safe_name, field_max_bytes))?;
 
         let form_handle_owned = form_handle.to_owned();
         let field_handle_owned = field.handle.clone();
@@ -688,8 +902,7 @@ impl FormUploadService {
         let record = match tx_res {
             Ok(r) => r,
             Err(e) => {
-                let rollback_path = target_safe.as_path().to_path_buf();
-                let _ = tokio::task::spawn_blocking(move || fs::remove_file(rollback_path)).await;
+                let _ = disk.delete(&storage_key).await;
                 return Err(FormUploadError::Database(e.to_string()));
             }
         };
@@ -700,54 +913,100 @@ impl FormUploadService {
         })
     }
 
-    /// Reads raw bytes of a stored private/ephemeral upload within `max_bytes` using `SafePath`
-    /// on a blocking worker thread.
+    /// Reads raw bytes of a stored private/ephemeral upload within `max_bytes` via [`StokeDisk`].
     pub async fn read_upload_bytes(
         &self,
         file: &FormSubmissionFile,
         max_bytes: u64,
     ) -> Result<Vec<u8>, FormUploadError> {
-        let root_clone = self.workspace_root.clone();
-        let rel_clone = file.stored_path.clone();
-        let name = file.original_name.clone();
-
-        tokio::task::spawn_blocking(move || {
-            let safe_path = resolve_stored_file_sync(&root_clone, &rel_clone)?;
-            let f = File::open(safe_path.as_path())?;
-            let mut buf = Vec::new();
-            let limit = max_bytes.saturating_add(1);
-            f.take(limit).read_to_end(&mut buf)?;
-            if buf.len() as u64 > max_bytes {
-                return Err(FormUploadError::FileTooLarge {
-                    name,
-                    size: buf.len() as u64,
-                    max_bytes,
-                });
-            }
-            Ok(buf)
-        })
-        .await
-        .map_err(|e| FormUploadError::Io(std::io::Error::other(e.to_string())))?
+        let (disk, storage_key) = self.resolve_disk_and_key(&file.stored_path, None)?;
+        let Some(bytes) = disk
+            .get_bytes(&storage_key, max_bytes)
+            .await
+            .map_err(|err| map_disk_error(err, &file.original_name, max_bytes))?
+        else {
+            return Err(FormUploadError::Io(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                format!("uploaded file '{}' not found", file.file_id),
+            )));
+        };
+        if bytes.len() as u64 > max_bytes {
+            return Err(FormUploadError::FileTooLarge {
+                name: file.original_name.clone(),
+                size: bytes.len() as u64,
+                max_bytes,
+            });
+        }
+        Ok(bytes.to_vec())
     }
 
-    /// Removes only the physical file at `rel_inside_uploads` (ignoring `NotFound`) on a blocking
-    /// worker thread, used after a DB transaction has already deleted the parent row.
+    /// Removes only the physical object at `rel_inside_uploads` (ignoring `NotFound`), used after
+    /// a DB transaction has already deleted the parent row.
     pub async fn remove_physical_file_only(
         &self,
         rel_inside_uploads: &str,
     ) -> Result<bool, FormUploadError> {
-        let root_clone = self.workspace_root.clone();
-        let rel_clone = rel_inside_uploads.to_owned();
-        tokio::task::spawn_blocking(move || {
-            let safe_path = resolve_stored_file_sync(&root_clone, &rel_clone)?;
-            match fs::remove_file(safe_path.as_path()) {
-                Ok(()) => Ok(true),
-                Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
-                Err(err) => Err(FormUploadError::Io(err)),
+        let (disk, storage_key) = self.resolve_disk_and_key(rel_inside_uploads, None)?;
+        let existed = disk
+            .exists(&storage_key)
+            .await
+            .map_err(|err| map_disk_error(err, rel_inside_uploads, 0))?;
+        if !existed {
+            return Ok(false);
+        }
+        disk.delete(&storage_key)
+            .await
+            .map_err(|err| map_disk_error(err, rel_inside_uploads, 0))?;
+        Ok(true)
+    }
+
+    /// Removes a batch of physical upload objects using [`StokeDisk::delete_many`] (batched S3
+    /// `DeleteObjects` on remote buckets) so bulk deletes and pruning avoid `2 * N` serial RTTs.
+    ///
+    /// Fails closed on `UnconfiguredPrivateCloud`, while skipping individual malformed legacy
+    /// paths with a warning so one bad row never orphans the remaining PII files in the batch.
+    pub async fn remove_physical_files_batch(
+        &self,
+        rels_inside_uploads: &[String],
+    ) -> Result<usize, FormUploadError> {
+        if rels_inside_uploads.is_empty() {
+            return Ok(0);
+        }
+        if matches!(self.backend, FormUploadBackend::UnconfiguredPrivateCloud) {
+            return Err(FormUploadError::PrivateStorageUnavailable(
+                "private visitor form uploads require an attached private Object Storage bucket (without a public URL) on Laravel Cloud, or an explicit private STOKE_FORMS_UPLOAD_DISK"
+                    .to_owned(),
+            ));
+        }
+        let mut keys = Vec::with_capacity(rels_inside_uploads.len());
+        let mut target_disk: Option<&Arc<dyn StokeDisk>> = None;
+        for rel in rels_inside_uploads {
+            match self.resolve_disk_and_key(rel, None) {
+                Ok((disk, key)) => {
+                    target_disk = Some(disk);
+                    keys.push(key);
+                }
+                Err(FormUploadError::UnsafePath(reason)) => {
+                    tracing::warn!(
+                        target: "stoke::forms::uploads",
+                        path = %rel,
+                        reason = %reason,
+                        "skipping invalid form upload stored_path during batch deletion"
+                    );
+                }
+                Err(err) => return Err(err),
             }
-        })
-        .await
-        .map_err(|e| FormUploadError::Io(std::io::Error::other(e.to_string())))?
+        }
+        let Some(disk) = target_disk else {
+            return Ok(0);
+        };
+        if keys.is_empty() {
+            return Ok(0);
+        }
+        disk.delete_many(&keys)
+            .await
+            .map_err(|err| map_disk_error(err, "batch_delete", 0))?;
+        Ok(keys.len())
     }
 
     /// Deletes a single upload file from private storage (ignoring `NotFound`) and stamps `deleted_at`.
@@ -771,12 +1030,28 @@ impl FormUploadService {
     }
 
     /// Rolls back an unbound upload (e.g. when a submission fails validation/cap before commit):
-    /// removes both the physical file on disk and the unbound `form_submission_files` DB row.
+    /// atomically verifies `submission_id IS NULL` first so bound files are never destroyed, removes
+    /// the physical file (propagating remote storage errors so retries can clean it up), and then
+    /// deletes the unbound `form_submission_files` DB row.
     pub async fn rollback_unbound_upload(
         &self,
         file: &FormSubmissionFile,
     ) -> Result<(), FormUploadError> {
-        let _ = self.remove_physical_file_only(&file.stored_path).await;
+        let file_id_check = file.file_id.clone();
+        let still_unbound = FormSubmissionFile::query()
+            .filter(
+                FormSubmissionFile::file_id.eq(file_id_check.as_str())
+                    & FormSubmissionFile::submission_id.is_null(),
+            )
+            .first()
+            .await
+            .map_err(|e| FormUploadError::Database(e.to_string()))?;
+        if still_unbound.is_none() {
+            return Ok(());
+        }
+
+        self.remove_physical_file_only(&file.stored_path).await?;
+
         let file_id = file.file_id.clone();
         db::transaction(async move |_tx| {
             let _ = FormSubmissionFile::query()
@@ -986,8 +1261,17 @@ impl FormUploadService {
 
         let mut pruned = 0u64;
         for file in &orphans {
-            let _ = self.rollback_unbound_upload(file).await;
-            pruned += 1;
+            match self.rollback_unbound_upload(file).await {
+                Ok(()) => pruned += 1,
+                Err(err) => {
+                    tracing::warn!(
+                        error = %err,
+                        file_id = %file.file_id,
+                        stored_path = %file.stored_path,
+                        "failed pruning orphaned unbound form upload; retaining row for retry"
+                    );
+                }
+            }
         }
         Ok(pruned)
     }

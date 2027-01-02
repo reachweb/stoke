@@ -56,13 +56,29 @@ pub trait StokeDisk: Send + Sync {
     fn delete<'a>(&'a self, path: &'a str) -> BoxFuture<'a, laravel::Result<()>>;
 
     /// Delete several files in a single batch where supported (e.g. S3 `DeleteObjects`).
-    /// Missing files succeed silently. Defaults to sequential [`Self::delete`] calls.
+    /// Missing files succeed silently. Defaults to best-effort sequential [`Self::delete`] calls
+    /// that attempt every path before returning the first error so a single failure never orphans
+    /// remaining objects in the batch.
     fn delete_many<'a>(&'a self, paths: &'a [String]) -> BoxFuture<'a, laravel::Result<()>> {
         Box::pin(async move {
+            let mut first_err = None;
             for path in paths {
-                self.delete(path).await?;
+                if let Err(err) = self.delete(path).await {
+                    tracing::warn!(
+                        target: "stoke::storage",
+                        path = %path,
+                        error = %err,
+                        "failed deleting object during batch delete_many; continuing remaining paths"
+                    );
+                    if first_err.is_none() {
+                        first_err = Some(err);
+                    }
+                }
             }
-            Ok(())
+            match first_err {
+                Some(err) => Err(err),
+                None => Ok(()),
+            }
         })
     }
 
@@ -108,6 +124,7 @@ pub trait StokeDisk: Send + Sync {
 pub struct LaravelStorageDisk {
     disk_name: String,
     fallback_context: Arc<OnceLock<Context>>,
+    pinned_context: Arc<OnceLock<Context>>,
 }
 
 impl LaravelStorageDisk {
@@ -117,6 +134,7 @@ impl LaravelStorageDisk {
         Self {
             disk_name: disk_name.into(),
             fallback_context: Arc::new(OnceLock::new()),
+            pinned_context: Arc::new(OnceLock::new()),
         }
     }
 
@@ -130,12 +148,36 @@ impl LaravelStorageDisk {
         Self {
             disk_name: disk_name.into(),
             fallback_context,
+            pinned_context: Arc::new(OnceLock::new()),
+        }
+    }
+
+    /// Create an adapter sharing both fallback and pinned [`Context`] cells.
+    ///
+    /// When `pinned_context` is populated (e.g., an external CLI `--path <DIR>` workspace),
+    /// storage operations ALWAYS execute inside `pinned_context` instead of host CWD's active
+    /// `Context::current()`, preventing cross-workspace bucket targeting.
+    #[must_use]
+    pub fn with_contexts(
+        disk_name: impl Into<String>,
+        fallback_context: Arc<OnceLock<Context>>,
+        pinned_context: Arc<OnceLock<Context>>,
+    ) -> Self {
+        Self {
+            disk_name: disk_name.into(),
+            fallback_context,
+            pinned_context,
         }
     }
 
     /// Attaches a fallback [`Context`] for spawned tasks lacking task-local context propagation.
     pub fn attach_fallback_context(&self, ctx: Context) {
         let _ = self.fallback_context.set(ctx);
+    }
+
+    /// Pins an isolated [`Context`] that takes precedence over task-local `Context::current()`.
+    pub fn pin_context(&self, ctx: Context) {
+        let _ = self.pinned_context.set(ctx);
     }
 
     /// The configured `laravel::storage` disk name.
@@ -153,6 +195,15 @@ impl LaravelStorageDisk {
         F: FnOnce(Disk) -> Fut,
         Fut: Future<Output = laravel::Result<T>>,
     {
+        if let Some(pinned) = self.pinned_context.get().cloned() {
+            let disk_name = self.disk_name.clone();
+            return pinned
+                .scope(async move {
+                    let disk = storage::disk(&disk_name)?;
+                    op(disk).await
+                })
+                .await;
+        }
         if Context::current().is_some() {
             let disk = self.resolve_in_current_context()?;
             return op(disk).await;
@@ -274,6 +325,9 @@ impl StokeDisk for LaravelStorageDisk {
     }
 
     fn local_path(&self, path: &str) -> laravel::Result<Option<PathBuf>> {
+        if self.pinned_context.get().is_some() {
+            return Ok(None);
+        }
         if Context::current().is_some() {
             return self.resolve_in_current_context()?.path(path);
         }
@@ -330,6 +384,14 @@ impl LocalFsDisk {
     #[must_use]
     pub fn with_url_prefix(mut self, prefix: impl Into<String>) -> Self {
         self.inner = self.inner.with_url_prefix(prefix);
+        self
+    }
+
+    /// Write files with owner-only `0o600` permissions on Unix via `atomic_write_bytes_private`
+    /// (preserves `R11.1 §5.3` private form-upload security parity).
+    #[must_use]
+    pub fn with_private_permissions(mut self, private: bool) -> Self {
+        self.inner = self.inner.with_private_permissions(private);
         self
     }
 

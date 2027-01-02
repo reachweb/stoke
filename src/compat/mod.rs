@@ -18,6 +18,7 @@
 //!   [`storage::LocalFsDisk`] for `stoke-media`, `stoke mcp`, and standalone unit tests.
 
 pub mod ai;
+pub mod cloud;
 pub mod inertia;
 pub mod mail;
 pub mod storage;

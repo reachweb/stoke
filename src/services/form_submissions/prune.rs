@@ -1,8 +1,6 @@
 //! Bounded keyset-chunked retention pruning for form submissions, spam quarantine rows,
 //! expired ephemeral attachments, and stale unbound private uploads.
 
-use std::path::Path;
-
 use chrono::{Duration, Utc};
 use futures_util::TryStreamExt as _;
 use laravel::db;
@@ -21,11 +19,11 @@ impl FormSubmissionService {
     /// Prunes aged form submissions, expired spam rows, expired ephemeral email attachments, and
     /// stale unbound private upload files across all configured forms.
     pub async fn prune_retention(
-        workspace_root: &Path,
+        uploads: &FormUploadService,
         graph: &ContentGraph,
         dry_run: bool,
     ) -> Result<FormPruneSummary, FormSubmissionError> {
-        Self::prune_retention_for_form(workspace_root, graph, None, dry_run).await
+        Self::prune_retention_for_form(uploads, graph, None, dry_run).await
     }
 
     /// Prunes aged form submissions, optionally restricted to a single `form_handle_filter`.
@@ -34,7 +32,7 @@ impl FormSubmissionService {
     /// locked transaction before deleting rows (so a spam submission rescued between chunk scan
     /// and delete is never accidentally destroyed).
     pub async fn prune_retention_for_form(
-        workspace_root: &Path,
+        uploads: &FormUploadService,
         graph: &ContentGraph,
         form_handle_filter: Option<&str>,
         dry_run: bool,
@@ -54,7 +52,6 @@ impl FormSubmissionService {
         }
 
         let now = Utc::now();
-        let uploads = FormUploadService::new(workspace_root);
         let mut summary = FormPruneSummary {
             table_present: true,
             ..FormPruneSummary::default()
@@ -112,7 +109,10 @@ impl FormSubmissionService {
                             }
                             let confirmed_ids: Vec<i64> = locked.iter().map(|r| r.id).collect();
                             let files = FormSubmissionFile::query()
-                                .filter(FormSubmissionFile::submission_id.is_in(confirmed_ids.clone()))
+                                .filter(
+                                    FormSubmissionFile::submission_id.is_in(confirmed_ids.clone())
+                                        & FormSubmissionFile::deleted_at.is_null(),
+                                )
                                 .get()
                                 .await?;
                             let paths: Vec<String> =
@@ -128,9 +128,16 @@ impl FormSubmissionService {
                         .map_err(|e| FormSubmissionError::Database(e.to_string()))?;
 
                     summary.submissions_deleted += deleted_rows;
-                    for rel in &stored_paths {
-                        if uploads.remove_physical_file_only(rel).await.unwrap_or(false) {
-                            summary.files_deleted += 1;
+                    if !stored_paths.is_empty() {
+                        match uploads.remove_physical_files_batch(&stored_paths).await {
+                            Ok(removed) => summary.files_deleted += removed as u64,
+                            Err(err) => {
+                                tracing::warn!(
+                                    error = %err,
+                                    count = stored_paths.len(),
+                                    "failed batch-removing pruned submission upload files"
+                                );
+                            }
                         }
                     }
                 }
@@ -181,7 +188,10 @@ impl FormSubmissionService {
                             }
                             let confirmed_ids: Vec<i64> = locked.iter().map(|r| r.id).collect();
                             let files = FormSubmissionFile::query()
-                                .filter(FormSubmissionFile::submission_id.is_in(confirmed_ids.clone()))
+                                .filter(
+                                    FormSubmissionFile::submission_id.is_in(confirmed_ids.clone())
+                                        & FormSubmissionFile::deleted_at.is_null(),
+                                )
                                 .get()
                                 .await?;
                             let paths: Vec<String> =
@@ -200,9 +210,16 @@ impl FormSubmissionService {
                         .map_err(|e| FormSubmissionError::Database(e.to_string()))?;
 
                     summary.spam_deleted += deleted_rows;
-                    for rel in &stored_paths {
-                        if uploads.remove_physical_file_only(rel).await.unwrap_or(false) {
-                            summary.files_deleted += 1;
+                    if !stored_paths.is_empty() {
+                        match uploads.remove_physical_files_batch(&stored_paths).await {
+                            Ok(removed) => summary.files_deleted += removed as u64,
+                            Err(err) => {
+                                tracing::warn!(
+                                    error = %err,
+                                    count = stored_paths.len(),
+                                    "failed batch-removing pruned spam upload files"
+                                );
+                            }
                         }
                     }
                 }

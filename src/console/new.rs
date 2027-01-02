@@ -19,7 +19,10 @@ use laravel::config::database::{ConnectionConfig as DbConnectionConfig, SqliteOp
 use laravel::console::{Choice, Console, PromptError, clap};
 use laravel::db;
 use laravel::model::create;
-use stoke_core::scaffold::{ScaffoldFrontend, ScaffoldOptions, ScaffoldPreset, init_workspace};
+use stoke_core::scaffold::{
+    ScaffoldDeployTarget, ScaffoldFrontend, ScaffoldOptions, ScaffoldPreset,
+    init_workspace_with_deploy,
+};
 
 use crate::console::user::{
     resolve_user_email, resolve_user_name, resolve_user_password, validate_password,
@@ -52,6 +55,10 @@ pub struct NewCommand {
     #[arg(long, default_value = "vite")]
     pub frontend: String,
 
+    /// Optional deployment target scaffolding (e.g. `laravel-cloud`).
+    #[arg(long, value_name = "TARGET")]
+    pub deploy: Option<String>,
+
     /// Skip creating an initial admin account without prompting.
     #[arg(
         long,
@@ -79,6 +86,7 @@ impl fmt::Debug for NewCommand {
             .field("site_name", &self.site_name)
             .field("preset", &self.preset)
             .field("frontend", &self.frontend)
+            .field("deploy", &self.deploy)
             .field("no_admin", &self.no_admin)
             .field("admin_name", &self.admin_name)
             .field("admin_email", &self.admin_email)
@@ -118,6 +126,7 @@ struct ValidatedNewFlags {
     site_name: Option<String>,
     preset: Option<ScaffoldPreset>,
     frontend: ScaffoldFrontend,
+    deploy: ScaffoldDeployTarget,
     no_admin: bool,
     admin_name: Option<String>,
     admin_email: Option<String>,
@@ -129,6 +138,10 @@ impl ValidatedNewFlags {
     /// the filesystem.
     fn parse(cmd: NewCommand) -> Result<Self, String> {
         let frontend: ScaffoldFrontend = cmd.frontend.parse()?;
+        let deploy: ScaffoldDeployTarget = match cmd.deploy.as_deref() {
+            Some(raw) => raw.parse()?,
+            None => ScaffoldDeployTarget::None,
+        };
         let preset = match cmd.preset {
             Some(raw) => Some(raw.parse::<ScaffoldPreset>()?),
             None => None,
@@ -165,6 +178,7 @@ impl ValidatedNewFlags {
             site_name,
             preset,
             frontend,
+            deploy,
             no_admin: cmd.no_admin,
             admin_name,
             admin_email,
@@ -183,6 +197,7 @@ struct NewProjectPlan {
     site_name: String,
     preset: ScaffoldPreset,
     frontend: ScaffoldFrontend,
+    deploy: ScaffoldDeployTarget,
     admin: Option<AdminDraft>,
 }
 
@@ -297,6 +312,7 @@ async fn collect_project_plan(
         site_name,
         preset,
         frontend: flags.frontend,
+        deploy: flags.deploy,
         admin,
     }))
 }
@@ -410,7 +426,7 @@ async fn create_project(console: &mut Console, plan: &NewProjectPlan) -> laravel
         frontend: plan.frontend,
         force: false,
     };
-    let report = match init_workspace(&target_dir, &options) {
+    let report = match init_workspace_with_deploy(&target_dir, &options, plan.deploy) {
         Ok(r) => r,
         Err(err) => {
             console.error(format!("stoke new failed while scaffolding: {err}"));
@@ -468,7 +484,12 @@ async fn create_project(console: &mut Console, plan: &NewProjectPlan) -> laravel
         crate::console::init::warn_if_unsupported_node_for_vite(console);
     }
 
-    let next_steps = format_next_steps(&plan.raw_dir, plan.frontend, created_admin.is_some());
+    let next_steps = format_next_steps(
+        &plan.raw_dir,
+        plan.frontend,
+        plan.deploy,
+        created_admin.is_some(),
+    );
     console.note("Next steps", next_steps);
 
     Ok(0)
@@ -774,7 +795,12 @@ fn humanize_site_name(folder_name: &str) -> String {
     }
 }
 
-fn format_next_steps(raw_dir: &str, frontend: ScaffoldFrontend, has_admin: bool) -> String {
+fn format_next_steps(
+    raw_dir: &str,
+    frontend: ScaffoldFrontend,
+    deploy: ScaffoldDeployTarget,
+    has_admin: bool,
+) -> String {
     let mut lines = Vec::new();
     if !is_current_dir_token(raw_dir) {
         lines.push(format!("cd {}", shell_quote_path(raw_dir)));
@@ -784,6 +810,15 @@ fn format_next_steps(raw_dir: &str, frontend: ScaffoldFrontend, has_admin: bool)
         lines.push(
             "# Or for live Vite+ + Tailwind CSS v4 HMR: npm install && stoke dev".to_owned(),
         );
+    }
+    if deploy == ScaffoldDeployTarget::LaravelCloud {
+        let build_cmd = match frontend {
+            ScaffoldFrontend::Vite => "npm ci && npm run build:cloud",
+            ScaffoldFrontend::None => "npm run build:cloud",
+        };
+        lines.push(format!(
+            "# Laravel Cloud: Build `{build_cmd}`, Deploy `./bin/stoke migrate --force`, Start `./bin/stoke serve --worker` (see docs/LARAVEL_CLOUD.md)"
+        ));
     }
     if has_admin {
         lines.push(
@@ -1047,14 +1082,25 @@ mod tests {
 
     #[test]
     fn next_steps_quotes_paths_with_spaces_and_omits_cd_for_dot() {
-        let with_spaces = format_next_steps("my site", ScaffoldFrontend::Vite, true);
+        let with_spaces = format_next_steps(
+            "my site",
+            ScaffoldFrontend::Vite,
+            ScaffoldDeployTarget::None,
+            true,
+        );
         assert!(with_spaces.contains("cd 'my site'"));
         assert!(with_spaces.contains("stoke serve"));
         assert!(with_spaces.contains("http://127.0.0.1:8000/cp"));
 
-        let dot = format_next_steps(".", ScaffoldFrontend::None, false);
+        let dot = format_next_steps(
+            ".",
+            ScaffoldFrontend::None,
+            ScaffoldDeployTarget::LaravelCloud,
+            false,
+        );
         assert!(!dot.contains("cd "));
         assert!(dot.contains("stoke user:create --super"));
+        assert!(dot.contains("./bin/stoke serve --worker"));
     }
 
     #[test]
@@ -1073,6 +1119,7 @@ mod tests {
             site_name: Some("Fieldnotes".to_owned()),
             preset: Some("editorial".to_owned()),
             frontend: "vite".to_owned(),
+            deploy: Some("laravel-cloud".to_owned()),
             no_admin: false,
             admin_name: Some("Ada".to_owned()),
             admin_email: Some("ada@example.com".to_owned()),

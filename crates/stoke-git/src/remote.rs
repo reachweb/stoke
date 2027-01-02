@@ -150,6 +150,21 @@ impl GitRemoteError {
         }
     }
 
+    /// Returns `true` when this error represents a potentially expired/revoked cached GitHub App
+    /// installation access token (`HTTP 401` or CLI credential rejection) where invalidating the
+    /// cached IAT and minting a fresh token once may recover.
+    ///
+    /// Returns `false` for `HTTP 403 Forbidden` permission rejections (such as a GitHub App
+    /// missing `Pull requests: Read and write`), where re-minting the same installation token
+    /// cannot grant new permissions and re-running a write flow could mask the failure.
+    #[must_use]
+    pub fn is_retryable_cached_token_auth_error(&self) -> bool {
+        match self {
+            Self::AuthFailed { message } => !message.starts_with("GitHub API HTTP 403"),
+            _ => false,
+        }
+    }
+
     /// Stable machine-readable error code persisted in `git_sync_runs.error_code`.
     #[must_use]
     pub const fn error_code(&self) -> &'static str {
@@ -233,7 +248,7 @@ impl GitRemoteOptions {
         }
     }
 
-    fn github_client(&self) -> Result<GitHubClient, GitRemoteError> {
+    pub(crate) fn github_client(&self) -> Result<GitHubClient, GitRemoteError> {
         if let Some(ref client) = self.github_client_override {
             return Ok(client.clone());
         }
@@ -1710,7 +1725,9 @@ async fn prepare_remote_auth(
     }
 }
 
-async fn resolve_https_api_token(opts: &GitRemoteOptions) -> Result<(String, bool), GitRemoteError> {
+pub(crate) async fn resolve_https_api_token(
+    opts: &GitRemoteOptions,
+) -> Result<(String, bool), GitRemoteError> {
     let auth = &opts.git_config.auth;
     match auth.method {
         GitAuthMethod::Pat => {
@@ -1767,7 +1784,7 @@ async fn resolve_https_api_token(opts: &GitRemoteOptions) -> Result<(String, boo
     }
 }
 
-async fn invalidate_cached_iat(opts: &GitRemoteOptions) {
+pub(crate) async fn invalidate_cached_iat(opts: &GitRemoteOptions) {
     let auth = &opts.git_config.auth;
     if let (Some(app_id), Some(inst_id)) = (
         auth.github_app_id.as_deref(),
@@ -1818,7 +1835,9 @@ fn extract_https_host_with_port(sanitized_url: &str) -> Option<String> {
     Some(normalize_git_http_host(&host_port, true))
 }
 
-async fn resolve_github_app_pem_async(secrets: &GitAuthSecrets) -> Result<String, GitAuthError> {
+pub(crate) async fn resolve_github_app_pem_async(
+    secrets: &GitAuthSecrets,
+) -> Result<String, GitAuthError> {
     let cloned = secrets.clone();
     tokio::task::spawn_blocking(move || cloned.resolve_github_app_pem())
         .await

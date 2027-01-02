@@ -481,14 +481,14 @@ async fn csv_export_neutralizes_formula_injection_and_retention_pruner_cleans_ag
         .await
         .expect("create fresh submission");
 
-        let dry = FormSubmissionService::prune_retention(&root, &graph, true)
+        let dry = FormSubmissionService::prune_retention(&uploads, &graph, true)
             .await
             .expect("dry run prune");
         assert_eq!(dry.submissions_deleted, 1);
         assert_eq!(dry.spam_deleted, 1);
         assert!(abs_old_file.is_file(), "dry-run must not delete private file");
 
-        let real = FormSubmissionService::prune_retention(&root, &graph, false)
+        let real = FormSubmissionService::prune_retention(&uploads, &graph, false)
             .await
             .expect("real prune");
         assert_eq!(real.submissions_deleted, 1);
@@ -514,6 +514,200 @@ async fn csv_export_neutralizes_formula_injection_and_retention_pruner_cleans_ag
         let swept = uploads.prune_expired_ephemeral(false).await.expect("sweep");
         assert_eq!(swept, 1);
         assert!(!abs_orphan.exists(), "expired orphan ephemeral file must be removed");
+
+        Ok(())
+    })
+    .await
+    .expect("scope ok");
+}
+
+#[tokio::test]
+async fn form_uploads_support_remote_laravel_storage_disk_and_fail_closed_on_unconfigured_cloud() {
+    use app::services::form_uploads::{FormUploadBackend, FormUploadError};
+
+    let dir = TempDir::new().expect("temp dir");
+    let root = dir.path().to_path_buf();
+    let app = app::app::configure_with_root(&root)
+        .for_testing(env!("CARGO_MANIFEST_DIR"))
+        .with_envs([
+            ("APP_ENV", "testing"),
+            (
+                "APP_KEY",
+                "base64:dGVzdC1zdG9rZS1mb3Jtcy1zdG9yZS1rZXktMzJieXRl",
+            ),
+            ("DB_CONNECTION", "sqlite"),
+            ("DATABASE_URL", "sqlite::memory:"),
+            ("LARAVEL_CLOUD", "1"),
+            (
+                "LARAVEL_CLOUD_DISK_CONFIG",
+                r#"[{"disk":"private_cloud","access_key_id":"k","access_key_secret":"s","bucket":"priv-bucket","url":null,"endpoint":"https://acct.r2.cloudflarestorage.com","region":"auto","is_default":false}]"#,
+            ),
+        ])
+        .create();
+    app.command("migrate --force").await.assert_successful();
+
+    app.scope(async move || -> laravel::Result<()> {
+        // 0. LocalFsDisk backend preserves owner-only `0o600` file permissions on Unix.
+        let local_uploads = FormUploadService::new(&root);
+        let private_field = make_file_field("private", &["pdf"], &["application/pdf"]);
+        let pdf_bytes = b"%PDF-1.7\nremote-cloud-attachment\n";
+        let local_stored = local_uploads
+            .store_upload("contact", &private_field, "local.pdf", pdf_bytes, None)
+            .await
+            .expect("store upload on local private disk");
+        let local_abs = local_uploads
+            .resolve_stored_file(&local_stored.record.stored_path)
+            .expect("resolve local stored path");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = std::fs::metadata(local_abs.as_path())?.permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "local private form upload must be owner-only 0600");
+        }
+        assert!(local_uploads.delete_upload_file(&local_stored.record).await.unwrap());
+
+        // 1. Remote private Laravel Cloud bucket auto-wired into `AppState::form_uploads`
+        //    and backed by `laravel::storage::fake("private_cloud")`.
+        let fake_disk = laravel::storage::fake("private_cloud")?;
+        let state = laravel::resolve::<AppState>().await?;
+        let remote_uploads = state.form_uploads.as_ref();
+        assert!(remote_uploads.is_remote());
+
+        let stored = remote_uploads
+            .store_upload("contact", &private_field, "brief.pdf", pdf_bytes, None)
+            .await
+            .expect("store upload on remote fake disk");
+
+        // Stored DB path stays clean and relative; object key includes the private prefix.
+        assert!(!stored.record.stored_path.starts_with("_private/"));
+        let expected_key = format!("_private/form-uploads/{}", stored.record.stored_path);
+        assert!(
+            fake_disk.exists(&expected_key).await?,
+            "expected remote object at {expected_key}"
+        );
+
+        let loaded = remote_uploads
+            .read_upload_bytes(&stored.record, 1024 * 1024)
+            .await
+            .expect("read upload bytes from remote fake disk");
+        assert_eq!(loaded, pdf_bytes);
+
+        // Defense-in-depth (Finding #1): `_private/*` paths are strictly reserved and excluded
+        // from CMS MediaService listing and path normalization even when sharing a private bucket.
+        assert!(
+            stoke_media::normalize_asset_rel_path(&expected_key).is_err(),
+            "MediaService path normalizer must reject reserved _private/ paths"
+        );
+        let listed_assets = state
+            .media_service
+            .list_folder("", true)
+            .await
+            .expect("list media folder");
+        assert!(
+            !listed_assets
+                .iter()
+                .any(|item| item.path.starts_with("_private")),
+            "MediaService::list_folder must exclude _private/form-uploads/*: {listed_assets:?}"
+        );
+
+        // Traversal in DB stored_path must still fail closed on remote disks!
+        let mut bad_row = stored.record.clone();
+        bad_row.stored_path = "../secrets/.env".to_owned();
+        assert!(matches!(
+            remote_uploads.read_upload_bytes(&bad_row, 1024).await,
+            Err(FormUploadError::UnsafePath(_))
+        ));
+
+        // Ephemeral upload stores under `_private/form-uploads/_ephemeral/...` and cleans up cleanly.
+        let eph_field = make_file_field("ephemeral_email_only", &["pdf"], &["application/pdf"]);
+        let eph = remote_uploads
+            .store_upload("contact", &eph_field, "temp.pdf", pdf_bytes, None)
+            .await
+            .expect("store ephemeral upload on remote disk");
+        let eph_key = format!("_private/form-uploads/{}", eph.record.stored_path);
+        assert!(fake_disk.exists(&eph_key).await?);
+
+        let cleaned = remote_uploads
+            .cleanup_ephemeral_if_settled(None, std::slice::from_ref(&eph.record.file_id))
+            .await
+            .expect("cleanup ephemeral on remote disk");
+        assert_eq!(cleaned, 1);
+        assert!(
+            !fake_disk.exists(&eph_key).await?,
+            "ephemeral attachment must be deleted from remote object storage"
+        );
+
+        // Deleting private upload removes remote object and stamps deleted_at.
+        assert!(remote_uploads.delete_upload_file(&stored.record).await.unwrap());
+        assert!(!fake_disk.exists(&expected_key).await?);
+
+        // 2. UnconfiguredPrivateCloud fails closed on BOTH private and ephemeral uploads without touching storage.
+        let cloud_unconfigured =
+            FormUploadService::from_backend(FormUploadBackend::UnconfiguredPrivateCloud);
+        assert!(cloud_unconfigured.is_unconfigured_private_cloud());
+
+        let priv_err = cloud_unconfigured
+            .store_upload("contact", &private_field, "secret.pdf", pdf_bytes, None)
+            .await
+            .expect_err("private upload on unconfigured ephemeral cloud must fail closed");
+        assert!(matches!(
+            priv_err,
+            FormUploadError::PrivateStorageUnavailable(_)
+        ));
+
+        let eph_err = cloud_unconfigured
+            .store_upload("contact", &eph_field, "temp.pdf", pdf_bytes, None)
+            .await
+            .expect_err("ephemeral upload on unconfigured ephemeral cloud must fail closed");
+        assert!(matches!(
+            eph_err,
+            FormUploadError::PrivateStorageUnavailable(_)
+        ));
+
+        // 3. `assets_count_cached()` MUST exclude `_private/form-uploads/*` on shared buckets (#3).
+        let eph_keep = remote_uploads
+            .store_upload("contact", &private_field, "keep.pdf", pdf_bytes, None)
+            .await
+            .expect("store private upload");
+        state.invalidate_assets_count_cache();
+        assert_eq!(
+            state.assets_count_cached().await,
+            0,
+            "CP sidebar asset count must not count _private/form-uploads/* objects"
+        );
+
+        // 4. `remove_physical_files_batch` MUST skip malformed stored_path rows instead of
+        //    aborting deletion of the remaining valid PII files in the batch (#6).
+        let eph_keep_2 = remote_uploads
+            .store_upload("contact", &private_field, "keep2.pdf", pdf_bytes, None)
+            .await
+            .expect("store second private upload");
+        let k1 = format!("_private/form-uploads/{}", eph_keep.record.stored_path);
+        let k2 = format!("_private/form-uploads/{}", eph_keep_2.record.stored_path);
+        assert!(fake_disk.exists(&k1).await?);
+        assert!(fake_disk.exists(&k2).await?);
+
+        let batch_removed = remote_uploads
+            .remove_physical_files_batch(&[
+                eph_keep.record.stored_path.clone(),
+                "../malformed/escape.pdf".to_owned(),
+                eph_keep_2.record.stored_path.clone(),
+            ])
+            .await
+            .expect("one bad stored_path must not abort remaining batch deletes");
+        assert_eq!(batch_removed, 2);
+        assert!(!fake_disk.exists(&k1).await?);
+        assert!(!fake_disk.exists(&k2).await?);
+
+        // UnconfiguredPrivateCloud still fails closed on batch deletion.
+        let uncfg_batch_err = cloud_unconfigured
+            .remove_physical_files_batch(std::slice::from_ref(&eph_keep.record.stored_path))
+            .await
+            .expect_err("UnconfiguredPrivateCloud batch delete must fail closed");
+        assert!(matches!(
+            uncfg_batch_err,
+            FormUploadError::PrivateStorageUnavailable(_)
+        ));
 
         Ok(())
     })

@@ -16,11 +16,11 @@ use laravel::http::{IntoResponse, Request, Response, StatusCode};
 use laravel::routing::Params;
 
 use crate::http::handlers::cp::entries::{
-    forbidden_response, load_user_roles, not_found_response,
+    forbidden_response, json_no_store, load_user_roles, not_found_response,
 };
 use crate::http::handlers::cp::forms::user_can_view_submissions;
 use crate::models::{FormSubmission, FormSubmissionFile, User};
-use crate::services::form_uploads::FormUploadService;
+use crate::services::form_uploads::{FormUploadError, HARD_MAX_FORM_UPLOAD_BYTES};
 use crate::state::AppState;
 
 /// Returns a safe static `Content-Type` from a strict non-executable allowlist; any active or
@@ -180,14 +180,54 @@ pub async fn download_file(
         ));
     }
 
-    let uploads = FormUploadService::new(state.root_dir.as_ref());
-    let max_read = state.config.media.max_upload_bytes.max(25 * 1024 * 1024);
-    let bytes = match uploads.read_upload_bytes(&file, max_read).await {
+    let max_read = state
+        .config
+        .media
+        .max_upload_bytes
+        .max(HARD_MAX_FORM_UPLOAD_BYTES);
+    let bytes = match state.form_uploads.read_upload_bytes(&file, max_read).await {
         Ok(b) => b,
-        Err(_) => {
+        Err(FormUploadError::Io(ref err)) if err.kind() == std::io::ErrorKind::NotFound => {
             return Ok(not_found_response(
                 &request,
                 "Attachment file is no longer available on disk.",
+            ));
+        }
+        Err(FormUploadError::PrivateStorageUnavailable(msg)) => {
+            tracing::error!(
+                file_id = %file.file_id,
+                error = %msg,
+                "private form upload storage unavailable during attachment download"
+            );
+            return Ok(json_no_store(
+                StatusCode::SERVICE_UNAVAILABLE,
+                serde_json::json!({
+                    "error": "private_upload_storage_unavailable",
+                    "message": "Private form attachment storage is unavailable.",
+                }),
+            ));
+        }
+        Err(FormUploadError::FileTooLarge { max_bytes, .. }) => {
+            return Ok(json_no_store(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                serde_json::json!({
+                    "error": "attachment_too_large",
+                    "message": format!("Attachment exceeds maximum download ceiling ({max_bytes} bytes)."),
+                }),
+            ));
+        }
+        Err(err) => {
+            tracing::error!(
+                file_id = %file.file_id,
+                error = %err,
+                "failed reading private form upload attachment from storage"
+            );
+            return Ok(json_no_store(
+                StatusCode::BAD_GATEWAY,
+                serde_json::json!({
+                    "error": "attachment_storage_error",
+                    "message": "Failed to read attachment from private storage.",
+                }),
             ));
         }
     };

@@ -40,9 +40,9 @@ use stoke_core::schema::{AesopNode, EntryStatus, FieldValue};
 use stoke_core::store::ContentGraph;
 use stoke_media::{
     AssetItem, AssetMetaUpdate, CropRequest, DEFAULT_FOCAL_POINT, HARD_MAX_DECODE_PIXELS,
-    MediaError, OutputFormat, SIDECAR_DIR_NAME, TransformError, TransformParams,
-    find_asset_backlinks, mime_matches_allowlist, normalize_asset_rel_path, preset_url,
-    project_focal_point_to_crop, signed_custom_url,
+    MediaError, OutputFormat, PRIVATE_RESERVED_DIR_NAME, SIDECAR_DIR_NAME, TransformError,
+    TransformParams, find_asset_backlinks, is_reserved_private_path, mime_matches_allowlist,
+    normalize_asset_rel_path, preset_url, project_focal_point_to_crop, signed_custom_url,
 };
 use tokio::io::{AsyncReadExt as _, AsyncSeekExt as _};
 
@@ -446,6 +446,7 @@ pub(crate) fn sanitize_folder_rel_path(raw: &str) -> Result<String, String> {
                     .ok_or_else(|| "Folder path must be valid UTF-8.".to_owned())?;
                 if s.is_empty()
                     || s == SIDECAR_DIR_NAME
+                    || s.eq_ignore_ascii_case(PRIVATE_RESERVED_DIR_NAME)
                     || s.starts_with('.')
                     || s.contains(':')
                 {
@@ -475,6 +476,7 @@ pub(crate) fn sanitize_folder_name(raw: &str) -> Result<String, String> {
     }
     if trimmed.starts_with('.')
         || trimmed == SIDECAR_DIR_NAME
+        || trimmed.eq_ignore_ascii_case(PRIVATE_RESERVED_DIR_NAME)
         || !trimmed
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
@@ -2245,6 +2247,7 @@ pub(crate) fn has_hidden_path_segment(rel_path: &str) -> bool {
     rel_path
         .split(['/', '\\'])
         .any(|seg| seg.starts_with('.') && seg != "." && seg != "..")
+        || stoke_media::is_reserved_private_path(rel_path)
 }
 
 enum LocalAssetProbe {
@@ -3345,6 +3348,14 @@ pub async fn create_folder(
         format!("{parent}/{name}")
     };
 
+    if is_reserved_private_path(&rel_folder) {
+        return Err(to_invalid_input(
+            &[FieldError::new("name", "Invalid folder path.")],
+            None,
+        )
+        .into());
+    }
+
     match state
         .media_service
         .disk()
@@ -3880,8 +3891,13 @@ mod tests {
         assert_eq!(sanitize_folder_rel_path("images/2026/").unwrap(), "images/2026");
         assert!(sanitize_folder_rel_path("../secret").is_err());
         assert!(sanitize_folder_rel_path("images/.meta").is_err());
+        assert!(sanitize_folder_rel_path("_private").is_err());
+        assert!(sanitize_folder_rel_path("_PRIVATE/form-uploads").is_err());
+        assert!(sanitize_folder_rel_path("images/_private").is_err());
         assert!(sanitize_folder_rel_path("images\\2026").is_err());
         assert!(sanitize_folder_name(".hidden").is_err());
+        assert!(sanitize_folder_name("_private").is_err());
+        assert!(sanitize_folder_name("_PRIVATE").is_err());
         assert!(sanitize_folder_name("valid-folder_2026").is_ok());
     }
 

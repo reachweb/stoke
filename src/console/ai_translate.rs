@@ -21,7 +21,7 @@ use crate::ai::AiServiceError;
 use crate::ai::agents::translate_entry_with_validation;
 use crate::compat::ai::{AiCapability, build_ai_config_for_workspace, ensure_ai_capability};
 use crate::console::workspace_db::{self, ScopedDatabaseConnection};
-use crate::console::{load_cli_workspace_state, normalized_lock_id};
+use crate::console::{load_cli_workspace_state_async, normalized_lock_id};
 use crate::http::handlers::cp::sites::walk_to_root_origin;
 use crate::state::AppState;
 use crate::workflows::ai_translate::persist_translated_draft_with_broadcast;
@@ -188,7 +188,7 @@ async fn execute_ai_translate(
     }
 
     let (state, workspace_override) = match &cmd.path {
-        Some(dir) => match load_cli_workspace_state(dir) {
+        Some(dir) => match load_cli_workspace_state_async(dir).await {
             Ok(s) => (s, true),
             Err(err) => {
                 return emit_translate_error(
