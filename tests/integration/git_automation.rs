@@ -1364,12 +1364,26 @@ async fn signed_github_content_sync_webhook_enforces_hmac_allowlist_and_reloads_
     let synced_markdown = "---\nid: 01JWEBHK000000000000000001\nblueprint: article\ntitle: Synced From GitHub\nslug: webhook-sync\nstatus: published\n---\nFresh from GitHub push webhook.\n";
     let synced_markdown_srv = synced_markdown.to_owned();
 
+    let current_tip = std::sync::Arc::new(std::sync::Mutex::new("abc123def456".to_owned()));
+    let current_tip_srv = std::sync::Arc::clone(&current_tip);
+
     let (mock_url, recorded, server) = spawn_mock_github_api_server(std::sync::Arc::new(
         move |req| match (req.method.as_str(), req.path.as_str()) {
+            ("GET", "/repos/acme/fieldnotes/git/ref/heads/main") => {
+                let sha = current_tip_srv.lock().unwrap().clone();
+                (
+                    "200 OK",
+                    format!(r#"{{"ref":"refs/heads/main","object":{{"sha":"{sha}"}}}}"#),
+                )
+            }
             (
                 "GET",
                 "/repos/acme/fieldnotes/contents/content/collections/articles/webhook-sync.md?ref=abc123def456",
             ) => ("200 OK", synced_markdown_srv.clone()),
+            (
+                "HEAD",
+                "/repos/acme/fieldnotes/contents/content/collections/articles/webhook-sync.md?ref=def999888777",
+            ) => ("404 Not Found", String::new()),
             other => (
                 "404 Not Found",
                 format!(r#"{{"message":"unexpected {other:?}"}}"#),
@@ -1552,8 +1566,17 @@ async fn signed_github_content_sync_webhook_enforces_hmac_allowlist_and_reloads_
 
     // Verify zero HTTP requests were ever made to GitHub for non-allowlisted paths!
     let reqs = recorded.lock().unwrap().clone();
-    assert_eq!(reqs.len(), 1);
-    assert!(reqs[0].path.contains("webhook-sync.md"));
+    assert!(
+        reqs.iter()
+            .any(|r| r.path.contains("/git/ref/heads/main")),
+        "expected branch tip verification request, got: {reqs:?}"
+    );
+    let content_reqs: Vec<_> = reqs
+        .iter()
+        .filter(|r| r.path.contains("/contents/"))
+        .collect();
+    assert_eq!(content_reqs.len(), 1);
+    assert!(content_reqs[0].path.contains("webhook-sync.md"));
 
     // Verify `ContentStore` immediately serves the synced entry in memory!
     app.scope(async || {
@@ -1575,6 +1598,7 @@ async fn signed_github_content_sync_webhook_enforces_hmac_allowlist_and_reloads_
     .await?;
 
     // Valid signed push removing the file -> deletes atomically and removes from `ContentStore`!
+    *current_tip.lock().unwrap() = "def999888777".to_owned();
     let delete_body = serde_json::to_vec(&serde_json::json!({
         "ref": "refs/heads/main",
         "after": "def999888777",
@@ -1618,6 +1642,345 @@ async fn signed_github_content_sync_webhook_enforces_hmac_allowlist_and_reloads_
         Ok::<_, laravel::Error>(())
     })
     .await?;
+
+    // Replay with the same X-GitHub-Delivery header -> ignored as duplicate_delivery (#26).
+    let replay_body = serde_json::to_vec(&serde_json::json!({
+        "ref": "refs/heads/main",
+        "after": "def999888777",
+        "repository": { "full_name": "acme/fieldnotes" },
+        "commits": [{ "added": [], "modified": [], "removed": [] }]
+    }))
+    .unwrap();
+    let replay_sig = sign_github_webhook_body(webhook_secret, &replay_body);
+    let first_delivery = app
+        .post("/api/v1/webhooks/github-content-sync")
+        .header("x-github-event", "push")
+        .header("x-github-delivery", "delivery-replay-guard-1")
+        .header("content-type", "application/json")
+        .header("x-hub-signature-256", &replay_sig)
+        .body(replay_body.clone())
+        .await;
+    first_delivery.assert_ok();
+
+    let second_delivery = app
+        .post("/api/v1/webhooks/github-content-sync")
+        .header("x-github-event", "push")
+        .header("x-github-delivery", "delivery-replay-guard-1")
+        .header("content-type", "application/json")
+        .header("x-hub-signature-256", &replay_sig)
+        .body(replay_body)
+        .await;
+    second_delivery.assert_ok();
+    assert_eq!(second_delivery.json()["reason"], "duplicate_delivery");
+
+    // Stale/out-of-order `after` SHA that does not match remote tip -> ignored as stale_commit (#26).
+    let stale_body = serde_json::to_vec(&serde_json::json!({
+        "ref": "refs/heads/main",
+        "after": "111111122222",
+        "repository": { "full_name": "acme/fieldnotes" },
+        "commits": [{ "added": ["content/collections/articles/webhook-sync.md"], "modified": [], "removed": [] }]
+    }))
+    .unwrap();
+    let stale_resp = app
+        .post("/api/v1/webhooks/github-content-sync")
+        .header("x-github-event", "push")
+        .header("x-github-delivery", "delivery-stale-commit-1")
+        .header("content-type", "application/json")
+        .header(
+            "x-hub-signature-256",
+            sign_github_webhook_body(webhook_secret, &stale_body),
+        )
+        .body(stale_body)
+        .await;
+    stale_resp.assert_ok();
+    assert_eq!(stale_resp.json()["reason"], "stale_commit");
+
+    // Oversized (>1 MiB) webhook payload fails closed with 413 Payload Too Large (#28).
+    let oversized_body = vec![b'a'; 1024 * 1024 + 64];
+    let oversized_resp = app
+        .post("/api/v1/webhooks/github-content-sync")
+        .header("x-github-event", "push")
+        .header("content-type", "application/json")
+        .header(
+            "x-hub-signature-256",
+            sign_github_webhook_body(webhook_secret, &oversized_body),
+        )
+        .body(oversized_body)
+        .await;
+    assert_eq!(oversized_resp.status(), 413);
+
+    server.abort();
+    Ok(())
+}
+
+#[laravel::test]
+async fn github_api_hardening_symlinks_auto_push_false_conflict_quarantine_and_boot_sync()
+-> laravel::Result<()> {
+    // 1. In-workspace symlink inside `content/` MUST NOT be staged/exfiltrated (#3), and
+    //    `auto_commit: true, auto_push: false` MUST NOT spin CommitOnly sync runs (#13).
+    let ws = build_gitless_api_workspace("direct", "rebase_or_fail");
+    let yaml_path = ws.path().join("config/stoke.yaml");
+    let yaml_raw = std::fs::read_to_string(&yaml_path).unwrap();
+    std::fs::write(&yaml_path, yaml_raw.replace("auto_push: true", "auto_push: false")).unwrap();
+    write_file(ws.path(), ".env", "APP_KEY=super-secret-do-not-exfiltrate\n");
+
+    #[cfg(unix)]
+    {
+        std::fs::create_dir_all(ws.path().join("content/collections/articles")).unwrap();
+        std::os::unix::fs::symlink(
+            ws.path().join(".env"),
+            ws.path().join("content/collections/articles/leak.md"),
+        )
+        .expect("create in-workspace symlink");
+    }
+
+    let (mock_url, _, server) = spawn_mock_github_api_server(std::sync::Arc::new(move |req| {
+        match (req.method.as_str(), req.path.as_str()) {
+            ("GET", "/repos/acme/fieldnotes/git/ref/heads/main") => (
+                "200 OK",
+                r#"{"ref":"refs/heads/main","object":{"sha":"tip_conflict_1"}}"#.to_owned(),
+            ),
+            ("GET", "/repos/acme/fieldnotes/git/commits/tip_conflict_1") => (
+                "200 OK",
+                r#"{"sha":"tip_conflict_1","tree":{"sha":"tree_c1"},"parents":[],"message":"c"}"#
+                    .to_owned(),
+            ),
+            ("GET", "/repos/acme/fieldnotes/git/trees/tree_c1?recursive=1") => (
+                "200 OK",
+                r#"{"sha":"tree_c1","truncated":false,"tree":[{"path":"blueprints/collections/articles/article.yaml","mode":"100644","type":"blob","sha":"blob_bp","size":120},{"path":"content/collections/articles/collection.yaml","mode":"100644","type":"blob","sha":"blob_col","size":100},{"path":"content/collections/articles/boot-fresh.md","mode":"100644","type":"blob","sha":"blob_bf","size":120}]}"#.to_owned(),
+            ),
+            (
+                "GET",
+                "/repos/acme/fieldnotes/contents/blueprints/collections/articles/article.yaml?ref=tip_conflict_1",
+            ) => (
+                "200 OK",
+                "handle: article\nnamespace: collections/articles\ntitle: Article\nsections:\n  main:\n    display: Content\n    placement: main\n    fields:\n      - handle: title\n        display: Title\n        type: text\n        required: true\n".to_owned(),
+            ),
+            (
+                "GET",
+                "/repos/acme/fieldnotes/contents/content/collections/articles/collection.yaml?ref=tip_conflict_1",
+            ) => (
+                "200 OK",
+                "title: Articles\nroute: /articles/{slug}\ntemplate: default.html\ndefault_blueprint: article\n".to_owned(),
+            ),
+            (
+                "GET",
+                "/repos/acme/fieldnotes/contents/content/collections/articles/boot-fresh.md?ref=tip_conflict_1",
+            ) => (
+                "200 OK",
+                "---\nid: 01JBTSYNC00000000000000001\nblueprint: article\ntitle: Boot Fresh\nslug: boot-fresh\nstatus: published\n---\nSynced on boot.\n".to_owned(),
+            ),
+            ("POST", "/repos/acme/fieldnotes/git/blobs") => {
+                ("201 Created", r#"{"sha":"blob_c1"}"#.to_owned())
+            }
+            ("POST", "/repos/acme/fieldnotes/git/trees") => {
+                ("201 Created", r#"{"sha":"tree_c2"}"#.to_owned())
+            }
+            ("POST", "/repos/acme/fieldnotes/git/commits") => {
+                ("201 Created", r#"{"sha":"commit_c2"}"#.to_owned())
+            }
+            ("PATCH", "/repos/acme/fieldnotes/git/refs/heads/main") => (
+                "422 Unprocessable Entity",
+                r#"{"message":"Update is not a fast forward"}"#.to_owned(),
+            ),
+            ("GET", p) if p.starts_with("/repos/acme/fieldnotes/compare/") => (
+                "200 OK",
+                r#"{"files":[{"filename":"content/collections/articles/safe.md"}]}"#.to_owned(),
+            ),
+            ("POST", "/repos/acme/fieldnotes/git/refs") => {
+                ("201 Created", r#"{"object":{"sha":"commit_c2"}}"#.to_owned())
+            }
+            ("GET", p) if p.starts_with("/repos/acme/fieldnotes/pulls?") => {
+                ("200 OK", "[]".to_owned())
+            }
+            ("POST", "/repos/acme/fieldnotes/pulls") => (
+                "201 Created",
+                r#"{"number":77,"html_url":"https://github.com/acme/fieldnotes/pull/77"}"#.to_owned(),
+            ),
+            other => (
+                "404 Not Found",
+                format!(r#"{{"message":"unexpected {other:?}"}}"#),
+            ),
+        }
+    }))
+    .await;
+
+    let app = git_api_app(ws.path(), "sqlite::memory:", &mock_url, "ghp_hardening_tok", "sync");
+    app.command("migrate --force").await.assert_successful();
+
+    app.scope(async || {
+        let state = laravel::resolve::<AppState>().await?;
+        let automation = laravel::resolve::<GitAutomationService>().await?;
+
+        #[cfg(unix)]
+        {
+            state
+                .auto_commit_if_enabled(
+                    &["content/collections/articles/leak.md".to_owned()],
+                    "articles",
+                    "update",
+                    "leak",
+                    &GitAuthor::new("Elena", "elena@fieldnotes.dev"),
+                )
+                .await;
+            assert_eq!(
+                GitPendingMutation::query().count().await?,
+                0,
+                "symlink inside content/ must not be snapshotted into git_pending_mutations"
+            );
+        }
+
+        // Valid save with auto_push: false queues pending mutation WITHOUT spawning a CommitOnly sync run (#13).
+        write_file(
+            ws.path(),
+            "content/collections/articles/safe.md",
+            "---\nid: 01JSAFE0000000000000000001\nblueprint: article\ntitle: Safe\nslug: safe\nstatus: published\n---\nHello.\n",
+        );
+        state
+            .auto_commit_if_enabled(
+                &["content/collections/articles/safe.md".to_owned()],
+                "articles",
+                "create",
+                "safe",
+                &GitAuthor::new("Elena", "elena@fieldnotes.dev"),
+            )
+            .await;
+        assert_eq!(GitPendingMutation::query().count().await?, 1);
+        assert_eq!(
+            GitSyncRun::query().count().await?,
+            0,
+            "auto_push: false in github_api mode must not dispatch CommitOnly sync runs"
+        );
+
+        // Manual push hits RebaseConflict -> quarantines row under `conflict:<run_id>` (#14).
+        let push_err = automation
+            .dispatch_manual_push(&state, GitSyncMode::PushOnly, None)
+            .await
+            .expect_err("expected RebaseConflict on overlapping remote edit");
+        assert!(matches!(push_err, stoke_git::GitRemoteError::RebaseConflict { .. }));
+        let quarantined = GitPendingMutation::query().get().await?;
+        assert_eq!(quarantined.len(), 1);
+        assert!(
+            quarantined[0]
+                .batch_id
+                .as_deref()
+                .is_some_and(|b| b.starts_with("conflict:")),
+            "conflicting mutation must be quarantined under conflict:<run_id>, got: {:?}",
+            quarantined[0].batch_id
+        );
+
+        // Pushing conflict branch in github_api mode claims quarantined rows and opens PR #77 (#17)!
+        let pr_report = automation
+            .push_conflict_branch_and_open_pr(
+                &state,
+                &["content/collections/articles/safe.md".to_owned()],
+                Some("Resolve conflict via PR"),
+                None,
+            )
+            .await
+            .expect("push_conflict_branch_and_open_pr must succeed in github_api mode");
+        assert_eq!(pr_report.status, "pr_opened");
+        assert_eq!(pr_report.pr_number, Some(77));
+        assert_eq!(GitPendingMutation::query().count().await?, 0);
+
+        Ok::<_, laravel::Error>(())
+    })
+    .await?;
+
+    // 2. STOKE_GIT_SYNC_ON_BOOT=true + CACHE_STORE=database boots cleanly via `laravel::task::background`
+    //    without `Context::unowned` panic and syncs remote files into ContentStore (#4)!
+    let boot_ws = build_gitless_api_workspace("direct", "rebase_or_fail");
+    write_file(
+        boot_ws.path(),
+        "content/collections/articles/collection.yaml",
+        "title: Articles\nroute: /articles/{slug}\ntemplate: default.html\ndefault_blueprint: article\n",
+    );
+    write_file(
+        boot_ws.path(),
+        "content/collections/articles/removed-remotely.md",
+        "---\nid: 01JRMVD0000000000000000001\nblueprint: article\ntitle: Removed Remotely\nslug: removed-remotely\nstatus: published\n---\nStale baked entry.\n",
+    );
+    let boot_automation = GitAutomationService::new();
+    boot_automation.set_overrides(GitAutomationOverrides {
+        allow_local_remotes_for_tests: false,
+        github_client_override: Some(
+            stoke_git::GitHubClient::for_loopback_test(&mock_url).expect("loopback"),
+        ),
+        secrets_override: Some(GitAuthSecrets::default().with_token("ghp_boot_sync_tok")),
+    });
+    let boot_app = app::app::configure_with_root(boot_ws.path())
+        .for_testing(env!("CARGO_MANIFEST_DIR"))
+        .with_envs([
+            ("APP_ENV", "testing"),
+            ("APP_KEY", "base64:dGVzdC1zdG9rZS1naXQtYXV0b21hdGlvbi1rZXktMzI="),
+            ("DB_CONNECTION", "sqlite"),
+            ("DATABASE_URL", "sqlite::memory:"),
+            ("CACHE_STORE", "database"),
+            ("STOKE_GIT_SYNC_ON_BOOT", "true"),
+        ])
+        .with_services(move |services| {
+            services.instance(boot_automation);
+        })
+        .create();
+    boot_app.command("migrate --force").await.assert_successful();
+
+    // Trigger the exact `spawn_boot_git_sync_task` background worker (`laravel::task::background`)
+    // and assert it syncs `boot-fresh.md`, reloads `ContentStore`, AND runs the `on_finish_for`
+    // distributed HTML cache epoch bump in `CACHE_STORE=database` without panicking (#4).
+    boot_app
+        .scope(async || {
+            let st = (*laravel::resolve::<AppState>().await?).clone();
+            let auto = (*laravel::resolve::<GitAutomationService>().await?).clone();
+            app::app::spawn_boot_git_sync_task(st, auto);
+            Ok::<_, laravel::Error>(())
+        })
+        .await?;
+
+    // Wait briefly for background boot sync task to populate `boot-fresh.md` in ContentStore.
+    let mut synced = false;
+    let mut epoch_bumped = false;
+    for _ in 0..40 {
+        let (found, has_epoch) = boot_app
+            .scope(async || {
+                let st = laravel::resolve::<AppState>().await?;
+                let found = st
+                    .content_store
+                    .load()
+                    .entries_by_id
+                    .contains_key("01JBTSYNC00000000000000001");
+                let has_epoch = laravel::cache::get::<String>(
+                    app::http::middleware::html_cache::DISTRIBUTED_HTML_CACHE_EPOCH_KEY,
+                )
+                .await
+                .ok()
+                .flatten()
+                .is_some();
+                Ok::<(bool, bool), laravel::Error>((found, has_epoch))
+            })
+            .await?;
+        synced = found;
+        epoch_bumped = has_epoch;
+        if synced && epoch_bumped {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert!(
+        synced,
+        "STOKE_GIT_SYNC_ON_BOOT background task must sync and reload ContentStore (file_exists={}, epoch_bumped={epoch_bumped})",
+        boot_ws.path().join("content/collections/articles/boot-fresh.md").is_file()
+    );
+    assert!(
+        epoch_bumped,
+        "STOKE_GIT_SYNC_ON_BOOT background task must flush distributed HTML cache epoch cleanly"
+    );
+    assert!(
+        !boot_ws
+            .path()
+            .join("content/collections/articles/removed-remotely.md")
+            .exists(),
+        "STOKE_GIT_SYNC_ON_BOOT must delete stale baked allowlisted files absent from remote tree"
+    );
 
     server.abort();
     Ok(())

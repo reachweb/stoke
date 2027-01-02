@@ -1029,9 +1029,14 @@ async fn build_shared_nav(active_site: &str, user: &SharedUser) -> SharedNav {
     );
     let git_fut = async {
         if can_view_git {
-            let resolved_transport =
-                stoke_git::resolve_effective_transport(state.root(), &graph.config.git);
-            if resolved_transport == stoke_git::EffectiveGitTransport::GithubApi {
+            let resolved_transport = crate::services::git_automation::resolve_effective_transport_for_state(
+                &state,
+                &graph.config.git,
+            )
+            .await;
+            if graph.config.git.enabled
+                && resolved_transport == stoke_git::EffectiveGitTransport::GithubApi
+            {
                 let pending = crate::services::git_automation::count_pending_mutations().await;
                 let base_git = SharedGitSummary {
                     enabled: true,

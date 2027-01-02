@@ -200,3 +200,76 @@ async fn coordinated_shutdown_terminates_multiple_supervised_children_concurrent
         started.elapsed()
     );
 }
+
+#[test]
+fn serve_worker_json_log_mode_inherits_raw_stdio_and_trims_queues() {
+    let cmd = ServeCommand::try_parse_from([
+        "serve",
+        "--worker",
+        "--worker-queues",
+        " default , git , ",
+    ])
+    .expect("parse serve");
+    let plan = cmd.resolve_worker_plan(env_map(&[]), "database");
+    assert_eq!(plan.worker_queues, "default,git");
+    let specs =
+        plan.build_child_specs_with_log_mode(&PathBuf::from("/app/bin/stoke"), None, true);
+    assert_eq!(specs.len(), 2);
+    for spec in &specs {
+        assert_eq!(
+            spec.log_mode,
+            ChildLogMode::Inherit,
+            "JSON logging must inherit raw child stdio instead of prefixing lines"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn shutdown_escalates_sigkill_to_process_group_including_sigterm_ignoring_grandchildren() {
+    let pid_file = tempfile::NamedTempFile::new().expect("temp pid file");
+    let pid_path = pid_file.path().to_path_buf();
+
+    let mut supervisor = ChildSupervisor::new(Duration::from_millis(250));
+    supervisor.spawn(SupervisedChildSpec {
+        label: "stubborn",
+        program: PathBuf::from("/bin/sh"),
+        args: vec![
+            "-c".to_owned(),
+            format!(
+                "trap '' TERM; sleep 30 & echo $! > \"{}\"; wait",
+                pid_path.display()
+            ),
+        ],
+        cwd: None,
+        env: Vec::new(),
+        log_mode: ChildLogMode::Prefixed("stubborn"),
+        restart: RestartPolicy::disabled(),
+    });
+
+    // Wait for the grandchild `sleep 30` PID to be recorded.
+    let mut grandchild_pid: Option<i32> = None;
+    for _ in 0..40 {
+        if let Ok(raw) = std::fs::read_to_string(&pid_path)
+            && let Ok(pid) = raw.trim().parse::<i32>()
+        {
+            grandchild_pid = Some(pid);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    let grandchild_pid = grandchild_pid.expect("grandchild sleep PID should be written");
+
+    let trigger = supervisor.shutdown_handle();
+    let _ = trigger.send(true);
+    let results = supervisor.shutdown_within(Some(Duration::from_secs(3))).await;
+    assert_eq!(results, vec![("stubborn", SupervisorStopReason::Shutdown)]);
+
+    // Verify the grandchild `sleep 30` in the same process group was terminated by SIGKILL.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let alive = unsafe { libc::kill(grandchild_pid, 0) } == 0;
+    assert!(
+        !alive,
+        "grandchild PID {grandchild_pid} must be terminated when process group is killed"
+    );
+}

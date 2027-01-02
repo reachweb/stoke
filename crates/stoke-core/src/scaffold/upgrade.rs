@@ -4,6 +4,7 @@
 //! `herd.yml`, `.env.example`) against the current version's canonical generators without ever
 //! touching `.env`, `config/stoke.yaml`, schemas, content, or templates.
 
+use std::fs;
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
@@ -92,6 +93,47 @@ impl EditableScaffoldReport {
     }
 }
 
+/// Returns `true` when `root` uses a Vite / Vite+ frontend toolchain (as opposed to a static-CSS
+/// `--frontend none` site that only carries a minimal `package.json` with `build:cloud`).
+#[must_use]
+pub fn workspace_has_vite_frontend(root: &Path) -> bool {
+    if root.join("vite.config.js").is_file()
+        || root.join("vite.config.ts").is_file()
+        || root.join("vite.config.mjs").is_file()
+        || root.join("vite.config.cjs").is_file()
+    {
+        return true;
+    }
+
+    let pkg_path = root.join("package.json");
+    let Ok(raw) = fs::read_to_string(&pkg_path) else {
+        return false;
+    };
+    let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&raw) else {
+        return false;
+    };
+
+    let has_frontend_script = parsed
+        .get("scripts")
+        .and_then(serde_json::Value::as_object)
+        .is_some_and(|scripts| scripts.contains_key("build") || scripts.contains_key("dev"));
+    if has_frontend_script {
+        return true;
+    }
+
+    for dep_section in ["dependencies", "devDependencies"] {
+        if parsed
+            .get(dep_section)
+            .and_then(serde_json::Value::as_object)
+            .is_some_and(|deps| deps.contains_key("vite") || deps.contains_key("vite-plus"))
+        {
+            return true;
+        }
+    }
+
+    false
+}
+
 /// Detects `(site_name, preset, frontend)` from an existing Stoke workspace layout and config.
 #[must_use]
 pub fn detect_workspace_profile(
@@ -117,11 +159,7 @@ pub fn detect_workspace_profile(
         ScaffoldPreset::Minimal
     };
 
-    let frontend = if root.join("package.json").is_file()
-        || root.join("vite.config.js").is_file()
-        || root.join("vite.config.ts").is_file()
-        || root.join("vite.config.mjs").is_file()
-    {
+    let frontend = if workspace_has_vite_frontend(root) {
         ScaffoldFrontend::Vite
     } else {
         ScaffoldFrontend::None

@@ -364,7 +364,9 @@ export default function SettingsGitPage() {
     const isGithubApiResolved =
         summary.resolvedTransport === 'github_api' ||
         gitSettings.resolvedTransport === 'github_api';
-    const isGithubApiSelected = form.transport === 'github_api';
+    const isGithubApiSelected =
+        form.transport === 'github_api' ||
+        (form.transport === 'auto' && !summary.isRepo && form.repository.trim().length > 0);
     const canTestConnection =
         (summary.isRepo || isGithubApiResolved) && !isDirty && !testingConnection;
 
@@ -742,8 +744,13 @@ export default function SettingsGitPage() {
                                                 onChange={(e) => {
                                                     const nextTransport = e.target.value;
                                                     updateField('transport', nextTransport);
+                                                    const nextUsesApi =
+                                                        nextTransport === 'github_api' ||
+                                                        (nextTransport === 'auto' &&
+                                                            !summary.isRepo &&
+                                                            form.repository.trim().length > 0);
                                                     if (
-                                                        nextTransport === 'github_api' &&
+                                                        nextUsesApi &&
                                                         form.authMethod === 'ssh_deploy_key'
                                                     ) {
                                                         updateField('authMethod', 'github_app');

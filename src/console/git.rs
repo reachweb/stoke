@@ -18,7 +18,7 @@ use crate::models::GitSyncRun;
 use crate::services::git_automation::{
     GitAutomationService, GitSyncMode, GitSyncTrigger, GitWorkerHealth, check_git_worker_health,
     count_pending_mutations, create_sync_run_row, effective_sync_branches,
-    resolve_optional_bot_committer, sync_status_for_error,
+    resolve_effective_transport_for_state, resolve_optional_bot_committer, sync_status_for_error,
 };
 use crate::state::AppState;
 
@@ -122,8 +122,15 @@ impl GitStatusCommand {
 
         let automation = resolve_git_automation().await;
         let git_cfg = state.content_store.config().git.clone();
-        let resolved_transport = resolve_effective_transport(state.root(), &git_cfg);
-        let summary = automation.summary_for_transport(&state).await;
+        let resolved_transport = resolve_effective_transport_for_state(&state, &git_cfg).await;
+        let summary = if using_default_workspace {
+            automation.summary_for_transport(&state).await
+        } else if resolved_transport == EffectiveGitTransport::GithubApi {
+            let opts = automation.build_remote_options(&state.root_dir, git_cfg.clone());
+            stoke_git::summary_api(&opts, 0).await
+        } else {
+            state.git_service.summary(&git_cfg.branch).await
+        };
         let remote = match resolved_transport {
             EffectiveGitTransport::LocalCli => state
                 .git_service
@@ -239,6 +246,15 @@ impl GitSyncCommand {
             };
         let automation = resolve_git_automation().await;
         let git_cfg = state.content_store.config().git.clone();
+        let resolved_transport = resolve_effective_transport_for_state(&state, &git_cfg).await;
+
+        if self.commit_only && resolved_transport == EffectiveGitTransport::GithubApi {
+            return emit_cli_error(
+                console,
+                self.json,
+                "Cannot use '--commit-only' with 'git.transport: github_api' (no local Git repository exists; omit '--commit-only' to commit and push directly via GitHub API).",
+            );
+        }
 
         let mode = if self.commit_only {
             GitSyncMode::CommitOnly

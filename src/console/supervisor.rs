@@ -4,14 +4,18 @@
 //! backoff, a rapid-crash circuit breaker, and concurrent `SIGTERM` -> grace -> `SIGKILL`
 //! teardown without leaking orphan children.
 
+use std::io::Write as _;
 use std::path::PathBuf;
 use std::process::Stdio;
 use std::time::{Duration, Instant};
 
-use tokio::io::{AsyncBufReadExt, AsyncRead, BufReader};
+use tokio::io::{AsyncRead, AsyncReadExt as _};
 use tokio::process::{Child, Command};
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
+
+/// Maximum buffered bytes per forwarded child output line before flushing a partial chunk.
+const MAX_SUPERVISOR_LOG_LINE_BYTES: usize = 64 * 1024;
 
 /// Default initial restart delay after an unexpected child exit.
 pub const DEFAULT_INITIAL_BACKOFF: Duration = Duration::from_secs(1);
@@ -166,8 +170,25 @@ impl ChildSupervisor {
         let label = spec.label;
         let shutdown_rx = self.shutdown_tx.subscribe();
         let grace = self.shutdown_grace;
-        let handle = tokio::spawn(run_supervised_child(spec, shutdown_rx, grace));
+        let handle = tokio::spawn(run_supervised_child(spec, None, shutdown_rx, grace));
         self.tasks.push((label, handle));
+    }
+
+    /// Synchronously spawns the initial process for `spec`, returning an immediate I/O error if
+    /// launching fails, and hands the live child off to the supervision loop.
+    pub fn try_spawn(&mut self, spec: SupervisedChildSpec) -> std::io::Result<()> {
+        let child = spawn_spec_command(&spec)?;
+        let label = spec.label;
+        let shutdown_rx = self.shutdown_tx.subscribe();
+        let grace = self.shutdown_grace;
+        let handle = tokio::spawn(run_supervised_child(
+            spec,
+            Some((child, Instant::now())),
+            shutdown_rx,
+            grace,
+        ));
+        self.tasks.push((label, handle));
+        Ok(())
     }
 
     /// Signals shutdown to all children concurrently and waits for every supervision task to stop
@@ -204,8 +225,82 @@ impl ChildSupervisor {
     }
 }
 
+fn spawn_spec_command(spec: &SupervisedChildSpec) -> std::io::Result<Child> {
+    let mut cmd = Command::new(&spec.program);
+    if let Some(ref cwd) = spec.cwd {
+        cmd.current_dir(cwd);
+    }
+    // Always detach stdin so background process-group children never inherit a controlling TTY
+    // and get stopped by SIGTTIN / SIGTTOU in interactive shells.
+    cmd.args(&spec.args)
+        .stdin(Stdio::null())
+        .kill_on_drop(true);
+    for (k, v) in &spec.env {
+        cmd.env(k, v);
+    }
+    match spec.log_mode {
+        ChildLogMode::Prefixed(_) => {
+            cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+        }
+        ChildLogMode::Inherit => {
+            cmd.stdout(Stdio::inherit()).stderr(Stdio::inherit());
+        }
+    }
+    configure_child_process_group(&mut cmd);
+    cmd.spawn()
+}
+
+/// RAII safety guard ensuring that if a supervision task is aborted/cancelled before `child.wait()`
+/// finishes, the entire child process group (`-pgid`) receives `SIGKILL` (preventing orphaned
+/// grandchildren such as `schedule:run` or `vp dev`).
+struct ProcessGroupKillGuard {
+    #[cfg(unix)]
+    pgid: Option<i32>,
+}
+
+impl ProcessGroupKillGuard {
+    fn arm(child: &Child) -> Self {
+        #[cfg(unix)]
+        {
+            let pgid = child
+                .id()
+                .and_then(|pid| i32::try_from(pid).ok())
+                .filter(|&id| id > 1);
+            Self { pgid }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = child;
+            Self {}
+        }
+    }
+
+    fn disarm(&mut self) {
+        #[cfg(unix)]
+        {
+            self.pgid = None;
+        }
+    }
+}
+
+impl Drop for ProcessGroupKillGuard {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        if let Some(pgid) = self.pgid.take()
+            && pgid > 1
+        {
+            // SAFETY: `pgid > 1` is the dedicated process group created via `process_group(0)`
+            // and the child has not yet been reaped, so its PID/PGID cannot have been reused.
+            unsafe {
+                let _ = libc::kill(-pgid, libc::SIGKILL);
+            }
+        }
+    }
+}
+
 async fn run_supervised_child(
     spec: SupervisedChildSpec,
+    mut initial_child: Option<(Child, Instant)>,
     mut shutdown_rx: watch::Receiver<bool>,
     shutdown_grace: Duration,
 ) -> SupervisorStopReason {
@@ -214,60 +309,64 @@ async fn run_supervised_child(
 
     loop {
         if *shutdown_rx.borrow() {
+            if let Some((mut child, _)) = initial_child.take() {
+                let mut pg_guard = ProcessGroupKillGuard::arm(&child);
+                shutdown_child(&mut child, shutdown_grace).await;
+                pg_guard.disarm();
+            }
             return SupervisorStopReason::Shutdown;
         }
 
-        let mut cmd = Command::new(&spec.program);
-        if let Some(ref cwd) = spec.cwd {
-            cmd.current_dir(cwd);
-        }
-        cmd.args(&spec.args).kill_on_drop(true);
-        for (k, v) in &spec.env {
-            cmd.env(k, v);
-        }
-        match spec.log_mode {
-            ChildLogMode::Prefixed(_) => {
-                cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
-            }
-            ChildLogMode::Inherit => {
-                cmd.stdout(Stdio::inherit()).stderr(Stdio::inherit());
-            }
-        }
-        configure_child_process_group(&mut cmd);
-
-        let started = Instant::now();
-        let mut child = match cmd.spawn() {
-            Ok(child) => child,
-            Err(err) => {
-                tracing::error!(
-                    target: "stoke::supervisor",
-                    label = spec.label,
-                    program = %spec.program.display(),
-                    error = %err,
-                    "failed to spawn supervised child process"
-                );
-                if !spec.restart.enabled {
-                    return SupervisorStopReason::SpawnFailed;
-                }
-                rapid_crashes = rapid_crashes.saturating_add(1);
-                if rapid_crashes >= spec.restart.max_rapid_crashes {
+        let (mut child, started) = if let Some(pair) = initial_child.take() {
+            pair
+        } else {
+            let started = Instant::now();
+            match spawn_spec_command(&spec) {
+                Ok(child) => (child, started),
+                Err(err) => {
                     tracing::error!(
                         target: "stoke::supervisor",
                         label = spec.label,
-                        rapid_crashes,
-                        "supervised child failed to spawn repeatedly; circuit breaker tripped"
+                        program = %spec.program.display(),
+                        error = %err,
+                        "failed to spawn supervised child process"
                     );
-                    return SupervisorStopReason::CircuitBroken { rapid_crashes };
+                    eprintln!(
+                        "[{}] failed to start '{}': {}",
+                        spec.label,
+                        spec.program.display(),
+                        err
+                    );
+                    if !spec.restart.enabled {
+                        return SupervisorStopReason::SpawnFailed;
+                    }
+                    rapid_crashes = rapid_crashes.saturating_add(1);
+                    if spec.restart.max_rapid_crashes > 0
+                        && rapid_crashes >= spec.restart.max_rapid_crashes
+                    {
+                        tracing::error!(
+                            target: "stoke::supervisor",
+                            label = spec.label,
+                            rapid_crashes,
+                            "supervised child failed to spawn repeatedly; circuit breaker tripped"
+                        );
+                        eprintln!(
+                            "[{}] fatal: failed to spawn {} times in a row; stopping restarts",
+                            spec.label, rapid_crashes
+                        );
+                        return SupervisorStopReason::CircuitBroken { rapid_crashes };
+                    }
+                    let delay = spec.restart.backoff_for_attempt(backoff_attempt);
+                    backoff_attempt = backoff_attempt.saturating_add(1);
+                    if sleep_or_shutdown(delay, &mut shutdown_rx).await {
+                        return SupervisorStopReason::Shutdown;
+                    }
+                    continue;
                 }
-                let delay = spec.restart.backoff_for_attempt(backoff_attempt);
-                backoff_attempt = backoff_attempt.saturating_add(1);
-                if sleep_or_shutdown(delay, &mut shutdown_rx).await {
-                    return SupervisorStopReason::Shutdown;
-                }
-                continue;
             }
         };
 
+        let mut pg_guard = ProcessGroupKillGuard::arm(&child);
         let mut log_tasks = Vec::new();
         if let ChildLogMode::Prefixed(prefix) = spec.log_mode {
             attach_prefixed_logs(&mut child, prefix, &mut log_tasks);
@@ -280,10 +379,12 @@ async fn run_supervised_child(
 
         let Some(wait_result) = exit_outcome else {
             shutdown_child(&mut child, shutdown_grace).await;
+            pg_guard.disarm();
             abort_log_tasks(log_tasks).await;
             return SupervisorStopReason::Shutdown;
         };
 
+        pg_guard.disarm();
         abort_log_tasks(log_tasks).await;
 
         if *shutdown_rx.borrow() {
@@ -317,11 +418,11 @@ async fn run_supervised_child(
         if elapsed < spec.restart.rapid_crash_window {
             rapid_crashes = rapid_crashes.saturating_add(1);
         } else {
-            rapid_crashes = 1;
+            rapid_crashes = 0;
             backoff_attempt = 0;
         }
 
-        if rapid_crashes >= spec.restart.max_rapid_crashes {
+        if spec.restart.max_rapid_crashes > 0 && rapid_crashes >= spec.restart.max_rapid_crashes {
             tracing::error!(
                 target: "stoke::supervisor",
                 label = spec.label,
@@ -401,17 +502,71 @@ pub fn attach_prefixed_logs(
     }
 }
 
-fn spawn_stream_forwarder<R>(reader: R, label: &'static str, is_stderr: bool) -> JoinHandle<()>
+fn emit_prefixed_line(label: &str, bytes: &[u8], is_stderr: bool) {
+    let trimmed = bytes.strip_suffix(b"\r").unwrap_or(bytes);
+    let text = String::from_utf8_lossy(trimmed);
+    let formatted = format!("[{label}] {text}\n");
+    if is_stderr {
+        let mut handle = std::io::stderr().lock();
+        let _ = handle.write_all(formatted.as_bytes());
+    } else {
+        let mut handle = std::io::stdout().lock();
+        let _ = handle.write_all(formatted.as_bytes());
+    }
+}
+
+fn spawn_stream_forwarder<R>(mut reader: R, label: &'static str, is_stderr: bool) -> JoinHandle<()>
 where
     R: AsyncRead + Unpin + Send + 'static,
 {
     tokio::spawn(async move {
-        let mut lines = BufReader::new(reader).lines();
-        while let Ok(Some(line)) = lines.next_line().await {
-            if is_stderr {
-                eprintln!("[{label}] {line}");
-            } else {
-                println!("[{label}] {line}");
+        let mut chunk = [0u8; 8192];
+        let mut line_buf: Vec<u8> = Vec::with_capacity(1024);
+
+        loop {
+            match reader.read(&mut chunk).await {
+                Ok(0) => {
+                    if !line_buf.is_empty() {
+                        emit_prefixed_line(label, &line_buf, is_stderr);
+                        line_buf.clear();
+                    }
+                    break;
+                }
+                Ok(n) => {
+                    let mut slice = &chunk[..n];
+                    while !slice.is_empty() {
+                        if let Some(nl_pos) = slice.iter().position(|&b| b == b'\n') {
+                            let take = nl_pos.min(
+                                MAX_SUPERVISOR_LOG_LINE_BYTES.saturating_sub(line_buf.len()),
+                            );
+                            line_buf.extend_from_slice(&slice[..take]);
+                            emit_prefixed_line(label, &line_buf, is_stderr);
+                            line_buf.clear();
+                            if take < nl_pos {
+                                // Flush remainder of an oversized line in bounded chunks.
+                                slice = &slice[take..];
+                            } else {
+                                slice = &slice[nl_pos + 1..];
+                            }
+                        } else {
+                            let room =
+                                MAX_SUPERVISOR_LOG_LINE_BYTES.saturating_sub(line_buf.len());
+                            if room == 0 {
+                                emit_prefixed_line(label, &line_buf, is_stderr);
+                                line_buf.clear();
+                                continue;
+                            }
+                            let take = slice.len().min(room);
+                            line_buf.extend_from_slice(&slice[..take]);
+                            slice = &slice[take..];
+                            if line_buf.len() >= MAX_SUPERVISOR_LOG_LINE_BYTES {
+                                emit_prefixed_line(label, &line_buf, is_stderr);
+                                line_buf.clear();
+                            }
+                        }
+                    }
+                }
+                Err(_) => break,
             }
         }
     })
@@ -455,8 +610,8 @@ fn signal_child_process_group(child: &Child, sig: i32) {
     let Ok(pgid) = i32::try_from(pid) else {
         return;
     };
-    // Strictly require positive PGID so `-pgid` can never target 0 (self group) or -1 (all procs).
-    if pgid <= 0 {
+    // Strictly require PGID > 1 so `-pgid` can never target 0 (self group) or -1 (all procs).
+    if pgid <= 1 {
         return;
     }
     // SAFETY: `kill(-pgid, sig)` signals the dedicated process group created via `process_group(0)`.

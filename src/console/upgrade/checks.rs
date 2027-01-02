@@ -11,7 +11,8 @@ use serde::{Deserialize, Serialize};
 use stoke_core::config::StokeConfig;
 use stoke_core::lockfile::StokeLockfile;
 
-use crate::console::workspace_db::parse_dotenv_file;
+use crate::console::serve::parse_env_bool;
+use crate::console::workspace_db::{parse_dotenv_file, paths_match};
 use crate::embedded_cp;
 
 /// Severity level for an upgrade advisory check.
@@ -141,96 +142,108 @@ fn check_cp_overrides(
 
 fn check_dotenv_hygiene(root: &Path, config: &StokeConfig, out: &mut Vec<UpgradeAdvisory>) {
     let env_path = root.join(".env");
-    if !env_path.is_file() {
+    let has_dotenv = env_path.is_file();
+    let use_process_env = std::env::current_dir()
+        .ok()
+        .is_some_and(|cwd| paths_match(root, &cwd));
+
+    if !has_dotenv && !use_process_env {
         return;
     }
-    let dotenv = parse_dotenv_file(&env_path);
+    let dotenv = if has_dotenv {
+        parse_dotenv_file(&env_path)
+    } else {
+        std::collections::HashMap::new()
+    };
 
-    let app_key_present = dotenv
-        .get("APP_KEY")
-        .is_some_and(|v| !v.trim().is_empty())
-        || std::env::var("APP_KEY").is_ok_and(|v| !v.trim().is_empty());
-    if !app_key_present {
-        out.push(UpgradeAdvisory {
-            severity: AdvisorySeverity::Warning,
-            code: "missing_app_key".to_owned(),
-            path: Some(".env".to_owned()),
-            message: "`APP_KEY` is empty or missing in `.env`.".to_owned(),
-            hint: "Run `stoke key:generate` before starting `stoke serve`.".to_owned(),
-        });
+    // Process environment takes precedence over `.env` ONLY for the current workspace (avoiding
+    // caller env leakage into `--path <OTHER_DIR>` checks).
+    let resolve_env = |key: &str| -> Option<String> {
+        if use_process_env
+            && let Ok(val) = std::env::var(key)
+        {
+            return Some(val);
+        }
+        dotenv.get(key).cloned()
+    };
+
+    if has_dotenv {
+        let app_key_present = resolve_env("APP_KEY").is_some_and(|v| !v.trim().is_empty());
+        if !app_key_present {
+            out.push(UpgradeAdvisory {
+                severity: AdvisorySeverity::Warning,
+                code: "missing_app_key".to_owned(),
+                path: Some(".env".to_owned()),
+                message: "`APP_KEY` is empty or missing in `.env`.".to_owned(),
+                hint: "Run `stoke key:generate` before starting `stoke serve`.".to_owned(),
+            });
+        }
+
+        if !dotenv.contains_key("APP_LOCALE") {
+            out.push(UpgradeAdvisory {
+                severity: AdvisorySeverity::Info,
+                code: "missing_app_locale".to_owned(),
+                path: Some(".env".to_owned()),
+                message: "`APP_LOCALE` is not set in `.env` (defaults to `en`).".to_owned(),
+                hint: "Add `APP_LOCALE=en` and `APP_FALLBACK_LOCALE=en` to `.env` if you use `laravel::lang` or multi-site `__(...)` translations.".to_owned(),
+            });
+        }
     }
 
-    if !dotenv.contains_key("APP_LOCALE") {
-        out.push(UpgradeAdvisory {
-            severity: AdvisorySeverity::Info,
-            code: "missing_app_locale".to_owned(),
-            path: Some(".env".to_owned()),
-            message: "`APP_LOCALE` is not set in `.env` (defaults to `en`).".to_owned(),
-            hint: "Add `APP_LOCALE=en` and `APP_FALLBACK_LOCALE=en` to `.env` if you use `laravel::lang` or multi-site `__(...)` translations.".to_owned(),
-        });
-    }
-
-    let is_laravel_cloud = dotenv.get("LARAVEL_CLOUD").is_some_and(|v| {
-        matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true")
-    }) || std::env::var("LARAVEL_CLOUD").is_ok_and(|v| {
-        matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true")
-    });
+    let is_laravel_cloud = resolve_env("LARAVEL_CLOUD")
+        .as_deref()
+        .and_then(parse_env_bool)
+        .unwrap_or(false);
 
     if !is_laravel_cloud
-        && let Some(app_url) = dotenv.get("APP_URL")
+        && let Some(app_url) = resolve_env("APP_URL")
         && app_url.trim().to_ascii_lowercase().starts_with("https://")
-        && dotenv
-            .get("STOKE_TRUSTED_PROXIES")
-            .is_none_or(|v| v.trim().is_empty())
+        && resolve_env("STOKE_TRUSTED_PROXIES").is_none_or(|v| v.trim().is_empty())
     {
         out.push(UpgradeAdvisory {
             severity: AdvisorySeverity::Info,
             code: "https_without_trusted_proxies".to_owned(),
-            path: Some(".env".to_owned()),
+            path: has_dotenv.then(|| ".env".to_owned()),
             message: "`APP_URL` uses `https://` while `STOKE_TRUSTED_PROXIES` is unset.".to_owned(),
             hint: "If Stoke runs behind Caddy, Nginx, or Laravel Herd TLS, set `STOKE_TRUSTED_PROXIES=127.0.0.1` (or your proxy CIDR) so redirects and Inertia history encryption work over HTTPS.".to_owned(),
         });
     }
 
-    if dotenv
-        .get("BROADCAST_CONNECTION")
+    if resolve_env("BROADCAST_CONNECTION")
         .is_some_and(|v| v.trim().eq_ignore_ascii_case("reverb"))
-        && dotenv
-            .get("REVERB_APP_ALLOWED_ORIGINS")
-            .is_some_and(|v| v.trim() == "*")
+        && resolve_env("REVERB_APP_ALLOWED_ORIGINS").is_some_and(|v| v.trim() == "*")
     {
         out.push(UpgradeAdvisory {
             severity: AdvisorySeverity::Warning,
             code: "reverb_wildcard_origin".to_owned(),
-            path: Some(".env".to_owned()),
+            path: has_dotenv.then(|| ".env".to_owned()),
             message: "`REVERB_APP_ALLOWED_ORIGINS=*` is ignored by Stoke's `ReverbHardeningMiddleware`.".to_owned(),
             hint: "Set `REVERB_APP_ALLOWED_ORIGINS` (or `STOKE_REVERB_ALLOWED_ORIGINS`) to your explicit Control Panel origin(s).".to_owned(),
         });
     }
 
-    let embedded_worker_enabled = dotenv
-        .get("STOKE_EMBEDDED_WORKER")
-        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true"))
-        || std::env::var("STOKE_EMBEDDED_WORKER")
-            .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true"));
+    let embedded_worker_enabled = resolve_env("STOKE_EMBEDDED_WORKER")
+        .as_deref()
+        .and_then(parse_env_bool)
+        .unwrap_or(false);
     if embedded_worker_enabled
-        && dotenv
-            .get("QUEUE_CONNECTION")
+        && resolve_env("QUEUE_CONNECTION")
             .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "sync" | "discard"))
     {
         out.push(UpgradeAdvisory {
             severity: AdvisorySeverity::Info,
             code: "embedded_worker_with_sync_queue".to_owned(),
-            path: Some(".env".to_owned()),
+            path: has_dotenv.then(|| ".env".to_owned()),
             message: "`STOKE_EMBEDDED_WORKER=true` is set alongside `QUEUE_CONNECTION=sync` (or `discard`), so the embedded queue worker will be skipped.".to_owned(),
             hint: "Set `QUEUE_CONNECTION=database` (or `cloud` with Laravel Cloud Managed Queues) to process background jobs asynchronously.".to_owned(),
         });
     }
 
     let ai_enabled = config.ai.enabled
-        || dotenv
-            .get("STOKE_AI_ENABLED")
-            .is_some_and(|v| v.trim().eq_ignore_ascii_case("true") || v.trim() == "1");
+        || resolve_env("STOKE_AI_ENABLED")
+            .as_deref()
+            .and_then(parse_env_bool)
+            .unwrap_or(false);
     if ai_enabled {
         let has_any_provider_key = [
             "OPENAI_API_KEY",
@@ -243,17 +256,12 @@ fn check_dotenv_hygiene(root: &Path, config: &StokeConfig, out: &mut Vec<Upgrade
             "OLLAMA_URL",
         ]
         .iter()
-        .any(|key| {
-            dotenv
-                .get(*key)
-                .is_some_and(|v| !v.trim().is_empty())
-                || std::env::var(key).is_ok_and(|v| !v.trim().is_empty())
-        });
+        .any(|key| resolve_env(key).is_some_and(|v| !v.trim().is_empty()));
         if !has_any_provider_key {
             out.push(UpgradeAdvisory {
                 severity: AdvisorySeverity::Info,
                 code: "ai_enabled_without_provider_credentials".to_owned(),
-                path: Some(".env".to_owned()),
+                path: has_dotenv.then(|| ".env".to_owned()),
                 message: "Built-in AI is enabled but no AI provider API key or `OLLAMA_URL` was detected in `.env` or environment.".to_owned(),
                 hint: "Run `stoke ai:status` to verify provider readiness and configure your provider credentials.".to_owned(),
             });
@@ -422,7 +430,7 @@ fn check_compose_worker_queues(root: &Path, out: &mut Vec<UpgradeAdvisory>) {
 }
 
 fn check_public_frontend_build(root: &Path, out: &mut Vec<UpgradeAdvisory>) {
-    if !root.join("package.json").is_file() {
+    if !stoke_core::scaffold::workspace_has_vite_frontend(root) {
         return;
     }
     let has_manifest = root.join("public/build/manifest.json").is_file()
@@ -479,7 +487,11 @@ mod tests {
             "APP_URL=https://site.example.com\nBROADCAST_CONNECTION=reverb\nREVERB_APP_ALLOWED_ORIGINS=*\n",
         )
         .unwrap();
-        fs::write(dir.path().join("package.json"), "{}\n").unwrap();
+        fs::write(
+            dir.path().join("package.json"),
+            r#"{"scripts":{"build":"vp build"}}"#,
+        )
+        .unwrap();
         fs::write(
             dir.path().join("docker-compose.yml"),
             "command: [\"queue:work\", \"--queue=default\"]\n",

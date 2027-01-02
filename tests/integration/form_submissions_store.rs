@@ -592,6 +592,24 @@ async fn form_uploads_support_remote_laravel_storage_disk_and_fail_closed_on_unc
             .expect("read upload bytes from remote fake disk");
         assert_eq!(loaded, pdf_bytes);
 
+        // Defense-in-depth (Finding #1): `_private/*` paths are strictly reserved and excluded
+        // from CMS MediaService listing and path normalization even when sharing a private bucket.
+        assert!(
+            stoke_media::normalize_asset_rel_path(&expected_key).is_err(),
+            "MediaService path normalizer must reject reserved _private/ paths"
+        );
+        let listed_assets = state
+            .media_service
+            .list_folder("", true)
+            .await
+            .expect("list media folder");
+        assert!(
+            !listed_assets
+                .iter()
+                .any(|item| item.path.starts_with("_private")),
+            "MediaService::list_folder must exclude _private/form-uploads/*: {listed_assets:?}"
+        );
+
         // Traversal in DB stored_path must still fail closed on remote disks!
         let mut bad_row = stored.record.clone();
         bad_row.stored_path = "../secrets/.env".to_owned();

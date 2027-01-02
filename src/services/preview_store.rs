@@ -545,9 +545,10 @@ impl PreviewStore {
                 .write()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             prune_and_bound(&mut guard, token_id, self.max_entries, now);
-            let should_update = guard
-                .get(token_id)
-                .is_none_or(|cur| snap.version > cur.version || snap.updated_at > cur.updated_at);
+            let should_update = guard.get(token_id).is_none_or(|cur| {
+                snap.version > cur.version
+                    || (snap.version == cur.version && snap.updated_at > cur.updated_at)
+            });
             if should_update {
                 guard.insert(token_id.to_owned(), snap.clone());
             }
@@ -557,40 +558,39 @@ impl PreviewStore {
     }
 
     /// Removes a snapshot owned by `(user_id, session_id)` from local memory AND shared cache
-    /// (verifying ownership fail-closed BEFORE forgetting the shared cache entry).
+    /// (verifying ownership fail-closed BEFORE forgetting the shared cache entry, and propagating
+    /// shared-cache forget failures so callers never falsely report revocation success).
     pub async fn remove_owned_shared(
         &self,
         token_id: &str,
         user_id: i64,
         session_id: Option<&str>,
         now: DateTime<Utc>,
-    ) -> bool {
+    ) -> Result<bool, laravel::Error> {
         if !is_valid_preview_channel_token(token_id) {
-            return false;
+            return Ok(false);
         }
         let removed_local = self.remove_owned(token_id, user_id, session_id, now);
         if !is_shared_cache_store() {
-            return removed_local;
+            return Ok(removed_local);
         }
 
         let key = format!("{SHARED_PREVIEW_CACHE_PREFIX}{token_id}");
         if removed_local {
-            let _ = laravel::cache::forget(&key).await;
-            return true;
+            laravel::cache::forget(&key).await?;
+            return Ok(true);
         }
 
         let owned_remotely = laravel::cache::get::<CachedPreviewSnapshot>(&key)
-            .await
-            .ok()
-            .flatten()
+            .await?
             .map(CachedPreviewSnapshot::into_snapshot)
             .is_some_and(|snap| snap.expires_at > now && snap.matches_owner(user_id, session_id));
         if owned_remotely {
-            let _ = laravel::cache::forget(&key).await;
-            return true;
+            laravel::cache::forget(&key).await?;
+            return Ok(true);
         }
 
-        false
+        Ok(false)
     }
 }
 

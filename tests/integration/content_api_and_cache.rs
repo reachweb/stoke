@@ -2106,6 +2106,39 @@ async fn distributed_html_cache_invalidation_epoch_flushes_sibling_replica() {
             );
             // Subsequent sync with no new bump is a clean no-op.
             assert!(!cache_b.sync_distributed_epoch().await);
+
+            // Recovery after shared cache eviction / Redis restart (Finding #27):
+            // re-insert on Replica B, forget the epoch key in shared cache, bump on Replica A ->
+            // Replica B detects the new opaque ULID token and flushes cleanly.
+            let sample2 = CachedHtmlResponse::new(
+                Arc::from(b"<html><body>v2</body></html>".as_slice()),
+                Arc::from("etag-v2"),
+                Arc::from("text/html; charset=utf-8"),
+                now,
+                now + Duration::hours(1),
+                HashSet::new(),
+            );
+            cache_b.insert("default", "/articles/hello", sample2);
+            let _ = laravel::cache::forget(
+                app::http::middleware::html_cache::DISTRIBUTED_HTML_CACHE_EPOCH_KEY,
+            )
+            .await;
+        })
+        .await;
+
+    replica_a_app
+        .scope(async || {
+            cache_a.bump_distributed_epoch().await;
+        })
+        .await;
+
+    replica_b_app
+        .scope(async || {
+            assert!(
+                cache_b.sync_distributed_epoch().await,
+                "Replica B must flush even after shared epoch key was forgotten/expired"
+            );
+            assert!(cache_b.get("default", "/articles/hello").is_none());
         })
         .await;
 }

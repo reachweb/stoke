@@ -399,25 +399,60 @@ sites:
         app.config(),
     );
 
-    // Request arriving on a `*.laravel.cloud` vanity domain via Cloud LB X-Forwarded-Host
-    // must NOT be rejected with 400 Bad Request by TrustHosts and must canonicalize `/about/` -> 301 `/about`.
+    // Request arriving on a `*.laravel.cloud` vanity domain via Cloud ingress (no forged
+    // `X-Forwarded-Host`) must NOT be rejected with 400 Bad Request by TrustHosts and must
+    // canonicalize `/about/` -> 301 `/about` -> 200 OK.
     let redirect_req = laravel::axum::http::Request::builder()
         .method(Method::GET)
         .uri("/about/")
-        .header(HOST, "internal-pod.local")
-        .header("x-forwarded-host", "preview-abc.laravel.cloud")
-        .header("x-forwarded-proto", "https")
+        .header(HOST, "preview-abc.laravel.cloud")
         .body(laravel::axum::body::Body::empty())
         .unwrap();
     let redirect_res = router.clone().oneshot(redirect_req).await.unwrap();
     assert_eq!(
         redirect_res.status(),
         StatusCode::MOVED_PERMANENTLY,
-        "expected Cloud LB routed *.laravel.cloud trailing-slash 301 redirect"
+        "expected Cloud ingress *.laravel.cloud trailing-slash 301 redirect"
     );
     assert_eq!(
         redirect_res.headers().get(LOCATION).and_then(|v| v.to_str().ok()),
         Some("/about")
+    );
+
+    let canonical_req = laravel::axum::http::Request::builder()
+        .method(Method::GET)
+        .uri("/about")
+        .header(HOST, "preview-abc.laravel.cloud")
+        .body(laravel::axum::body::Body::empty())
+        .unwrap();
+    let canonical_res = router.clone().oneshot(canonical_req).await.unwrap();
+    assert_eq!(
+        canonical_res.status(),
+        StatusCode::OK,
+        "expected canonical /about on *.laravel.cloud to render 200 OK"
+    );
+
+    // Forged `X-Forwarded-Host` arriving through the trusted Cloud ingress proxy MUST NOT get a
+    // 301 from TrailingSlashLayerState and MUST fail closed (400 Bad Request) in TrustHosts
+    // (Finding #6).
+    let mut spoofed_req = laravel::axum::http::Request::builder()
+        .method(Method::GET)
+        .uri("/about/")
+        .header(HOST, "internal-pod.local")
+        .header("x-forwarded-host", "evil.example")
+        .header("x-forwarded-proto", "https")
+        .body(laravel::axum::body::Body::empty())
+        .unwrap();
+    spoofed_req
+        .extensions_mut()
+        .insert(laravel::axum::extract::ConnectInfo(
+            std::net::SocketAddr::from(([10, 0, 0, 1], 44321)),
+        ));
+    let spoofed_res = router.clone().oneshot(spoofed_req).await.unwrap();
+    assert_eq!(
+        spoofed_res.status(),
+        StatusCode::BAD_REQUEST,
+        "forged X-Forwarded-Host must fail closed with 400 Bad Request"
     );
 
     // Health check `/up` works on `*.laravel.cloud` vanity domain.
@@ -473,5 +508,152 @@ sites:
     assert!(
         boot_err.to_string().contains("public Laravel Cloud bucket"),
         "unexpected boot error: {boot_err}"
+    );
+}
+
+#[test]
+fn cloud_boot_hardening_db_tls_statement_cache_private_s3_and_csp_guard() {
+    use app::compat::cloud::extract_clean_csp_origin;
+
+    // 1. DATABASE_URL + STOKE_DB_STATEMENT_CACHE_CAPACITY=0 injects query param (Finding #7).
+    let env_url = Env::from_iter([
+        ("DB_CONNECTION", "pgsql"),
+        (
+            "DATABASE_URL",
+            "postgres://u:p@pgbouncer.internal:5432/stoke?sslmode=require",
+        ),
+        ("STOKE_DB_STATEMENT_CACHE_CAPACITY", "0"),
+    ]);
+    let mut cfg_url = Config::from_env(&env_url);
+    ensure_postgres_connection_from_db_vars(&mut cfg_url, &env_url)
+        .expect("statement cache capacity applied to DATABASE_URL");
+    let conn = cfg_url.database.connections.get("pgsql").expect("pgsql");
+    match &conn.source {
+        DbSource::Url(u) => {
+            assert!(
+                u.contains("statement_cache_capacity=0"),
+                "expected statement_cache_capacity=0 in URL, got: {u}"
+            );
+            assert!(
+                u.contains("sslmode=require"),
+                "existing sslmode query param must be preserved: {u}"
+            );
+        }
+        other => panic!("expected DbSource::Url, got {other:?}"),
+    }
+
+    // 2. DB_SSLROOTCERT=system upgrades omitted sslmode to VerifyFull with ssl_root_cert=None;
+    //    custom DB_SSLROOTCERT without DB_SSLMODE upgrades to VerifyFull; Unix socket and
+    //    bracketed IPv6 DB_HOST are normalized (Finding #9).
+    let env_sys_ca = Env::from_iter([
+        ("DB_CONNECTION", "pgsql"),
+        ("DB_HOST", "[2001:db8::1]"),
+        ("DB_DATABASE", "stoke"),
+        ("DB_USERNAME", "stoke"),
+        ("DB_SSLROOTCERT", "system"),
+    ]);
+    let mut cfg_sys_ca = Config::from_env(&env_sys_ca);
+    ensure_postgres_connection_from_db_vars(&mut cfg_sys_ca, &env_sys_ca)
+        .expect("system CA config");
+    match &cfg_sys_ca.database.connections["pgsql"].source {
+        DbSource::Postgres(pg) => {
+            assert_eq!(pg.host, "2001:db8::1");
+            assert_eq!(pg.ssl_mode, SslMode::VerifyFull);
+            assert!(pg.ssl_root_cert.is_none());
+        }
+        other => panic!("expected DbSource::Postgres, got {other:?}"),
+    }
+
+    let env_sock_ca = Env::from_iter([
+        ("DB_CONNECTION", "pgsql"),
+        ("DB_HOST", "/var/run/postgresql"),
+        ("DB_DATABASE", "stoke"),
+        ("DB_USERNAME", "stoke"),
+        ("DB_SSLROOTCERT", "/etc/ssl/certs/ca.pem"),
+    ]);
+    let mut cfg_sock_ca = Config::from_env(&env_sock_ca);
+    ensure_postgres_connection_from_db_vars(&mut cfg_sock_ca, &env_sock_ca)
+        .expect("socket + custom CA config");
+    match &cfg_sock_ca.database.connections["pgsql"].source {
+        DbSource::Postgres(pg) => {
+            assert_eq!(
+                pg.socket.as_deref(),
+                Some(std::path::Path::new("/var/run/postgresql"))
+            );
+            assert_eq!(pg.ssl_mode, SslMode::VerifyFull);
+            assert_eq!(
+                pg.ssl_root_cert.as_deref(),
+                Some(std::path::Path::new("/etc/ssl/certs/ca.pem"))
+            );
+        }
+        other => panic!("expected DbSource::Postgres, got {other:?}"),
+    }
+
+    // 3. Shared public media + private uploads S3 bucket MUST fail closed (Finding #1).
+    let env_shared_s3 = Env::from_iter([
+        ("FILESYSTEM_DISK", "s3"),
+        ("AWS_ACCESS_KEY_ID", "k"),
+        ("AWS_SECRET_ACCESS_KEY", "s"),
+        ("AWS_DEFAULT_REGION", "us-east-1"),
+        ("AWS_BUCKET", "acme-shared"),
+        ("STOKE_FORMS_UPLOAD_DISK", "s3"),
+    ]);
+    let mut cfg_shared_s3 = Config::from_env(&env_shared_s3);
+    let default_stoke = StokeConfig::default();
+    sync_stoke_disks_to_laravel_filesystems(&mut cfg_shared_s3, &env_shared_s3, &default_stoke);
+    let shared_err =
+        ResolvedStorageTopology::resolve(&cfg_shared_s3, &env_shared_s3, &default_stoke)
+            .expect_err("sharing public media S3 bucket with private uploads must fail closed");
+    assert!(
+        shared_err.contains("public media"),
+        "unexpected error: {shared_err}"
+    );
+
+    // 4. STOKE_MEDIA_DISK pointing at a `visibility: private` S3 disk preserves `is_public=false`,
+    //    never inherits ambient `AWS_URL`, and emits no CSP origin (Findings #2, #8, #15).
+    let stoke_private_s3: StokeConfig = serde_saphyr::from_str(
+        r#"
+storage:
+  default_disk: public
+  disks:
+    vault:
+      driver: s3
+      bucket: acme-vault
+      region: us-east-1
+      visibility: private
+"#,
+    )
+    .expect("parse private S3 stoke.yaml");
+    let env_priv_media = Env::from_iter([
+        ("STOKE_MEDIA_DISK", "vault"),
+        ("AWS_ACCESS_KEY_ID", "k"),
+        ("AWS_SECRET_ACCESS_KEY", "s"),
+        ("AWS_DEFAULT_REGION", "us-east-1"),
+        ("AWS_URL", "https://cdn.ambient.example"),
+        ("AWS_PREFIX", "ambient-prefix"),
+    ]);
+    let mut cfg_priv_media = Config::from_env(&env_priv_media);
+    sync_stoke_disks_to_laravel_filesystems(
+        &mut cfg_priv_media,
+        &env_priv_media,
+        &stoke_private_s3,
+    );
+    let topo_priv =
+        ResolvedStorageTopology::resolve(&cfg_priv_media, &env_priv_media, &stoke_private_s3)
+            .expect("private S3 media disk resolves cleanly");
+    assert!(!topo_priv.media.is_public(), "private S3 disk must never become public");
+    assert!(
+        topo_priv.media_csp_origins.is_empty(),
+        "private S3 media disk must not inherit ambient AWS_URL into CSP: {:?}",
+        topo_priv.media_csp_origins
+    );
+
+    // 5. Wildcard and non-ASCII CSP origins fail closed (Finding #10).
+    assert_eq!(extract_clean_csp_origin("https://*"), None);
+    assert_eq!(extract_clean_csp_origin("https://*.evil.example"), None);
+    assert_eq!(extract_clean_csp_origin("https://%2A.evil.example"), None);
+    assert_eq!(
+        extract_clean_csp_origin("https://media.fieldnotes.laravel.cloud/assets"),
+        Some("https://media.fieldnotes.laravel.cloud".to_owned())
     );
 }

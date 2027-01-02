@@ -698,14 +698,50 @@ pub async fn destroy_session(
         return Ok(preview_forbidden_json("Invalid preview session token."));
     }
 
-    let removed_overlay = state
+    let removed_overlay = match state
         .preview_store
         .remove_owned_shared(&token, user.id, Some(session_id.as_str()), now)
-        .await;
-    let removed_snapshot = state
+        .await
+    {
+        Ok(removed) => removed,
+        Err(err) => {
+            tracing::error!(
+                target: "stoke::cp::preview",
+                error = %err,
+                "failed revoking preview overlay from shared cache"
+            );
+            return Ok(json_no_store(
+                StatusCode::SERVICE_UNAVAILABLE,
+                json!({
+                    "ok": false,
+                    "error": "preview_revocation_failed",
+                    "message": "Failed to revoke preview session in shared cache.",
+                }),
+            ));
+        }
+    };
+    let removed_snapshot = match state
         .live_preview_store
         .remove_owned_shared(&token, user.id, Some(session_id.as_str()), now)
-        .await;
+        .await
+    {
+        Ok(removed) => removed,
+        Err(err) => {
+            tracing::error!(
+                target: "stoke::cp::preview",
+                error = %err,
+                "failed revoking preview snapshot from shared cache"
+            );
+            return Ok(json_no_store(
+                StatusCode::SERVICE_UNAVAILABLE,
+                json!({
+                    "ok": false,
+                    "error": "preview_revocation_failed",
+                    "message": "Failed to revoke preview session in shared cache.",
+                }),
+            ));
+        }
+    };
 
     if !removed_overlay && !removed_snapshot {
         return Ok(preview_forbidden_json(

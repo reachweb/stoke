@@ -511,7 +511,8 @@ export default function GitIndexPage() {
     const remoteName = isGithubApi
         ? apiRepository || 'GitHub API'
         : remote?.name || pushConfig?.remote || 'origin';
-    const canShowRemoteActions = isGitActive && canPush && hasRemote && Boolean(pushUrl);
+    const canShowRemoteActions =
+        isGitActive && canPush && (!isGithubApi || canCommit) && hasRemote && Boolean(pushUrl);
 
     const canSubmitCommit =
         summary.isRepo &&
@@ -1249,14 +1250,22 @@ export default function GitIndexPage() {
                                         </span>
                                     )}
 
-                                    {summary.isRepo && summary.lastCommitRelative && (
-                                        <span className="text-ink-muted">
-                                            · Last committed {summary.lastCommitRelative}
-                                            {summary.lastCommitAuthor
-                                                ? ` by ${summary.lastCommitAuthor}`
-                                                : ''}
-                                        </span>
-                                    )}
+                                    {isGitActive &&
+                                        (summary.lastCommitRelative ||
+                                            commits?.[0]?.committedRelative) && (
+                                            <span className="text-ink-muted">
+                                                · Last committed{' '}
+                                                {summary.lastCommitRelative ||
+                                                    commits?.[0]?.committedRelative}
+                                                {summary.lastCommitAuthor ||
+                                                commits?.[0]?.authorName
+                                                    ? ` by ${
+                                                          summary.lastCommitAuthor ||
+                                                          commits?.[0]?.authorName
+                                                      }`
+                                                    : ''}
+                                            </span>
+                                        )}
 
                                     {autoSyncPillLabel && (
                                         <span
@@ -1294,7 +1303,7 @@ export default function GitIndexPage() {
                         </div>
 
                         <div className="flex flex-wrap items-center gap-2">
-                            {summary.isRepo && !hasRemote && canManageGit && gitSettingsUrl && (
+                            {!hasRemote && canManageGit && gitSettingsUrl && (
                                 <Button
                                     asChild
                                     variant="outline"
@@ -1608,6 +1617,19 @@ export default function GitIndexPage() {
                                     </code>{' '}
                                     or configure GitHub API transport in Settings to sync edits.
                                 </p>
+                                {canManageGit && gitSettingsUrl && (
+                                    <Button
+                                        asChild
+                                        variant="outline"
+                                        size="sm"
+                                        className="mt-2 h-9 gap-1.5 px-3 text-[13px]"
+                                    >
+                                        <Link href={gitSettingsUrl}>
+                                            <Settings className="h-3.5 w-3.5" strokeWidth={1.75} />
+                                            <span>Configure GitHub API in Settings</span>
+                                        </Link>
+                                    </Button>
+                                )}
                             </div>
                         </section>
                     )}

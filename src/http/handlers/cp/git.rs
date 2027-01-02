@@ -48,10 +48,11 @@ use crate::http::handlers::cp::entries::{
     parse_query_map, read_json_payload, record_cp_audit, roles_allow_any, wants_json_api,
 };
 use crate::http::handlers::cp::shared::initials_for_name;
-use crate::models::{AuditLog, GitPendingMutation, GitSyncRun, McpToken, User};
+use crate::models::{AuditLog, GitSyncRun, McpToken, User};
 use crate::services::git_automation::{
-    GitAutomationService, GitSyncMode, GitWorkerHealth, check_git_worker_health,
-    count_pending_mutations, list_pending_mutations,
+    GitAutomationService, GitSyncMode, GitWorkerHealth, PendingMutationSummary,
+    check_git_worker_health, count_pending_mutations, list_pending_mutations,
+    resolve_effective_transport_for_state,
 };
 use crate::state::AppState;
 
@@ -671,8 +672,8 @@ fn infer_category_for_path(path: &str) -> &'static str {
     }
 }
 
-fn project_pending_mutations_as_changes(rows: Vec<GitPendingMutation>) -> Vec<GitChangedFileDto> {
-    let mut latest_by_path: BTreeMap<String, GitPendingMutation> = BTreeMap::new();
+fn project_pending_mutations_as_changes(rows: Vec<PendingMutationSummary>) -> Vec<GitChangedFileDto> {
+    let mut latest_by_path: BTreeMap<String, PendingMutationSummary> = BTreeMap::new();
     for row in rows {
         let norm = row.path.trim().trim_start_matches('/').to_owned();
         if !norm.is_empty() {
@@ -980,11 +981,35 @@ pub async fn index(
     let can_push = roles_allow_any(&user, &roles, GIT_PUSH_PERMISSIONS, None);
     let can_manage_git = roles_allow_any(&user, &roles, GIT_MANAGE_PERMISSIONS, None);
 
-    let resolved_transport = resolve_effective_transport(state.root(), &git_cfg);
+    let resolved_transport = resolve_effective_transport_for_state(&state, &git_cfg).await;
     let is_github_api = resolved_transport == EffectiveGitTransport::GithubApi;
 
     let raw_summary = if is_github_api {
-        automation.summary_for_transport(&state).await
+        // Construct summary locally from SQL pending count so GET /cp/git renders immediately
+        // without a blocking uncached GitHub API round-trip (recent commits load via inertia::defer).
+        let pending = count_pending_mutations().await;
+        let branch = if git_cfg.branch.trim().is_empty() {
+            "main".to_owned()
+        } else {
+            git_cfg.branch.trim().to_owned()
+        };
+        GitSummary {
+            is_repo: false,
+            branch,
+            detached: false,
+            unborn: false,
+            ahead: pending,
+            behind: 0,
+            has_upstream: true,
+            changed_count: pending,
+            last_commit_at: None,
+            last_commit_author: None,
+            synced_label: if pending > 0 {
+                format!("{pending} pending (GitHub API)")
+            } else {
+                "GitHub API".to_owned()
+            },
+        }
     } else {
         state.git_service.summary(&git_cfg.branch).await
     };
@@ -1607,6 +1632,7 @@ pub async fn push(
     }
 
     let payload: PushPayload = read_optional_json_payload(&mut request).await?;
+    let resolved_transport = resolve_effective_transport_for_state(&state, &config.git).await;
     let mode = match payload
         .mode
         .as_deref()
@@ -1614,40 +1640,8 @@ pub async fn push(
         .filter(|s| !s.is_empty())
     {
         None | Some("push_only") => GitSyncMode::PushOnly,
-        Some("pull_request") => {
-            let roles = load_user_roles(&user).await;
-            if !roles_allow_any(&user, &roles, GIT_COMMIT_PERMISSIONS, None) {
-                return Ok(forbidden_response(
-                    &user,
-                    &request,
-                    &cp_prefix,
-                    "git.commit",
-                    None,
-                    "Git",
-                    "commit flat-file changes",
-                    Some("git"),
-                )
-                .await);
-            }
-            GitSyncMode::PullRequest
-        }
-        Some("commit_and_push") => {
-            let roles = load_user_roles(&user).await;
-            if !roles_allow_any(&user, &roles, GIT_COMMIT_PERMISSIONS, None) {
-                return Ok(forbidden_response(
-                    &user,
-                    &request,
-                    &cp_prefix,
-                    "git.commit",
-                    None,
-                    "Git",
-                    "commit flat-file changes",
-                    Some("git"),
-                )
-                .await);
-            }
-            GitSyncMode::CommitAndPush
-        }
+        Some("pull_request") => GitSyncMode::PullRequest,
+        Some("commit_and_push") => GitSyncMode::CommitAndPush,
         Some(other) => {
             return handle_git_error(
                 &request,
@@ -1663,7 +1657,27 @@ pub async fn push(
         }
     };
 
-    let resolved_transport = resolve_effective_transport(state.root(), &config.git);
+    // In stateless `github_api` mode, pushing creates a new remote commit directly from
+    // uncommitted SQL mutations, so require `git.commit` alongside `git.push` for every mode.
+    let requires_commit_perm = mode != GitSyncMode::PushOnly
+        || resolved_transport == EffectiveGitTransport::GithubApi;
+    if requires_commit_perm {
+        let roles = load_user_roles(&user).await;
+        if !roles_allow_any(&user, &roles, GIT_COMMIT_PERMISSIONS, None) {
+            return Ok(forbidden_response(
+                &user,
+                &request,
+                &cp_prefix,
+                "git.commit",
+                None,
+                "Git",
+                "commit flat-file changes",
+                Some("git"),
+            )
+            .await);
+        }
+    }
+
     if resolved_transport == EffectiveGitTransport::LocalCli {
         let summary = state.git_service.summary(&config.git.branch).await;
         if !summary.is_repo {
@@ -1676,10 +1690,7 @@ pub async fn push(
         }
     }
 
-    match automation
-        .dispatch_manual_push(&state, mode, Some(user.id))
-        .await
-    {
+    match Box::pin(automation.dispatch_manual_push(&state, mode, Some(user.id))).await {
         Ok(res) => {
             record_cp_audit(
                 &user,

@@ -34,8 +34,9 @@ use crate::remote::{
     invalidate_cached_iat, resolve_github_app_pem_async, resolve_https_api_token,
 };
 use crate::repo::{
-    CommitRecord, GitAuthor, GitError, GitHubRepoSlug, GitRemoteProtocol, GitSummary,
-    open_repo_exact, sanitize_commit_message, validate_allowlisted_path_lexical_with_media,
+    ALLOWED_PREFIXES, CommitRecord, GitAuthor, GitError, GitHubRepoSlug, GitRemoteProtocol,
+    GitSummary, open_repo_exact, sanitize_commit_message,
+    validate_allowlisted_path_lexical_with_media, validate_allowlisted_path_with_media,
 };
 
 /// Maximum disjoint-path replay retries on concurrent non-fast-forward ref updates.
@@ -65,17 +66,31 @@ impl EffectiveGitTransport {
 /// Resolves the active runtime Git transport from workspace `.git` presence and [`GitConfig`].
 #[must_use]
 pub fn resolve_effective_transport(root: &Path, git_cfg: &GitConfig) -> EffectiveGitTransport {
+    resolve_effective_transport_for_env(root, git_cfg, false)
+}
+
+/// Resolves the active runtime Git transport, preferring [`EffectiveGitTransport::GithubApi`] in
+/// `auto` mode when running on ephemeral Laravel Cloud with `git.repository` configured (even if
+/// the deploy image contains a baked `.git` directory).
+#[must_use]
+pub fn resolve_effective_transport_for_env(
+    root: &Path,
+    git_cfg: &GitConfig,
+    is_laravel_cloud: bool,
+) -> EffectiveGitTransport {
+    let has_repo_slug = git_cfg
+        .repository
+        .as_deref()
+        .is_some_and(|r| !r.trim().is_empty());
     match git_cfg.transport {
         GitTransport::LocalCli => EffectiveGitTransport::LocalCli,
         GitTransport::GithubApi => EffectiveGitTransport::GithubApi,
         GitTransport::Auto => {
-            if open_repo_exact(root).is_ok() {
+            if is_laravel_cloud && has_repo_slug {
+                EffectiveGitTransport::GithubApi
+            } else if open_repo_exact(root).is_ok() {
                 EffectiveGitTransport::LocalCli
-            } else if git_cfg
-                .repository
-                .as_deref()
-                .is_some_and(|r| !r.trim().is_empty())
-            {
+            } else if has_repo_slug {
                 EffectiveGitTransport::GithubApi
             } else {
                 EffectiveGitTransport::LocalCli
@@ -178,7 +193,7 @@ pub async fn resolve_committer_identity_api(opts: &GitRemoteOptions) -> Option<G
         return Some(GitAuthor::new(name, email).sanitized());
     }
     if auth.method == GitAuthMethod::GithubApp
-        && let (Some(app_id), Some(inst_id)) = (
+        && let (Some(app_id), Some(_inst_id)) = (
             auth.github_app_id.as_deref(),
             auth.github_installation_id.as_deref(),
         )
@@ -186,11 +201,8 @@ pub async fn resolve_committer_identity_api(opts: &GitRemoteOptions) -> Option<G
         && let Ok(pem) = resolve_github_app_pem_async(&opts.secrets).await
         && let Ok(jwt) = sign_github_app_jwt(app_id, &pem, Utc::now().timestamp())
     {
-        let iat = client
-            .mint_installation_token(&jwt, inst_id)
-            .await
-            .ok()
-            .map(|t| t.token);
+        // Reuse the shared InstallationTokenCache instead of minting an uncached IAT every run.
+        let iat = resolve_https_api_token(opts).await.ok().map(|(tok, _)| tok);
         if let Ok(bot) = client.resolve_app_bot_identity(&jwt, iat.as_deref()).await {
             return Some(bot.sanitized());
         }
@@ -502,17 +514,52 @@ async fn sync_via_github_api_with_token(
                     }
                     GitConflictStrategy::RebaseOrFail | GitConflictStrategy::RebaseThenPr => {
                         let new_tip = client.get_ref(token, repo, target_branch).await?;
-                        let overlapping = if let Some(ref latest_tip) = new_tip {
+                        let mut overlapping_set: BTreeSet<String> = BTreeSet::new();
+                        if let Some(ref latest_tip) = new_tip {
+                            // 1. Direct tree-OID diff catches >300-file pushes and force-push
+                            //    reverts that GitHub's 300-file 3-dot Compare API can miss.
+                            let mut tree_diff_truncated = remote_tree.truncated;
+                            if let Ok(latest_commit) =
+                                client.get_commit(token, repo, latest_tip).await
+                                && let Ok(latest_tree) = client
+                                    .get_tree_recursive(token, repo, &latest_commit.tree_sha)
+                                    .await
+                            {
+                                tree_diff_truncated |= latest_tree.truncated;
+                                let latest_blobs: HashMap<&str, &str> = latest_tree
+                                    .tree
+                                    .iter()
+                                    .filter(|e| e.entry_type == "blob")
+                                    .map(|e| (e.path.as_str(), e.sha.as_str()))
+                                    .collect();
+                                for path in &mutated_paths {
+                                    let prev_oid = remote_blobs.get(path).map(String::as_str);
+                                    let curr_oid = latest_blobs.get(path.as_str()).copied();
+                                    if prev_oid != curr_oid {
+                                        overlapping_set.insert(path.clone());
+                                    }
+                                }
+                            } else {
+                                tree_diff_truncated = true;
+                            }
+
+                            // 2. Also union Compare API results (handles identical-tree edge cases
+                            //    and fails closed if Compare hits GitHub's 300-file cap on a
+                            //    truncated recursive tree).
                             let remote_changed = client
                                 .compare_changed_files(token, repo, &tip_sha, latest_tip)
                                 .await?;
-                            remote_changed
-                                .into_iter()
-                                .filter(|p| mutated_paths.contains(p))
-                                .collect::<Vec<_>>()
-                        } else {
-                            Vec::new()
-                        };
+                            if tree_diff_truncated && remote_changed.len() >= 300 {
+                                overlapping_set.extend(mutated_paths.iter().cloned());
+                            } else {
+                                for p in remote_changed {
+                                    if mutated_paths.contains(&p) {
+                                        overlapping_set.insert(p);
+                                    }
+                                }
+                            }
+                        }
+                        let overlapping: Vec<String> = overlapping_set.into_iter().collect();
 
                         if !overlapping.is_empty() {
                             if opts.git_config.conflict_strategy == GitConflictStrategy::RebaseThenPr
@@ -761,6 +808,68 @@ pub struct RemoteFileSyncReport {
     pub skipped_files: Vec<String>,
 }
 
+/// Resolves the live commit SHA at `refs/heads/{branch}` on GitHub (with transparent cached-IAT
+/// retry on `401`) so inbound webhooks can reject stale / out-of-order deliveries cleanly.
+pub async fn resolve_remote_branch_tip(
+    opts: &GitRemoteOptions,
+) -> Result<Option<String>, GitRemoteError> {
+    let repo = require_api_repo_and_auth(opts)?;
+    let branch = opts.git_config.branch.trim();
+    if !is_valid_git_branch_name(branch) {
+        return Err(GitRemoteError::InvalidBranch {
+            branch: branch.to_owned(),
+            reason: "invalid target branch name".to_owned(),
+        });
+    }
+    let client = opts.github_client()?;
+    let (token, was_cached) = resolve_https_api_token(opts).await?;
+    match client.get_ref(&token, &repo, branch).await {
+        Err(GitRemoteError::AuthFailed { .. }) if was_cached => {
+            invalidate_cached_iat(opts).await;
+            let (fresh, _) = resolve_https_api_token(opts).await?;
+            client.get_ref(&fresh, &repo, branch).await
+        }
+        other => other,
+    }
+}
+
+/// Filters `removed` paths to ONLY those verified absent at `git_ref` on GitHub, preventing
+/// stale or replayed webhook deliveries from deleting files that were re-added in a newer commit.
+pub async fn filter_absent_remote_paths(
+    opts: &GitRemoteOptions,
+    allowed_media_prefix: Option<&str>,
+    removed: &[String],
+    git_ref: &str,
+) -> Result<Vec<String>, GitRemoteError> {
+    if removed.is_empty() {
+        return Ok(Vec::new());
+    }
+    let repo = require_api_repo_and_auth(opts)?;
+    let client = opts.github_client()?;
+    let (mut token, mut was_cached) = resolve_https_api_token(opts).await?;
+    let mut confirmed_absent = Vec::new();
+    for raw in removed {
+        let Ok(clean) = validate_allowlisted_path_lexical_with_media(raw, allowed_media_prefix)
+        else {
+            continue;
+        };
+        let exists = match client.path_exists_at_ref(&token, &repo, &clean, git_ref).await {
+            Err(GitRemoteError::AuthFailed { .. }) if was_cached => {
+                invalidate_cached_iat(opts).await;
+                let (fresh, _) = resolve_https_api_token(opts).await?;
+                token = fresh;
+                was_cached = false;
+                client.path_exists_at_ref(&token, &repo, &clean, git_ref).await?
+            }
+            other => other?,
+        };
+        if !exists {
+            confirmed_absent.push(clean);
+        }
+    }
+    Ok(confirmed_absent)
+}
+
 /// Pulls ONLY allowlisted changed/deleted flat files from GitHub into `root` using [`SafePath`]
 /// and atomic writes (`T12.13` inbound push webhook).
 ///
@@ -836,85 +945,131 @@ pub async fn fetch_changed_allowlisted_files_from_github(
     let client = opts.github_client()?;
     let (mut token, mut was_cached) = resolve_https_api_token(opts).await?;
 
+    // Separate upserts (fetched with bounded concurrency reusing the pinned HTTP client) and deletes.
+    let mut upsert_paths: Vec<String> = Vec::new();
+    let mut delete_paths: Vec<String> = Vec::new();
     for (rel_path, op) in ops {
         match op {
-            Op::Upsert => {
-                let fetched = match client
-                    .get_file_contents_at_ref(&token, &repo, &rel_path, target_ref, MAX_API_BLOB_BYTES)
-                    .await
-                {
-                    Err(GitRemoteError::AuthFailed { .. }) if was_cached => {
-                        invalidate_cached_iat(opts).await;
-                        let (fresh, _) = resolve_https_api_token(opts).await?;
-                        token = fresh;
-                        was_cached = false;
-                        client
-                            .get_file_contents_at_ref(
-                                &token,
-                                &repo,
-                                &rel_path,
-                                target_ref,
-                                MAX_API_BLOB_BYTES,
-                            )
-                            .await?
-                    }
-                    other => other?,
-                };
+            Op::Upsert => upsert_paths.push(rel_path),
+            Op::Delete => delete_paths.push(rel_path),
+        }
+    }
 
-                let Some(bytes) = fetched else {
-                    report.skipped_files.push(rel_path);
-                    continue;
-                };
+    // Fetch & atomically write upserted files in bounded concurrent chunks (max 6 in flight)
+    // while strictly rejecting in-workspace symlinks via `validate_allowlisted_path_with_media`.
+    const MAX_FETCH_CONCURRENCY: usize = 6;
+    let media_prefix_owned = allowed_media_prefix.map(str::to_owned);
+    for chunk in upsert_paths.chunks(MAX_FETCH_CONCURRENCY) {
+        let mut fetched_batch: Vec<(String, Option<Vec<u8>>)> = Vec::with_capacity(chunk.len());
+        let mut join_set = tokio::task::JoinSet::new();
+        for (idx, rel_path) in chunk.iter().enumerate() {
+            let client_c = client.clone();
+            let token_c = token.clone();
+            let repo_c = repo.clone();
+            let rel_c = rel_path.clone();
+            let ref_c = target_ref.to_owned();
+            join_set.spawn(async move {
+                let res = client_c
+                    .get_file_contents_at_ref(&token_c, &repo_c, &rel_c, &ref_c, MAX_API_BLOB_BYTES)
+                    .await;
+                (idx, rel_c, res)
+            });
+        }
 
-                let root_buf = root.to_path_buf();
-                let rel_clone = rel_path.clone();
-                tokio::task::spawn_blocking(move || -> Result<(), GitError> {
-                    let safe = stoke_core::fs::SafePath::resolve(&root_buf, &rel_clone)
-                        .map_err(|err| GitError::DisallowedPath {
-                            path: rel_clone.clone(),
-                            reason: err.to_string(),
-                        })?;
-                    stoke_core::fs::atomic_write_bytes(safe.as_path(), &bytes)
-                        .map(|_| ())
-                        .map_err(|err| GitError::Io(std::io::Error::other(err.to_string())))
-                })
-                .await
-                .map_err(|err| GitRemoteError::Network {
-                    message: format!("failed writing synced file '{rel_path}': {err}"),
-                })?
-                .map_err(GitRemoteError::Local)?;
+        let mut indexed = Vec::with_capacity(chunk.len());
+        while let Some(joined) = join_set.join_next().await {
+            let item = joined.map_err(|err| GitRemoteError::Network {
+                message: format!("GitHub content fetch task failed: {err}"),
+            })?;
+            indexed.push(item);
+        }
+        indexed.sort_by_key(|(idx, _, _)| *idx);
 
-                report.updated_files.push(rel_path);
-            }
-            Op::Delete => {
-                let root_buf = root.to_path_buf();
-                let rel_clone = rel_path.clone();
-                let deleted = tokio::task::spawn_blocking(move || -> Result<bool, GitError> {
-                    let safe = stoke_core::fs::SafePath::resolve(&root_buf, &rel_clone)
-                        .map_err(|err| GitError::DisallowedPath {
-                            path: rel_clone.clone(),
-                            reason: err.to_string(),
-                        })?;
-                    match std::fs::symlink_metadata(safe.as_path()) {
-                        Ok(meta) if meta.file_type().is_file() => {
-                            std::fs::remove_file(safe.as_path()).map_err(GitError::Io)?;
-                            Ok(true)
-                        }
-                        Ok(_) => Ok(false),
-                        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
-                        Err(err) => Err(GitError::Io(err)),
-                    }
-                })
-                .await
-                .map_err(|err| GitRemoteError::Network {
-                    message: format!("failed deleting synced file '{rel_path}': {err}"),
-                })?
-                .map_err(GitRemoteError::Local)?;
-
-                if deleted {
-                    report.deleted_files.push(rel_path);
+        for (_, rel_path, res) in indexed {
+            let fetched = match res {
+                Err(GitRemoteError::AuthFailed { .. }) if was_cached => {
+                    invalidate_cached_iat(opts).await;
+                    let (fresh, _) = resolve_https_api_token(opts).await?;
+                    token = fresh;
+                    was_cached = false;
+                    client
+                        .get_file_contents_at_ref(
+                            &token,
+                            &repo,
+                            &rel_path,
+                            target_ref,
+                            MAX_API_BLOB_BYTES,
+                        )
+                        .await?
                 }
+                other => other?,
+            };
+            fetched_batch.push((rel_path, fetched));
+        }
+
+        for (rel_path, fetched) in fetched_batch {
+            let Some(bytes) = fetched else {
+                report.skipped_files.push(rel_path);
+                continue;
+            };
+
+            let root_buf = root.to_path_buf();
+            let rel_clone = rel_path.clone();
+            let mp_clone = media_prefix_owned.clone();
+            tokio::task::spawn_blocking(move || -> Result<(), GitError> {
+                let normalized =
+                    validate_allowlisted_path_with_media(&root_buf, &rel_clone, mp_clone.as_deref())?;
+                let safe = stoke_core::fs::SafePath::resolve(&root_buf, &normalized).map_err(
+                    |err| GitError::DisallowedPath {
+                        path: rel_clone.clone(),
+                        reason: err.to_string(),
+                    },
+                )?;
+                stoke_core::fs::atomic_write_bytes(safe.as_path(), &bytes)
+                    .map(|_| ())
+                    .map_err(|err| GitError::Io(std::io::Error::other(err.to_string())))
+            })
+            .await
+            .map_err(|err| GitRemoteError::Network {
+                message: format!("failed writing synced file '{rel_path}': {err}"),
+            })?
+            .map_err(GitRemoteError::Local)?;
+
+            report.updated_files.push(rel_path);
+        }
+    }
+
+    for rel_path in delete_paths {
+        let root_buf = root.to_path_buf();
+        let rel_clone = rel_path.clone();
+        let mp_clone = media_prefix_owned.clone();
+        let deleted = tokio::task::spawn_blocking(move || -> Result<bool, GitError> {
+            let normalized =
+                validate_allowlisted_path_with_media(&root_buf, &rel_clone, mp_clone.as_deref())?;
+            let safe = stoke_core::fs::SafePath::resolve(&root_buf, &normalized).map_err(|err| {
+                GitError::DisallowedPath {
+                    path: rel_clone.clone(),
+                    reason: err.to_string(),
+                }
+            })?;
+            match std::fs::symlink_metadata(safe.as_path()) {
+                Ok(meta) if meta.file_type().is_file() => {
+                    std::fs::remove_file(safe.as_path()).map_err(GitError::Io)?;
+                    Ok(true)
+                }
+                Ok(_) => Ok(false),
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
+                Err(err) => Err(GitError::Io(err)),
             }
+        })
+        .await
+        .map_err(|err| GitRemoteError::Network {
+            message: format!("failed deleting synced file '{rel_path}': {err}"),
+        })?
+        .map_err(GitRemoteError::Local)?;
+
+        if deleted {
+            report.deleted_files.push(rel_path);
         }
     }
 
@@ -922,7 +1077,8 @@ pub async fn fetch_changed_allowlisted_files_from_github(
 }
 
 /// Refreshes any changed allowlisted flat files on `opts.git_config.branch` from GitHub into
-/// `root` by comparing remote Git blob SHA-1 OIDs against local files (`STOKE_GIT_SYNC_ON_BOOT`).
+/// `root` by comparing remote Git blob SHA-1 OIDs against local files (`STOKE_GIT_SYNC_ON_BOOT`),
+/// and removes local allowlisted files that no longer exist in the remote tree (when not truncated).
 pub async fn sync_allowlisted_tree_from_github(
     opts: &GitRemoteOptions,
     root: &Path,
@@ -930,10 +1086,10 @@ pub async fn sync_allowlisted_tree_from_github(
 ) -> Result<RemoteFileSyncReport, GitRemoteError> {
     let repo = require_api_repo_and_auth(opts)?;
     let branch = opts.git_config.branch.trim();
-    if branch.is_empty() {
+    if !is_valid_git_branch_name(branch) {
         return Err(GitRemoteError::InvalidBranch {
             branch: branch.to_owned(),
-            reason: "target branch cannot be empty".to_owned(),
+            reason: "invalid target branch name".to_owned(),
         });
     }
 
@@ -962,25 +1118,35 @@ pub async fn sync_allowlisted_tree_from_github(
             target: "stoke::git::boot_sync",
             tree_sha = %tree.sha,
             entries = tree.tree.len(),
-            "GitHub recursive tree response was truncated during boot content sync; only returned allowlisted subset will be compared"
+            "GitHub recursive tree response was truncated during boot content sync; only returned allowlisted subset will be compared and deletions will be skipped"
         );
     }
 
+    let media_prefix_owned = allowed_media_prefix.map(str::to_owned);
+    let mut remote_allowlisted_paths: BTreeSet<String> = BTreeSet::new();
     let mut changed_paths = Vec::new();
     for entry in tree.tree {
-        if entry.entry_type != "blob" {
+        // Skip non-blobs AND Git symlinks (`mode == "120000"`).
+        if entry.entry_type != "blob" || entry.mode == "120000" {
             continue;
         }
         let Ok(clean) = validate_allowlisted_path_lexical_with_media(&entry.path, allowed_media_prefix)
         else {
             continue;
         };
+        remote_allowlisted_paths.insert(clean.clone());
         let local_matches = {
             let root_buf = root.to_path_buf();
             let path_clone = clean.clone();
             let remote_sha = entry.sha.clone();
+            let mp_clone = media_prefix_owned.clone();
             tokio::task::spawn_blocking(move || {
-                let Ok(safe) = stoke_core::fs::SafePath::resolve(&root_buf, &path_clone) else {
+                let Ok(normalized) =
+                    validate_allowlisted_path_with_media(&root_buf, &path_clone, mp_clone.as_deref())
+                else {
+                    return false;
+                };
+                let Ok(safe) = stoke_core::fs::SafePath::resolve(&root_buf, &normalized) else {
                     return false;
                 };
                 let Ok(bytes) = std::fs::read(safe.as_path()) else {
@@ -991,15 +1157,34 @@ pub async fn sync_allowlisted_tree_from_github(
             .await
             .unwrap_or(false)
         };
-        if !local_matches {
+        if !local_matches && changed_paths.len() < MAX_BOOT_SYNC_FILES {
             changed_paths.push(clean);
-            if changed_paths.len() >= MAX_BOOT_SYNC_FILES {
-                break;
-            }
         }
     }
 
-    if changed_paths.is_empty() {
+    // When the remote recursive tree is complete (`!tree.truncated`) and contains at least one
+    // allowlisted file (guarding against wiping baked content if pointed at an uninitialized
+    // branch), also find local allowlisted files that were deleted remotely so newly booted
+    // replicas do not serve stale baked content.
+    let deleted_paths: Vec<String> = if !tree.truncated && !remote_allowlisted_paths.is_empty() {
+        let root_buf = root.to_path_buf();
+        let mp_clone = media_prefix_owned.clone();
+        let remote_set = remote_allowlisted_paths;
+        tokio::task::spawn_blocking(move || {
+            collect_local_deleted_allowlisted_paths(
+                &root_buf,
+                mp_clone.as_deref(),
+                &remote_set,
+                MAX_BOOT_SYNC_FILES,
+            )
+        })
+        .await
+        .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+
+    if changed_paths.is_empty() && deleted_paths.is_empty() {
         return Ok(RemoteFileSyncReport {
             ref_name: tip_sha,
             ..RemoteFileSyncReport::default()
@@ -1023,13 +1208,79 @@ pub async fn sync_allowlisted_tree_from_github(
         report.updated_files.extend(partial.updated_files);
         report.skipped_files.extend(partial.skipped_files);
     }
+    for chunk in deleted_paths.chunks(MAX_WEBHOOK_SYNC_PATHS) {
+        let partial = fetch_changed_allowlisted_files_from_github(
+            opts,
+            root,
+            allowed_media_prefix,
+            &[],
+            chunk,
+            Some(&tip_sha),
+        )
+        .await?;
+        report.deleted_files.extend(partial.deleted_files);
+        report.skipped_files.extend(partial.skipped_files);
+    }
     Ok(report)
 }
 
-/// Maps a local `GitError` check helper for non-allowlisted paths.
-#[allow(dead_code)]
-fn _assert_disallowed_error_variant(err: &GitRemoteError) -> bool {
-    matches!(err, GitRemoteError::Local(GitError::DisallowedPath { .. }))
+fn collect_local_deleted_allowlisted_paths(
+    root: &Path,
+    allowed_media_prefix: Option<&str>,
+    remote_paths: &BTreeSet<String>,
+    limit: usize,
+) -> Vec<String> {
+    let mut roots: Vec<String> = ALLOWED_PREFIXES.iter().map(|p| (*p).to_owned()).collect();
+    if let Some(mp) = allowed_media_prefix.map(str::trim).filter(|s| !s.is_empty()) {
+        roots.push(mp.to_owned());
+    }
+    let mut deleted = Vec::new();
+    let mut stack: Vec<(std::path::PathBuf, String)> = Vec::new();
+    for prefix in roots {
+        let clean_prefix = prefix.trim_end_matches('/');
+        if clean_prefix.is_empty() {
+            continue;
+        }
+        let full = root.join(clean_prefix);
+        match std::fs::symlink_metadata(&full) {
+            Ok(meta) if meta.file_type().is_dir() => {
+                stack.push((full, clean_prefix.to_owned()));
+            }
+            _ => {}
+        }
+    }
+
+    while let Some((dir_path, rel_dir)) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir_path) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if ft.is_symlink() {
+                continue;
+            }
+            let Ok(name) = entry.file_name().into_string() else {
+                continue;
+            };
+            let rel_path = format!("{rel_dir}/{name}");
+            if ft.is_dir() {
+                stack.push((entry.path(), rel_path));
+            } else if ft.is_file()
+                && let Ok(normalized) =
+                    validate_allowlisted_path_with_media(root, &rel_path, allowed_media_prefix)
+                && !remote_paths.contains(&normalized)
+            {
+                deleted.push(normalized);
+                if deleted.len() >= limit {
+                    return deleted;
+                }
+            }
+        }
+    }
+    deleted.sort();
+    deleted
 }
 
 #[cfg(test)]
@@ -1604,6 +1855,64 @@ mod tests {
             .await
             .expect_err("401 must return AuthFailed");
         assert!(!auth_err.to_string().contains(secret));
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn sync_allowlisted_tree_from_github_deletes_removed_allowlisted_files_only() {
+        let dir = tempfile::TempDir::new().expect("temp ws");
+        std::fs::create_dir_all(dir.path().join("content/collections/articles")).unwrap();
+        std::fs::write(
+            dir.path().join("content/collections/articles/stale.md"),
+            "---\ntitle: Stale\n---\nGone remotely.\n",
+        )
+        .unwrap();
+        std::fs::write(dir.path().join(".env"), "APP_KEY=keep-me\n").unwrap();
+
+        let (base_url, _, server) = spawn_mock_github_api(Arc::new(move |req| {
+            match (req.method.as_str(), req.path.as_str()) {
+                ("GET", "/repos/acme/fieldnotes/git/ref/heads/main") => (
+                    "200 OK",
+                    r#"{"ref":"refs/heads/main","object":{"sha":"tip_boot_1"}}"#.to_owned(),
+                ),
+                ("GET", "/repos/acme/fieldnotes/git/commits/tip_boot_1") => (
+                    "200 OK",
+                    r#"{"sha":"tip_boot_1","tree":{"sha":"tree_boot_1"},"parents":[],"message":"sync"}"#.to_owned(),
+                ),
+                ("GET", "/repos/acme/fieldnotes/git/trees/tree_boot_1?recursive=1") => (
+                    "200 OK",
+                    r#"{"sha":"tree_boot_1","truncated":false,"tree":[{"path":"content/collections/articles/fresh.md","mode":"100644","type":"blob","sha":"blob_fresh","size":30}]}"#.to_owned(),
+                ),
+                (
+                    "GET",
+                    "/repos/acme/fieldnotes/contents/content/collections/articles/fresh.md?ref=tip_boot_1",
+                ) => ("200 OK", "---\ntitle: Fresh\n---\nHello.\n".to_owned()),
+                other => (
+                    "404 Not Found",
+                    format!(r#"{{"message":"unexpected {other:?}"}}"#),
+                ),
+            }
+        }))
+        .await;
+
+        let opts = base_api_opts(&base_url, "ghp_boot_sync_secret");
+        let report = sync_allowlisted_tree_from_github(&opts, dir.path(), None)
+            .await
+            .expect("boot tree sync");
+        assert_eq!(
+            report.updated_files,
+            vec!["content/collections/articles/fresh.md"]
+        );
+        assert_eq!(
+            report.deleted_files,
+            vec!["content/collections/articles/stale.md"]
+        );
+        assert!(dir.path().join("content/collections/articles/fresh.md").is_file());
+        assert!(!dir.path().join("content/collections/articles/stale.md").exists());
+        assert!(
+            dir.path().join(".env").is_file(),
+            "non-allowlisted .env must never be deleted by boot sync"
+        );
         server.abort();
     }
 }

@@ -25,8 +25,8 @@ use tracing::warn;
 
 use crate::metadata::{
     AssetMeta, AssetMetaUpdate, DEFAULT_FOCAL_POINT, MAX_SIDECAR_BYTES, asset_meta_etag,
-    is_reserved_temp_name, is_sidecar_path, normalize_asset_rel_path, parse_sidecar_yaml,
-    serialize_sidecar_yaml, sidecar_path_for, validate_focal_point,
+    is_reserved_private_path, is_reserved_temp_name, is_sidecar_path, normalize_asset_rel_path,
+    parse_sidecar_yaml, serialize_sidecar_yaml, sidecar_path_for, validate_focal_point,
 };
 use crate::sniff::{guess_content_type, is_raster_image_mime, normalize_declared_mime};
 
@@ -1262,7 +1262,13 @@ impl MediaService {
     ) -> Result<Vec<AssetItem>, MediaError> {
         let normalized_dir = normalize_dir_rel_path(dir)?;
         let mut files = self.disk.list_files(&normalized_dir, recursive).await?;
-        files.retain(|path| !path.is_empty() && !path.ends_with('/') && !is_sidecar_path(path));
+        files.retain(|path| {
+            !path.is_empty()
+                && !path.ends_with('/')
+                && !is_sidecar_path(path)
+                && !is_reserved_private_path(path)
+                && !has_hidden_path_segment(path)
+        });
         files.sort();
 
         if files.is_empty() {
@@ -1849,7 +1855,7 @@ impl MediaService {
 }
 
 fn has_hidden_path_segment(path: &str) -> bool {
-    path.split('/').any(|seg| seg.starts_with('.'))
+    path.split('/').any(|seg| seg.starts_with('.')) || is_reserved_private_path(path)
 }
 
 fn asset_path_from_sidecar(sidecar_path: &str) -> Option<String> {

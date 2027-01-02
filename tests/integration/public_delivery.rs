@@ -678,7 +678,7 @@ async fn transient_preview_overlay_renders_unsaved_edits_without_touching_disk_o
     draft_override.body_markdown = Some("Unsaved **live preview** paragraph.".to_owned());
 
     let draft_overlay_token =
-        register_preview_overlay(&fixture.state, draft_override, Duration::minutes(5));
+        register_preview_overlay(&fixture.state, draft_override, Duration::minutes(5)).await;
 
     let draft_preview = fixture
         .app
@@ -731,7 +731,7 @@ async fn transient_preview_overlay_renders_unsaved_edits_without_touching_disk_o
     pub_override.body_markdown = Some("Transient edited body for published entry.".to_owned());
 
     let pub_overlay_token =
-        register_preview_overlay(&fixture.state, pub_override, Duration::minutes(5));
+        register_preview_overlay(&fixture.state, pub_override, Duration::minutes(5)).await;
 
     let pub_preview = fixture
         .app
@@ -776,7 +776,7 @@ async fn transient_preview_overlay_renders_unsaved_edits_without_touching_disk_o
     new_entry.body_markdown = Some("Exists only in PreviewOverlayStore.".to_owned());
 
     let new_overlay_token =
-        register_preview_overlay(&fixture.state, new_entry, Duration::minutes(5));
+        register_preview_overlay(&fixture.state, new_entry, Duration::minutes(5)).await;
 
     let new_preview = fixture
         .app
@@ -803,7 +803,7 @@ async fn transient_preview_overlay_renders_unsaved_edits_without_touching_disk_o
         .unwrap())
     .clone();
     let expired_overlay_token =
-        register_preview_overlay(&fixture.state, expired_draft, Duration::seconds(-10));
+        register_preview_overlay(&fixture.state, expired_draft, Duration::seconds(-10)).await;
     fixture
         .app
         .get(format!(

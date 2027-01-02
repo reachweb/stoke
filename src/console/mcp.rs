@@ -422,11 +422,20 @@ pub async fn build_mcp_server_for_workspace_with_options(
     .map_err(|err| format!("failed to load Stoke workspace at '{}': {err}", root.display()))?;
     let signing_key = resolve_workspace_signing_key(&dotenv);
     let asset_url = resolve_workspace_asset_url(&dotenv);
+    let topology = crate::compat::cloud::resolve_storage_topology_for_workspace(&dotenv, &config)
+        .map_err(|err| {
+            format!(
+                "failed to resolve storage topology at '{}': {err}",
+                root.display()
+            )
+        })?;
     let state = AppState::try_from_config_with_options(
         root.to_path_buf(),
         config,
         signing_key,
-        AppStateOptions::default().with_asset_url(asset_url),
+        AppStateOptions::default()
+            .with_asset_url(asset_url)
+            .with_storage_topology(topology),
     )
     .map_err(|err| {
             format!(
@@ -434,6 +443,9 @@ pub async fn build_mcp_server_for_workspace_with_options(
                 root.display()
             )
         })?;
+    if let Some(ctx) = laravel::context::Context::current() {
+        state.attach_storage_context(ctx);
+    }
     build_mcp_server_from_state_with_options(&state, read_only, draft_only, allow_submissions).await
 }
 

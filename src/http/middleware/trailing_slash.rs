@@ -31,6 +31,8 @@ const HEADER_X_FORWARDED_HOST: HeaderName = HeaderName::from_static("x-forwarded
 #[derive(Clone)]
 struct TrailingSlashLayerState {
     app_state: Arc<AppState>,
+    /// Whether `LARAVEL_CLOUD=1` is active (mirrors `laravel-rust`'s `TrustHosts::is_off`).
+    is_laravel_cloud: bool,
     /// Allowed host patterns enforced in non-local/non-testing environments (mirrors `TrustHosts`).
     trusted_hosts: Option<Vec<String>>,
     /// Parsed trusted proxy IP/CIDR/wildcard entries mirroring `TrustProxies` & `ReverbHardeningMiddleware`.
@@ -43,9 +45,7 @@ impl TrailingSlashLayerState {
     fn from_state(app_state: Arc<AppState>, app_config: Option<&Config>) -> Self {
         let is_laravel_cloud = app_config.is_some_and(|cfg| cfg.app.laravel_cloud);
         let trusted_hosts = app_config.and_then(|cfg| {
-            if matches!(cfg.app.env, Environment::Local | Environment::Testing)
-                || cfg.app.laravel_cloud
-            {
+            if matches!(cfg.app.env, Environment::Local | Environment::Testing) {
                 return None;
             }
             let mut hosts: Vec<String> = Vec::new();
@@ -103,6 +103,7 @@ impl TrailingSlashLayerState {
 
         Self {
             app_state,
+            is_laravel_cloud,
             trusted_hosts,
             trusted_proxies,
             trust_forwarded_host,
@@ -113,6 +114,11 @@ impl TrailingSlashLayerState {
         if !self.trust_forwarded_host || self.trusted_proxies.is_empty() {
             return false;
         }
+        // Match `laravel-rust`'s `TrustProxies::apply`: require a verified peer `ConnectInfo`
+        // before honoring forwarded headers even when `TrustedProxyEntry::All` is configured.
+        let Some(ci) = request.extensions().get::<ConnectInfo<SocketAddr>>() else {
+            return false;
+        };
         if self
             .trusted_proxies
             .iter()
@@ -120,18 +126,34 @@ impl TrailingSlashLayerState {
         {
             return true;
         }
-        request
-            .extensions()
-            .get::<ConnectInfo<SocketAddr>>()
-            .is_some_and(|ci| {
-                let canonical = ci.0.ip().to_canonical();
-                self.trusted_proxies
-                    .iter()
-                    .any(|entry| entry.contains(canonical))
-            })
+        let canonical = ci.0.ip().to_canonical();
+        self.trusted_proxies
+            .iter()
+            .any(|entry| entry.contains(canonical))
     }
 
+    #[cfg(test)]
     fn host_is_trusted(&self, host_with_optional_port: &str) -> bool {
+        self.host_is_trusted_for_request(None, host_with_optional_port)
+    }
+
+    fn host_is_trusted_for_request(
+        &self,
+        request: Option<&AxumRequest>,
+        host_with_optional_port: &str,
+    ) -> bool {
+        // Mirror `laravel-rust`'s `TrustHosts::is_off`: on Laravel Cloud, platform ingress only
+        // routes the environment's own domains, so bypass host allowlist ONLY when the visitor
+        // has NOT supplied a non-empty `X-Forwarded-Host` header.
+        if self.is_laravel_cloud
+            && request.is_some_and(|req| {
+                req.headers()
+                    .get(&HEADER_X_FORWARDED_HOST)
+                    .is_none_or(|val| val.is_empty())
+            })
+        {
+            return true;
+        }
         let Some(ref allowed) = self.trusted_hosts else {
             return true;
         };
@@ -235,7 +257,7 @@ async fn redirect_non_canonical_trailing_slash(
     // Respect `TrustProxies` (`X-Forwarded-Host`) and `TrustHosts` before issuing redirects so
     // untrusted hosts fall through to `TrustHosts` (`400 Bad Request`) instead of getting a 301.
     let host = extract_effective_host(&request, &layer_state);
-    if !layer_state.host_is_trusted(&host) {
+    if !layer_state.host_is_trusted_for_request(Some(&request), &host) {
         return next.run(request).await;
     }
 

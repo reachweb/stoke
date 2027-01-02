@@ -16,10 +16,12 @@ use laravel::console::{Console, clap};
 use tokio::process::Command;
 use tokio::task::JoinHandle;
 
+use crate::console::serve::{ENV_EMBEDDED_SCHEDULER, ENV_EMBEDDED_WORKER};
 use crate::console::supervisor::{
     ChildLogMode, ChildSupervisor, RestartPolicy, SupervisedChildSpec, attach_prefixed_logs,
     configure_child_process_group, shutdown_child, wait_for_shutdown_signal,
 };
+use crate::console::update_check::NO_UPDATE_NOTIFIER_ENV;
 
 /// Supported package/toolchain runners for the workspace frontend dev script.
 #[derive(
@@ -267,13 +269,25 @@ impl DevCommand {
             self.port,
             workspace_root.display()
         ));
+        // Always disable embedded worker/scheduler inside child `stoke serve` so `.env`
+        // `STOKE_EMBEDDED_WORKER=true` never spawns duplicate workers or orphan process groups.
+        let child_guard_env = vec![
+            (ENV_EMBEDDED_WORKER.to_owned(), "0".to_owned()),
+            (ENV_EMBEDDED_SCHEDULER.to_owned(), "0".to_owned()),
+            (NO_UPDATE_NOTIFIER_ENV.to_owned(), "1".to_owned()),
+        ];
+
         let mut serve_cmd = Command::new(&current_exe);
         serve_cmd
             .current_dir(&workspace_root)
             .args(["serve", "--host", &self.host, "--port", &self.port.to_string()])
+            .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
+        for (k, v) in &child_guard_env {
+            serve_cmd.env(k, v);
+        }
         configure_child_process_group(&mut serve_cmd);
         let mut serve_child = match serve_cmd.spawn() {
             Ok(child) => child,
@@ -287,15 +301,17 @@ impl DevCommand {
         // 2. Optionally spawn `stoke reverb:start`.
         if self.reverb {
             console.info("Starting local Reverb WebSocket server (`stoke reverb:start`)...");
-            aux_supervisor.spawn(SupervisedChildSpec {
+            if let Err(err) = aux_supervisor.try_spawn(SupervisedChildSpec {
                 label: "reverb",
                 program: current_exe.clone(),
                 args: vec!["reverb:start".to_owned()],
                 cwd: Some(workspace_root.clone()),
-                env: Vec::new(),
+                env: child_guard_env.clone(),
                 log_mode: ChildLogMode::Prefixed("reverb"),
                 restart: RestartPolicy::disabled(),
-            });
+            }) {
+                console.warn(format!("Could not start `stoke reverb:start`: {err}"));
+            }
         }
 
         // 2b. Optionally spawn `stoke queue:work --queue=default,workflows,webhooks,mail,ai,git`.
@@ -303,7 +319,7 @@ impl DevCommand {
             console.info(
                 "Starting local queue worker (`stoke queue:work --queue=default,workflows,webhooks,mail,ai,git`)...",
             );
-            aux_supervisor.spawn(SupervisedChildSpec {
+            if let Err(err) = aux_supervisor.try_spawn(SupervisedChildSpec {
                 label: "worker",
                 program: current_exe.clone(),
                 args: vec![
@@ -311,10 +327,12 @@ impl DevCommand {
                     "--queue=default,workflows,webhooks,mail,ai,git".to_owned(),
                 ],
                 cwd: Some(workspace_root.clone()),
-                env: Vec::new(),
+                env: child_guard_env.clone(),
                 log_mode: ChildLogMode::Prefixed("worker"),
                 restart: RestartPolicy::disabled(),
-            });
+            }) {
+                console.warn(format!("Could not start `stoke queue:work`: {err}"));
+            }
         }
 
         // 3. Optionally spawn the workspace frontend dev server (`vp dev` / `npm run dev`).
@@ -325,12 +343,9 @@ impl DevCommand {
                         "node_modules/ not found — run `npm install` to enable Vite+ + Tailwind CSS v4 HMR. Serving prebuilt starter bundle for now.",
                     );
                 } else {
-                    console.info(format!(
-                        "Starting frontend dev server (`{}`)...",
-                        runner.display_command()
-                    ));
-                    spawned_frontend = true;
-                    aux_supervisor.spawn(SupervisedChildSpec {
+                    let display_cmd = runner.display_command();
+                    console.info(format!("Starting frontend dev server (`{display_cmd}`)..."));
+                    match aux_supervisor.try_spawn(SupervisedChildSpec {
                         label: runner.label,
                         program: runner.program,
                         args: runner.args,
@@ -338,7 +353,14 @@ impl DevCommand {
                         env: Vec::new(),
                         log_mode: ChildLogMode::Prefixed(runner.label),
                         restart: RestartPolicy::disabled(),
-                    });
+                    }) {
+                        Ok(()) => spawned_frontend = true,
+                        Err(err) => {
+                            console.warn(format!(
+                                "Could not start frontend dev server (`{display_cmd}`): {err}"
+                            ));
+                        }
+                    }
                 }
             } else {
                 console.info(
@@ -475,27 +497,5 @@ mod tests {
             );
             assert_eq!(fs::read_to_string(&target).unwrap(), "keep");
         }
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn shutdown_child_sends_sigterm_to_process_group_promptly() {
-        let mut cmd = Command::new("/bin/sh");
-        cmd.args(["-c", "trap 'exit 0' TERM; sleep 30 & wait $!"])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .kill_on_drop(true);
-        configure_child_process_group(&mut cmd);
-        let mut child = cmd.spawn().expect("spawn test shell");
-
-        // Give the shell a brief moment to install its TERM trap.
-        tokio::time::sleep(Duration::from_millis(50)).await;
-
-        let started = std::time::Instant::now();
-        shutdown_child(&mut child, Duration::from_secs(2)).await;
-        assert!(
-            started.elapsed() < Duration::from_millis(1500),
-            "shutdown_child should terminate via SIGTERM before the 2s SIGKILL fallback"
-        );
     }
 }

@@ -180,6 +180,9 @@ struct CacheInner {
     total_bytes: usize,
     /// Highest graph generation that performed a global `clear()`.
     cleared_generation: u64,
+    /// Monotonic counter incremented on every global `clear()` (including distributed epoch
+    /// flushes) so mid-render misses cannot re-insert stale HTML after an epoch clear.
+    clear_seq: u64,
     /// Per-tag highest invalidated graph generation (prevents render-vs-invalidation TOCTOU races).
     tag_invalidated_generation: HashMap<String, u64>,
     next_seq: u64,
@@ -252,18 +255,31 @@ impl Drop for HtmlCacheInFlightGuard {
 
 #[derive(Debug, Clone)]
 struct DistributedEpochState {
-    last_seen_epoch: i64,
+    last_seen_epoch: Option<String>,
     last_checked: Option<Instant>,
     poll_interval: StdDuration,
+    poll_in_flight: bool,
 }
 
 impl Default for DistributedEpochState {
     fn default() -> Self {
         Self {
-            last_seen_epoch: 0,
+            last_seen_epoch: None,
             last_checked: None,
             poll_interval: DEFAULT_EPOCH_POLL_INTERVAL,
+            poll_in_flight: false,
         }
+    }
+}
+
+struct EpochPollGuard {
+    state: Arc<StdMutex<DistributedEpochState>>,
+}
+
+impl Drop for EpochPollGuard {
+    fn drop(&mut self) {
+        let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        guard.poll_in_flight = false;
     }
 }
 
@@ -307,21 +323,22 @@ impl StaticHtmlCache {
         self
     }
 
-    /// Atomically increments [`DISTRIBUTED_HTML_CACHE_EPOCH_KEY`] in shared `laravel::cache` so
-    /// sibling web replicas flush stale local HTML cache entries (`T12.12`).
+    /// Publishes a fresh opaque invalidation token to [`DISTRIBUTED_HTML_CACHE_EPOCH_KEY`] in
+    /// shared `laravel::cache` (refreshing the 30-day TTL on every write) so sibling web replicas
+    /// flush stale local HTML cache entries without stalling after TTL expiry or Redis restarts (`T12.12`).
     pub async fn bump_distributed_epoch(&self) {
         if !is_shared_cache_store() {
             return;
         }
-        match laravel::cache::increment_or_add(DISTRIBUTED_HTML_CACHE_EPOCH_KEY, 1, 30.days()).await
-        {
-            Ok(new_epoch) => {
-                if let Ok(mut guard) = self.epoch_state.lock() {
-                    if new_epoch > guard.last_seen_epoch {
-                        guard.last_seen_epoch = new_epoch;
-                    }
-                    guard.last_checked = Some(Instant::now());
-                }
+        let next_token = ulid::Ulid::generate().to_string();
+        match laravel::cache::put(DISTRIBUTED_HTML_CACHE_EPOCH_KEY, &next_token, 30.days()).await {
+            Ok(()) => {
+                let mut guard = self
+                    .epoch_state
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                guard.last_seen_epoch = Some(next_token);
+                guard.last_checked = Some(Instant::now());
             }
             Err(err) => {
                 tracing::debug!(
@@ -333,57 +350,77 @@ impl StaticHtmlCache {
         }
     }
 
-    /// Checks [`DISTRIBUTED_HTML_CACHE_EPOCH_KEY`] (throttled locally by `poll_interval`) and
-    /// clears this replica's local HTML cache whenever another replica has bumped the epoch.
-    /// Returns `true` if a remote epoch advance caused a local flush.
+    /// Checks [`DISTRIBUTED_HTML_CACHE_EPOCH_KEY`] (throttled locally by `poll_interval` and
+    /// guarded by a single-flight flag to prevent thundering herds) and clears this replica's
+    /// local HTML cache whenever another replica updated the epoch token or the key disappeared
+    /// after a cache flush / Redis restart. Returns `true` if a local flush occurred.
     pub async fn sync_distributed_epoch(&self) -> bool {
         if !is_shared_cache_store() {
             return false;
         }
         {
-            let guard = self
+            let mut guard = self
                 .epoch_state
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
-            if guard
-                .last_checked
-                .is_some_and(|checked| checked.elapsed() < guard.poll_interval)
+            if guard.poll_in_flight
+                || guard
+                    .last_checked
+                    .is_some_and(|checked| checked.elapsed() < guard.poll_interval)
             {
                 return false;
             }
+            guard.poll_in_flight = true;
         }
+        let _poll_guard = EpochPollGuard {
+            state: Arc::clone(&self.epoch_state),
+        };
 
-        let remote_epoch = laravel::cache::get::<i64>(DISTRIBUTED_HTML_CACHE_EPOCH_KEY)
-            .await
-            .ok()
-            .flatten()
-            .unwrap_or(0);
+        let remote_res = laravel::cache::get::<String>(DISTRIBUTED_HTML_CACHE_EPOCH_KEY).await;
 
         let should_clear = {
             let mut guard = self
                 .epoch_state
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
-            let advanced = remote_epoch > guard.last_seen_epoch;
-            if advanced {
-                guard.last_seen_epoch = remote_epoch;
-            }
             guard.last_checked = Some(Instant::now());
-            advanced
+            match remote_res {
+                Ok(Some(remote_token)) => {
+                    let changed = guard.last_seen_epoch.as_deref() != Some(remote_token.as_str());
+                    if changed {
+                        guard.last_seen_epoch = Some(remote_token);
+                    }
+                    changed
+                }
+                Ok(None) => {
+                    // Key vanished after TTL expiry, `cache:clear`, or Redis restart: flush once
+                    // if we had previously synced an epoch, and reset local marker cleanly.
+                    guard.last_seen_epoch.take().is_some()
+                }
+                Err(_) => false,
+            }
         };
 
         if should_clear {
             let cleared = self.clear();
             tracing::debug!(
                 target: "stoke::html_cache",
-                remote_epoch,
                 cleared,
-                "flushed local StaticHtmlCache after distributed invalidation epoch advanced"
+                "flushed local StaticHtmlCache after distributed invalidation epoch changed"
             );
             return true;
         }
 
         false
+    }
+
+    /// Returns the monotonic global clear sequence number for anti-TOCTOU insert validation.
+    #[must_use]
+    pub fn clear_seq(&self) -> u64 {
+        self.inner
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clear_seq
     }
 
     /// Creates a [`StaticHtmlCache`] configured from [`CacheConfig`].
@@ -483,7 +520,7 @@ impl StaticHtmlCache {
         uri: impl Into<String>,
         entry: CachedHtmlResponse,
     ) {
-        let _ = self.insert_internal(site.into(), uri.into(), entry, None);
+        let _ = self.insert_internal(site.into(), uri.into(), entry, None, None);
     }
 
     /// Inserts `entry` only if neither a global clear nor any of `entry.tags` has been
@@ -497,7 +534,7 @@ impl StaticHtmlCache {
         entry: CachedHtmlResponse,
         snapshot_generation: u64,
     ) -> bool {
-        self.insert_internal(site.into(), uri.into(), entry, Some(snapshot_generation))
+        self.insert_internal(site.into(), uri.into(), entry, Some(snapshot_generation), None)
             .is_some()
     }
 
@@ -507,6 +544,7 @@ impl StaticHtmlCache {
         uri: String,
         mut entry: CachedHtmlResponse,
         snapshot_generation: Option<u64>,
+        expected_clear_seq: Option<u64>,
     ) -> Option<Arc<CachedHtmlResponse>> {
         let now = Utc::now();
         let raw_bytes = entry.body.len();
@@ -520,6 +558,12 @@ impl StaticHtmlCache {
 
         let key = (site, normalize_uri(&uri));
         let mut guard = self.inner.write().unwrap_or_else(PoisonError::into_inner);
+
+        if let Some(seq) = expected_clear_seq
+            && guard.clear_seq != seq
+        {
+            return None;
+        }
 
         if let Some(gen_id) = snapshot_generation {
             if guard.cleared_generation > gen_id {
@@ -645,6 +689,7 @@ impl StaticHtmlCache {
 
     fn clear_at_generation(&self, generation: Option<u64>) -> usize {
         let mut guard = self.inner.write().unwrap_or_else(PoisonError::into_inner);
+        guard.clear_seq = guard.clear_seq.wrapping_add(1);
         if let Some(gen_id) = generation {
             guard.cleared_generation = guard.cleared_generation.max(gen_id);
         }
@@ -1063,6 +1108,7 @@ impl Middleware for StaticHtmlCacheMiddleware {
 
         let now = Utc::now();
         let _ = deps.cache.sync_distributed_epoch().await;
+        let start_clear_seq = deps.cache.clear_seq();
         let start_graph = deps.store.load();
         let (site, normalized_uri) = SiteRouter::resolve_site(&start_graph, &host, &path);
 
@@ -1211,6 +1257,7 @@ impl Middleware for StaticHtmlCacheMiddleware {
                 normalized_uri,
                 cached,
                 Some(start_graph.generation),
+                Some(start_clear_seq),
             );
         }
 

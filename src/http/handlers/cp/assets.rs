@@ -2245,6 +2245,7 @@ pub(crate) fn has_hidden_path_segment(rel_path: &str) -> bool {
     rel_path
         .split(['/', '\\'])
         .any(|seg| seg.starts_with('.') && seg != "." && seg != "..")
+        || stoke_media::is_reserved_private_path(rel_path)
 }
 
 enum LocalAssetProbe {

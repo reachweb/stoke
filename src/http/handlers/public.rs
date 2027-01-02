@@ -258,18 +258,19 @@ pub fn verify_preview_overlay_token<'a>(
     }
 }
 
-/// Stores a transient in-memory [`Entry`] preview overlay in [`AppState::preview_store`] without
-/// touching disk or mutating [`AppState::content_store`], returning a signed
-/// `<token_id>.<exp>.<sig_hex>` token valid for `ttl`.
+/// Stores a transient in-memory [`Entry`] preview overlay in [`AppState::preview_store`] (and
+/// mirrors it to `laravel::cache` when `CACHE_STORE` is `redis` or `database`) without touching
+/// disk or mutating [`AppState::content_store`], returning a signed `<token_id>.<exp>.<sig_hex>`
+/// token valid for `ttl`.
 #[must_use]
-pub fn register_preview_overlay(state: &AppState, entry: Entry, ttl: Duration) -> String {
+pub async fn register_preview_overlay(state: &AppState, entry: Entry, ttl: Duration) -> String {
     let token_id = ulid::Ulid::generate().to_string();
     let expires_at = Utc::now() + ttl;
     let collection = Some(entry.collection.clone());
     let site = Some(entry.site.clone());
     let uri = entry.uri.as_deref().map(normalize_uri);
 
-    state.preview_store.insert(PreviewOverlay {
+    let overlay = PreviewOverlay {
         token_id: token_id.clone(),
         owner_user_id: None,
         owner_session_hash: None,
@@ -278,7 +279,9 @@ pub fn register_preview_overlay(state: &AppState, entry: Entry, ttl: Duration) -
         uri,
         entry: Some(Arc::new(entry)),
         expires_at,
-    });
+    };
+    state.preview_store.insert(overlay.clone());
+    state.preview_store.mirror_to_shared_cache(&overlay).await;
 
     sign_preview_overlay_token(state.signing_key(), &token_id, expires_at)
 }

@@ -5,6 +5,7 @@
 //! private form-upload disk enforcement, and remote media CSP origins) so `src/app.rs`,
 //! `src/state.rs`, and `StokeSecurityHeaders` share one single source of truth.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -159,12 +160,9 @@ impl ResolvedStorageTopology {
                     root_rel: trim_non_empty(settings.root.as_deref())
                         .unwrap_or_else(|| "storage/app/private/form-uploads".to_owned()),
                 },
-                Some(_) => PrivateUploadsTarget::Remote {
+                Some(_) | None => PrivateUploadsTarget::Remote {
                     disk_name: priv_disk.clone(),
                     key_prefix: "_private/form-uploads/".to_owned(),
-                },
-                None => PrivateUploadsTarget::Local {
-                    root_rel: "storage/app/private/form-uploads".to_owned(),
                 },
             }
         } else {
@@ -201,6 +199,27 @@ impl ResolvedStorageTopology {
         let media = resolve_media_target(config, env, stoke_config)?;
         let private_uploads = resolve_private_uploads_target(config, env, stoke_config)?;
 
+        // Fail closed: private visitor PII uploads must NEVER share a disk or underlying bucket
+        // with a public media target (prevents anonymous `/img/*` or bucket-level exposure).
+        if media.is_public()
+            && let PrivateUploadsTarget::Remote {
+                disk_name: ref priv_disk_name,
+                ..
+            } = private_uploads
+        {
+            let media_disk_name = media.disk_name();
+            if priv_disk_name == media_disk_name
+                || disks_share_remote_bucket(
+                    config.filesystems.disks.get(media_disk_name),
+                    config.filesystems.disks.get(priv_disk_name),
+                )
+            {
+                return Err(format!(
+                    "private form uploads disk '{priv_disk_name}' cannot share a public media bucket ('{media_disk_name}'); attach a separate private bucket instead"
+                ));
+            }
+        }
+
         let raw_url_prefix = match &media {
             MediaStorageTarget::Local { url_prefix, .. } => url_prefix.clone(),
             MediaStorageTarget::Remote { public_url, .. } => public_url
@@ -220,24 +239,23 @@ impl ResolvedStorageTopology {
 
         if let MediaStorageTarget::Remote {
             public_url: Some(ref url),
+            is_public: true,
             ..
         } = media
         {
             push_origin(url);
         }
-        for disk in config.filesystems.disks.values() {
-            if let DiskConfig::LaravelCloud(cloud) = disk
-                && let Some(ref url) = cloud.public_url
-            {
-                push_origin(url);
-            }
-        }
-        for settings in stoke_config.storage.disks.values() {
-            if settings.driver != "local"
-                && settings.visibility.eq_ignore_ascii_case("public")
-                && let Some(ref url) = settings.url
-            {
-                push_origin(url);
+        for (disk_name, settings) in &stoke_config.storage.disks {
+            if settings.driver != "local" && settings.visibility.eq_ignore_ascii_case("public") {
+                if let Some(ref url) = settings.url {
+                    push_origin(url);
+                } else if settings.driver == "laravel_cloud"
+                    && let Some(DiskConfig::LaravelCloud(cloud)) =
+                        config.filesystems.disks.get(disk_name)
+                    && let Some(ref url) = cloud.public_url
+                {
+                    push_origin(url);
+                }
             }
         }
 
@@ -295,10 +313,12 @@ fn resolve_media_target(
                         "storage disk '{default_disk}' has driver 'laravel_cloud', but no matching Laravel Cloud bucket was found in LARAVEL_CLOUD_DISK_CONFIG"
                     ));
                 };
-                let public_url = trim_non_empty(cloud.public_url.as_deref())
+                let cloud_public_url = trim_non_empty(cloud.public_url.as_deref());
+                let public_url = cloud_public_url
+                    .clone()
                     .or_else(|| trim_non_empty(settings.url.as_deref()));
                 let is_public =
-                    cloud.public_url.is_some() && settings.visibility.eq_ignore_ascii_case("public");
+                    cloud_public_url.is_some() && settings.visibility.eq_ignore_ascii_case("public");
                 return Ok(MediaStorageTarget::Remote {
                     disk_name: default_disk.clone(),
                     driver: "laravel_cloud".to_owned(),
@@ -329,11 +349,18 @@ fn resolve_media_target(
                 });
             }
             Some(DiskConfig::S3(s3)) if !s3.bucket.trim().is_empty() => {
+                let is_public = stoke_config
+                    .storage
+                    .disks
+                    .get(&explicit_media_disk)
+                    .is_none_or(|d| d.visibility.eq_ignore_ascii_case("public"));
                 return Ok(MediaStorageTarget::Remote {
                     disk_name: explicit_media_disk,
                     driver: "s3".to_owned(),
-                    public_url: trim_non_empty(s3.public_url.as_deref()),
-                    is_public: true,
+                    public_url: is_public
+                        .then(|| trim_non_empty(s3.public_url.as_deref()))
+                        .flatten(),
+                    is_public,
                 });
             }
             _ => {
@@ -359,9 +386,14 @@ fn resolve_media_target(
         let selected = cloud_disks
             .iter()
             .find(|(name, cloud)| {
-                name.as_str() == config.filesystems.default && cloud.public_url.is_some()
+                name.as_str() == config.filesystems.default
+                    && trim_non_empty(cloud.public_url.as_deref()).is_some()
             })
-            .or_else(|| cloud_disks.iter().find(|(_, cloud)| cloud.public_url.is_some()))
+            .or_else(|| {
+                cloud_disks
+                    .iter()
+                    .find(|(_, cloud)| trim_non_empty(cloud.public_url.as_deref()).is_some())
+            })
             .or_else(|| {
                 cloud_disks
                     .iter()
@@ -381,20 +413,23 @@ fn resolve_media_target(
         }
     }
 
-    // 4. Ambient `STOKE_STORAGE_DISK=s3` or `FILESYSTEM_DISK=s3` with `AWS_BUCKET` set.
-    let env_selects_s3 = trim_non_empty(env.get::<String>("STOKE_STORAGE_DISK").as_deref())
-        .as_deref()
-        == Some("s3")
-        || config.filesystems.default == "s3";
-    if env_selects_s3
+    // 4. Ambient `FILESYSTEM_DISK=s3` with `AWS_BUCKET` set.
+    if config.filesystems.default == "s3"
         && let Some(DiskConfig::S3(s3)) = config.filesystems.disks.get("s3")
         && !s3.bucket.trim().is_empty()
     {
+        let is_public = stoke_config
+            .storage
+            .disks
+            .get("s3")
+            .is_none_or(|d| d.visibility.eq_ignore_ascii_case("public"));
         return Ok(MediaStorageTarget::Remote {
             disk_name: "s3".to_owned(),
             driver: "s3".to_owned(),
-            public_url: trim_non_empty(s3.public_url.as_deref()),
-            is_public: true,
+            public_url: is_public
+                .then(|| trim_non_empty(s3.public_url.as_deref()))
+                .flatten(),
+            is_public,
         });
     }
 
@@ -580,6 +615,9 @@ pub fn extract_clean_csp_origin(raw: &str) -> Option<String> {
         return None;
     }
     let host = parsed.host_str().filter(|h| !h.is_empty())?;
+    if host.contains('*') || !host.is_ascii() {
+        return None;
+    }
     let default_port = if scheme == "https" { 443 } else { 80 };
     let origin = match parsed.port() {
         Some(port) if port != default_port => format!("{scheme}://{host}:{port}"),
@@ -592,6 +630,43 @@ pub fn extract_clean_csp_origin(raw: &str) -> Option<String> {
         return None;
     }
     Some(origin)
+}
+
+fn disks_share_remote_bucket(a: Option<&DiskConfig>, b: Option<&DiskConfig>) -> bool {
+    let bucket_and_endpoint = |cfg: &DiskConfig| -> Option<(String, Option<String>)> {
+        match cfg {
+            DiskConfig::S3(s3) => Some((
+                s3.bucket.trim().to_owned(),
+                trim_non_empty(s3.endpoint.as_deref()),
+            )),
+            DiskConfig::LaravelCloud(cloud) => Some((
+                cloud.bucket.trim().to_owned(),
+                trim_non_empty(Some(cloud.endpoint.as_str())),
+            )),
+            _ => None,
+        }
+    };
+    let (Some(a), Some(b)) = (a.and_then(bucket_and_endpoint), b.and_then(bucket_and_endpoint))
+    else {
+        return false;
+    };
+    !a.0.is_empty() && a.0 == b.0 && a.1 == b.1
+}
+
+/// Resolves the full storage topology for standalone CLI `--path` workspaces by merging workspace
+/// `.env` entries with process environment variables (process env taking precedence).
+pub fn resolve_storage_topology_for_workspace(
+    dotenv: &HashMap<String, String>,
+    stoke_config: &StokeConfig,
+) -> Result<ResolvedStorageTopology, String> {
+    let mut merged: HashMap<String, String> = dotenv.clone();
+    for (k, v) in std::env::vars() {
+        merged.insert(k, v);
+    }
+    let env = Env::from_iter(merged);
+    let mut config = Config::from_env(&env);
+    sync_stoke_disks_to_laravel_filesystems(&mut config, &env, stoke_config);
+    ResolvedStorageTopology::resolve(&config, &env, stoke_config)
 }
 
 pub(crate) fn trim_non_empty(value: Option<&str>) -> Option<String> {
@@ -726,12 +801,36 @@ pub fn ensure_postgres_connection_from_db_vars(
     };
 
     // If `DATABASE_URL` (or an explicit custom connection) already registered the default
-    // connection, honor it without clobbering (still applying `statement_cache_capacity` if typed).
+    // connection, honor it without clobbering (applying `statement_cache_capacity` to both typed
+    // `PostgresOptions` and `postgres://` / `postgresql://` URL connections).
     if let Some(existing) = config.database.connections.get_mut(&default_name) {
-        if let Some(cap) = statement_cache_capacity
-            && let DbSource::Postgres(ref mut pg_opts) = existing.source
-        {
-            pg_opts.statement_cache_capacity = cap;
+        if let Some(cap) = statement_cache_capacity {
+            match existing.source {
+                DbSource::Postgres(ref mut pg_opts) => {
+                    pg_opts.statement_cache_capacity = cap;
+                }
+                DbSource::Url(ref mut raw_url) => {
+                    if let Ok(mut parsed) = Url::parse(raw_url.trim())
+                        && matches!(parsed.scheme(), "postgres" | "postgresql")
+                    {
+                        let kept_pairs: Vec<(String, String)> = parsed
+                            .query_pairs()
+                            .filter(|(k, _)| !k.eq_ignore_ascii_case("statement_cache_capacity"))
+                            .map(|(k, v)| (k.into_owned(), v.into_owned()))
+                            .collect();
+                        {
+                            let mut qp = parsed.query_pairs_mut();
+                            qp.clear();
+                            for (k, v) in kept_pairs {
+                                qp.append_pair(&k, &v);
+                            }
+                            qp.append_pair("statement_cache_capacity", &cap.to_string());
+                        }
+                        *raw_url = parsed.to_string();
+                    }
+                }
+                _ => {}
+            }
         }
         return Ok(());
     }
@@ -753,16 +852,37 @@ pub fn ensure_postgres_connection_from_db_vars(
         None => 5432,
     };
 
+    let root_cert = trim_non_empty(env.get::<String>("DB_SSLROOTCERT").as_deref());
+    let root_cert_is_system = root_cert
+        .as_deref()
+        .is_some_and(|c| c.eq_ignore_ascii_case("system"));
+
     let ssl_mode = match trim_non_empty(env.get::<String>("DB_SSLMODE").as_deref()) {
-        Some(raw) => parse_postgres_ssl_mode(&raw)?,
+        Some(raw) => {
+            let parsed = parse_postgres_ssl_mode(&raw)?;
+            if root_cert_is_system && parsed != SslMode::VerifyFull {
+                return Err(
+                    "DB_SSLROOTCERT=system requires DB_SSLMODE=verify-full".to_owned()
+                );
+            }
+            parsed
+        }
+        None if root_cert.is_some() => SslMode::VerifyFull,
         None if config.app.laravel_cloud => SslMode::Require,
         None => SslMode::Prefer,
     };
 
-    let mut opts = PostgresOptions::new()
-        .host(host)
-        .port(port)
-        .ssl_mode(ssl_mode);
+    let mut opts = PostgresOptions::new().port(port).ssl_mode(ssl_mode);
+    if host.starts_with('/') {
+        opts = opts.socket(host);
+    } else {
+        let clean_host = host
+            .strip_prefix('[')
+            .and_then(|s| s.strip_suffix(']'))
+            .unwrap_or(&host)
+            .to_owned();
+        opts = opts.host(clean_host);
+    }
 
     if let Some(username) = trim_non_empty(env.get::<String>("DB_USERNAME").as_deref()) {
         opts = opts.username(username);
@@ -773,8 +893,10 @@ pub fn ensure_postgres_connection_from_db_vars(
     if let Some(database) = trim_non_empty(env.get::<String>("DB_DATABASE").as_deref()) {
         opts = opts.database(database);
     }
-    if let Some(root_cert) = trim_non_empty(env.get::<String>("DB_SSLROOTCERT").as_deref()) {
-        opts = opts.ssl_root_cert(root_cert);
+    if let Some(cert) = root_cert
+        && !root_cert_is_system
+    {
+        opts = opts.ssl_root_cert(cert);
     }
     if let Some(app_name) = trim_non_empty(env.get::<String>("DB_APPLICATION_NAME").as_deref()) {
         opts = opts.application_name(app_name);
@@ -858,6 +980,15 @@ pub fn sync_stoke_disks_to_laravel_filesystems(
         };
 
         let mut s3 = env_base.clone();
+        // Prevent ambient `AWS_URL` / `AWS_PREFIX` from bleeding onto separately named S3 buckets
+        // or onto `visibility: private` S3 disks.
+        if disk_name != "s3" {
+            s3.public_url = None;
+            s3.prefix = String::new();
+        }
+        if settings.visibility.eq_ignore_ascii_case("private") {
+            s3.public_url = None;
+        }
         s3.bucket = bucket;
         if let Some(region) = trim_non_empty(settings.region.as_deref()) {
             s3.region = region;

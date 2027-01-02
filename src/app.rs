@@ -84,6 +84,8 @@ struct StokeCoreProvider {
     resolved_trusted_proxies: Arc<OnceLock<TrustedProxySettings>>,
     resolved_storage_topology: Arc<OnceLock<ResolvedStorageTopology>>,
     resolved_prune_retention: Arc<OnceLock<PruneRetentionConfig>>,
+    resolved_git_webhook_secret: Arc<OnceLock<Option<String>>>,
+    resolved_git_sync_on_boot: Arc<OnceLock<bool>>,
     sqlite_parent_dir: Arc<OnceLock<PathBuf>>,
     content_watcher: OnceLock<ContentWatcher>,
     template_watcher: OnceLock<TemplateWatcher>,
@@ -121,6 +123,8 @@ impl StokeCoreProvider {
             resolved_trusted_proxies: shared.resolved_trusted_proxies,
             resolved_storage_topology: shared.resolved_storage_topology,
             resolved_prune_retention: Arc::new(OnceLock::new()),
+            resolved_git_webhook_secret: Arc::new(OnceLock::new()),
+            resolved_git_sync_on_boot: Arc::new(OnceLock::new()),
             sqlite_parent_dir: Arc::new(OnceLock::new()),
             content_watcher: OnceLock::new(),
             template_watcher: OnceLock::new(),
@@ -331,6 +335,31 @@ impl ServiceProvider for StokeCoreProvider {
         let _ = self
             .resolved_prune_retention
             .set(PruneRetentionConfig::from_env(env));
+
+        let workspace_dotenv =
+            crate::console::workspace_db::parse_dotenv_file(&self.root_dir.join(".env"));
+        let webhook_secret = env
+            .get::<String>(crate::http::handlers::webhooks_inbound::ENV_GIT_WEBHOOK_SECRET)
+            .or_else(|| {
+                workspace_dotenv
+                    .get(crate::http::handlers::webhooks_inbound::ENV_GIT_WEBHOOK_SECRET)
+                    .cloned()
+            })
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty());
+        let _ = self.resolved_git_webhook_secret.set(webhook_secret);
+
+        let sync_on_boot = env
+            .get::<String>(crate::http::handlers::webhooks_inbound::ENV_GIT_SYNC_ON_BOOT)
+            .or_else(|| {
+                workspace_dotenv
+                    .get(crate::http::handlers::webhooks_inbound::ENV_GIT_SYNC_ON_BOOT)
+                    .cloned()
+            })
+            .as_deref()
+            .and_then(crate::console::serve::parse_env_bool)
+            .unwrap_or(false);
+        let _ = self.resolved_git_sync_on_boot.set(sync_on_boot);
     }
 
     fn register(&self, app: &mut Registrar) {
@@ -401,7 +430,13 @@ impl ServiceProvider for StokeCoreProvider {
             let mut app_state_options = AppStateOptions::default()
                 .with_vite_hmr(allow_vite_hmr)
                 .with_asset_url(asset_url)
-                .with_trusted_proxies(trusted_proxies);
+                .with_trusted_proxies(trusted_proxies)
+                .with_git_webhook_secret(
+                    self.resolved_git_webhook_secret
+                        .get()
+                        .cloned()
+                        .flatten(),
+                );
             if let Some(topology) = self.resolved_storage_topology.get().cloned() {
                 app_state_options = app_state_options.with_storage_topology(topology);
             }
@@ -510,60 +545,19 @@ impl ServiceProvider for StokeCoreProvider {
 
                 // Optional boot-time GitHub API content refresh (`STOKE_GIT_SYNC_ON_BOOT=true`)
                 // for multi-replica ephemeral containers (`T12.13`).
-                if std::env::var(crate::http::handlers::webhooks_inbound::ENV_GIT_SYNC_ON_BOOT)
-                    .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true"))
-                {
+                if self.resolved_git_sync_on_boot.get().copied().unwrap_or(false) {
                     let boot_state = (*state).clone();
                     let boot_git_cfg = boot_state.content_store.config().git.clone();
+                    let is_cloud = laravel::config().app.laravel_cloud;
                     if boot_git_cfg.enabled
-                        && stoke_git::resolve_effective_transport(
+                        && stoke_git::resolve_effective_transport_for_env(
                             boot_state.root(),
                             &boot_git_cfg,
+                            is_cloud,
                         ) == stoke_git::EffectiveGitTransport::GithubApi
                         && let Ok(automation) = app.resolve::<GitAutomationService>().await
                     {
-                        let boot_automation = (*automation).clone();
-                        laravel::task::spawn(async move {
-                            let live_cfg = boot_state.content_store.config();
-                            let media_prefix = stoke_git::resolve_allowed_media_prefix(
-                                boot_state.root(),
-                                &live_cfg,
-                            );
-                            let opts = boot_automation
-                                .build_remote_options(&boot_state.root_dir, live_cfg.git.clone());
-                            match stoke_git::sync_allowlisted_tree_from_github(
-                                &opts,
-                                boot_state.root(),
-                                media_prefix.as_deref(),
-                            )
-                            .await
-                            {
-                                Ok(report) if !report.updated_files.is_empty() => {
-                                    tracing::info!(
-                                        target: "stoke::git::boot_sync",
-                                        updated = report.updated_files.len(),
-                                        "boot GitHub content refresh updated workspace files; reloading ContentStore"
-                                    );
-                                    let _ = boot_state.content_store.reload_full().await;
-                                    let _ = boot_state.templates.reload();
-                                    boot_state.html_cache.clear();
-                                    boot_state.html_cache.bump_distributed_epoch().await;
-                                }
-                                Ok(_) => {
-                                    tracing::debug!(
-                                        target: "stoke::git::boot_sync",
-                                        "boot GitHub content refresh found workspace already up to date"
-                                    );
-                                }
-                                Err(err) => {
-                                    tracing::warn!(
-                                        target: "stoke::git::boot_sync",
-                                        error_code = err.error_code(),
-                                        "boot GitHub content refresh failed (continuing with baked container content)"
-                                    );
-                                }
-                            }
-                        });
+                        spawn_boot_git_sync_task(boot_state, (*automation).clone());
                     }
                 }
             }
@@ -601,9 +595,11 @@ impl ServiceProvider for StokeCoreProvider {
             };
             attach_auto_index_store_hook(&state.content_store, out_of_context_tx);
 
+            // Spawn the lightweight single-process Git fallback receiver on sync/discard queue
+            // connections so enabling `git.queue.in_process_fallback` live via `/cp/settings/git`
+            // takes effect immediately without requiring a server restart.
             if is_serve
-                && laravel::config().queue.default == "sync"
-                && state.content_store.config().git.queue.in_process_fallback
+                && matches!(laravel::config().queue.default.as_str(), "sync" | "discard")
                 && let Ok(git_automation) = app.resolve::<GitAutomationService>().await
             {
                 let (tx, rx) = tokio::sync::mpsc::channel(64);
@@ -964,6 +960,92 @@ pub fn configure_with_root(root_dir: impl Into<PathBuf>) -> ApplicationBuilder {
                 &env_overrides,
             ));
         })
+}
+
+/// Spawns the boot-time GitHub API content refresh task (`STOKE_GIT_SYNC_ON_BOOT=true`) via
+/// `laravel::task::background`, which allocates an owned finish queue so `reload_full()`'s
+/// `on_finish_for` HTML cache epoch bump never panics on `Context::unowned` when
+/// `CACHE_STORE=redis|database`.
+pub fn spawn_boot_git_sync_task(boot_state: AppState, boot_automation: GitAutomationService) {
+    let _ = laravel::task::background(async move {
+        let _sync_guard = boot_state.webhook_sync_lock().lock().await;
+        let live_cfg = boot_state.content_store.config();
+        let media_prefix = boot_state
+            .git_service
+            .allowed_media_prefix_async()
+            .await;
+        let opts = boot_automation
+            .build_remote_options(&boot_state.root_dir, live_cfg.git.clone());
+        match stoke_git::sync_allowlisted_tree_from_github(
+            &opts,
+            boot_state.root(),
+            media_prefix.as_deref(),
+        )
+        .await
+        {
+            Ok(report)
+                if !report.updated_files.is_empty() || !report.deleted_files.is_empty() =>
+            {
+                tracing::info!(
+                    target: "stoke::git::boot_sync",
+                    updated = report.updated_files.len(),
+                    deleted = report.deleted_files.len(),
+                    "boot GitHub content refresh updated workspace files; reloading ContentStore"
+                );
+                let root_for_hash = boot_state.root().to_path_buf();
+                let updated_for_hash = report.updated_files.clone();
+                let hashed_updates = tokio::task::spawn_blocking(move || {
+                    updated_for_hash
+                        .into_iter()
+                        .filter_map(|rel| {
+                            let bytes = std::fs::read(root_for_hash.join(&rel)).ok()?;
+                            let hash = blake3::hash(&bytes).to_hex().to_string();
+                            Some((rel, hash))
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .await
+                .unwrap_or_default();
+                for (rel, hash) in &hashed_updates {
+                    boot_state
+                        .content_store
+                        .record_self_write(Path::new(rel), hash);
+                }
+                for rel in &report.deleted_files {
+                    boot_state
+                        .content_store
+                        .record_self_delete(Path::new(rel));
+                }
+                let _ = boot_state.content_store.reload_full().await;
+                let _ = boot_state.templates.reload();
+                boot_state.html_cache.clear();
+                if let Some(ref mp) = media_prefix {
+                    let touched_media = report
+                        .updated_files
+                        .iter()
+                        .chain(report.deleted_files.iter())
+                        .any(|p| p.starts_with(mp.as_str()));
+                    if touched_media {
+                        boot_state.invalidate_assets_count_cache();
+                    }
+                }
+            }
+            Ok(_) => {
+                tracing::debug!(
+                    target: "stoke::git::boot_sync",
+                    "boot GitHub content refresh found workspace already up to date"
+                );
+            }
+            Err(err) => {
+                tracing::warn!(
+                    target: "stoke::git::boot_sync",
+                    error_code = err.error_code(),
+                    "boot GitHub content refresh failed (continuing with baked container content)"
+                );
+            }
+        }
+        Ok(())
+    });
 }
 
 const CORE_OPERATIONAL_TABLES: &[&str] = &["sessions", "users", "cache"];

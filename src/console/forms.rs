@@ -13,6 +13,7 @@ use serde_json::json;
 use stoke_core::config::StokeConfig;
 use stoke_core::models::validate_form_handle;
 
+use crate::compat::cloud::resolve_storage_topology_for_workspace;
 use crate::console::workspace_db::{
     parse_dotenv_file, probe_workspace_sql_connection, resolve_workspace_asset_url,
     resolve_workspace_signing_key,
@@ -34,13 +35,21 @@ async fn resolve_state_for_path(path: Option<&Path>) -> Result<AppState, String>
         .map_err(|err| format!("failed to load workspace config at '{}': {err}", root.display()))?;
         let signing_key = resolve_workspace_signing_key(&dotenv);
         let asset_url = resolve_workspace_asset_url(&dotenv);
-        return AppState::try_from_config_with_options(
+        let topology = resolve_storage_topology_for_workspace(&dotenv, &config)
+            .map_err(|err| format!("failed to resolve storage topology at '{}': {err}", root.display()))?;
+        let state = AppState::try_from_config_with_options(
             root.to_path_buf(),
             config,
             signing_key,
-            AppStateOptions::default().with_asset_url(asset_url),
+            AppStateOptions::default()
+                .with_asset_url(asset_url)
+                .with_storage_topology(topology),
         )
-        .map_err(|err| format!("failed to load content store at '{}': {err}", root.display()));
+        .map_err(|err| format!("failed to load content store at '{}': {err}", root.display()))?;
+        if let Some(ctx) = laravel::context::Context::current() {
+            state.attach_storage_context(ctx);
+        }
+        return Ok(state);
     }
 
     if let Ok(state) = laravel::resolve::<AppState>().await {
@@ -56,13 +65,21 @@ async fn resolve_state_for_path(path: Option<&Path>) -> Result<AppState, String>
     .map_err(|err| format!("failed to load workspace config at '{}': {err}", cwd.display()))?;
     let signing_key = resolve_workspace_signing_key(&dotenv);
     let asset_url = resolve_workspace_asset_url(&dotenv);
-    AppState::try_from_config_with_options(
+    let topology = resolve_storage_topology_for_workspace(&dotenv, &config)
+        .map_err(|err| format!("failed to resolve storage topology at '{}': {err}", cwd.display()))?;
+    let state = AppState::try_from_config_with_options(
         cwd,
         config,
         signing_key,
-        AppStateOptions::default().with_asset_url(asset_url),
+        AppStateOptions::default()
+            .with_asset_url(asset_url)
+            .with_storage_topology(topology),
     )
-    .map_err(|err| format!("failed to load content store: {err}"))
+    .map_err(|err| format!("failed to load content store: {err}"))?;
+    if let Some(ctx) = laravel::context::Context::current() {
+        state.attach_storage_context(ctx);
+    }
+    Ok(state)
 }
 
 async fn run_on_workspace_db<T, F, Fut>(

@@ -1271,4 +1271,124 @@ describe('GitHub API transport settings & stateless Git page (T12.10)', () => {
         });
         expect(fetchMock.mock.calls[0]?.[0]).toBe('/cp/git/push');
     });
+
+    it('hides Sync now in github_api mode without canCommit and exposes Git settings when not a repo', () => {
+        // 1. User with `canPush` but NOT `canCommit` cannot trigger Sync now in `github_api` mode (#46).
+        mockPageProps = {
+            ...baseSharedProps({ isRepo: false }),
+            ...sampleGitIndexPayload({
+                canCommit: false,
+                canPush: true,
+                summary: {
+                    isRepo: false,
+                    enabled: true,
+                    autoCommit: true,
+                    transport: 'github_api',
+                    resolvedTransport: 'github_api',
+                    repository: 'acme/fieldnotes',
+                    branch: 'main',
+                    detached: false,
+                    unborn: false,
+                    ahead: 1,
+                    behind: 0,
+                    hasUpstream: true,
+                    changedCount: 1,
+                    lastCommitAt: null,
+                    lastCommitRelative: null,
+                    lastCommitAuthor: null,
+                    syncedLabel: '1 pending (GitHub API)',
+                },
+                remote: null,
+                remotes: [],
+                pushConfig: samplePushConfig({
+                    transport: 'github_api',
+                    resolvedTransport: 'github_api',
+                    repository: 'acme/fieldnotes',
+                    authReady: true,
+                }),
+                pendingMutationsCount: 1,
+            }),
+        };
+        const { unmount } = renderWithProviders(<GitIndexPage />);
+        expect(screen.queryByTestId('git-api-sync-now-btn')).not.toBeInTheDocument();
+        unmount();
+
+        // 2. Non-repo workspace with `canManageGit` shows a direct link to `/cp/settings/git` (#48).
+        mockPageProps = {
+            ...baseSharedProps({ isRepo: false }),
+            ...sampleGitIndexPayload({
+                canManageGit: true,
+                summary: {
+                    isRepo: false,
+                    enabled: true,
+                    autoCommit: false,
+                    transport: 'auto',
+                    resolvedTransport: 'local_cli',
+                    repository: null,
+                    branch: 'main',
+                    detached: false,
+                    unborn: false,
+                    ahead: 0,
+                    behind: 0,
+                    hasUpstream: false,
+                    changedCount: 0,
+                    lastCommitAt: null,
+                    lastCommitRelative: null,
+                    lastCommitAuthor: null,
+                    syncedLabel: 'Not a Git repo',
+                },
+                remote: null,
+                remotes: [],
+                pushConfig: samplePushConfig({
+                    transport: 'auto',
+                    resolvedTransport: 'local_cli',
+                    repository: null,
+                }),
+                changes: [],
+            }),
+        };
+        renderWithProviders(<GitIndexPage />);
+        expect(screen.getByTestId('git-not-repo-state')).toBeInTheDocument();
+        expect(screen.getAllByRole('link', { name: /Git settings/i }).length).toBeGreaterThan(0);
+    });
+
+    it('disables SSH deploy key in Settings/Git when transport is auto without .git and repository is entered', () => {
+        mockPageProps = {
+            ...baseSharedProps({ isRepo: false }),
+            ...sampleSettingsGitPayload({
+                gitSettings: samplePushConfig({
+                    transport: 'auto',
+                    resolvedTransport: 'local_cli',
+                    repository: '',
+                    authMethod: 'ssh_deploy_key',
+                }),
+                summary: {
+                    isRepo: false,
+                    enabled: true,
+                    autoCommit: true,
+                    transport: 'auto',
+                    resolvedTransport: 'local_cli',
+                    repository: null,
+                    branch: 'main',
+                    detached: false,
+                    unborn: false,
+                    ahead: 0,
+                    behind: 0,
+                    hasUpstream: false,
+                    changedCount: 0,
+                    lastCommitAt: null,
+                    lastCommitRelative: null,
+                    lastCommitAuthor: null,
+                    syncedLabel: 'Not a Git repo',
+                },
+            }),
+        };
+        renderWithProviders(<SettingsGitPage />);
+        const repoInput = screen.getByTestId('input-git-repository');
+        fireEvent.change(repoInput, { target: { value: 'acme/fieldnotes' } });
+        const sshOption = screen.getByRole('option', {
+            name: /SSH deploy key/i,
+        }) as HTMLOptionElement;
+        expect(sshOption.disabled).toBe(true);
+    });
 });

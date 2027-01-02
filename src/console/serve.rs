@@ -9,9 +9,10 @@ use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use laravel::axum::serve::{Listener, ListenerExt as _};
+use laravel::config::logging::LogFormat;
 use laravel::console::{Console, clap};
 use laravel::foundation::Application;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
@@ -86,6 +87,18 @@ impl EmbeddedWorkerPlan {
         current_exe: &Path,
         cwd: Option<PathBuf>,
     ) -> Vec<SupervisedChildSpec> {
+        self.build_child_specs_with_log_mode(current_exe, cwd, false)
+    }
+
+    /// Builds child specifications, inheriting raw stdout/stderr without `[label] ` prefixes when
+    /// `inherit_logs` is `true` (e.g. `LOG_FORMAT=json` structured NDJSON logging).
+    #[must_use]
+    pub fn build_child_specs_with_log_mode(
+        &self,
+        current_exe: &Path,
+        cwd: Option<PathBuf>,
+        inherit_logs: bool,
+    ) -> Vec<SupervisedChildSpec> {
         let mut specs = Vec::new();
         let child_env = vec![
             (NO_UPDATE_NOTIFIER_ENV.to_owned(), "1".to_owned()),
@@ -103,7 +116,11 @@ impl EmbeddedWorkerPlan {
                 ],
                 cwd: cwd.clone(),
                 env: child_env.clone(),
-                log_mode: ChildLogMode::Prefixed("worker"),
+                log_mode: if inherit_logs {
+                    ChildLogMode::Inherit
+                } else {
+                    ChildLogMode::Prefixed("worker")
+                },
                 restart: RestartPolicy::daemon(),
             });
         }
@@ -115,7 +132,11 @@ impl EmbeddedWorkerPlan {
                 args: vec!["schedule:work".to_owned()],
                 cwd,
                 env: child_env,
-                log_mode: ChildLogMode::Prefixed("scheduler"),
+                log_mode: if inherit_logs {
+                    ChildLogMode::Inherit
+                } else {
+                    ChildLogMode::Prefixed("scheduler")
+                },
                 restart: RestartPolicy::daemon(),
             });
         }
@@ -142,7 +163,7 @@ impl ServeCommand {
                 .and_then(parse_env_bool)
                 .unwrap_or(false);
 
-        let worker_queues = self
+        let raw_queues = self
             .worker_queues
             .as_deref()
             .map(str::trim)
@@ -152,7 +173,17 @@ impl ServeCommand {
                 env_lookup(ENV_WORKER_QUEUES)
                     .map(|s| s.trim().to_owned())
                     .filter(|s| !s.is_empty())
+            });
+        let worker_queues = raw_queues
+            .as_deref()
+            .map(|s| {
+                s.split(',')
+                    .map(str::trim)
+                    .filter(|q| !q.is_empty())
+                    .collect::<Vec<_>>()
+                    .join(",")
             })
+            .filter(|s| !s.is_empty())
             .unwrap_or_else(|| DEFAULT_WORKER_QUEUES.to_owned());
 
         let spawn_scheduler = if self.scheduler {
@@ -184,8 +215,9 @@ impl ServeCommand {
     }
 }
 
-fn parse_env_bool(raw: &str) -> Option<bool> {
-    match raw.trim().to_ascii_lowercase().as_str() {
+pub(crate) fn parse_env_bool(raw: &str) -> Option<bool> {
+    let unquoted = raw.trim().trim_matches('"').trim_matches('\'').trim();
+    match unquoted.to_ascii_lowercase().as_str() {
         "1" | "true" | "yes" | "on" => Some(true),
         "0" | "false" | "no" | "off" => Some(false),
         _ => None,
@@ -282,7 +314,8 @@ impl ServeCommand {
         let state_inject = app.resolve::<AppState>().await;
         let state: Arc<AppState> = Arc::new((*state_inject).clone());
 
-        if worker_plan.worker_requested && state.content_store.config().git.queue.in_process_fallback
+        if worker_plan.spawn_queue_worker
+            && state.content_store.config().git.queue.in_process_fallback
         {
             tracing::warn!(
                 target: "stoke::serve",
@@ -329,9 +362,26 @@ impl ServeCommand {
             let current_exe = std::env::current_exe().map_err(|err| {
                 io::Error::other(format!("failed to locate current stoke executable: {err}"))
             })?;
-            let specs =
-                worker_plan.build_child_specs(&current_exe, Some(state.root().to_path_buf()));
-            let mut sup = ChildSupervisor::new(*grace);
+            let inherit_logs = app.config().logging.format == LogFormat::Json
+                || app
+                    .config()
+                    .logging
+                    .channels
+                    .iter()
+                    .any(|ch| ch.format == Some(LogFormat::Json));
+            let specs = worker_plan.build_child_specs_with_log_mode(
+                &current_exe,
+                Some(state.root().to_path_buf()),
+                inherit_logs,
+            );
+            // Reserve 2s inside `server.shutdown_timeout` for SIGKILL + reap so `shutdown_within`
+            // never aborts supervision tasks before process-group escalation completes.
+            let child_grace = if *grace > Duration::from_secs(3) {
+                (*grace).saturating_sub(Duration::from_secs(2))
+            } else {
+                *grace / 2
+            };
+            let mut sup = ChildSupervisor::new(child_grace);
             for spec in specs {
                 if spec.label == "worker" {
                     console.info(format!(
@@ -397,13 +447,15 @@ impl ServeCommand {
             ));
         }
 
-        // Ensure supervised children always tear down cleanly within the remaining grace budget.
+        // Ensure supervised children always tear down cleanly within the remaining grace budget,
+        // leaving at least a 2s window for SIGKILL escalation and process reaping.
         if let Some(sup) = supervisor {
             let remaining = shutdown_started
                 .lock()
                 .ok()
                 .and_then(|g| *g)
-                .map_or(*grace, |t| (*grace).saturating_sub(t.elapsed()));
+                .map_or(*grace, |t| (*grace).saturating_sub(t.elapsed()))
+                .max(Duration::from_secs(2));
             let _ = sup.shutdown_within(Some(remaining)).await;
         }
 

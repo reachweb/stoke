@@ -5,7 +5,8 @@
 //! - Opening or updating CMS Pull Requests (`GET/POST/PATCH /repos/{owner}/{repo}/pulls`)
 
 use std::net::{IpAddr, SocketAddr};
-use std::time::Duration;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STD;
@@ -15,6 +16,8 @@ use reqwest::header::HeaderMap;
 use reqwest::redirect::Policy;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use stoke_core::config::is_valid_github_repository_slug;
+use tokio::sync::RwLock as AsyncRwLock;
 use url::{Host, Url};
 
 use crate::auth::sanitize_git_error_message;
@@ -131,15 +134,29 @@ pub struct PullRequestResult {
     pub created: bool,
 }
 
+/// TTL for reusing a DNS-pinned `reqwest::Client` across requests in a single sync batch
+/// (preserves HTTP/2 keep-alive & TLS sessions while re-verifying DNS periodically).
+const PINNED_CLIENT_CACHE_TTL: Duration = Duration::from_secs(30);
+
 /// SSRF-hardened GitHub REST API client.
 ///
 /// Always disables redirects (`Policy::none()`), disables ambient proxies, enforces `https://`
 /// (except in explicit loopback test constructors), and pins DNS-resolved non-private IP addresses
 /// into `reqwest::Client` to eliminate DNS-rebinding pivots when targeting GitHub Enterprise Server.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct GitHubClient {
     base_url: String,
     allow_loopback_for_tests: bool,
+    pinned_client_cache: Arc<AsyncRwLock<Option<(Instant, reqwest::Client)>>>,
+}
+
+impl std::fmt::Debug for GitHubClient {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GitHubClient")
+            .field("base_url", &self.base_url)
+            .field("allow_loopback_for_tests", &self.allow_loopback_for_tests)
+            .finish_non_exhaustive()
+    }
 }
 
 impl GitHubClient {
@@ -153,6 +170,7 @@ impl GitHubClient {
         Ok(Self {
             base_url,
             allow_loopback_for_tests: false,
+            pinned_client_cache: Arc::new(AsyncRwLock::new(None)),
         })
     }
 
@@ -182,7 +200,33 @@ impl GitHubClient {
         Ok(Self {
             base_url: cleaned,
             allow_loopback_for_tests: true,
+            pinned_client_cache: Arc::new(AsyncRwLock::new(None)),
         })
+    }
+
+    fn validate_oid_segment<'a>(
+        &self,
+        label: &str,
+        raw: &'a str,
+    ) -> Result<&'a str, GitRemoteError> {
+        let clean = raw.trim();
+        let valid = if self.allow_loopback_for_tests {
+            !clean.is_empty()
+                && clean.len() <= 128
+                && clean
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+        } else {
+            (clean.len() == 40 || clean.len() == 64)
+                && clean.bytes().all(|b| b.is_ascii_hexdigit())
+        };
+        if !valid {
+            return Err(GitRemoteError::GitHubApi {
+                status: None,
+                message: format!("invalid GitHub {label} object ID"),
+            });
+        }
+        Ok(clean)
     }
 
     /// Returns the normalized base URL (without trailing slash).
@@ -341,6 +385,7 @@ impl GitHubClient {
         token: &str,
         repo: &GitHubRepoSlug,
     ) -> Result<GitHubConnectionInfo, GitRemoteError> {
+        validate_repo_slug(repo)?;
         let url = format!("{}/repos/{}/{}", self.base_url, repo.owner, repo.repo);
         let client = self.build_pinned_client(&url).await?;
 
@@ -402,6 +447,7 @@ impl GitHubClient {
         token: &str,
         req: &PullRequestRequest,
     ) -> Result<PullRequestResult, GitRemoteError> {
+        validate_repo_slug(&req.repo)?;
         let pulls_base = format!(
             "{}/repos/{}/{}/pulls",
             self.base_url, req.repo.owner, req.repo.repo
@@ -550,7 +596,8 @@ impl GitHubClient {
         repo: &GitHubRepoSlug,
         branch: &str,
     ) -> Result<Option<String>, GitRemoteError> {
-        let encoded_branch = percent_encode_path_segments(branch);
+        validate_repo_slug(repo)?;
+        let encoded_branch = percent_encode_path_segments(branch)?;
         let url = format!(
             "{}/repos/{}/{}/git/ref/heads/{encoded_branch}",
             self.base_url, repo.owner, repo.repo
@@ -603,6 +650,9 @@ impl GitHubClient {
         branch: &str,
         sha: &str,
     ) -> Result<(), GitRemoteError> {
+        validate_repo_slug(repo)?;
+        let clean_sha = self.validate_oid_segment("ref", sha)?;
+        let _ = percent_encode_path_segments(branch)?;
         let url = format!("{}/repos/{}/{}/git/refs", self.base_url, repo.owner, repo.repo);
         let client = self.build_pinned_client(&url).await?;
 
@@ -614,7 +664,7 @@ impl GitHubClient {
             .bearer_auth(token)
             .json(&json!({
                 "ref": format!("refs/heads/{branch}"),
-                "sha": sha,
+                "sha": clean_sha,
             }))
             .send()
             .await
@@ -639,7 +689,9 @@ impl GitHubClient {
         branch: &str,
         sha: &str,
     ) -> Result<(), GitRemoteError> {
-        let encoded_branch = percent_encode_path_segments(branch);
+        validate_repo_slug(repo)?;
+        let clean_sha = self.validate_oid_segment("ref", sha)?;
+        let encoded_branch = percent_encode_path_segments(branch)?;
         let url = format!(
             "{}/repos/{}/{}/git/refs/heads/{encoded_branch}",
             self.base_url, repo.owner, repo.repo
@@ -653,7 +705,7 @@ impl GitHubClient {
             .header("User-Agent", user_agent())
             .bearer_auth(token)
             .json(&json!({
-                "sha": sha,
+                "sha": clean_sha,
                 "force": false,
             }))
             .send()
@@ -677,8 +729,10 @@ impl GitHubClient {
         repo: &GitHubRepoSlug,
         sha: &str,
     ) -> Result<GitHubCommitObject, GitRemoteError> {
+        validate_repo_slug(repo)?;
+        let clean_sha = self.validate_oid_segment("commit", sha)?;
         let url = format!(
-            "{}/repos/{}/{}/git/commits/{sha}",
+            "{}/repos/{}/{}/git/commits/{clean_sha}",
             self.base_url, repo.owner, repo.repo
         );
         let client = self.build_pinned_client(&url).await?;
@@ -744,8 +798,10 @@ impl GitHubClient {
         repo: &GitHubRepoSlug,
         tree_sha: &str,
     ) -> Result<GitHubTreeResponse, GitRemoteError> {
+        validate_repo_slug(repo)?;
+        let clean_tree_sha = self.validate_oid_segment("tree", tree_sha)?;
         let base_path = format!(
-            "{}/repos/{}/{}/git/trees/{tree_sha}",
+            "{}/repos/{}/{}/git/trees/{clean_tree_sha}",
             self.base_url, repo.owner, repo.repo
         );
         let client = self.build_pinned_client(&base_path).await?;
@@ -793,8 +849,9 @@ impl GitHubClient {
         })
     }
 
-    /// Checks whether `path` exists at `git_ref` (used as fallback when `get_tree_recursive`
-    /// reports `truncated: true` before submitting `sha: null` delete entries).
+    /// Checks whether `path` exists as a blob at `git_ref` using a zero-body `HEAD` request with
+    /// `Accept: application/vnd.github.raw+json` so files >1 MiB never trigger GitHub's JSON
+    /// Contents API `403 too_large` error or response size ceiling.
     pub async fn path_exists_at_ref(
         &self,
         token: &str,
@@ -802,7 +859,8 @@ impl GitHubClient {
         path: &str,
         git_ref: &str,
     ) -> Result<bool, GitRemoteError> {
-        let encoded_path = percent_encode_path_segments(path);
+        validate_repo_slug(repo)?;
+        let encoded_path = percent_encode_path_segments(path)?;
         let base_path = format!(
             "{}/repos/{}/{}/contents/{encoded_path}",
             self.base_url, repo.owner, repo.repo
@@ -815,8 +873,8 @@ impl GitHubClient {
         let client = self.build_pinned_client(&base_path).await?;
 
         let response = client
-            .get(url)
-            .header("Accept", "application/vnd.github+json")
+            .head(url)
+            .header("Accept", "application/vnd.github.raw+json")
             .header("X-GitHub-Api-Version", GITHUB_API_VERSION)
             .header("User-Agent", user_agent())
             .bearer_auth(token)
@@ -829,8 +887,8 @@ impl GitHubClient {
         if status == StatusCode::NOT_FOUND {
             return Ok(false);
         }
-        let body = read_bounded_text(response, &[token]).await?;
         if !status.is_success() {
+            let body = read_bounded_text(response, &[token]).await.unwrap_or_default();
             return Err(map_github_http_error(status, &headers, &body, &[token]));
         }
         Ok(true)
@@ -846,7 +904,8 @@ impl GitHubClient {
         git_ref: &str,
         max_bytes: usize,
     ) -> Result<Option<Vec<u8>>, GitRemoteError> {
-        let encoded_path = percent_encode_path_segments(path);
+        validate_repo_slug(repo)?;
+        let encoded_path = percent_encode_path_segments(path)?;
         let base_path = format!(
             "{}/repos/{}/{}/contents/{encoded_path}",
             self.base_url, repo.owner, repo.repo
@@ -889,6 +948,7 @@ impl GitHubClient {
         repo: &GitHubRepoSlug,
         bytes: &[u8],
     ) -> Result<String, GitRemoteError> {
+        validate_repo_slug(repo)?;
         if bytes.len() > MAX_API_BLOB_BYTES {
             return Err(GitRemoteError::GitHubApi {
                 status: None,
@@ -944,6 +1004,8 @@ impl GitHubClient {
         base_tree_sha: &str,
         entries: &[GitHubTreeEntryInput],
     ) -> Result<String, GitRemoteError> {
+        validate_repo_slug(repo)?;
+        let clean_base_tree = self.validate_oid_segment("base_tree", base_tree_sha)?;
         let url = format!("{}/repos/{}/{}/git/trees", self.base_url, repo.owner, repo.repo);
         let client = self.build_pinned_client(&url).await?;
 
@@ -966,7 +1028,7 @@ impl GitHubClient {
             .header("User-Agent", user_agent())
             .bearer_auth(token)
             .json(&json!({
-                "base_tree": base_tree_sha,
+                "base_tree": clean_base_tree,
                 "tree": tree_items,
             }))
             .send()
@@ -1007,6 +1069,11 @@ impl GitHubClient {
         committer: Option<&GitAuthor>,
         timestamp: DateTime<Utc>,
     ) -> Result<String, GitRemoteError> {
+        validate_repo_slug(repo)?;
+        let clean_tree = self.validate_oid_segment("tree", tree_sha)?;
+        for parent in parents {
+            self.validate_oid_segment("parent", parent)?;
+        }
         let url = format!(
             "{}/repos/{}/{}/git/commits",
             self.base_url, repo.owner, repo.repo
@@ -1017,7 +1084,7 @@ impl GitHubClient {
 
         let mut payload = json!({
             "message": message,
-            "tree": tree_sha,
+            "tree": clean_tree,
             "parents": parents,
             "author": {
                 "name": clean_author.name,
@@ -1074,8 +1141,11 @@ impl GitHubClient {
         base: &str,
         head: &str,
     ) -> Result<Vec<String>, GitRemoteError> {
+        validate_repo_slug(repo)?;
+        let clean_base = self.validate_oid_segment("compare base", base)?;
+        let clean_head = self.validate_oid_segment("compare head", head)?;
         let url = format!(
-            "{}/repos/{}/{}/compare/{base}...{head}",
+            "{}/repos/{}/{}/compare/{clean_base}...{clean_head}",
             self.base_url, repo.owner, repo.repo
         );
         let client = self.build_pinned_client(&url).await?;
@@ -1140,6 +1210,7 @@ impl GitHubClient {
         branch: &str,
         limit: usize,
     ) -> Result<Vec<CommitRecord>, GitRemoteError> {
+        validate_repo_slug(repo)?;
         let clamped = limit.clamp(1, 100);
         let base_path = format!(
             "{}/repos/{}/{}/commits",
@@ -1238,8 +1309,19 @@ impl GitHubClient {
     }
 
     async fn build_pinned_client(&self, target_url: &str) -> Result<reqwest::Client, GitRemoteError> {
+        validate_api_url_syntax(target_url, self.allow_loopback_for_tests)?;
+
+        {
+            let guard = self.pinned_client_cache.read().await;
+            if let Some((cached_at, ref client)) = *guard
+                && cached_at.elapsed() < PINNED_CLIENT_CACHE_TTL
+            {
+                return Ok(client.clone());
+            }
+        }
+
         let validated =
-            validate_api_url_and_resolve(target_url, self.allow_loopback_for_tests).await?;
+            validate_api_url_and_resolve(&self.base_url, self.allow_loopback_for_tests).await?;
 
         if rustls::crypto::CryptoProvider::get_default().is_none() {
             let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
@@ -1254,10 +1336,14 @@ impl GitHubClient {
             builder = builder.resolve_to_addrs(&validated.host, &validated.resolved_addrs);
         }
 
-        builder.build().map_err(|err| GitRemoteError::GitHubApi {
+        let client = builder.build().map_err(|err| GitRemoteError::GitHubApi {
             status: None,
             message: format!("failed to build GitHub HTTP client: {err}"),
-        })
+        })?;
+
+        let mut guard = self.pinned_client_cache.write().await;
+        *guard = Some((Instant::now(), client.clone()));
+        Ok(client)
     }
 }
 
@@ -1482,22 +1568,50 @@ async fn read_bounded_text(
     read_bounded_text_with_limit(response, secrets, MAX_GITHUB_API_RESPONSE_BYTES).await
 }
 
-fn percent_encode_path_segments(raw: &str) -> String {
-    raw.split('/')
-        .map(|seg| {
-            let mut out = String::with_capacity(seg.len());
-            for b in seg.bytes() {
-                if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
-                    out.push(b as char);
-                } else {
-                    use std::fmt::Write as _;
-                    let _ = write!(out, "%{b:02X}");
-                }
+fn validate_repo_slug(repo: &GitHubRepoSlug) -> Result<(), GitRemoteError> {
+    let full = format!("{}/{}", repo.owner, repo.repo);
+    if !is_valid_github_repository_slug(&full) {
+        return Err(GitRemoteError::GitHubApi {
+            status: None,
+            message: format!("invalid GitHub repository slug '{full}'"),
+        });
+    }
+    Ok(())
+}
+
+fn percent_encode_path_segments(raw: &str) -> Result<String, GitRemoteError> {
+    if raw.is_empty()
+        || raw.starts_with('/')
+        || raw.ends_with('/')
+        || raw.contains('\\')
+        || raw.contains('\0')
+        || raw.chars().any(char::is_control)
+    {
+        return Err(GitRemoteError::GitHubApi {
+            status: None,
+            message: "invalid GitHub API path segment".to_owned(),
+        });
+    }
+    let mut encoded_segments = Vec::new();
+    for seg in raw.split('/') {
+        if seg.is_empty() || seg == "." || seg == ".." {
+            return Err(GitRemoteError::GitHubApi {
+                status: None,
+                message: "GitHub API path must not contain empty, '.', or '..' segments".to_owned(),
+            });
+        }
+        let mut out = String::with_capacity(seg.len());
+        for b in seg.bytes() {
+            if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+                out.push(b as char);
+            } else {
+                use std::fmt::Write as _;
+                let _ = write!(out, "%{b:02X}");
             }
-            out
-        })
-        .collect::<Vec<_>>()
-        .join("/")
+        }
+        encoded_segments.push(out);
+    }
+    Ok(encoded_segments.join("/"))
 }
 
 fn map_ref_update_error(
@@ -1512,7 +1626,8 @@ fn map_ref_update_error(
     if status == StatusCode::UNPROCESSABLE_ENTITY
         && (lower.contains("not a fast forward")
             || lower.contains("fast-forward")
-            || lower.contains("non-fast-forward"))
+            || lower.contains("non-fast-forward")
+            || lower.contains("reference already exists"))
     {
         return GitRemoteError::NonFastForward {
             branch: branch.to_owned(),
@@ -1868,5 +1983,42 @@ mod tests {
         );
         assert!(matches!(err_403_auth, GitRemoteError::AuthFailed { .. }));
         assert!(!err_403_auth.is_retryable());
+    }
+
+    #[test]
+    fn path_encoding_and_oid_validation_reject_traversal_and_malformed_segments() {
+        assert_eq!(
+            percent_encode_path_segments("content/articles/my file#1.md").unwrap(),
+            "content/articles/my%20file%231.md"
+        );
+        for bad_path in [
+            "",
+            "../.env",
+            "content/../.env",
+            "content/./a.md",
+            "content//a.md",
+            "content\\a.md",
+            "content/a\nb.md",
+        ] {
+            assert!(
+                percent_encode_path_segments(bad_path).is_err(),
+                "expected path segment rejection for {bad_path:?}"
+            );
+        }
+
+        let prod_client =
+            GitHubClient::new(Some("https://api.github.com")).expect("prod client");
+        assert!(
+            prod_client
+                .validate_oid_segment("commit", "0123456789abcdef0123456789abcdef01234567")
+                .is_ok()
+        );
+        for bad_oid in ["../pulls", "abc/def", "short", "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz"]
+        {
+            assert!(
+                prod_client.validate_oid_segment("commit", bad_oid).is_err(),
+                "expected strict OID rejection in prod mode for {bad_oid:?}"
+            );
+        }
     }
 }

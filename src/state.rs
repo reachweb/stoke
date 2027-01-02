@@ -275,16 +275,22 @@ impl PreviewOverlayStore {
         let ttl_secs = (overlay.expires_at - Utc::now()).num_seconds().clamp(1, 3600);
         let key = format!("stoke:preview_overlay:{}", overlay.token_id);
         let wire = CachedPreviewOverlay::from_overlay(overlay);
-        let _ = laravel::cache::put(&key, &wire, ttl_secs.seconds()).await;
+        if let Err(err) = laravel::cache::put(&key, &wire, ttl_secs.seconds()).await {
+            tracing::warn!(
+                target: "stoke::cp::preview",
+                error = %err,
+                "failed to mirror preview overlay to shared cache"
+            );
+        }
     }
 
     /// Looks up a non-expired [`PreviewOverlay`] by `token_id`, consulting the shared cache
     /// when configured so cross-replica revocations (`Ok(None)`) take effect immediately.
     pub async fn get_shared(&self, token_id: &str, now: DateTime<Utc>) -> Option<PreviewOverlay> {
-        if !crate::services::preview_store::is_shared_cache_store() {
-            return self.get(token_id, now);
-        }
         if !is_valid_preview_channel_token(token_id) {
+            return None;
+        }
+        if !crate::services::preview_store::is_shared_cache_store() {
             return self.get(token_id, now);
         }
         let key = format!("stoke:preview_overlay:{token_id}");
@@ -347,8 +353,9 @@ impl PreviewOverlayStore {
         }
     }
 
-    /// Updates a CP preview session in memory (hydrating from shared cache first if another
-    /// replica minted the token) and mirrors the updated overlay back to shared cache.
+    /// Updates a CP preview session in memory (verifying live existence in shared cache first so
+    /// concurrent revocations on sibling replicas are never resurrected) and mirrors the updated
+    /// overlay back to shared cache.
     #[allow(clippy::too_many_arguments)]
     pub async fn update_cp_session_shared(
         &self,
@@ -360,10 +367,12 @@ impl PreviewOverlayStore {
         ttl: chrono::Duration,
         now: DateTime<Utc>,
     ) -> Option<PreviewOverlay> {
-        if self.authorize_owner(token_id, user_id, session_id, now).is_none() {
+        if crate::services::preview_store::is_shared_cache_store() {
             let _ = self
                 .authorize_owner_shared(token_id, user_id, session_id, now)
                 .await?;
+        } else if self.authorize_owner(token_id, user_id, session_id, now).is_none() {
+            return None;
         }
         let updated =
             self.update_cp_session(token_id, user_id, session_id, entry, uri, ttl, now)?;
@@ -372,25 +381,26 @@ impl PreviewOverlayStore {
     }
 
     /// Removes an owned preview overlay from both local memory and shared cache (verifying
-    /// ownership fail-closed BEFORE forgetting shared cache).
+    /// ownership fail-closed BEFORE forgetting shared cache, and propagating shared-cache forget
+    /// errors so callers never report false revocation success).
     pub async fn remove_owned_shared(
         &self,
         token_id: &str,
         user_id: i64,
         session_id: Option<&str>,
         now: DateTime<Utc>,
-    ) -> bool {
+    ) -> Result<bool, laravel::Error> {
         if !is_valid_preview_channel_token(token_id) {
-            return false;
+            return Ok(false);
         }
         let removed_local = self.remove_owned(token_id, user_id, session_id, now);
         if !crate::services::preview_store::is_shared_cache_store() {
-            return removed_local;
+            return Ok(removed_local);
         }
         let key = format!("stoke:preview_overlay:{token_id}");
         if removed_local {
-            let _ = laravel::cache::forget(&key).await;
-            return true;
+            laravel::cache::forget(&key).await?;
+            return Ok(true);
         }
         if self
             .authorize_owner_shared(token_id, user_id, session_id, now)
@@ -398,10 +408,10 @@ impl PreviewOverlayStore {
             .is_some()
         {
             let _ = self.remove(token_id);
-            let _ = laravel::cache::forget(&key).await;
-            return true;
+            laravel::cache::forget(&key).await?;
+            return Ok(true);
         }
-        false
+        Ok(false)
     }
 
     /// Removes a CP preview session only if owned by `(user_id, session_id)`.
@@ -1798,6 +1808,10 @@ pub struct AppState {
     pub storage_topology: Arc<ResolvedStorageTopology>,
     /// Private & ephemeral visitor form-upload storage service (`T12.3`/`T12.4`).
     pub form_uploads: Arc<FormUploadService>,
+    /// Pre-resolved `STOKE_GIT_WEBHOOK_SECRET` (avoiding blocking `.env` disk reads on HTTP requests).
+    git_webhook_secret: Arc<Option<String>>,
+    /// Async mutex serializing inbound GitHub content-sync webhooks & boot refreshes.
+    webhook_sync_lock: Arc<tokio::sync::Mutex<()>>,
 }
 
 /// Lightweight on-disk metadata fingerprint used to cache BLAKE3 ETags for local media files
@@ -1874,6 +1888,8 @@ pub struct AppStateOptions {
     pub trusted_proxies: TrustedProxySettings,
     /// Optional resolved storage topology computed during `StokeCoreProvider::config`.
     pub storage_topology: Option<ResolvedStorageTopology>,
+    /// Optional pre-resolved `STOKE_GIT_WEBHOOK_SECRET` from `.env` + process environment.
+    pub git_webhook_secret: Option<String>,
 }
 
 impl AppStateOptions {
@@ -1902,6 +1918,15 @@ impl AppStateOptions {
     #[must_use]
     pub fn with_storage_topology(mut self, topology: ResolvedStorageTopology) -> Self {
         self.storage_topology = Some(topology);
+        self
+    }
+
+    /// Sets the pre-resolved `STOKE_GIT_WEBHOOK_SECRET` shared secret (if configured).
+    #[must_use]
+    pub fn with_git_webhook_secret(mut self, secret: Option<String>) -> Self {
+        self.git_webhook_secret = secret
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty());
         self
     }
 }
@@ -2073,6 +2098,8 @@ impl AppState {
             &storage_topology,
             Arc::clone(&storage_fallback_context),
         ));
+        let git_webhook_secret = Arc::new(options.git_webhook_secret);
+        let webhook_sync_lock = Arc::new(tokio::sync::Mutex::new(()));
 
         Ok(Self {
             root_dir: Arc::new(root_dir),
@@ -2103,7 +2130,21 @@ impl AppState {
             trusted_proxies,
             storage_topology,
             form_uploads,
+            git_webhook_secret,
+            webhook_sync_lock,
         })
+    }
+
+    /// Returns the pre-resolved `STOKE_GIT_WEBHOOK_SECRET` (if configured at boot).
+    #[must_use]
+    pub fn git_webhook_secret(&self) -> Option<&str> {
+        self.git_webhook_secret.as_deref()
+    }
+
+    /// Returns the async mutex serializing inbound GitHub content-sync webhooks & boot refreshes.
+    #[must_use]
+    pub fn webhook_sync_lock(&self) -> &Arc<tokio::sync::Mutex<()>> {
+        &self.webhook_sync_lock
     }
 
     /// Returns the validated trusted proxy & forwarded-header settings resolved at boot.
@@ -2353,7 +2394,16 @@ impl AppState {
         );
         let items = Arc::new(items_res?);
         let dirs_ok = dirs_res.is_ok();
-        let dirs = Arc::new(dirs_res.unwrap_or_default());
+        let filtered_dirs: Vec<String> = dirs_res
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|dir| {
+                !stoke_media::is_sidecar_path(dir)
+                    && !stoke_media::is_reserved_private_path(dir)
+                    && !dir.split('/').any(|seg| seg.starts_with('.'))
+            })
+            .collect();
+        let dirs = Arc::new(filtered_dirs);
 
         self.set_assets_count_cache_if_epoch(items.len(), current_epoch);
         if dirs_ok

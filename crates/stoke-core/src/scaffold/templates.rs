@@ -1284,6 +1284,11 @@ ESCAPED_VERSION="$(printf '%s' "$VERSION" | sed 's/\./\\./g')"
 
 if [ -n "${STOKE_TARGET:-}" ]; then
   TARGET="$STOKE_TARGET"
+  case "$TARGET" in
+    ''|-*|*..*|*[!0-9A-Za-z._-]*)
+      fail "invalid STOKE_TARGET '${TARGET}' (expected a safe Rust target triple)"
+      ;;
+  esac
 else
   OS="$(uname -s)"
   ARCH="$(uname -m)"
@@ -1311,22 +1316,43 @@ TARBALL="${PKG_NAME}.tar.gz"
 BASE_URL="${STOKE_RELEASE_BASE_URL:-https://github.com/reachweb/stoke/releases/download/v${VERSION}}"
 BASE_URL="${BASE_URL%/}"
 
+case "$BASE_URL" in
+  https://*) CURL_PROTO_MODE="https" ;;
+  file://*) CURL_PROTO_MODE="file" ;;
+  *) fail "refusing insecure release base URL '${BASE_URL}' (only https:// or file:// is permitted)" ;;
+esac
+
+download_release_file() {
+  src_url="$1"
+  dest_path="$2"
+  if [ "$CURL_PROTO_MODE" = "https" ]; then
+    curl -fsSL --proto '=https' --proto-redir '=https' --tlsv1.2 -o "$dest_path" -- "$src_url"
+  else
+    curl -fsS --proto '=file' -o "$dest_path" -- "$src_url"
+  fi
+}
+
 TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/stoke-install.XXXXXX")"
+STAGE_BIN=""
 cleanup() {
   rm -rf "$TMP_DIR"
+  if [ -n "${STAGE_BIN:-}" ]; then
+    rm -f "$STAGE_BIN"
+  fi
 }
 trap cleanup EXIT INT TERM
 
 printf 'install-stoke: downloading %s...\n' "$TARBALL"
-curl -fsSL "${BASE_URL}/${TARBALL}" -o "${TMP_DIR}/${TARBALL}" \
+download_release_file "${BASE_URL}/${TARBALL}" "${TMP_DIR}/${TARBALL}" \
   || fail "failed to download ${BASE_URL}/${TARBALL}"
-curl -fsSL "${BASE_URL}/SHA256SUMS.txt" -o "${TMP_DIR}/SHA256SUMS.txt" \
+download_release_file "${BASE_URL}/SHA256SUMS.txt" "${TMP_DIR}/SHA256SUMS.txt" \
   || fail "failed to download ${BASE_URL}/SHA256SUMS.txt"
 
 EXPECTED_SHA="$(
   awk -v file="$TARBALL" '
-    {
+    NF == 2 {
       name = $2
+      sub(/\r$/, "", name)
       sub(/^\*/, "", name)
       sub(/^\.\//, "", name)
       if (name == file) {
@@ -1355,18 +1381,22 @@ fi
 tar -xzf "${TMP_DIR}/${TARBALL}" -C "$TMP_DIR" "${PKG_NAME}/stoke" \
   || fail "archive '${TARBALL}' missing expected member '${PKG_NAME}/stoke'"
 
+[ ! -L "${TMP_DIR}/${PKG_NAME}" ] && [ -d "${TMP_DIR}/${PKG_NAME}" ] \
+  || fail "extracted directory '${PKG_NAME}' is not a regular directory"
 [ ! -L "${TMP_DIR}/${PKG_NAME}/stoke" ] && [ -f "${TMP_DIR}/${PKG_NAME}/stoke" ] \
   || fail "extracted '${PKG_NAME}/stoke' is not a regular file"
 
 mkdir -p "$BIN_DIR"
-STAGE_BIN="${BIN_DIR}/.stoke.tmp.$$"
+STAGE_BIN="$(mktemp "${BIN_DIR}/.stoke.tmp.XXXXXX")"
 cp "${TMP_DIR}/${PKG_NAME}/stoke" "$STAGE_BIN"
 chmod 755 "$STAGE_BIN"
-mv -f "$STAGE_BIN" "$BIN_PATH"
 
-SMOKE_OUT="$("$BIN_PATH" --version 2>&1)" || fail "'${BIN_PATH} --version' smoke check failed"
+SMOKE_OUT="$("$STAGE_BIN" --version 2>&1)" || fail "'${STAGE_BIN} --version' smoke check failed"
 printf '%s\n' "$SMOKE_OUT" | grep -Eq "(^|[[:space:]])[Ss]toke[[:space:]]+${ESCAPED_VERSION}($|[[:space:]])" \
-  || fail "installed binary version '${SMOKE_OUT}' does not match pinned v${VERSION}"
+  || fail "downloaded binary version '${SMOKE_OUT}' does not match pinned v${VERSION}"
+
+mv -f "$STAGE_BIN" "$BIN_PATH"
+STAGE_BIN=""
 
 printf 'install-stoke: installed %s (%s)\n' "$BIN_PATH" "$SMOKE_OUT"
 "#;

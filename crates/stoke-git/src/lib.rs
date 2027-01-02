@@ -23,8 +23,9 @@ pub use github::{
 pub use github_api_sync::{
     ApiFileChange, ApiFileMutation, ApiSyncRequest, EffectiveGitTransport, MAX_BOOT_SYNC_FILES,
     MAX_WEBHOOK_SYNC_PATHS, RemoteFileSyncReport, compute_git_blob_sha1_hex,
-    fetch_changed_allowlisted_files_from_github, list_commits_api, parse_github_repo_slug,
-    resolve_committer_identity_api, resolve_effective_transport, summary_api,
+    fetch_changed_allowlisted_files_from_github, filter_absent_remote_paths, list_commits_api,
+    parse_github_repo_slug, resolve_committer_identity_api, resolve_effective_transport,
+    resolve_effective_transport_for_env, resolve_remote_branch_tip, summary_api,
     sync_allowlisted_tree_from_github, sync_via_github_api, test_remote_connection_api,
 };
 pub use remote::{

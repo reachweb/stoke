@@ -859,11 +859,6 @@ impl FormUploadService {
 
         let (disk, storage_key) =
             self.resolve_disk_and_key(&rel_inside_uploads, Some(storage_mode))?;
-        let sha256_hex = hex::encode(Sha256::digest(bytes));
-        disk.put(&storage_key, bytes.to_vec())
-            .await
-            .map_err(|err| map_disk_error(err, &safe_name, field_max_bytes))?;
-
         let ephemeral_expires_at = match storage_mode {
             FormUploadStorageMode::EphemeralEmailOnly => {
                 Some(chrono_to_jiff(now + Duration::hours(EPHEMERAL_TTL_HOURS))
@@ -871,6 +866,10 @@ impl FormUploadService {
             }
             FormUploadStorageMode::Private => None,
         };
+        let sha256_hex = hex::encode(Sha256::digest(bytes));
+        disk.put(&storage_key, bytes.to_vec())
+            .await
+            .map_err(|err| map_disk_error(err, &safe_name, field_max_bytes))?;
 
         let form_handle_owned = form_handle.to_owned();
         let field_handle_owned = field.handle.clone();
@@ -959,6 +958,31 @@ impl FormUploadService {
         Ok(true)
     }
 
+    /// Removes a batch of physical upload objects using [`StokeDisk::delete_many`] (batched S3
+    /// `DeleteObjects` on remote buckets) so bulk deletes and pruning avoid `2 * N` serial RTTs.
+    pub async fn remove_physical_files_batch(
+        &self,
+        rels_inside_uploads: &[String],
+    ) -> Result<usize, FormUploadError> {
+        if rels_inside_uploads.is_empty() {
+            return Ok(0);
+        }
+        let mut keys = Vec::with_capacity(rels_inside_uploads.len());
+        let mut target_disk: Option<&Arc<dyn StokeDisk>> = None;
+        for rel in rels_inside_uploads {
+            let (disk, key) = self.resolve_disk_and_key(rel, None)?;
+            target_disk = Some(disk);
+            keys.push(key);
+        }
+        let Some(disk) = target_disk else {
+            return Ok(0);
+        };
+        disk.delete_many(&keys)
+            .await
+            .map_err(|err| map_disk_error(err, "batch_delete", 0))?;
+        Ok(keys.len())
+    }
+
     /// Deletes a single upload file from private storage (ignoring `NotFound`) and stamps `deleted_at`.
     pub async fn delete_upload_file(
         &self,
@@ -980,12 +1004,28 @@ impl FormUploadService {
     }
 
     /// Rolls back an unbound upload (e.g. when a submission fails validation/cap before commit):
-    /// removes both the physical file on disk and the unbound `form_submission_files` DB row.
+    /// atomically verifies `submission_id IS NULL` first so bound files are never destroyed, removes
+    /// the physical file (propagating remote storage errors so retries can clean it up), and then
+    /// deletes the unbound `form_submission_files` DB row.
     pub async fn rollback_unbound_upload(
         &self,
         file: &FormSubmissionFile,
     ) -> Result<(), FormUploadError> {
-        let _ = self.remove_physical_file_only(&file.stored_path).await;
+        let file_id_check = file.file_id.clone();
+        let still_unbound = FormSubmissionFile::query()
+            .filter(
+                FormSubmissionFile::file_id.eq(file_id_check.as_str())
+                    & FormSubmissionFile::submission_id.is_null(),
+            )
+            .first()
+            .await
+            .map_err(|e| FormUploadError::Database(e.to_string()))?;
+        if still_unbound.is_none() {
+            return Ok(());
+        }
+
+        self.remove_physical_file_only(&file.stored_path).await?;
+
         let file_id = file.file_id.clone();
         db::transaction(async move |_tx| {
             let _ = FormSubmissionFile::query()
@@ -1195,8 +1235,17 @@ impl FormUploadService {
 
         let mut pruned = 0u64;
         for file in &orphans {
-            let _ = self.rollback_unbound_upload(file).await;
-            pruned += 1;
+            match self.rollback_unbound_upload(file).await {
+                Ok(()) => pruned += 1,
+                Err(err) => {
+                    tracing::warn!(
+                        error = %err,
+                        file_id = %file.file_id,
+                        stored_path = %file.stored_path,
+                        "failed pruning orphaned unbound form upload; retaining row for retry"
+                    );
+                }
+            }
         }
         Ok(pruned)
     }

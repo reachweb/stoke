@@ -125,9 +125,16 @@ impl FormSubmissionService {
                         .map_err(|e| FormSubmissionError::Database(e.to_string()))?;
 
                     summary.submissions_deleted += deleted_rows;
-                    for rel in &stored_paths {
-                        if uploads.remove_physical_file_only(rel).await.unwrap_or(false) {
-                            summary.files_deleted += 1;
+                    if !stored_paths.is_empty() {
+                        match uploads.remove_physical_files_batch(&stored_paths).await {
+                            Ok(removed) => summary.files_deleted += removed as u64,
+                            Err(err) => {
+                                tracing::warn!(
+                                    error = %err,
+                                    count = stored_paths.len(),
+                                    "failed batch-removing pruned submission upload files"
+                                );
+                            }
                         }
                     }
                 }
@@ -197,9 +204,16 @@ impl FormSubmissionService {
                         .map_err(|e| FormSubmissionError::Database(e.to_string()))?;
 
                     summary.spam_deleted += deleted_rows;
-                    for rel in &stored_paths {
-                        if uploads.remove_physical_file_only(rel).await.unwrap_or(false) {
-                            summary.files_deleted += 1;
+                    if !stored_paths.is_empty() {
+                        match uploads.remove_physical_files_batch(&stored_paths).await {
+                            Ok(removed) => summary.files_deleted += removed as u64,
+                            Err(err) => {
+                                tracing::warn!(
+                                    error = %err,
+                                    count = stored_paths.len(),
+                                    "failed batch-removing pruned spam upload files"
+                                );
+                            }
                         }
                     }
                 }

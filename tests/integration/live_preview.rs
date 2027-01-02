@@ -1052,6 +1052,7 @@ async fn cross_replica_shared_cache_serves_preview_and_enforces_owner_and_sessio
                 !preview_store_b
                     .remove_owned_shared(&token_id, 99, Some(session_id), now)
                     .await
+                    .expect("shared cache check succeeds")
             );
 
             // Authorized owner on Replica B loads both overlay and HTML snapshot from Replica A!
@@ -1116,11 +1117,13 @@ async fn cross_replica_shared_cache_serves_preview_and_enforces_owner_and_sessio
                 preview_store_b
                     .remove_owned_shared(&token_id, 42, Some(session_id), now)
                     .await
+                    .expect("shared preview eviction succeeds")
             );
             assert!(
                 overlay_store_b
                     .remove_owned_shared(&token_id, 42, Some(session_id), now)
                     .await
+                    .expect("shared overlay eviction succeeds")
             );
             assert!(
                 replica_b_editor
@@ -1128,6 +1131,58 @@ async fn cross_replica_shared_cache_serves_preview_and_enforces_owner_and_sessio
                     .await
                     .is_none(),
                 "stale local RAM snapshot must be evicted fail-closed once revoked in shared cache"
+            );
+            Ok::<_, laravel::Error>(())
+        })
+        .await?;
+
+    // Signed public preview overlay (`register_preview_overlay`) MUST also mirror to shared DB
+    // cache so Replica B can resolve it on `?preview_token=...` without sticky sessions (#25).
+    let public_signed_token = replica_a
+        .scope(async || {
+            let state_a = laravel::resolve::<app::state::AppState>().await?;
+            let mut draft_entry = state_a
+                .content_store
+                .load()
+                .entries_by_id
+                .get(ARTICLE_ID)
+                .expect("article")
+                .as_ref()
+                .clone();
+            draft_entry.data.insert(
+                "title".to_owned(),
+                stoke_core::schema::FieldValue::String("Cross-Replica Signed Preview".to_owned()),
+            );
+            let tok = app::http::handlers::public::register_preview_overlay(
+                &state_a,
+                draft_entry,
+                chrono::Duration::minutes(10),
+            )
+            .await;
+            Ok::<_, laravel::Error>(tok)
+        })
+        .await?;
+
+    let token_id_part = public_signed_token
+        .split('.')
+        .next()
+        .expect("token_id prefix");
+    replica_b
+        .scope(async || {
+            let state_b = laravel::resolve::<app::state::AppState>().await?;
+            let overlay = state_b
+                .preview_store
+                .get_shared(token_id_part, Utc::now())
+                .await
+                .expect("Replica B must load signed public preview overlay from shared cache");
+            assert_eq!(
+                overlay
+                    .entry
+                    .as_ref()
+                    .and_then(|e| e.data.get("title")),
+                Some(&stoke_core::schema::FieldValue::String(
+                    "Cross-Replica Signed Preview".to_owned()
+                ))
             );
             Ok::<_, laravel::Error>(())
         })

@@ -847,10 +847,10 @@ impl FormSubmissionService {
         let Some(paths) = deleted_paths else {
             return Ok(false);
         };
-        for rel in &paths {
-            if let Err(err) = uploads.remove_physical_file_only(rel).await {
-                tracing::warn!(error = %err, stored_path = %rel, "failed removing physical form upload after submission delete");
-            }
+        if !paths.is_empty()
+            && let Err(err) = uploads.remove_physical_files_batch(&paths).await
+        {
+            tracing::warn!(error = %err, count = paths.len(), "failed removing physical form uploads after submission delete");
         }
         Ok(true)
     }
@@ -903,10 +903,10 @@ impl FormSubmissionService {
         .await
         .map_err(|e| FormSubmissionError::Database(e.to_string()))?;
 
-        for rel in &stored_paths {
-            if let Err(err) = uploads.remove_physical_file_only(rel).await {
-                tracing::warn!(error = %err, stored_path = %rel, "failed removing physical form upload after bulk delete");
-            }
+        if !stored_paths.is_empty()
+            && let Err(err) = uploads.remove_physical_files_batch(&stored_paths).await
+        {
+            tracing::warn!(error = %err, count = stored_paths.len(), "failed removing physical form uploads after bulk delete");
         }
         Ok(deleted_count)
     }
@@ -948,10 +948,10 @@ impl FormSubmissionService {
         .await
         .map_err(|e| FormSubmissionError::Database(e.to_string()))?;
 
-        for rel in &stored_paths {
-            if let Err(err) = uploads.remove_physical_file_only(rel).await {
-                tracing::warn!(error = %err, stored_path = %rel, "failed removing physical spam upload");
-            }
+        if !stored_paths.is_empty()
+            && let Err(err) = uploads.remove_physical_files_batch(&stored_paths).await
+        {
+            tracing::warn!(error = %err, count = stored_paths.len(), "failed removing physical spam uploads");
         }
         Ok(deleted_count)
     }
@@ -990,10 +990,10 @@ impl FormSubmissionService {
         .await
         .map_err(|e| FormSubmissionError::Database(e.to_string()))?;
 
-        for rel in &stored_paths {
-            if let Err(err) = uploads.remove_physical_file_only(rel).await {
-                tracing::warn!(error = %err, stored_path = %rel, "failed removing physical form upload on form delete");
-            }
+        if !stored_paths.is_empty()
+            && let Err(err) = uploads.remove_physical_files_batch(&stored_paths).await
+        {
+            tracing::warn!(error = %err, count = stored_paths.len(), "failed removing physical form uploads on form delete");
         }
         Ok(deleted_subs)
     }

@@ -468,6 +468,10 @@ fn validate_field_value_finite(val: &FieldValue) -> Result<(), MediaError> {
     }
 }
 
+/// Reserved top-level directory prefix for private non-media operational objects
+/// (visitor form uploads, stateless Git mutation staging) when sharing an object-storage bucket.
+pub const PRIVATE_RESERVED_DIR_NAME: &str = "_private";
+
 /// Returns `true` if `rel_path` resides inside a `.meta` sidecar directory (case-insensitive to
 /// defend macOS APFS and Windows NTFS filesystems against `.META` casing bypasses).
 #[must_use]
@@ -475,6 +479,17 @@ pub fn is_sidecar_path(rel_path: &str) -> bool {
     rel_path
         .split(['/', '\\'])
         .any(|segment| segment.eq_ignore_ascii_case(SIDECAR_DIR_NAME))
+}
+
+/// Returns `true` if `rel_path` targets the reserved top-level `_private` operational namespace
+/// (case-insensitive), preventing CMS media endpoints, `/img/*`, MCP, or AI attachments from
+/// accessing private visitor form uploads or Git staging objects on a shared bucket.
+#[must_use]
+pub fn is_reserved_private_path(rel_path: &str) -> bool {
+    rel_path
+        .split(['/', '\\'])
+        .find(|segment| !segment.is_empty() && *segment != ".")
+        .is_some_and(|first| first.eq_ignore_ascii_case(PRIVATE_RESERVED_DIR_NAME))
 }
 
 /// Validates and normalizes an asset-relative POSIX path, rejecting `.meta` segments,
@@ -523,6 +538,12 @@ pub fn normalize_asset_rel_path(raw: &str) -> Result<String, MediaError> {
                 if s.eq_ignore_ascii_case(SIDECAR_DIR_NAME) {
                     return Err(MediaError::InvalidPath(format!(
                         "asset path `{}` cannot target reserved `{SIDECAR_DIR_NAME}` directory",
+                        raw.escape_debug()
+                    )));
+                }
+                if segments.is_empty() && s.eq_ignore_ascii_case(PRIVATE_RESERVED_DIR_NAME) {
+                    return Err(MediaError::InvalidPath(format!(
+                        "asset path `{}` cannot target reserved `{PRIVATE_RESERVED_DIR_NAME}` directory",
                         raw.escape_debug()
                     )));
                 }

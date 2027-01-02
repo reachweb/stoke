@@ -1543,6 +1543,52 @@ async fn stoke_init_deploy_laravel_cloud_scaffolds_installer_guide_and_passes_st
     )
     .unwrap();
     assert_eq!(pkg_none["scripts"]["build:cloud"], "sh scripts/install-stoke.sh");
+
+    // Verify `--frontend none --deploy laravel-cloud` is still detected as `ScaffoldFrontend::None`
+    // and emits zero `missing_frontend_build` advisories (Finding #24).
+    assert!(
+        !stoke_core::scaffold::upgrade::workspace_has_vite_frontend(none_ws.path()),
+        "static cloud workspace must not be misclassified as a Vite frontend"
+    );
+    let none_cfg =
+        stoke_core::config::StokeConfig::load_from_file(none_ws.path().join("config/stoke.yaml"))
+            .unwrap();
+    let none_advisories =
+        app::console::upgrade::checks::run_compatibility_checks(none_ws.path(), &none_cfg, false);
+    assert!(
+        !none_advisories
+            .iter()
+            .any(|a| a.code == "missing_frontend_build"),
+        "static cloud workspace must not emit missing_frontend_build: {none_advisories:?}"
+    );
+
+    // 3. Running `stoke init --deploy laravel-cloud` on an EXISTING site surgically merges
+    //    `build:cloud` into `package.json` and `/bin/stoke` into `.gitignore` without clobbering (Finding #24).
+    let existing_ws = TempDir::new().expect("existing site");
+    let init_base = format!(
+        "init --name \"Existing Site\" --preset minimal --frontend vite --path {}",
+        existing_ws.path().display()
+    );
+    app.command(&init_base).await.assert_successful();
+    let init_add_cloud = format!(
+        "init --name \"Existing Site\" --preset minimal --frontend vite --deploy laravel-cloud --path {}",
+        existing_ws.path().display()
+    );
+    app.command(&init_add_cloud).await.assert_successful();
+    let merged_pkg: serde_json::Value = serde_json::from_str(
+        &fs::read_to_string(existing_ws.path().join("package.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        merged_pkg["scripts"]["build:cloud"],
+        "sh scripts/install-stoke.sh && npm run build"
+    );
+    assert!(
+        merged_pkg["scripts"]["build"].is_string(),
+        "existing build script must be preserved"
+    );
+    let merged_ignore = fs::read_to_string(existing_ws.path().join(".gitignore")).unwrap();
+    assert!(merged_ignore.contains("/bin/stoke"));
 }
 
 #[cfg(unix)]
@@ -1683,5 +1729,69 @@ fn install_stoke_sh_verifies_sha256_caches_version_and_fails_closed_on_tamper_or
         String::from_utf8_lossy(&bad_lock.stderr).contains("invalid semver"),
         "expected invalid semver error, got: {}",
         String::from_utf8_lossy(&bad_lock.stderr)
+    );
+
+    // 5. Hardening checks (Finding #23): reject invalid STOKE_TARGET and insecure http:// URLs,
+    //    and preserve existing working ./bin/stoke when a downloaded binary fails --version.
+    fs::write(
+        site_dir.join("stoke.lock"),
+        format!("lockfile_version: 1\nstoke:\n  version: \"{version}\"\naddons: {{}}\n"),
+    )
+    .unwrap();
+    let bad_target = std::process::Command::new("/bin/sh")
+        .arg(&script_path)
+        .current_dir(&site_dir)
+        .env("STOKE_TARGET", "../../evil")
+        .env("STOKE_RELEASE_BASE_URL", &file_base_url)
+        .output()
+        .expect("run bad STOKE_TARGET");
+    assert!(!bad_target.status.success(), "invalid STOKE_TARGET must fail closed");
+
+    let bad_http = std::process::Command::new("/bin/sh")
+        .arg(&script_path)
+        .current_dir(&site_dir)
+        .env("STOKE_TARGET", target)
+        .env("STOKE_RELEASE_BASE_URL", "http://insecure.example.com/releases")
+        .output()
+        .expect("run http:// base URL");
+    assert!(!bad_http.status.success(), "insecure http:// URL must fail closed");
+
+    // Place a known-good older ./bin/stoke, then serve a tarball whose binary fails `--version`:
+    // the older binary must NOT be overwritten!
+    fs::create_dir_all(site_dir.join("bin")).unwrap();
+    let prev_sentinel = "#!/bin/sh\necho \"Stoke 0.4.3\"\n";
+    fs::write(site_dir.join("bin/stoke"), prev_sentinel).unwrap();
+    fs::set_permissions(site_dir.join("bin/stoke"), fs::Permissions::from_mode(0o755)).unwrap();
+
+    fs::write(&mock_bin, "#!/bin/sh\nexit 1\n").unwrap();
+    let tar_broken = std::process::Command::new("tar")
+        .args([
+            "-C",
+            scratch.path().join("stage").to_str().unwrap(),
+            "-czf",
+            tarball_path.to_str().unwrap(),
+            &pkg_name,
+        ])
+        .status()
+        .expect("repack broken tarball");
+    assert!(tar_broken.success());
+    let broken_sha = hex::encode(Sha256::digest(fs::read(&tarball_path).unwrap()));
+    fs::write(&sums_path, format!("{broken_sha}  {tarball_name}\n")).unwrap();
+
+    let broken_install = std::process::Command::new("/bin/sh")
+        .arg(&script_path)
+        .current_dir(&site_dir)
+        .env("STOKE_TARGET", target)
+        .env("STOKE_RELEASE_BASE_URL", &file_base_url)
+        .output()
+        .expect("run broken binary smoke check");
+    assert!(
+        !broken_install.status.success(),
+        "binary failing --version smoke check must abort before mv"
+    );
+    assert_eq!(
+        fs::read_to_string(site_dir.join("bin/stoke")).unwrap(),
+        prev_sentinel,
+        "existing ./bin/stoke must remain untouched when replacement fails smoke check"
     );
 }

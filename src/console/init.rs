@@ -117,9 +117,17 @@ impl InitCommand {
             report.skipped.len()
         ));
         if deploy == ScaffoldDeployTarget::LaravelCloud {
-            console.info(
-                "Laravel Cloud scaffolding ready (`scripts/install-stoke.sh`, `build:cloud`, `docs/LARAVEL_CLOUD.md`).",
-            );
+            let pkg_skipped = report.skipped.iter().any(|p| p == "package.json");
+            let gitignore_skipped = report.skipped.iter().any(|p| p == ".gitignore");
+            if pkg_skipped || gitignore_skipped {
+                console.warn(
+                    "Laravel Cloud files created (`scripts/install-stoke.sh`, `docs/LARAVEL_CLOUD.md`), but existing `package.json` or `.gitignore` could not be auto-updated. Ensure `package.json` defines `\"build:cloud\"` and `.gitignore` excludes `/bin/stoke`.",
+                );
+            } else {
+                console.info(
+                    "Laravel Cloud scaffolding ready (`scripts/install-stoke.sh`, `build:cloud`, `docs/LARAVEL_CLOUD.md`).",
+                );
+            }
         }
         if options.frontend == ScaffoldFrontend::Vite {
             console.info(

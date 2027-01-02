@@ -3,6 +3,7 @@
 //! debounced fallback (`T9.3`, `R9.1 §4.2`).
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::io::Read as _;
 use std::path::Path;
 use std::sync::{Arc, Mutex, OnceLock, PoisonError, RwLock};
 use std::time::{Duration, Instant};
@@ -10,9 +11,10 @@ use std::time::{Duration, Instant};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STD;
 use chrono::Utc;
+use indexmap::IndexMap;
 use laravel::container::Inject;
 use laravel::context::{self, Context};
-use laravel::db;
+use laravel::db::{self, FromRow};
 use laravel::event::{self, Dispatcher as EventDispatcher, Event};
 use laravel::model::{create, update};
 use laravel::queue::events::{JobOutcome, JobProcessed};
@@ -27,10 +29,11 @@ use stoke_git::{
     FetchResult, GitAuthSecrets, GitAuthor, GitError, GitHubClient, GitRemoteError,
     GitRemoteOptions, GitSummary, InstallationTokenCache, MAX_API_BLOB_BYTES, PushOutcome,
     RemoteConnectionTestResult, list_commits_api, resolve_committer_identity_api,
-    resolve_effective_transport, sanitize_git_error_message, summary_api, sync_via_github_api,
-    test_remote_connection_api,
+    resolve_effective_transport_for_env, sanitize_git_error_message, summary_api,
+    sync_via_github_api, test_remote_connection_api, validate_allowlisted_path_lexical_with_media,
+    validate_allowlisted_path_with_media,
 };
-use tokio::sync::mpsc;
+use tokio::sync::{Mutex as AsyncMutex, mpsc};
 
 use crate::console::workspace_db::{parse_dotenv_file, paths_match};
 use crate::events::GitSyncUpdated;
@@ -75,6 +78,21 @@ const INLINE_MUTATION_PAYLOAD_MAX_BYTES: usize = 512 * 1024;
 
 /// Key prefix for temporary >512 KiB stateless Git API mutation payloads on private `StokeDisk`.
 const GIT_STAGING_KEY_PREFIX: &str = "_private/git-staging/";
+
+/// Batch ID prefix marking rows quarantined after a GitHub API `RebaseConflict` so unrelated
+/// follow-up edits cannot silently fast-forward over the conflicting remote commit.
+const CONFLICT_BATCH_PREFIX: &str = "conflict:";
+
+/// Lightweight projection of `git_pending_mutations` omitting `content_base64` blobs for UI display.
+#[derive(Debug, Clone, FromRow)]
+pub struct PendingMutationSummary {
+    pub id: i64,
+    pub path: String,
+    pub action: String,
+    pub author_name: String,
+    pub actor_type: String,
+    pub operation: Option<String>,
+}
 
 const CTX_GIT_RUN_ID: &str = "stoke_git_sync_run_id";
 
@@ -222,6 +240,7 @@ pub struct GitAutomationService {
     overrides: Arc<RwLock<GitAutomationOverrides>>,
     attempt_correlation: Arc<Mutex<HashMap<String, String>>>,
     in_process_tx: Arc<OnceLock<mpsc::Sender<Duration>>>,
+    snapshot_lock: Arc<AsyncMutex<()>>,
 }
 
 impl std::fmt::Debug for GitAutomationService {
@@ -334,23 +353,22 @@ impl GitAutomationService {
 
         // Filter strictly to allowlisted flat-file paths before writing to SQL so a disallowed
         // path can never poison a subsequent coalesced batch commit.
-        let allowed_paths: Vec<String> = paths
-            .iter()
-            .filter(|p| state.git_service.is_allowlisted_path(p))
-            .cloned()
-            .collect();
+        let allowed_paths = filter_allowlisted_paths_async(state, paths).await;
         if allowed_paths.is_empty() {
             return Ok(None);
         }
 
-        let effective_transport = resolve_effective_transport(state.root(), git_cfg);
         let is_laravel_cloud =
             Context::current().is_some() && laravel::config().app.laravel_cloud;
+        let effective_transport = resolve_effective_transport_for_state(state, git_cfg).await;
         let capture_snapshots =
             effective_transport == EffectiveGitTransport::GithubApi || is_laravel_cloud;
 
         let clean_author = author.sanitized();
         let inserted = if capture_snapshots {
+            // Serialize snapshot capture + SQL insert so concurrent edits to the same path
+            // preserve chronological ordering in `git_pending_mutations`.
+            let _snap_guard = self.snapshot_lock.lock().await;
             let snapshots = capture_mutation_snapshots(state, &allowed_paths).await?;
             persist_pending_mutation_snapshots(
                 state,
@@ -378,6 +396,11 @@ impl GitAutomationService {
         }
 
         let mode = effective_auto_sync_mode(git_cfg);
+        // In stateless `github_api` mode there is no local `.git` repository for `commit_only`.
+        // Keep the durable snapshots queued in SQL for manual push instead of looping `CommitOnly` jobs.
+        if effective_transport == EffectiveGitTransport::GithubApi && !mode.should_push() {
+            return Ok(None);
+        }
         let delay_secs = git_cfg.queue.dispatch_delay_seconds;
         let is_sync_queue = is_sync_queue_connection();
         let run_sync_directly = is_sync_queue || !git_cfg.queue.enabled;
@@ -410,7 +433,7 @@ impl GitAutomationService {
         }
 
         let in_http_request = Context::current().is_some_and(|ctx| ctx.is_request());
-        let remote = git_cfg.remote.clone();
+        let remote = effective_remote_label(git_cfg, effective_transport);
         let (effective_branch, target_branch) = effective_sync_branches(git_cfg, mode);
 
         if in_http_request && !run_sync_directly {
@@ -527,12 +550,13 @@ impl GitAutomationService {
         triggered_by_user_id: Option<i64>,
     ) -> Result<GitSyncDispatchResult, GitRemoteError> {
         let git_cfg = state.content_store.config().git.clone();
+        let effective_transport = resolve_effective_transport_for_state(state, &git_cfg).await;
         // Keep `mode` exact so `PushOnly` never silently gains commit permission in PR mode;
         // `execute_sync_run_unlocked` still honors `git.push_mode == PullRequest` for pushing.
         let effective_mode = mode;
         let uses_pr_branch = effective_mode == GitSyncMode::PullRequest
             || (effective_mode.should_push() && git_cfg.push_mode == GitPushMode::PullRequest);
-        let remote = git_cfg.remote.clone();
+        let remote = effective_remote_label(&git_cfg, effective_transport);
         let branch = if uses_pr_branch {
             git_cfg.pr_branch.clone()
         } else {
@@ -711,7 +735,7 @@ impl GitAutomationService {
         let branch_ov = branch_override.clone();
 
         let locked = with_git_sync_lock(|| async move {
-            this.execute_sync_run_unlocked(
+            Box::pin(this.execute_sync_run_unlocked(
                 &state_clone,
                 &run_id_owned,
                 trigger,
@@ -722,7 +746,7 @@ impl GitAutomationService {
                 will_retry_in_queue,
                 remote_ov.as_deref(),
                 branch_ov.as_deref(),
-            )
+            ))
             .await
         })
         .await?;
@@ -789,7 +813,8 @@ impl GitAutomationService {
         if let Some(b) = branch_override {
             git_cfg.branch = b.to_owned();
         }
-        let remote_name = git_cfg.remote.clone();
+        let effective_transport = resolve_effective_transport_for_state(state, &git_cfg).await;
+        let remote_name = effective_remote_label(&git_cfg, effective_transport);
         let (effective_branch, target_branch) = effective_sync_branches(&git_cfg, mode);
 
         let _ = mark_sync_run_running(
@@ -823,7 +848,6 @@ impl GitAutomationService {
             .collect();
         let active_secrets: Vec<&str> = active_secrets_owned.iter().map(String::as_str).collect();
 
-        let effective_transport = resolve_effective_transport(state.root(), &git_cfg);
         if effective_transport == EffectiveGitTransport::GithubApi {
             return Box::pin(self.execute_github_api_sync_run(
                 state,
@@ -872,9 +896,8 @@ impl GitAutomationService {
             // Filter out any claimed paths that are no longer allowlisted (for example if
             // `git.track_media` was disabled during the debounce window) so poison rows never
             // permanently block valid edits.
-            let (valid_claimed, disallowed_claimed): (Vec<_>, Vec<_>) = claimed
-                .into_iter()
-                .partition(|row| state.git_service.is_allowlisted_path(&row.path));
+            let (valid_claimed, disallowed_claimed) =
+                partition_allowlisted_rows_async(state, claimed).await;
             if !disallowed_claimed.is_empty() {
                 let drop_ids: Vec<i64> = disallowed_claimed.iter().map(|r| r.id).collect();
                 tracing::warn!(
@@ -882,7 +905,9 @@ impl GitAutomationService {
                     dropped = drop_ids.len(),
                     "dropping pending Git mutations whose paths are no longer allowlisted"
                 );
-                let _ = delete_mutation_ids(&drop_ids).await;
+                if delete_mutation_ids(&drop_ids).await.is_ok() {
+                    cleanup_staged_keys_for_rows(state, &disallowed_claimed).await;
+                }
             }
 
             if !valid_claimed.is_empty() {
@@ -906,12 +931,16 @@ impl GitAutomationService {
                         Ok(res) => {
                             committed_hash = Some(res.hash);
                             committed_files = res.committed_files;
-                            let _ = delete_claimed_mutations(&batch_id).await;
+                            if delete_claimed_mutations(&batch_id).await.is_ok() {
+                                cleanup_staged_keys_for_rows(state, &valid_claimed).await;
+                            }
                             state.invalidate_git_summary_cache();
                         }
                         Err(GitError::NothingToCommit) => {
                             // Pending files already match HEAD; safe to clear claimed rows.
-                            let _ = delete_claimed_mutations(&batch_id).await;
+                            if delete_claimed_mutations(&batch_id).await.is_ok() {
+                                cleanup_staged_keys_for_rows(state, &valid_claimed).await;
+                            }
                         }
                         Err(err) => {
                             // Never re-queue permanently invalid paths or commit messages, or the
@@ -927,7 +956,9 @@ impl GitAutomationService {
                                     error = %err,
                                     "dropping non-retryable poison pending Git mutation batch"
                                 );
-                                let _ = delete_claimed_mutations(&batch_id).await;
+                                if delete_claimed_mutations(&batch_id).await.is_ok() {
+                                    cleanup_staged_keys_for_rows(state, &valid_claimed).await;
+                                }
                             } else {
                                 // Release transient failures so mutations are retried rather than lost.
                                 let _ = release_claimed_mutations(&batch_id).await;
@@ -949,8 +980,8 @@ impl GitAutomationService {
                                 .await;
                         }
                     }
-                } else {
-                    let _ = delete_claimed_mutations(&batch_id).await;
+                } else if delete_claimed_mutations(&batch_id).await.is_ok() {
+                    cleanup_staged_keys_for_rows(state, &valid_claimed).await;
                 }
             } else if stage_all_allowlisted_if_no_pending {
                 // CLI `stoke git:sync` fallback when edits happened outside CP/MCP.
@@ -1444,13 +1475,13 @@ impl GitAutomationService {
             }
         };
 
-        let (valid_claimed, disallowed_claimed): (Vec<_>, Vec<_>) = claimed
-            .into_iter()
-            .partition(|row| state.git_service.is_allowlisted_path(&row.path));
+        let (valid_claimed, disallowed_claimed) =
+            partition_allowlisted_rows_async(state, claimed).await;
         if !disallowed_claimed.is_empty() {
             let drop_ids: Vec<i64> = disallowed_claimed.iter().map(|r| r.id).collect();
-            cleanup_staged_keys_for_rows(state, &disallowed_claimed).await;
-            let _ = delete_mutation_ids(&drop_ids).await;
+            if delete_mutation_ids(&drop_ids).await.is_ok() {
+                cleanup_staged_keys_for_rows(state, &disallowed_claimed).await;
+            }
         }
 
         if valid_claimed.is_empty() {
@@ -1496,42 +1527,17 @@ impl GitAutomationService {
             });
         }
 
-        let Some(plan) = build_batch_commit_plan_from_rows(git_cfg, &valid_claimed) else {
-            cleanup_staged_keys_for_rows(state, &valid_claimed).await;
-            let _ = delete_claimed_mutations(&batch_id).await;
-            let duration_ms = i64::try_from(started.elapsed().as_millis()).unwrap_or(0);
-            return Ok(GitSyncExecutionReport {
-                run_id: run_id.to_owned(),
-                status: "up_to_date".to_owned(),
-                mode: mode.as_str().to_owned(),
-                remote: remote_name,
-                branch: effective_branch,
-                target_branch,
-                commit_hash: None,
-                committed_files: Vec::new(),
-                commits_pushed: 0,
-                pr_url: None,
-                pr_number: None,
-                conflicted_files: Vec::new(),
-                duration_ms,
-            });
-        };
-
-        let api_mutations = match build_api_mutations_from_rows(state, &valid_claimed).await {
-            Ok(m) => m,
+        let allowed_media_prefix = state.git_service.allowed_media_prefix_async().await;
+        let built = match build_api_mutations_from_rows(
+            state,
+            &valid_claimed,
+            allowed_media_prefix.as_deref(),
+        )
+        .await
+        {
+            Ok(built) => built,
             Err(err) => {
-                if matches!(err, GitRemoteError::Local(GitError::DisallowedPath { .. })) {
-                    tracing::warn!(
-                        target: "stoke::git",
-                        batch_id = %batch_id,
-                        error = %err,
-                        "dropping non-retryable poison pending Git API mutation batch"
-                    );
-                    cleanup_staged_keys_for_rows(state, &valid_claimed).await;
-                    let _ = delete_claimed_mutations(&batch_id).await;
-                } else {
-                    let _ = release_claimed_mutations(&batch_id).await;
-                }
+                let _ = release_claimed_mutations(&batch_id).await;
                 return self
                     .record_and_return_error(
                         state,
@@ -1549,6 +1555,130 @@ impl GitAutomationService {
             }
         };
 
+        // Isolate corrupt/poison rows individually by row ID so one bad row never drops valid
+        // mutations in the same batch.
+        if !built.poison_rows.is_empty() {
+            let poison_ids: Vec<i64> = built.poison_rows.iter().map(|r| r.id).collect();
+            tracing::warn!(
+                target: "stoke::git",
+                batch_id = %batch_id,
+                poison_count = poison_ids.len(),
+                reason = ?built.first_poison_error,
+                "dropping individual corrupt/poison Git API mutation row(s) without discarding valid batch siblings"
+            );
+            if delete_mutation_ids(&poison_ids).await.is_ok() {
+                cleanup_staged_keys_for_rows(state, &built.poison_rows).await;
+            }
+        }
+
+        if built.mutations.is_empty() {
+            if let Some(poison_err) = built.first_poison_error {
+                return self
+                    .record_and_return_error(
+                        state,
+                        run_id,
+                        trigger,
+                        mode,
+                        &effective_branch,
+                        attempt_number,
+                        started,
+                        poison_err,
+                        active_secrets,
+                        will_retry_in_queue,
+                    )
+                    .await;
+            }
+            if delete_claimed_mutations(&batch_id).await.is_ok() {
+                cleanup_staged_keys_for_rows(state, &valid_claimed).await;
+            }
+            let duration_ms = i64::try_from(started.elapsed().as_millis()).unwrap_or(0);
+            let _ = finish_sync_run_success(
+                run_id,
+                "up_to_date",
+                &effective_branch,
+                target_branch.as_deref(),
+                None,
+                0,
+                None,
+                None,
+                &[],
+                attempt_number,
+                duration_ms,
+            )
+            .await;
+            broadcast_git_sync_updated(
+                run_id,
+                "up_to_date",
+                mode.as_str(),
+                trigger.as_str(),
+                &effective_branch,
+                0,
+                None,
+            )
+            .await;
+            return Ok(GitSyncExecutionReport {
+                run_id: run_id.to_owned(),
+                status: "up_to_date".to_owned(),
+                mode: mode.as_str().to_owned(),
+                remote: remote_name,
+                branch: effective_branch,
+                target_branch,
+                commit_hash: None,
+                committed_files: Vec::new(),
+                commits_pushed: 0,
+                pr_url: None,
+                pr_number: None,
+                conflicted_files: Vec::new(),
+                duration_ms,
+            });
+        }
+
+        let Some(plan) = build_batch_commit_plan_from_rows(git_cfg, &built.kept_rows) else {
+            if delete_claimed_mutations(&batch_id).await.is_ok() {
+                cleanup_staged_keys_for_rows(state, &built.kept_rows).await;
+            }
+            let duration_ms = i64::try_from(started.elapsed().as_millis()).unwrap_or(0);
+            let _ = finish_sync_run_success(
+                run_id,
+                "up_to_date",
+                &effective_branch,
+                target_branch.as_deref(),
+                None,
+                0,
+                None,
+                None,
+                &[],
+                attempt_number,
+                duration_ms,
+            )
+            .await;
+            broadcast_git_sync_updated(
+                run_id,
+                "up_to_date",
+                mode.as_str(),
+                trigger.as_str(),
+                &effective_branch,
+                0,
+                None,
+            )
+            .await;
+            return Ok(GitSyncExecutionReport {
+                run_id: run_id.to_owned(),
+                status: "up_to_date".to_owned(),
+                mode: mode.as_str().to_owned(),
+                remote: remote_name,
+                branch: effective_branch,
+                target_branch,
+                commit_hash: None,
+                committed_files: Vec::new(),
+                commits_pushed: 0,
+                pr_url: None,
+                pr_number: None,
+                conflicted_files: Vec::new(),
+                duration_ms,
+            });
+        };
+
         if mode == GitSyncMode::PullRequest {
             push_opts.git_config.push_mode = GitPushMode::PullRequest;
         }
@@ -1557,11 +1687,9 @@ impl GitAutomationService {
         } else {
             resolve_committer_identity_api(&push_opts).await
         };
-        let live_cfg = state.content_store.config();
-        let allowed_media_prefix = stoke_git::resolve_allowed_media_prefix(state.root(), &live_cfg);
 
         let api_req = ApiSyncRequest {
-            mutations: api_mutations,
+            mutations: built.mutations,
             message: plan.message.clone(),
             author: plan.author.clone(),
             committer,
@@ -1572,8 +1700,11 @@ impl GitAutomationService {
 
         match Box::pin(sync_via_github_api(&push_opts, &api_req)).await {
             Ok(outcome) => {
-                cleanup_staged_keys_for_rows(state, &valid_claimed).await;
-                let _ = delete_claimed_mutations(&batch_id).await;
+                // Delete DB rows FIRST so a transient DB error never reclaims rows whose staged
+                // object was already deleted.
+                if delete_claimed_mutations(&batch_id).await.is_ok() {
+                    cleanup_staged_keys_for_rows(state, &built.kept_rows).await;
+                }
                 state.invalidate_git_summary_cache();
                 let duration_ms = i64::try_from(started.elapsed().as_millis()).unwrap_or(0);
                 let report = match outcome {
@@ -1732,8 +1863,14 @@ impl GitAutomationService {
                         GitError::DisallowedPath { .. } | GitError::InvalidCommitMessage { .. }
                     )
                 ) {
-                    cleanup_staged_keys_for_rows(state, &valid_claimed).await;
-                    let _ = delete_claimed_mutations(&batch_id).await;
+                    if delete_claimed_mutations(&batch_id).await.is_ok() {
+                        cleanup_staged_keys_for_rows(state, &built.kept_rows).await;
+                    }
+                } else if matches!(err, GitRemoteError::RebaseConflict { .. }) {
+                    // Quarantine conflicted rows so subsequent unrelated saves cannot silently
+                    // fast-forward over the conflicting remote commit; explicit conflict-branch PR
+                    // recovery (`push_conflict_branch_and_open_pr`) will claim and push them safely.
+                    let _ = quarantine_claimed_mutations(&batch_id, run_id).await;
                 } else {
                     let _ = release_claimed_mutations(&batch_id).await;
                 }
@@ -1760,7 +1897,7 @@ impl GitAutomationService {
         state: &AppState,
     ) -> Result<RemoteConnectionTestResult, GitRemoteError> {
         let git_cfg = state.content_store.config().git.clone();
-        let transport = resolve_effective_transport(state.root(), &git_cfg);
+        let transport = resolve_effective_transport_for_state(state, &git_cfg).await;
         let opts = self.build_remote_options(&state.root_dir, git_cfg);
         match transport {
             EffectiveGitTransport::GithubApi => test_remote_connection_api(&opts).await,
@@ -1771,7 +1908,7 @@ impl GitAutomationService {
     /// Builds a transport-aware [`GitSummary`] (local `gix` summary or GitHub API summary).
     pub async fn summary_for_transport(&self, state: &AppState) -> GitSummary {
         let git_cfg = state.content_store.config().git.clone();
-        match resolve_effective_transport(state.root(), &git_cfg) {
+        match resolve_effective_transport_for_state(state, &git_cfg).await {
             EffectiveGitTransport::LocalCli => state.git_summary_cached().await,
             EffectiveGitTransport::GithubApi => {
                 let pending = count_pending_mutations().await;
@@ -1788,7 +1925,7 @@ impl GitAutomationService {
         limit: usize,
     ) -> Result<Vec<CommitRecord>, GitRemoteError> {
         let git_cfg = state.content_store.config().git.clone();
-        match resolve_effective_transport(state.root(), &git_cfg) {
+        match resolve_effective_transport_for_state(state, &git_cfg).await {
             EffectiveGitTransport::LocalCli => state
                 .git_service
                 .log(limit)
@@ -1817,12 +1954,12 @@ impl GitAutomationService {
         let reason_owned = reason.map(str::to_owned);
 
         let locked = with_git_sync_lock(|| async move {
-            this.push_conflict_branch_unlocked(
+            Box::pin(this.push_conflict_branch_unlocked(
                 &state_clone,
                 &files_owned,
                 reason_owned.as_deref(),
                 triggered_by_user_id,
-            )
+            ))
             .await
         })
         .await?;
@@ -1845,7 +1982,8 @@ impl GitAutomationService {
     ) -> Result<GitSyncExecutionReport, GitRemoteError> {
         let started = Instant::now();
         let git_cfg = state.content_store.config().git.clone();
-        let remote_name = git_cfg.remote.clone();
+        let effective_transport = resolve_effective_transport_for_state(state, &git_cfg).await;
+        let remote_name = effective_remote_label(&git_cfg, effective_transport);
         let base_branch = git_cfg.branch.clone();
         let run_id = ulid::Ulid::generate().to_string();
 
@@ -1871,7 +2009,7 @@ impl GitAutomationService {
         )
         .await;
 
-        let remote_opts = self.build_remote_options(&state.root_dir, git_cfg);
+        let remote_opts = self.build_remote_options(&state.root_dir, git_cfg.clone());
         let active_secrets_owned: Vec<String> = remote_opts
             .secrets
             .active_redaction_values()
@@ -1879,6 +2017,21 @@ impl GitAutomationService {
             .map(str::to_owned)
             .collect();
         let active_secrets: Vec<&str> = active_secrets_owned.iter().map(String::as_str).collect();
+
+        if effective_transport == EffectiveGitTransport::GithubApi {
+            return Box::pin(self.push_conflict_branch_github_api(
+                state,
+                &git_cfg,
+                remote_opts,
+                &active_secrets,
+                &run_id,
+                &base_branch,
+                conflicted_files,
+                reason,
+                started,
+            ))
+            .await;
+        }
 
         match state
             .git_service
@@ -2048,6 +2201,382 @@ impl GitAutomationService {
                     started,
                     err,
                     &active_secrets,
+                    false,
+                )
+                .await
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn push_conflict_branch_github_api(
+        &self,
+        state: &AppState,
+        git_cfg: &GitConfig,
+        mut remote_opts: GitRemoteOptions,
+        active_secrets: &[&str],
+        run_id: &str,
+        base_branch: &str,
+        conflicted_files: &[String],
+        reason: Option<&str>,
+        started: Instant,
+    ) -> Result<GitSyncExecutionReport, GitRemoteError> {
+        let remote_name = effective_remote_label(git_cfg, EffectiveGitTransport::GithubApi);
+        let batch_id = ulid::Ulid::generate().to_string();
+        let claimed = match claim_conflict_or_pending_mutations(&batch_id).await {
+            Ok(rows) => rows,
+            Err(err) => {
+                let remote_err = GitRemoteError::Network {
+                    message: format!("failed to claim pending Git mutations from SQL: {err}"),
+                };
+                return self
+                    .record_and_return_error(
+                        state,
+                        run_id,
+                        GitSyncTrigger::Manual,
+                        GitSyncMode::PullRequest,
+                        base_branch,
+                        1,
+                        started,
+                        remote_err,
+                        active_secrets,
+                        false,
+                    )
+                    .await;
+            }
+        };
+
+        let (valid_claimed, disallowed_claimed) =
+            partition_allowlisted_rows_async(state, claimed).await;
+        if !disallowed_claimed.is_empty() {
+            let drop_ids: Vec<i64> = disallowed_claimed.iter().map(|r| r.id).collect();
+            if delete_mutation_ids(&drop_ids).await.is_ok() {
+                cleanup_staged_keys_for_rows(state, &disallowed_claimed).await;
+            }
+        }
+
+        if valid_claimed.is_empty() {
+            let duration_ms = i64::try_from(started.elapsed().as_millis()).unwrap_or(0);
+            let _ = finish_sync_run_success(
+                run_id,
+                "up_to_date",
+                base_branch,
+                Some(base_branch),
+                None,
+                0,
+                None,
+                None,
+                &[],
+                1,
+                duration_ms,
+            )
+            .await;
+            broadcast_git_sync_updated(
+                run_id,
+                "up_to_date",
+                GitSyncMode::PullRequest.as_str(),
+                GitSyncTrigger::Manual.as_str(),
+                base_branch,
+                0,
+                None,
+            )
+            .await;
+            return Ok(GitSyncExecutionReport {
+                run_id: run_id.to_owned(),
+                status: "up_to_date".to_owned(),
+                mode: GitSyncMode::PullRequest.as_str().to_owned(),
+                remote: remote_name,
+                branch: base_branch.to_owned(),
+                target_branch: Some(base_branch.to_owned()),
+                commit_hash: None,
+                committed_files: Vec::new(),
+                commits_pushed: 0,
+                pr_url: None,
+                pr_number: None,
+                conflicted_files: Vec::new(),
+                duration_ms,
+            });
+        }
+
+        let allowed_media_prefix = state.git_service.allowed_media_prefix_async().await;
+        let built = match build_api_mutations_from_rows(
+            state,
+            &valid_claimed,
+            allowed_media_prefix.as_deref(),
+        )
+        .await
+        {
+            Ok(built) => built,
+            Err(err) => {
+                let _ = quarantine_claimed_mutations(&batch_id, run_id).await;
+                return self
+                    .record_and_return_error(
+                        state,
+                        run_id,
+                        GitSyncTrigger::Manual,
+                        GitSyncMode::PullRequest,
+                        base_branch,
+                        1,
+                        started,
+                        err,
+                        active_secrets,
+                        false,
+                    )
+                    .await;
+            }
+        };
+
+        if !built.poison_rows.is_empty() {
+            let poison_ids: Vec<i64> = built.poison_rows.iter().map(|r| r.id).collect();
+            if delete_mutation_ids(&poison_ids).await.is_ok() {
+                cleanup_staged_keys_for_rows(state, &built.poison_rows).await;
+            }
+        }
+
+        if built.mutations.is_empty() {
+            let err = built
+                .first_poison_error
+                .unwrap_or(GitRemoteError::Local(GitError::NothingToCommit));
+            return self
+                .record_and_return_error(
+                    state,
+                    run_id,
+                    GitSyncTrigger::Manual,
+                    GitSyncMode::PullRequest,
+                    base_branch,
+                    1,
+                    started,
+                    err,
+                    active_secrets,
+                    false,
+                )
+                .await;
+        }
+
+        let plan = build_batch_commit_plan_from_rows(git_cfg, &built.kept_rows);
+        let commit_message = plan
+            .as_ref()
+            .map(|p| p.message.clone())
+            .unwrap_or_else(|| format!("content: conflict recovery ({base_branch})"));
+        let commit_author = plan
+            .as_ref()
+            .map(|p| p.author.clone())
+            .unwrap_or_else(GitAuthor::stoke_default);
+        let committed_paths = plan
+            .as_ref()
+            .map(|p| p.paths.clone())
+            .unwrap_or_else(|| built.mutations.iter().map(|m| m.path.clone()).collect());
+
+        let prefix = git_cfg.pr_branch_prefix.trim_end_matches('/');
+        let conflict_branch = if prefix.is_empty() {
+            format!("conflict-{}", ulid::Ulid::generate().to_string().to_lowercase())
+        } else {
+            format!(
+                "{prefix}/conflict-{}",
+                ulid::Ulid::generate().to_string().to_lowercase()
+            )
+        };
+        remote_opts.git_config.push_mode = GitPushMode::PullRequest;
+        remote_opts.git_config.pr_branch = conflict_branch.clone();
+        remote_opts.pr_title = Some(format!("Stoke CMS conflict recovery ({base_branch})"));
+        let mut pr_body = format!(
+            "Stoke CMS opened this conflict-recovery Pull Request via GitHub API for `{base_branch}`.\n"
+        );
+        if let Some(reason_text) = reason.map(str::trim).filter(|s| !s.is_empty()) {
+            pr_body.push_str(&format!("\n### Reason\n{reason_text}\n"));
+        }
+        if !conflicted_files.is_empty() {
+            pr_body.push_str("\n### Conflicting file(s)\n");
+            for f in conflicted_files {
+                pr_body.push_str(&format!("- `{f}`\n"));
+            }
+        }
+        pr_body.push_str(&format!("\n### Commit\n{commit_message}\n"));
+        remote_opts.pr_body = Some(pr_body);
+
+        let committer = if remote_opts.committer.is_some() {
+            remote_opts.committer.clone()
+        } else {
+            resolve_committer_identity_api(&remote_opts).await
+        };
+
+        let api_req = ApiSyncRequest {
+            mutations: built.mutations,
+            message: commit_message,
+            author: commit_author,
+            committer,
+            allowed_media_prefix,
+            push_mode_override: Some(GitPushMode::PullRequest),
+        };
+
+        match Box::pin(sync_via_github_api(&remote_opts, &api_req)).await {
+            Ok(outcome) => {
+                if delete_claimed_mutations(&batch_id).await.is_ok() {
+                    cleanup_staged_keys_for_rows(state, &built.kept_rows).await;
+                }
+                state.invalidate_git_summary_cache();
+                let duration_ms = i64::try_from(started.elapsed().as_millis()).unwrap_or(0);
+                let report = match outcome {
+                    PushOutcome::PullRequestOpened {
+                        remote,
+                        branch,
+                        target_branch,
+                        head_hash,
+                        commits_pushed,
+                        pr_url,
+                        pr_number,
+                        ..
+                    } => {
+                        let pushed_i32 = i32::try_from(commits_pushed).unwrap_or(i32::MAX);
+                        let pr_num_i64 = i64::try_from(pr_number).ok();
+                        let _ = finish_sync_run_success(
+                            run_id,
+                            "pr_opened",
+                            &branch,
+                            Some(&target_branch),
+                            Some(&head_hash),
+                            pushed_i32,
+                            Some(&pr_url),
+                            pr_num_i64,
+                            conflicted_files,
+                            1,
+                            duration_ms,
+                        )
+                        .await;
+                        broadcast_git_sync_updated(
+                            run_id,
+                            "pr_opened",
+                            GitSyncMode::PullRequest.as_str(),
+                            GitSyncTrigger::Manual.as_str(),
+                            &branch,
+                            pushed_i32,
+                            Some(pr_url.clone()),
+                        )
+                        .await;
+                        GitSyncExecutionReport {
+                            run_id: run_id.to_owned(),
+                            status: "pr_opened".to_owned(),
+                            mode: GitSyncMode::PullRequest.as_str().to_owned(),
+                            remote,
+                            branch,
+                            target_branch: Some(target_branch),
+                            commit_hash: Some(head_hash),
+                            committed_files: committed_paths,
+                            commits_pushed,
+                            pr_url: Some(pr_url),
+                            pr_number: Some(pr_number),
+                            conflicted_files: conflicted_files.to_vec(),
+                            duration_ms,
+                        }
+                    }
+                    PushOutcome::Pushed {
+                        remote,
+                        branch,
+                        head_hash,
+                        commits_pushed,
+                    } => {
+                        let pushed_i32 = i32::try_from(commits_pushed).unwrap_or(i32::MAX);
+                        let _ = finish_sync_run_success(
+                            run_id,
+                            "pushed",
+                            &branch,
+                            Some(base_branch),
+                            Some(&head_hash),
+                            pushed_i32,
+                            None,
+                            None,
+                            &[],
+                            1,
+                            duration_ms,
+                        )
+                        .await;
+                        broadcast_git_sync_updated(
+                            run_id,
+                            "pushed",
+                            GitSyncMode::PullRequest.as_str(),
+                            GitSyncTrigger::Manual.as_str(),
+                            &branch,
+                            pushed_i32,
+                            None,
+                        )
+                        .await;
+                        GitSyncExecutionReport {
+                            run_id: run_id.to_owned(),
+                            status: "pushed".to_owned(),
+                            mode: GitSyncMode::PullRequest.as_str().to_owned(),
+                            remote,
+                            branch,
+                            target_branch: Some(base_branch.to_owned()),
+                            commit_hash: Some(head_hash),
+                            committed_files: committed_paths,
+                            commits_pushed,
+                            pr_url: None,
+                            pr_number: None,
+                            conflicted_files: Vec::new(),
+                            duration_ms,
+                        }
+                    }
+                    PushOutcome::UpToDate {
+                        remote,
+                        branch,
+                        head_hash,
+                    } => {
+                        let _ = finish_sync_run_success(
+                            run_id,
+                            "up_to_date",
+                            &branch,
+                            Some(base_branch),
+                            Some(&head_hash),
+                            0,
+                            None,
+                            None,
+                            &[],
+                            1,
+                            duration_ms,
+                        )
+                        .await;
+                        broadcast_git_sync_updated(
+                            run_id,
+                            "up_to_date",
+                            GitSyncMode::PullRequest.as_str(),
+                            GitSyncTrigger::Manual.as_str(),
+                            &branch,
+                            0,
+                            None,
+                        )
+                        .await;
+                        GitSyncExecutionReport {
+                            run_id: run_id.to_owned(),
+                            status: "up_to_date".to_owned(),
+                            mode: GitSyncMode::PullRequest.as_str().to_owned(),
+                            remote,
+                            branch,
+                            target_branch: Some(base_branch.to_owned()),
+                            commit_hash: Some(head_hash),
+                            committed_files: Vec::new(),
+                            commits_pushed: 0,
+                            pr_url: None,
+                            pr_number: None,
+                            conflicted_files: Vec::new(),
+                            duration_ms,
+                        }
+                    }
+                };
+                Ok(report)
+            }
+            Err(err) => {
+                // Keep quarantined rows intact on failure so the conflict can be retried safely.
+                let _ = quarantine_claimed_mutations(&batch_id, run_id).await;
+                self.record_and_return_error(
+                    state,
+                    run_id,
+                    GitSyncTrigger::Manual,
+                    GitSyncMode::PullRequest,
+                    base_branch,
+                    1,
+                    started,
+                    err,
+                    active_secrets,
                     false,
                 )
                 .await
@@ -2348,7 +2877,11 @@ async fn on_git_job_processed(event: Event<JobProcessed>) {
     {
         let git_cfg = state.content_store.config().git.clone();
         if git_cfg.enabled && git_cfg.auto_commit && !is_sync_queue_connection() {
+            let effective_transport = resolve_effective_transport_for_state(&state, &git_cfg).await;
             let mode = effective_auto_sync_mode(&git_cfg);
+            if effective_transport == EffectiveGitTransport::GithubApi && !mode.should_push() {
+                return;
+            }
             let branch = if mode == GitSyncMode::PullRequest {
                 git_cfg.pr_branch.clone()
             } else {
@@ -2356,12 +2889,13 @@ async fn on_git_job_processed(event: Event<JobProcessed>) {
             };
             let target_branch =
                 (mode == GitSyncMode::PullRequest).then(|| git_cfg.branch.clone());
+            let remote = effective_remote_label(&git_cfg, effective_transport);
             let follow_up_run_id = ulid::Ulid::generate().to_string();
             if let Err(err) = dispatch_auto_sync_job(
                 follow_up_run_id,
                 mode,
                 git_cfg.queue.dispatch_delay_seconds,
-                git_cfg.remote.clone(),
+                remote,
                 branch,
                 target_branch,
             )
@@ -2424,16 +2958,22 @@ pub fn spawn_in_process_git_worker(
                 if !git_cfg.enabled || !git_cfg.auto_commit {
                     break;
                 }
+                let effective_transport =
+                    resolve_effective_transport_for_state(&state, &git_cfg).await;
                 let mode = effective_auto_sync_mode(&git_cfg);
+                if effective_transport == EffectiveGitTransport::GithubApi && !mode.should_push() {
+                    break;
+                }
                 let run_id = ulid::Ulid::generate().to_string();
                 let (branch, target_branch) = effective_sync_branches(&git_cfg, mode);
+                let remote = effective_remote_label(&git_cfg, effective_transport);
                 let _ = create_sync_run_row(
                     &run_id,
                     None,
                     GitSyncTrigger::AutoDebounced,
                     mode,
                     "queued",
-                    &git_cfg.remote,
+                    &remote,
                     &branch,
                     target_branch.as_deref(),
                     None,
@@ -2550,27 +3090,32 @@ pub async fn check_git_worker_health() -> GitWorkerHealth {
     }
 }
 
-/// Counts unclaimed `git_pending_mutations` rows waiting for the next batch commit.
+/// Counts pending `git_pending_mutations` rows waiting for sync (including quarantined conflict rows).
 pub async fn count_pending_mutations() -> usize {
-    GitPendingMutation::query()
-        .filter(GitPendingMutation::batch_id.is_null())
-        .count()
-        .await
-        .ok()
-        .and_then(|c| usize::try_from(c).ok())
-        .unwrap_or(0)
+    let count: i64 = db::query!(
+        "SELECT COUNT(*) FROM git_pending_mutations WHERE batch_id IS NULL OR batch_id LIKE 'conflict:%'"
+    )
+    .scalar()
+    .await
+    .ok()
+    .flatten()
+    .unwrap_or(0);
+    usize::try_from(count.max(0)).unwrap_or(0)
 }
 
-/// Lists unclaimed `git_pending_mutations` rows (latest state per path) for `/cp/git` API mode.
-pub async fn list_pending_mutations(limit: usize) -> Vec<GitPendingMutation> {
-    let clamped = limit.clamp(1, 500) as u64;
-    GitPendingMutation::query()
-        .filter(GitPendingMutation::batch_id.is_null())
-        .order_by(GitPendingMutation::id.asc())
-        .limit(clamped)
-        .get()
-        .await
-        .unwrap_or_default()
+/// Lists lightweight pending `git_pending_mutations` metadata rows (excluding `content_base64`
+/// blobs to prevent OOM on large batches) for `/cp/git` API mode.
+pub async fn list_pending_mutations(limit: usize) -> Vec<PendingMutationSummary> {
+    let clamped = i64::try_from(limit.clamp(1, 500)).unwrap_or(500);
+    db::query!(
+        "SELECT id, path, action, author_name, actor_type, operation \
+         FROM git_pending_mutations \
+         WHERE batch_id IS NULL OR batch_id LIKE 'conflict:%' \
+         ORDER BY id ASC LIMIT {clamped}"
+    )
+    .select_as::<PendingMutationSummary>()
+    .await
+    .unwrap_or_default()
 }
 
 /// Loads a lightweight summary of the latest `git_sync_runs` status for the CP Studio Rail footer.
@@ -2903,7 +3448,152 @@ fn clean_token(raw: &str) -> String {
 // =============================================================================
 
 fn is_sync_queue_connection() -> bool {
-    laravel::config().queue.default == "sync"
+    matches!(laravel::config().queue.default.as_str(), "sync" | "discard")
+}
+
+fn effective_remote_label(git_cfg: &GitConfig, transport: EffectiveGitTransport) -> String {
+    if transport == EffectiveGitTransport::GithubApi {
+        git_cfg
+            .repository
+            .clone()
+            .filter(|r| !r.trim().is_empty())
+            .unwrap_or_else(|| git_cfg.remote.clone())
+    } else {
+        git_cfg.remote.clone()
+    }
+}
+
+/// Resolves the effective Git transport off the Tokio async worker thread, honoring
+/// `LARAVEL_CLOUD=1` so `auto` mode prefers `github_api` on ephemeral cloud pods even if `.git`
+/// was baked into the image.
+pub async fn resolve_effective_transport_for_state(
+    state: &AppState,
+    git_cfg: &GitConfig,
+) -> EffectiveGitTransport {
+    let is_laravel_cloud = Context::current().is_some() && laravel::config().app.laravel_cloud;
+    let root = state.root().to_path_buf();
+    let cfg = git_cfg.clone();
+    tokio::task::spawn_blocking(move || {
+        resolve_effective_transport_for_env(&root, &cfg, is_laravel_cloud)
+    })
+    .await
+    .unwrap_or_else(|_| resolve_effective_transport_for_env(state.root(), git_cfg, is_laravel_cloud))
+}
+
+async fn filter_allowlisted_paths_async(state: &AppState, paths: &[String]) -> Vec<String> {
+    let git_service = state.git_service.clone();
+    let paths_owned = paths.to_vec();
+    tokio::task::spawn_blocking(move || {
+        paths_owned
+            .into_iter()
+            .filter(|p| git_service.is_allowlisted_path(p))
+            .collect()
+    })
+    .await
+    .unwrap_or_default()
+}
+
+async fn partition_allowlisted_rows_async(
+    state: &AppState,
+    rows: Vec<GitPendingMutation>,
+) -> (Vec<GitPendingMutation>, Vec<GitPendingMutation>) {
+    let git_service = state.git_service.clone();
+    tokio::task::spawn_blocking(move || {
+        rows.into_iter()
+            .partition(|row| git_service.is_allowlisted_path(&row.path))
+    })
+    .await
+    .unwrap_or_else(|_| (Vec::new(), Vec::new()))
+}
+
+fn is_valid_git_staging_key(key: &str) -> bool {
+    let Some(suffix) = key.strip_prefix(GIT_STAGING_KEY_PREFIX) else {
+        return false;
+    };
+    !suffix.contains('/')
+        && !suffix.contains('\\')
+        && !suffix.contains("..")
+        && ulid::Ulid::from_string(suffix).is_ok()
+}
+
+fn can_use_staging_disk_for_snapshots(state: &AppState) -> bool {
+    if state.form_uploads.is_remote() {
+        return true;
+    }
+    if state.form_uploads.raw_disk().is_none() {
+        return false;
+    }
+    if Context::current().is_none() {
+        return true;
+    }
+    let cfg = laravel::config();
+    if cfg.app.laravel_cloud {
+        return false;
+    }
+    is_sync_queue_connection() || cfg.database.default == "sqlite"
+}
+
+/// Sweeps orphaned `_private/git-staging/<ULID>` objects older than 1 hour that are no longer
+/// referenced by any row in `git_pending_mutations`.
+pub async fn prune_orphaned_git_staging_objects(state: &AppState, dry_run: bool) -> u64 {
+    let Some(disk) = state.form_uploads.raw_disk() else {
+        return 0;
+    };
+    let Ok(objects) = disk
+        .list_files(GIT_STAGING_KEY_PREFIX.trim_end_matches('/'), false)
+        .await
+    else {
+        return 0;
+    };
+    if objects.is_empty() {
+        return 0;
+    }
+
+    #[derive(FromRow)]
+    struct StagingKeyRow {
+        content_storage_key: String,
+    }
+    let referenced: HashSet<String> = db::query!(
+        "SELECT content_storage_key FROM git_pending_mutations WHERE content_storage_key IS NOT NULL"
+    )
+    .select_as::<StagingKeyRow>()
+    .await
+    .unwrap_or_default()
+    .into_iter()
+    .map(|row| row.content_storage_key)
+    .collect();
+
+    let cutoff_ms = u64::try_from((Utc::now() - chrono::Duration::hours(1)).timestamp_millis())
+        .unwrap_or(0);
+    let mut stale_keys = Vec::new();
+    for key in objects {
+        if !is_valid_git_staging_key(&key) || referenced.contains(&key) {
+            continue;
+        }
+        if let Some(suffix) = key.strip_prefix(GIT_STAGING_KEY_PREFIX)
+            && let Ok(parsed) = ulid::Ulid::from_string(suffix)
+            && parsed.timestamp_ms() < cutoff_ms
+        {
+            stale_keys.push(key);
+        }
+    }
+
+    if dry_run || stale_keys.is_empty() {
+        return stale_keys.len() as u64;
+    }
+
+    match disk.delete_many(&stale_keys).await {
+        Ok(()) => stale_keys.len() as u64,
+        Err(err) => {
+            tracing::warn!(
+                target: "stoke::git",
+                error = %err,
+                count = stale_keys.len(),
+                "failed pruning orphaned Git staging objects"
+            );
+            0
+        }
+    }
 }
 
 fn effective_auto_sync_mode(git_cfg: &GitConfig) -> GitSyncMode {
@@ -3045,82 +3735,129 @@ async fn capture_mutation_snapshots(
     paths: &[String],
 ) -> laravel::Result<Vec<CapturedMutationSnapshot>> {
     let root = state.root().to_path_buf();
-    let staging_disk = state.form_uploads.raw_disk();
+    let allowed_media_prefix = state.git_service.allowed_media_prefix_async().await;
+    let staging_disk = can_use_staging_disk_for_snapshots(state)
+        .then(|| state.form_uploads.raw_disk())
+        .flatten();
     let mut snapshots = Vec::with_capacity(paths.len());
+    let mut uploaded_staging_keys: Vec<String> = Vec::new();
 
-    for raw_path in paths {
-        let trimmed = raw_path.trim().to_owned();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let root_clone = root.clone();
-        let path_clone = trimmed.clone();
-        let read_res = tokio::task::spawn_blocking(move || -> std::io::Result<Option<Vec<u8>>> {
-            let safe = SafePath::resolve(&root_clone, &path_clone)
-                .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidInput, err.to_string()))?;
-            let meta = match std::fs::symlink_metadata(safe.as_path()) {
-                Ok(m) => m,
-                Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-                Err(err) => return Err(err),
-            };
-            if !meta.file_type().is_file() {
-                return Ok(None);
+    let capture_result: laravel::Result<()> = async {
+        for raw_path in paths {
+            let trimmed = raw_path.trim().to_owned();
+            if trimmed.is_empty() {
+                continue;
             }
-            if meta.len() > MAX_API_BLOB_BYTES as u64 {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    format!(
-                        "file '{path_clone}' ({} bytes) exceeds GitHub API mutation cap ({MAX_API_BLOB_BYTES} bytes)",
-                        meta.len()
-                    ),
-                ));
-            }
-            let bytes = std::fs::read(safe.as_path())?;
-            if bytes.len() > MAX_API_BLOB_BYTES {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    format!(
-                        "file '{path_clone}' ({} bytes) exceeds GitHub API mutation cap ({MAX_API_BLOB_BYTES} bytes)",
-                        bytes.len()
-                    ),
-                ));
-            }
-            Ok(Some(bytes))
-        })
-        .await
-        .map_err(|err| std::io::Error::other(format!("mutation snapshot task failed: {err}")))??;
-
-        match read_res {
-            Some(bytes) => {
-                let sha256_hex = hex::encode(Sha256::digest(&bytes));
-                let (content_base64, content_storage_key) =
-                    if bytes.len() <= INLINE_MUTATION_PAYLOAD_MAX_BYTES {
-                        (Some(BASE64_STD.encode(&bytes)), None)
-                    } else if let Some(ref disk) = staging_disk {
-                        let key = format!("{GIT_STAGING_KEY_PREFIX}{}", ulid::Ulid::generate());
-                        disk.put(&key, bytes).await?;
-                        (None, Some(key))
-                    } else {
-                        (Some(BASE64_STD.encode(&bytes)), None)
+            let root_clone = root.clone();
+            let path_clone = trimmed.clone();
+            let mp_clone = allowed_media_prefix.clone();
+            let read_res = tokio::task::spawn_blocking(
+                move || -> std::io::Result<Option<(String, Vec<u8>)>> {
+                    let normalized = validate_allowlisted_path_with_media(
+                        &root_clone,
+                        &path_clone,
+                        mp_clone.as_deref(),
+                    )
+                    .map_err(|err| {
+                        std::io::Error::new(std::io::ErrorKind::InvalidInput, err.to_string())
+                    })?;
+                    let safe = SafePath::resolve(&root_clone, &normalized).map_err(|err| {
+                        std::io::Error::new(std::io::ErrorKind::InvalidInput, err.to_string())
+                    })?;
+                    let meta = match std::fs::symlink_metadata(safe.as_path()) {
+                        Ok(m) => m,
+                        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+                        Err(err) => return Err(err),
                     };
-                snapshots.push(CapturedMutationSnapshot {
-                    path: trimmed,
-                    operation: "upsert".to_owned(),
-                    content_base64,
-                    content_storage_key,
-                    content_sha256: Some(sha256_hex),
-                });
-            }
-            None => {
-                snapshots.push(CapturedMutationSnapshot {
-                    path: trimmed,
-                    operation: "delete".to_owned(),
-                    content_base64: None,
-                    content_storage_key: None,
-                    content_sha256: None,
-                });
+                    if !meta.file_type().is_file() {
+                        return Ok(None);
+                    }
+                    if meta.len() > MAX_API_BLOB_BYTES as u64 {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::InvalidData,
+                            format!(
+                                "file '{normalized}' ({} bytes) exceeds GitHub API mutation cap ({MAX_API_BLOB_BYTES} bytes)",
+                                meta.len()
+                            ),
+                        ));
+                    }
+                    let file = std::fs::File::open(safe.as_path())?;
+                    let mut bytes = Vec::with_capacity(meta.len().min(MAX_API_BLOB_BYTES as u64) as usize);
+                    file.take((MAX_API_BLOB_BYTES + 1) as u64)
+                        .read_to_end(&mut bytes)?;
+                    if bytes.len() > MAX_API_BLOB_BYTES {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::InvalidData,
+                            format!(
+                                "file '{normalized}' ({} bytes) exceeds GitHub API mutation cap ({MAX_API_BLOB_BYTES} bytes)",
+                                bytes.len()
+                            ),
+                        ));
+                    }
+                    Ok(Some((normalized, bytes)))
+                },
+            )
+            .await
+            .map_err(|err| {
+                std::io::Error::other(format!("mutation snapshot task failed: {err}"))
+            })??;
+
+            match read_res {
+                Some((normalized, bytes)) => {
+                    let sha256_hex = hex::encode(Sha256::digest(&bytes));
+                    let (content_base64, content_storage_key) =
+                        if bytes.len() <= INLINE_MUTATION_PAYLOAD_MAX_BYTES {
+                            (Some(BASE64_STD.encode(&bytes)), None)
+                        } else if let Some(ref disk) = staging_disk {
+                            let key =
+                                format!("{GIT_STAGING_KEY_PREFIX}{}", ulid::Ulid::generate());
+                            disk.put(&key, bytes).await?;
+                            uploaded_staging_keys.push(key.clone());
+                            (None, Some(key))
+                        } else {
+                            tracing::warn!(
+                                target: "stoke::git",
+                                path = %normalized,
+                                bytes = bytes.len(),
+                                "inlining >512 KiB Git mutation payload in SQL because no shared private staging disk is configured"
+                            );
+                            (Some(BASE64_STD.encode(&bytes)), None)
+                        };
+                    snapshots.push(CapturedMutationSnapshot {
+                        path: normalized,
+                        operation: "upsert".to_owned(),
+                        content_base64,
+                        content_storage_key,
+                        content_sha256: Some(sha256_hex),
+                    });
+                }
+                None => {
+                    let normalized = validate_allowlisted_path_lexical_with_media(
+                        &trimmed,
+                        allowed_media_prefix.as_deref(),
+                    )
+                    .unwrap_or(trimmed);
+                    snapshots.push(CapturedMutationSnapshot {
+                        path: normalized,
+                        operation: "delete".to_owned(),
+                        content_base64: None,
+                        content_storage_key: None,
+                        content_sha256: None,
+                    });
+                }
             }
         }
+        Ok(())
+    }
+    .await;
+
+    if let Err(err) = capture_result {
+        if let Some(ref disk) = staging_disk
+            && !uploaded_staging_keys.is_empty()
+        {
+            let _ = disk.delete_many(&uploaded_staging_keys).await;
+        }
+        return Err(err);
     }
 
     Ok(snapshots)
@@ -3187,127 +3924,236 @@ async fn cleanup_staged_keys_for_rows(state: &AppState, rows: &[GitPendingMutati
     let Some(disk) = state.form_uploads.raw_disk() else {
         return;
     };
-    for row in rows {
-        if let Some(ref key) = row.content_storage_key
-            && key.starts_with(GIT_STAGING_KEY_PREFIX)
-        {
-            let _ = disk.delete(key).await;
-        }
+    let valid_keys: Vec<String> = rows
+        .iter()
+        .filter_map(|r| r.content_storage_key.as_deref())
+        .filter(|key| is_valid_git_staging_key(key))
+        .map(str::to_owned)
+        .collect();
+    if valid_keys.is_empty() {
+        return;
     }
+    let _ = disk.delete_many(&valid_keys).await;
+}
+
+struct BuiltApiMutations {
+    mutations: Vec<ApiFileMutation>,
+    kept_rows: Vec<GitPendingMutation>,
+    poison_rows: Vec<GitPendingMutation>,
+    first_poison_error: Option<GitRemoteError>,
 }
 
 async fn build_api_mutations_from_rows(
     state: &AppState,
     rows: &[GitPendingMutation],
-) -> Result<Vec<ApiFileMutation>, GitRemoteError> {
+    allowed_media_prefix: Option<&str>,
+) -> Result<BuiltApiMutations, GitRemoteError> {
     let staging_disk = state.form_uploads.raw_disk();
-    // Coalesce chronological rows by normalized path so superseded earlier edits (including
-    // superseded >512 KiB staged blobs) are not redundantly downloaded.
-    let mut latest_by_path: BTreeMap<String, &GitPendingMutation> = BTreeMap::new();
+    // Coalesce chronological rows by canonical normalized allowlisted path using IndexMap so
+    // chronological order is preserved and lexically equivalent paths never reorder older over newer.
+    let mut latest_by_path: IndexMap<String, Vec<&GitPendingMutation>> = IndexMap::new();
+    let mut poison_rows: Vec<GitPendingMutation> = Vec::new();
+    let mut first_poison_error: Option<GitRemoteError> = None;
+
     for row in rows {
-        let key = row.path.trim().trim_start_matches('/').to_owned();
-        if !key.is_empty() {
-            latest_by_path.insert(key, row);
+        match validate_allowlisted_path_lexical_with_media(&row.path, allowed_media_prefix) {
+            Ok(normalized) => {
+                latest_by_path.entry(normalized).or_default().push(row);
+            }
+            Err(err) => {
+                poison_rows.push(row.clone());
+                if first_poison_error.is_none() {
+                    first_poison_error = Some(GitRemoteError::Local(err));
+                }
+            }
         }
     }
 
     let mut mutations = Vec::with_capacity(latest_by_path.len());
+    let mut kept_rows: Vec<GitPendingMutation> = Vec::with_capacity(rows.len());
 
-    for row in latest_by_path.into_values() {
-        match row.operation.as_deref() {
-            Some("delete") => {
-                mutations.push(ApiFileMutation {
-                    path: row.path.clone(),
-                    change: ApiFileChange::Delete,
-                });
-            }
+    for (normalized_path, path_rows) in latest_by_path {
+        let Some(&row) = path_rows.last() else {
+            continue;
+        };
+        let row_outcome: Result<ApiFileMutation, GitRemoteError> = match row.operation.as_deref() {
+            Some("delete") => Ok(ApiFileMutation {
+                path: normalized_path.clone(),
+                change: ApiFileChange::Delete,
+            }),
             Some("upsert") => {
-                let bytes = if let Some(ref b64) = row.content_base64 {
+                let bytes_res: Result<Vec<u8>, GitRemoteError> = if let Some(ref b64) =
+                    row.content_base64
+                {
                     BASE64_STD.decode(b64).map_err(|err| {
                         GitRemoteError::Local(GitError::DisallowedPath {
-                            path: row.path.clone(),
+                            path: normalized_path.clone(),
                             reason: format!("corrupt base64 mutation snapshot: {err}"),
                         })
-                    })?
+                    })
                 } else if let Some(ref key) = row.content_storage_key {
-                    if !key.starts_with(GIT_STAGING_KEY_PREFIX)
-                        || key.contains("..")
-                        || key.contains('\\')
-                    {
-                        return Err(GitRemoteError::Local(GitError::DisallowedPath {
-                            path: row.path.clone(),
+                    if !is_valid_git_staging_key(key) {
+                        Err(GitRemoteError::Local(GitError::DisallowedPath {
+                            path: normalized_path.clone(),
                             reason: "invalid staged mutation storage key".to_owned(),
-                        }));
-                    }
-                    let disk = staging_disk.as_ref().ok_or_else(|| {
-                        GitRemoteError::Network {
-                            message: "private staging disk unavailable while loading queued Git payload"
-                                .to_owned(),
-                        }
-                    })?;
-                    let loaded = disk
-                        .get_bytes(key, MAX_API_BLOB_BYTES as u64)
-                        .await
-                        .map_err(|err| GitRemoteError::Network {
-                            message: format!("failed reading staged Git mutation payload: {err}"),
-                        })?
-                        .ok_or_else(|| {
-                            GitRemoteError::Local(GitError::DisallowedPath {
-                                path: row.path.clone(),
+                        }))
+                    } else if let Some(disk) = staging_disk.as_ref() {
+                        match disk.get_bytes(key, MAX_API_BLOB_BYTES as u64).await {
+                            Ok(Some(loaded)) => Ok(loaded.to_vec()),
+                            Ok(None) => Err(GitRemoteError::Local(GitError::DisallowedPath {
+                                path: normalized_path.clone(),
                                 reason: "staged Git mutation blob is missing".to_owned(),
-                            })
-                        })?;
-                    loaded.to_vec()
+                            })),
+                            Err(err) => Err(GitRemoteError::Network {
+                                message: format!(
+                                    "failed reading staged Git mutation payload: {err}"
+                                ),
+                            }),
+                        }
+                    } else {
+                        Err(GitRemoteError::Network {
+                            message:
+                                "private staging disk unavailable while loading queued Git payload"
+                                    .to_owned(),
+                        })
+                    }
                 } else {
-                    return Err(GitRemoteError::Local(GitError::DisallowedPath {
-                        path: row.path.clone(),
+                    Err(GitRemoteError::Local(GitError::DisallowedPath {
+                        path: normalized_path.clone(),
                         reason: "upsert mutation row missing payload snapshot".to_owned(),
-                    }));
+                    }))
                 };
 
-                if let Some(ref expected_sha) = row.content_sha256 {
-                    let actual_sha = hex::encode(Sha256::digest(&bytes));
-                    if !actual_sha.eq_ignore_ascii_case(expected_sha.trim()) {
-                        return Err(GitRemoteError::Local(GitError::DisallowedPath {
-                            path: row.path.clone(),
-                            reason: "mutation payload SHA-256 integrity verification failed"
-                                .to_owned(),
-                        }));
+                bytes_res.and_then(|bytes| {
+                    if let Some(ref expected_sha) = row.content_sha256 {
+                        let actual_sha = hex::encode(Sha256::digest(&bytes));
+                        if !actual_sha.eq_ignore_ascii_case(expected_sha.trim()) {
+                            return Err(GitRemoteError::Local(GitError::DisallowedPath {
+                                path: normalized_path.clone(),
+                                reason: "mutation payload SHA-256 integrity verification failed"
+                                    .to_owned(),
+                            }));
+                        }
                     }
-                }
-                mutations.push(ApiFileMutation {
-                    path: row.path.clone(),
-                    change: ApiFileChange::Upsert { bytes },
-                });
+                    Ok(ApiFileMutation {
+                        path: normalized_path.clone(),
+                        change: ApiFileChange::Upsert { bytes },
+                    })
+                })
             }
             _ => {
-                // Legacy pre-T12.7 row without `operation`: fall back to local disk read if present.
+                // Legacy pre-T12.7 row without `operation`: read from local disk symlink-safely.
+                // Strictly map only `ErrorKind::NotFound` to `Delete`; fail on >10 MiB, symlink,
+                // or I/O errors so live remote files are never silently deleted.
                 let root_clone = state.root().to_path_buf();
-                let path_clone = row.path.clone();
-                let disk_bytes = tokio::task::spawn_blocking(move || {
-                    let safe = SafePath::resolve(&root_clone, &path_clone).ok()?;
-                    let meta = std::fs::symlink_metadata(safe.as_path()).ok()?;
-                    if !meta.file_type().is_file() || meta.len() > MAX_API_BLOB_BYTES as u64 {
-                        return None;
-                    }
-                    std::fs::read(safe.as_path()).ok()
-                })
+                let path_clone = normalized_path.clone();
+                let mp_clone = allowed_media_prefix.map(str::to_owned);
+                let disk_res = tokio::task::spawn_blocking(
+                    move || -> Result<Option<Vec<u8>>, GitRemoteError> {
+                        let validated = validate_allowlisted_path_with_media(
+                            &root_clone,
+                            &path_clone,
+                            mp_clone.as_deref(),
+                        )
+                        .map_err(GitRemoteError::Local)?;
+                        let safe = SafePath::resolve(&root_clone, &validated).map_err(|err| {
+                            GitRemoteError::Local(GitError::DisallowedPath {
+                                path: path_clone.clone(),
+                                reason: err.to_string(),
+                            })
+                        })?;
+                        let meta = match std::fs::symlink_metadata(safe.as_path()) {
+                            Ok(m) => m,
+                            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                                return Ok(None);
+                            }
+                            Err(err) => {
+                                return Err(GitRemoteError::Network {
+                                    message: format!(
+                                        "failed inspecting legacy mutation file '{path_clone}': {err}"
+                                    ),
+                                });
+                            }
+                        };
+                        if !meta.file_type().is_file() {
+                            return Err(GitRemoteError::Local(GitError::DisallowedPath {
+                                path: path_clone,
+                                reason: "legacy mutation path is not a regular file".to_owned(),
+                            }));
+                        }
+                        if meta.len() > MAX_API_BLOB_BYTES as u64 {
+                            return Err(GitRemoteError::Local(GitError::DisallowedPath {
+                                path: path_clone,
+                                reason: format!(
+                                    "legacy mutation file exceeds {MAX_API_BLOB_BYTES}-byte API limit"
+                                ),
+                            }));
+                        }
+                        let file = std::fs::File::open(safe.as_path()).map_err(|err| {
+                            GitRemoteError::Network {
+                                message: format!(
+                                    "failed opening legacy mutation file '{path_clone}': {err}"
+                                ),
+                            }
+                        })?;
+                        let mut bytes = Vec::new();
+                        file.take((MAX_API_BLOB_BYTES + 1) as u64)
+                            .read_to_end(&mut bytes)
+                            .map_err(|err| GitRemoteError::Network {
+                                message: format!(
+                                    "failed reading legacy mutation file '{path_clone}': {err}"
+                                ),
+                            })?;
+                        if bytes.len() > MAX_API_BLOB_BYTES {
+                            return Err(GitRemoteError::Local(GitError::DisallowedPath {
+                                path: path_clone,
+                                reason: format!(
+                                    "legacy mutation file exceeds {MAX_API_BLOB_BYTES}-byte API limit"
+                                ),
+                            }));
+                        }
+                        Ok(Some(bytes))
+                    },
+                )
                 .await
-                .unwrap_or(None);
+                .map_err(|err| GitRemoteError::Network {
+                    message: format!("legacy mutation read task failed: {err}"),
+                })?;
 
-                let change = match disk_bytes {
-                    Some(bytes) => ApiFileChange::Upsert { bytes },
-                    None => ApiFileChange::Delete,
-                };
-                mutations.push(ApiFileMutation {
-                    path: row.path.clone(),
-                    change,
-                });
+                disk_res.map(|opt_bytes| {
+                    let change = match opt_bytes {
+                        Some(bytes) => ApiFileChange::Upsert { bytes },
+                        None => ApiFileChange::Delete,
+                    };
+                    ApiFileMutation {
+                        path: normalized_path.clone(),
+                        change,
+                    }
+                })
             }
+        };
+
+        match row_outcome {
+            Ok(mutation) => {
+                mutations.push(mutation);
+                kept_rows.extend(path_rows.into_iter().cloned());
+            }
+            Err(err @ GitRemoteError::Local(GitError::DisallowedPath { .. })) => {
+                poison_rows.extend(path_rows.into_iter().cloned());
+                if first_poison_error.is_none() {
+                    first_poison_error = Some(err);
+                }
+            }
+            Err(transient_err) => return Err(transient_err),
         }
     }
 
-    Ok(mutations)
+    Ok(BuiltApiMutations {
+        mutations,
+        kept_rows,
+        poison_rows,
+        first_poison_error,
+    })
 }
 
 async fn persist_pending_mutations(
@@ -3361,17 +4207,41 @@ async fn persist_pending_mutations(
 }
 
 /// Atomically reclaims any stale batch from a crashed worker and claims all unclaimed mutations
-/// under `batch_id` inside a single SQL transaction.
+/// under `batch_id` inside a single SQL transaction, leaving quarantined `conflict:*` rows intact
+/// so unrelated edits never silently fast-forward over a conflicting remote commit.
 async fn claim_pending_mutations(batch_id: &str) -> laravel::Result<Vec<GitPendingMutation>> {
+    claim_pending_mutations_inner(batch_id, false).await
+}
+
+/// Claims both normal pending mutations AND quarantined `conflict:*` rows for explicit conflict-PR
+/// recovery (`push_conflict_branch_and_open_pr`).
+async fn claim_conflict_or_pending_mutations(
+    batch_id: &str,
+) -> laravel::Result<Vec<GitPendingMutation>> {
+    claim_pending_mutations_inner(batch_id, true).await
+}
+
+async fn claim_pending_mutations_inner(
+    batch_id: &str,
+    include_quarantined_conflicts: bool,
+) -> laravel::Result<Vec<GitPendingMutation>> {
     let batch_id_owned = batch_id.to_owned();
     db::transaction(async move |_tx| {
         // Because the caller already holds the cross-process `stoke:git:sync` cache lock, any row
-        // still bearing a non-null `batch_id` belongs to a previously crashed/timed-out worker.
+        // bearing a non-conflict `batch_id` belongs to a previously crashed/timed-out worker.
         let mut rows = GitPendingMutation::query()
             .order_by(GitPendingMutation::id.asc())
             .limit(500)
             .get()
             .await?;
+
+        if !include_quarantined_conflicts {
+            rows.retain(|r| {
+                !r.batch_id
+                    .as_deref()
+                    .is_some_and(|b| b.starts_with(CONFLICT_BATCH_PREFIX))
+            });
+        }
 
         if rows.is_empty() {
             return Ok::<Vec<GitPendingMutation>, laravel::Error>(Vec::new());
@@ -3384,6 +4254,20 @@ async fn claim_pending_mutations(batch_id: &str) -> laravel::Result<Vec<GitPendi
             .await?;
         }
         Ok(rows)
+    })
+    .await
+}
+
+async fn quarantine_claimed_mutations(batch_id: &str, run_id: &str) -> laravel::Result<()> {
+    let batch_id_owned = batch_id.to_owned();
+    let conflict_tag = format!("{CONFLICT_BATCH_PREFIX}{run_id}");
+    db::transaction(async move |_tx| {
+        db::query!(
+            "UPDATE git_pending_mutations SET batch_id = {conflict_tag} WHERE batch_id = {batch_id_owned}"
+        )
+        .update()
+        .await?;
+        Ok::<(), laravel::Error>(())
     })
     .await
 }

@@ -22,6 +22,7 @@ use crate::fs::{
 use crate::lockfile::{LOCKFILE_FILENAME, LockfileVersionComparison, StokeLockfile};
 use crate::scaffold::skills::sync_skills;
 use crate::scaffold::templates::{build_starter_files_with_deploy, render_local_env};
+pub use crate::scaffold::upgrade::workspace_has_vite_frontend;
 
 /// Supported starter site presets for `stoke init --preset <preset>`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -358,6 +359,36 @@ pub fn init_workspace_with_deploy(
                     report.overwritten.push(file.rel_path.clone());
                     wrote = true;
                 }
+            } else if deploy == ScaffoldDeployTarget::LaravelCloud
+                && file.rel_path == "package.json"
+            {
+                match merge_cloud_build_script_into_package_json(safe.as_path())? {
+                    CloudMergeOutcome::Updated => {
+                        report.overwritten.push(file.rel_path.clone());
+                        wrote = true;
+                    }
+                    CloudMergeOutcome::AlreadyPresent => {
+                        report.unchanged.push(file.rel_path.clone());
+                    }
+                    CloudMergeOutcome::Skipped => {
+                        report.skipped.push(file.rel_path.clone());
+                    }
+                }
+            } else if deploy == ScaffoldDeployTarget::LaravelCloud
+                && file.rel_path == ".gitignore"
+            {
+                match merge_cloud_bin_ignore_into_gitignore(safe.as_path())? {
+                    CloudMergeOutcome::Updated => {
+                        report.overwritten.push(file.rel_path.clone());
+                        wrote = true;
+                    }
+                    CloudMergeOutcome::AlreadyPresent => {
+                        report.unchanged.push(file.rel_path.clone());
+                    }
+                    CloudMergeOutcome::Skipped => {
+                        report.skipped.push(file.rel_path.clone());
+                    }
+                }
             } else {
                 report.skipped.push(file.rel_path.clone());
             }
@@ -368,12 +399,13 @@ pub fn init_workspace_with_deploy(
         }
 
         #[cfg(unix)]
-        if wrote && file.rel_path.ends_with(".sh") {
+        if (wrote || options.force) && file.rel_path.ends_with(".sh") && safe.as_path().is_file() {
             use std::os::unix::fs::PermissionsExt as _;
-            let _ = std::fs::set_permissions(
-                safe.as_path(),
-                std::fs::Permissions::from_mode(0o755),
-            );
+            std::fs::set_permissions(safe.as_path(), std::fs::Permissions::from_mode(0o755))
+                .map_err(|source| ScaffoldError::Io {
+                    path: safe.as_path().to_path_buf(),
+                    source,
+                })?;
         }
         #[cfg(not(unix))]
         let _ = wrote;
@@ -465,6 +497,83 @@ pub fn init_workspace_with_deploy(
     }
 
     Ok(report)
+}
+
+enum CloudMergeOutcome {
+    Updated,
+    AlreadyPresent,
+    Skipped,
+}
+
+fn merge_cloud_build_script_into_package_json(
+    pkg_path: &Path,
+) -> Result<CloudMergeOutcome, ScaffoldError> {
+    let raw = std::fs::read_to_string(pkg_path).map_err(|source| ScaffoldError::Io {
+        path: pkg_path.to_path_buf(),
+        source,
+    })?;
+    let Ok(mut doc) = serde_json::from_str::<serde_json::Value>(&raw) else {
+        return Ok(CloudMergeOutcome::Skipped);
+    };
+    let Some(root_obj) = doc.as_object_mut() else {
+        return Ok(CloudMergeOutcome::Skipped);
+    };
+    let has_build_script = root_obj
+        .get("scripts")
+        .and_then(serde_json::Value::as_object)
+        .is_some_and(|scripts| scripts.contains_key("build"));
+    let scripts_entry = root_obj
+        .entry("scripts")
+        .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()));
+    let Some(scripts_map) = scripts_entry.as_object_mut() else {
+        return Ok(CloudMergeOutcome::Skipped);
+    };
+    if scripts_map.contains_key("build:cloud") {
+        return Ok(CloudMergeOutcome::AlreadyPresent);
+    }
+    let cloud_cmd = if has_build_script {
+        "sh scripts/install-stoke.sh && npm run build"
+    } else {
+        "sh scripts/install-stoke.sh"
+    };
+    scripts_map.insert(
+        "build:cloud".to_owned(),
+        serde_json::Value::String(cloud_cmd.to_owned()),
+    );
+    let mut rendered = serde_json::to_string_pretty(&doc).map_err(|err| ScaffoldError::Io {
+        path: pkg_path.to_path_buf(),
+        source: std::io::Error::other(format!("failed serializing package.json: {err}")),
+    })?;
+    rendered.push('\n');
+    atomic_write_string(pkg_path, &rendered)?;
+    Ok(CloudMergeOutcome::Updated)
+}
+
+fn merge_cloud_bin_ignore_into_gitignore(
+    gitignore_path: &Path,
+) -> Result<CloudMergeOutcome, ScaffoldError> {
+    let raw = std::fs::read_to_string(gitignore_path).map_err(|source| ScaffoldError::Io {
+        path: gitignore_path.to_path_buf(),
+        source,
+    })?;
+    let already_ignored = raw.lines().any(|line| {
+        matches!(
+            line.trim(),
+            "/bin/stoke" | "bin/stoke" | "/bin/" | "bin/" | "/bin/*" | "bin/*"
+        )
+    });
+    if already_ignored {
+        return Ok(CloudMergeOutcome::AlreadyPresent);
+    }
+    let mut updated = raw;
+    if !updated.is_empty() && !updated.ends_with('\n') {
+        updated.push('\n');
+    }
+    updated.push_str(
+        "\n# Prebuilt Stoke Binary (installed during cloud build via scripts/install-stoke.sh)\n/bin/stoke\n",
+    );
+    atomic_write_string(gitignore_path, &updated)?;
+    Ok(CloudMergeOutcome::Updated)
 }
 
 /// Generates a 32-byte CSPRNG `APP_KEY` formatted identically to `stoke key:generate`

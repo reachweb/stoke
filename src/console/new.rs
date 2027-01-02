@@ -812,9 +812,13 @@ fn format_next_steps(
         );
     }
     if deploy == ScaffoldDeployTarget::LaravelCloud {
-        lines.push(
-            "# Laravel Cloud: Build `npm ci && npm run build:cloud`, Deploy `./bin/stoke migrate --force`, Start `./bin/stoke serve --worker` (see docs/LARAVEL_CLOUD.md)".to_owned(),
-        );
+        let build_cmd = match frontend {
+            ScaffoldFrontend::Vite => "npm ci && npm run build:cloud",
+            ScaffoldFrontend::None => "npm run build:cloud",
+        };
+        lines.push(format!(
+            "# Laravel Cloud: Build `{build_cmd}`, Deploy `./bin/stoke migrate --force`, Start `./bin/stoke serve --worker` (see docs/LARAVEL_CLOUD.md)"
+        ));
     }
     if has_admin {
         lines.push(
