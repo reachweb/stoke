@@ -1402,9 +1402,12 @@ printf 'install-stoke: installed %s (%s)\n' "$BIN_PATH" "$SMOKE_OUT"
 "#;
 
 fn render_laravel_cloud_guide(clean_name: &str, frontend: ScaffoldFrontend) -> String {
-    let build_cmd = match frontend {
-        ScaffoldFrontend::Vite => "npm ci && npm run build:cloud",
-        ScaffoldFrontend::None => "npm run build:cloud",
+    let (build_cmd, lockfile_note) = match frontend {
+        ScaffoldFrontend::Vite => (
+            "npm ci && npm run build:cloud",
+            "\n> **Prerequisite (`package-lock.json`):** Run `npm install` locally and commit `package-lock.json` before your first deploy so `npm ci` succeeds on Laravel Cloud (or use `npm install && npm run build:cloud` if you prefer not to commit a lockfile).\n",
+        ),
+        ScaffoldFrontend::None => ("npm run build:cloud", ""),
     };
     format!(
         r#"# Deploying {clean_name} on Laravel Cloud
@@ -1419,7 +1422,7 @@ This project is pre-configured for **One-Click Deployment on Laravel Cloud** usi
 | **Deploy Command** | `./bin/stoke migrate --force` |
 | **Start Command** | `./bin/stoke serve --worker` |
 | **Health Check Path** | `/up` |
-
+{lockfile_note}
 > **Important (IPv6-only pods):** Do **not** pass `--host 0.0.0.0` on Laravel Cloud. When `LARAVEL_CLOUD=1` is injected by the platform, Stoke automatically binds IPv6 `::` on `$PORT`, trusts Laravel Cloud proxy headers, and skips unneeded worker RAM overhead.
 
 ## 2. Resources on the Laravel Cloud Canvas

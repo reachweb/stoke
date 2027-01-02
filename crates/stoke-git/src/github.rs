@@ -69,6 +69,19 @@ pub struct GitHubTreeEntry {
     pub sha: String,
 }
 
+/// Response from `GET /repos/{owner}/{repo}/compare/{base}...{head}`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GitHubCompareResult {
+    /// Changed/renamed file paths reported by GitHub Compare (GitHub caps at 300 files).
+    pub files: Vec<String>,
+    /// Comparison status (`"ahead"`, `"behind"`, `"diverged"`, `"identical"`, or empty on mocks).
+    pub status: String,
+    /// Number of commits `base` is ahead of `head` (`> 0` on force-push reverts/divergences).
+    pub behind_by: u64,
+    /// Number of commits `head` is ahead of `base`.
+    pub ahead_by: u64,
+}
+
 /// Response from `GET /repos/{owner}/{repo}/git/trees/{sha}?recursive=1`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GitHubTreeResponse {
@@ -849,6 +862,85 @@ impl GitHubClient {
         })
     }
 
+    /// Inspects the GitHub Contents API object type (`"file"`, `"dir"`, `"symlink"`,
+    /// `"submodule"`) for `path` at `git_ref` using `Accept: application/vnd.github.object+json`.
+    ///
+    /// Returns `Ok(None)` on `404`, and maps GitHub's `403 too_large` error (which only occurs
+    /// for regular files > 1 MiB) to `Ok(Some("file"))`.
+    pub async fn get_content_object_type_at_ref(
+        &self,
+        token: &str,
+        repo: &GitHubRepoSlug,
+        path: &str,
+        git_ref: &str,
+    ) -> Result<Option<String>, GitRemoteError> {
+        validate_repo_slug(repo)?;
+        let encoded_path = percent_encode_path_segments(path)?;
+        let base_path = format!(
+            "{}/repos/{}/{}/contents/{encoded_path}",
+            self.base_url, repo.owner, repo.repo
+        );
+        let mut url = Url::parse(&base_path).map_err(|err| GitRemoteError::GitHubApi {
+            status: None,
+            message: format!("invalid GitHub contents URL: {err}"),
+        })?;
+        url.query_pairs_mut().append_pair("ref", git_ref);
+        let client = self.build_pinned_client(&base_path).await?;
+
+        let response = client
+            .get(url)
+            .header("Accept", "application/vnd.github.object+json")
+            .header("X-GitHub-Api-Version", GITHUB_API_VERSION)
+            .header("User-Agent", user_agent())
+            .bearer_auth(token)
+            .send()
+            .await
+            .map_err(|err| map_reqwest_error(err, &[token]))?;
+
+        let status = response.status();
+        let headers = response.headers().clone();
+        if status == StatusCode::NOT_FOUND {
+            return Ok(None);
+        }
+        let body = read_bounded_text(response, &[token]).await?;
+        if status == StatusCode::FORBIDDEN && body.to_ascii_lowercase().contains("too_large") {
+            return Ok(Some("file".to_owned()));
+        }
+        if !status.is_success() {
+            return Err(map_github_http_error(status, &headers, &body, &[token]));
+        }
+
+        #[derive(Deserialize)]
+        struct ContentObjectMeta {
+            #[serde(rename = "type", default)]
+            entry_type: String,
+        }
+        let parsed: ContentObjectMeta =
+            serde_json::from_str(&body).map_err(|err| GitRemoteError::GitHubApi {
+                status: Some(status.as_u16()),
+                message: format!("unexpected GitHub contents metadata response: {err}"),
+            })?;
+        if parsed.entry_type.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(parsed.entry_type))
+    }
+
+    /// Returns `true` strictly when `path` at `git_ref` is a regular file blob (returning `false`
+    /// for missing paths, directories, symlinks, and submodules).
+    pub async fn is_regular_file_at_ref(
+        &self,
+        token: &str,
+        repo: &GitHubRepoSlug,
+        path: &str,
+        git_ref: &str,
+    ) -> Result<bool, GitRemoteError> {
+        Ok(self
+            .get_content_object_type_at_ref(token, repo, path, git_ref)
+            .await?
+            .is_some_and(|kind| kind == "file"))
+    }
+
     /// Checks whether `path` exists as a blob at `git_ref` using a zero-body `HEAD` request with
     /// `Accept: application/vnd.github.raw+json` so files >1 MiB never trigger GitHub's JSON
     /// Contents API `403 too_large` error or response size ceiling.
@@ -1132,15 +1224,15 @@ impl GitHubClient {
         Ok(parsed.sha)
     }
 
-    /// Lists file paths modified between `base` and `head` commits
-    /// (`GET /repos/{owner}/{repo}/compare/{base}...{head}`).
-    pub async fn compare_changed_files(
+    /// Compares `base` and `head` commits (`GET /repos/{owner}/{repo}/compare/{base}...{head}`),
+    /// returning changed/renamed paths alongside divergence metadata (`status`, `behind_by`).
+    pub async fn compare_commits(
         &self,
         token: &str,
         repo: &GitHubRepoSlug,
         base: &str,
         head: &str,
-    ) -> Result<Vec<String>, GitRemoteError> {
+    ) -> Result<GitHubCompareResult, GitRemoteError> {
         validate_repo_slug(repo)?;
         let clean_base = self.validate_oid_segment("compare base", base)?;
         let clean_head = self.validate_oid_segment("compare head", head)?;
@@ -1178,6 +1270,12 @@ impl GitHubClient {
         #[derive(Deserialize)]
         struct CompareResp {
             #[serde(default)]
+            status: String,
+            #[serde(default)]
+            behind_by: u64,
+            #[serde(default)]
+            ahead_by: u64,
+            #[serde(default)]
             files: Vec<CompareFile>,
         }
 
@@ -1198,7 +1296,24 @@ impl GitHubClient {
                 paths.push(prev);
             }
         }
-        Ok(paths)
+        Ok(GitHubCompareResult {
+            files: paths,
+            status: parsed.status,
+            behind_by: parsed.behind_by,
+            ahead_by: parsed.ahead_by,
+        })
+    }
+
+    /// Lists file paths modified between `base` and `head` commits
+    /// (`GET /repos/{owner}/{repo}/compare/{base}...{head}`).
+    pub async fn compare_changed_files(
+        &self,
+        token: &str,
+        repo: &GitHubRepoSlug,
+        base: &str,
+        head: &str,
+    ) -> Result<Vec<String>, GitRemoteError> {
+        Ok(self.compare_commits(token, repo, base, head).await?.files)
     }
 
     /// Lists recent commits on `branch` (`GET /repos/{owner}/{repo}/commits?sha={branch}&per_page={limit}`),

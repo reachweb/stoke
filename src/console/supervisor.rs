@@ -124,6 +124,7 @@ pub enum SupervisorStopReason {
 /// Supervises one or more background child processes with coordinated graceful shutdown.
 pub struct ChildSupervisor {
     shutdown_tx: watch::Sender<bool>,
+    fatal_tx: watch::Sender<Option<(&'static str, SupervisorStopReason)>>,
     shutdown_grace: Duration,
     tasks: Vec<(&'static str, JoinHandle<SupervisorStopReason>)>,
 }
@@ -134,8 +135,10 @@ impl ChildSupervisor {
     #[must_use]
     pub fn new(shutdown_grace: Duration) -> Self {
         let (shutdown_tx, _rx) = watch::channel(false);
+        let (fatal_tx, _fatal_rx) = watch::channel(None);
         Self {
             shutdown_tx,
+            fatal_tx,
             shutdown_grace,
             tasks: Vec::new(),
         }
@@ -146,6 +149,16 @@ impl ChildSupervisor {
     #[must_use]
     pub fn shutdown_handle(&self) -> watch::Sender<bool> {
         self.shutdown_tx.clone()
+    }
+
+    /// Returns a watch receiver notified whenever any restart-enabled supervised child terminates
+    /// fatally (`CircuitBroken` or `SpawnFailed`), allowing callers like `stoke serve --worker`
+    /// to trigger graceful shutdown and exit non-zero so the platform restarts the container.
+    #[must_use]
+    pub fn fatal_exit_receiver(
+        &self,
+    ) -> watch::Receiver<Option<(&'static str, SupervisorStopReason)>> {
+        self.fatal_tx.subscribe()
     }
 
     /// Signals all supervised children to terminate gracefully without waiting for completion.
@@ -169,8 +182,15 @@ impl ChildSupervisor {
     pub fn spawn(&mut self, spec: SupervisedChildSpec) {
         let label = spec.label;
         let shutdown_rx = self.shutdown_tx.subscribe();
+        let fatal_tx = self.fatal_tx.clone();
         let grace = self.shutdown_grace;
-        let handle = tokio::spawn(run_supervised_child(spec, None, shutdown_rx, grace));
+        let handle = tokio::spawn(run_supervised_child(
+            spec,
+            None,
+            shutdown_rx,
+            fatal_tx,
+            grace,
+        ));
         self.tasks.push((label, handle));
     }
 
@@ -180,11 +200,13 @@ impl ChildSupervisor {
         let child = spawn_spec_command(&spec)?;
         let label = spec.label;
         let shutdown_rx = self.shutdown_tx.subscribe();
+        let fatal_tx = self.fatal_tx.clone();
         let grace = self.shutdown_grace;
         let handle = tokio::spawn(run_supervised_child(
             spec,
             Some((child, Instant::now())),
             shutdown_rx,
+            fatal_tx,
             grace,
         ));
         self.tasks.push((label, handle));
@@ -250,51 +272,47 @@ fn spawn_spec_command(spec: &SupervisedChildSpec) -> std::io::Result<Child> {
     cmd.spawn()
 }
 
-/// RAII safety guard ensuring that if a supervision task is aborted/cancelled before `child.wait()`
-/// finishes, the entire child process group (`-pgid`) receives `SIGKILL` (preventing orphaned
-/// grandchildren such as `schedule:run` or `vp dev`).
-struct ProcessGroupKillGuard {
-    #[cfg(unix)]
-    pgid: Option<i32>,
-}
-
-impl ProcessGroupKillGuard {
-    fn arm(child: &Child) -> Self {
-        #[cfg(unix)]
-        {
-            let pgid = child
-                .id()
-                .and_then(|pid| i32::try_from(pid).ok())
-                .filter(|&id| id > 1);
-            Self { pgid }
-        }
-        #[cfg(not(unix))]
-        {
-            let _ = child;
-            Self {}
+/// Waits until a supervised child reports a fatal terminal stop (`CircuitBroken` or `SpawnFailed`).
+/// Never resolves if all supervised children remain healthy or shut down cleanly.
+pub async fn wait_for_fatal_exit(
+    rx: &mut watch::Receiver<Option<(&'static str, SupervisorStopReason)>>,
+) -> (&'static str, SupervisorStopReason) {
+    if let Some(fatal) = *rx.borrow() {
+        return fatal;
+    }
+    while rx.changed().await.is_ok() {
+        if let Some(fatal) = *rx.borrow() {
+            return fatal;
         }
     }
+    std::future::pending().await
+}
 
-    fn disarm(&mut self) {
-        #[cfg(unix)]
-        {
-            self.pgid = None;
-        }
+/// RAII child wrapper guaranteeing that if a supervision task is cancelled/dropped while the child
+/// is still alive (unreaped), its entire Unix process group (`-pgid`) receives `SIGKILL`.
+///
+/// Queries `self.0.id()` live inside `Drop`, which Tokio automatically clears to `None` as soon as
+/// the child is reaped — making `Drop` immune to PID reuse by construction.
+struct GuardedChild(Child);
+
+impl std::ops::Deref for GuardedChild {
+    type Target = Child;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
     }
 }
 
-impl Drop for ProcessGroupKillGuard {
+impl std::ops::DerefMut for GuardedChild {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
+    }
+}
+
+impl Drop for GuardedChild {
     fn drop(&mut self) {
         #[cfg(unix)]
-        if let Some(pgid) = self.pgid.take()
-            && pgid > 1
-        {
-            // SAFETY: `pgid > 1` is the dedicated process group created via `process_group(0)`
-            // and the child has not yet been reaped, so its PID/PGID cannot have been reused.
-            unsafe {
-                let _ = libc::kill(-pgid, libc::SIGKILL);
-            }
-        }
+        signal_child_process_group(&self.0, libc::SIGKILL);
     }
 }
 
@@ -302,22 +320,26 @@ async fn run_supervised_child(
     spec: SupervisedChildSpec,
     mut initial_child: Option<(Child, Instant)>,
     mut shutdown_rx: watch::Receiver<bool>,
+    fatal_tx: watch::Sender<Option<(&'static str, SupervisorStopReason)>>,
     shutdown_grace: Duration,
 ) -> SupervisorStopReason {
     let mut backoff_attempt: u32 = 0;
     let mut rapid_crashes: u32 = 0;
+    // Reset exponential backoff only after sustained healthy uptime (>= `max_backoff`), keeping
+    // it distinct from `rapid_crash_window` so slow repeated failures (>= 3s) still back off up
+    // to `max_backoff` (e.g. `1s -> 2s -> 4s -> 8s -> 16s -> 30s`).
+    let backoff_reset_window = spec.restart.max_backoff.max(spec.restart.rapid_crash_window);
 
     loop {
         if *shutdown_rx.borrow() {
-            if let Some((mut child, _)) = initial_child.take() {
-                let mut pg_guard = ProcessGroupKillGuard::arm(&child);
-                shutdown_child(&mut child, shutdown_grace).await;
-                pg_guard.disarm();
+            if let Some((child, _)) = initial_child.take() {
+                let mut guarded = GuardedChild(child);
+                shutdown_child(&mut guarded, shutdown_grace).await;
             }
             return SupervisorStopReason::Shutdown;
         }
 
-        let (mut child, started) = if let Some(pair) = initial_child.take() {
+        let (raw_child, started) = if let Some(pair) = initial_child.take() {
             pair
         } else {
             let started = Instant::now();
@@ -354,7 +376,9 @@ async fn run_supervised_child(
                             "[{}] fatal: failed to spawn {} times in a row; stopping restarts",
                             spec.label, rapid_crashes
                         );
-                        return SupervisorStopReason::CircuitBroken { rapid_crashes };
+                        let reason = SupervisorStopReason::CircuitBroken { rapid_crashes };
+                        let _ = fatal_tx.send(Some((spec.label, reason)));
+                        return reason;
                     }
                     let delay = spec.restart.backoff_for_attempt(backoff_attempt);
                     backoff_attempt = backoff_attempt.saturating_add(1);
@@ -366,7 +390,7 @@ async fn run_supervised_child(
             }
         };
 
-        let mut pg_guard = ProcessGroupKillGuard::arm(&child);
+        let mut child = GuardedChild(raw_child);
         let mut log_tasks = Vec::new();
         if let ChildLogMode::Prefixed(prefix) = spec.log_mode {
             attach_prefixed_logs(&mut child, prefix, &mut log_tasks);
@@ -379,12 +403,11 @@ async fn run_supervised_child(
 
         let Some(wait_result) = exit_outcome else {
             shutdown_child(&mut child, shutdown_grace).await;
-            pg_guard.disarm();
             abort_log_tasks(log_tasks).await;
             return SupervisorStopReason::Shutdown;
         };
 
-        pg_guard.disarm();
+        drop(child);
         abort_log_tasks(log_tasks).await;
 
         if *shutdown_rx.borrow() {
@@ -419,6 +442,8 @@ async fn run_supervised_child(
             rapid_crashes = rapid_crashes.saturating_add(1);
         } else {
             rapid_crashes = 0;
+        }
+        if elapsed >= backoff_reset_window {
             backoff_attempt = 0;
         }
 
@@ -435,7 +460,9 @@ async fn run_supervised_child(
                 "[{}] fatal: child exited non-zero {} times in a row within {:?}; stopping restarts",
                 spec.label, rapid_crashes, spec.restart.rapid_crash_window
             );
-            return SupervisorStopReason::CircuitBroken { rapid_crashes };
+            let reason = SupervisorStopReason::CircuitBroken { rapid_crashes };
+            let _ = fatal_tx.send(Some((spec.label, reason)));
+            return reason;
         }
 
         let delay = spec.restart.backoff_for_attempt(backoff_attempt);
@@ -621,24 +648,30 @@ fn signal_child_process_group(child: &Child, sig: i32) {
 }
 
 /// Gracefully terminates `child` (sending Unix `SIGTERM` to its dedicated process group first,
-/// waiting up to `grace`, then escalating to `SIGKILL`).
+/// waiting up to `grace`, then escalating to `SIGKILL` and reaping without redundant waits).
 pub async fn shutdown_child(child: &mut Child, grace: Duration) {
     if child.try_wait().ok().flatten().is_some() {
         return;
     }
 
     #[cfg(unix)]
-    signal_child_process_group(child, libc::SIGTERM);
+    {
+        signal_child_process_group(child, libc::SIGTERM);
 
-    if tokio::time::timeout(grace, child.wait()).await.is_ok() {
-        return;
+        if matches!(tokio::time::timeout(grace, child.wait()).await, Ok(Ok(_))) {
+            return;
+        }
+
+        signal_child_process_group(child, libc::SIGKILL);
+        // `Child::kill()` in Tokio sends `SIGKILL` AND awaits `wait()` to reap the child.
+        let _ = child.kill().await;
     }
 
-    #[cfg(unix)]
-    signal_child_process_group(child, libc::SIGKILL);
-
-    let _ = child.kill().await;
-    let _ = child.wait().await;
+    #[cfg(not(unix))]
+    {
+        let _ = grace;
+        let _ = child.kill().await;
+    }
 }
 
 #[cfg(test)]

@@ -1597,7 +1597,70 @@ git:
         "content(articles): publish launch"
     );
 
-    // 5. `POST /cp/git/push` syncs pending SQL mutations to GitHub API without `NotARepository`!
+    // 5. `git.push` WITHOUT `git.commit` MUST be rejected with 403 on `/cp/git/push`,
+    //    `/cp/git/conflict/push-branch`, AND `/cp/git/sync/{run_id}/retry` in `github_api` mode!
+    let push_only_user = app
+        .scope(|| {
+            create_user_with_permissions(
+                "Push Only",
+                "pushonly@fieldnotes.dev",
+                "git_push_only",
+                &["git.view", "git.push"],
+            )
+        })
+        .await?;
+    let failed_run_id = "01JFAILEDAPIRUN00000000001";
+    app.scope(async || {
+        let now_ts = laravel::time::Timestamp::now();
+        let _ = create!(app::models::GitSyncRun {
+            run_id: failed_run_id.to_owned(),
+            job_id: None,
+            trigger: "manual".to_owned(),
+            mode: "push_only".to_owned(),
+            status: "failed".to_owned(),
+            remote: "acme/fieldnotes".to_owned(),
+            branch: "main".to_owned(),
+            target_branch: None,
+            commit_hash: None,
+            commits_pushed: 0,
+            pr_url: None,
+            pr_number: None,
+            conflicted_files: None,
+            triggered_by_user_id: None,
+            attempts: 1,
+            duration_ms: Some(10),
+            error_code: Some("network".to_owned()),
+            error_message: Some("transient".to_owned()),
+            dispatched_at: now_ts,
+            completed_at: Some(now_ts),
+        })
+        .await?;
+        Ok::<_, laravel::Error>(())
+    })
+    .await?;
+
+    for (path, body) in [
+        ("/cp/git/push", json!({ "mode": "push_only" })),
+        ("/cp/git/conflict/push-branch", json!({})),
+        (
+            &format!("/cp/git/sync/{failed_run_id}/retry"),
+            json!({}),
+        ),
+    ] {
+        let denied = app
+            .post(path)
+            .acting_as(&push_only_user)
+            .header("Accept", "application/json")
+            .json(body)
+            .await;
+        assert_eq!(
+            denied.status(),
+            403,
+            "git.push without git.commit must receive 403 on {path} in github_api mode"
+        );
+    }
+
+    // 6. `POST /cp/git/push` syncs pending SQL mutations to GitHub API without `NotARepository`!
     let push_resp = app
         .post("/cp/git/push")
         .acting_as(&admin)

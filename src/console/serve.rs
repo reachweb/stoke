@@ -20,7 +20,8 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use crate::console::supervisor::{
-    ChildLogMode, ChildSupervisor, RestartPolicy, SupervisedChildSpec, wait_for_shutdown_signal,
+    ChildLogMode, ChildSupervisor, RestartPolicy, SupervisedChildSpec, SupervisorStopReason,
+    wait_for_fatal_exit, wait_for_shutdown_signal,
 };
 use crate::console::update_check::NO_UPDATE_NOTIFIER_ENV;
 use crate::http::middleware::trailing_slash::wrap_public_router_with_config;
@@ -402,6 +403,11 @@ impl ServeCommand {
         let listener = LimitedListener::new(tcp_listener, max_connections).tap_io(|_| {});
         let (stopping_tx, stopping_rx) = tokio::sync::oneshot::channel::<()>();
         let shutdown_trigger = supervisor.as_ref().map(ChildSupervisor::shutdown_handle);
+        let mut fatal_rx = supervisor.as_ref().map(ChildSupervisor::fatal_exit_receiver);
+        let fatal_child_exit = Arc::new(std::sync::Mutex::new(
+            None::<(&'static str, SupervisorStopReason)>,
+        ));
+        let fatal_child_exit_signal = Arc::clone(&fatal_child_exit);
         let shutdown_started = Arc::new(std::sync::Mutex::new(None::<Instant>));
         let shutdown_started_signal = Arc::clone(&shutdown_started);
 
@@ -410,7 +416,27 @@ impl ServeCommand {
             router.into_make_service_with_connect_info::<SocketAddr>(),
         )
         .with_graceful_shutdown(async move {
-            let _ = wait_for_shutdown_signal().await;
+            let fatal_wait = async {
+                if let Some(ref mut rx) = fatal_rx {
+                    wait_for_fatal_exit(rx).await
+                } else {
+                    std::future::pending().await
+                }
+            };
+            tokio::select! {
+                _ = wait_for_shutdown_signal() => {}
+                fatal = fatal_wait => {
+                    tracing::error!(
+                        target: "stoke::serve",
+                        label = fatal.0,
+                        reason = ?fatal.1,
+                        "embedded supervised child exited fatally; initiating graceful server shutdown so platform can restart the container"
+                    );
+                    if let Ok(mut guard) = fatal_child_exit_signal.lock() {
+                        *guard = Some(fatal);
+                    }
+                }
+            }
             if let Ok(mut guard) = shutdown_started_signal.lock() {
                 *guard = Some(Instant::now());
             }
@@ -449,6 +475,7 @@ impl ServeCommand {
 
         // Ensure supervised children always tear down cleanly within the remaining grace budget,
         // leaving at least a 2s window for SIGKILL escalation and process reaping.
+        let mut supervised_fatal = fatal_child_exit.lock().ok().and_then(|g| *g);
         if let Some(sup) = supervisor {
             let remaining = shutdown_started
                 .lock()
@@ -456,11 +483,27 @@ impl ServeCommand {
                 .and_then(|g| *g)
                 .map_or(*grace, |t| (*grace).saturating_sub(t.elapsed()))
                 .max(Duration::from_secs(2));
-            let _ = sup.shutdown_within(Some(remaining)).await;
+            let outcomes = sup.shutdown_within(Some(remaining)).await;
+            if supervised_fatal.is_none() {
+                supervised_fatal = outcomes.into_iter().find(|(_, reason)| {
+                    matches!(
+                        reason,
+                        SupervisorStopReason::CircuitBroken { .. }
+                            | SupervisorStopReason::SpawnFailed
+                    )
+                });
+            }
         }
 
         if let Some(result) = server_outcome {
             result?;
+        }
+
+        if let Some((label, reason)) = supervised_fatal {
+            console.error(format!(
+                "Embedded supervised process `{label}` terminated fatally ({reason:?}); exiting with status 1."
+            ));
+            return Ok(1);
         }
 
         Ok(0)

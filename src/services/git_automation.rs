@@ -240,7 +240,9 @@ pub struct GitAutomationService {
     overrides: Arc<RwLock<GitAutomationOverrides>>,
     attempt_correlation: Arc<Mutex<HashMap<String, String>>>,
     in_process_tx: Arc<OnceLock<mpsc::Sender<Duration>>>,
-    snapshot_lock: Arc<AsyncMutex<()>>,
+    /// Per-path async locks serializing local file snapshot + SQL insert for the SAME path
+    /// without stalling unrelated saves behind large S3 staging uploads.
+    path_snapshot_locks: Arc<Mutex<HashMap<String, Arc<AsyncMutex<()>>>>>,
 }
 
 impl std::fmt::Debug for GitAutomationService {
@@ -332,6 +334,33 @@ impl GitAutomationService {
         guard.remove(job_id)
     }
 
+    fn acquire_path_snapshot_mutexes(&self, paths: &[String]) -> Vec<Arc<AsyncMutex<()>>> {
+        let mut sorted: Vec<String> = paths
+            .iter()
+            .map(|p| p.trim().to_owned())
+            .filter(|p| !p.is_empty())
+            .collect();
+        sorted.sort();
+        sorted.dedup();
+
+        let mut map = self
+            .path_snapshot_locks
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if map.len() > 512 {
+            map.retain(|_, lock| Arc::strong_count(lock) > 1);
+        }
+        sorted
+            .into_iter()
+            .map(|p| {
+                Arc::clone(
+                    map.entry(p)
+                        .or_insert_with(|| Arc::new(AsyncMutex::new(()))),
+                )
+            })
+            .collect()
+    }
+
     /// Persists pending flat-file mutations inside `db::transaction` and schedules a debounced
     /// [`GitSyncJob`] (coalescing multiple writes within the same HTTP request onto
     /// `context::on_finish_for` and collapsing cross-request bursts via `unique_for = 15.minutes()`).
@@ -366,11 +395,16 @@ impl GitAutomationService {
 
         let clean_author = author.sanitized();
         let inserted = if capture_snapshots {
-            // Serialize snapshot capture + SQL insert so concurrent edits to the same path
-            // preserve chronological ordering in `git_pending_mutations`.
-            let _snap_guard = self.snapshot_lock.lock().await;
+            // Serialize snapshot capture + SQL insert ONLY per affected path (in canonical sorted
+            // order to prevent deadlock) so concurrent edits to the same path preserve order
+            // without stalling unrelated saves behind large S3 uploads.
+            let path_locks = self.acquire_path_snapshot_mutexes(&allowed_paths);
+            let mut path_guards = Vec::with_capacity(path_locks.len());
+            for lock in &path_locks {
+                path_guards.push(lock.lock().await);
+            }
             let snapshots = capture_mutation_snapshots(state, &allowed_paths).await?;
-            persist_pending_mutation_snapshots(
+            let count = persist_pending_mutation_snapshots(
                 state,
                 snapshots,
                 collection,
@@ -379,7 +413,9 @@ impl GitAutomationService {
                 &clean_author,
                 actor_type,
             )
-            .await?
+            .await?;
+            drop(path_guards);
+            count
         } else {
             persist_pending_mutations(
                 &allowed_paths,
@@ -2223,28 +2259,31 @@ impl GitAutomationService {
     ) -> Result<GitSyncExecutionReport, GitRemoteError> {
         let remote_name = effective_remote_label(git_cfg, EffectiveGitTransport::GithubApi);
         let batch_id = ulid::Ulid::generate().to_string();
-        let claimed = match claim_conflict_or_pending_mutations(&batch_id).await {
-            Ok(rows) => rows,
-            Err(err) => {
-                let remote_err = GitRemoteError::Network {
-                    message: format!("failed to claim pending Git mutations from SQL: {err}"),
-                };
-                return self
-                    .record_and_return_error(
-                        state,
-                        run_id,
-                        GitSyncTrigger::Manual,
-                        GitSyncMode::PullRequest,
-                        base_branch,
-                        1,
-                        started,
-                        remote_err,
-                        active_secrets,
-                        false,
-                    )
-                    .await;
-            }
-        };
+        let (claimed, original_conflict_tag) =
+            match claim_quarantined_conflict_mutations(&batch_id).await {
+                Ok(pair) => pair,
+                Err(err) => {
+                    let remote_err = GitRemoteError::Network {
+                        message: format!("failed to claim pending Git mutations from SQL: {err}"),
+                    };
+                    return self
+                        .record_and_return_error(
+                            state,
+                            run_id,
+                            GitSyncTrigger::Manual,
+                            GitSyncMode::PullRequest,
+                            base_branch,
+                            1,
+                            started,
+                            remote_err,
+                            active_secrets,
+                            false,
+                        )
+                        .await;
+                }
+            };
+        let restore_conflict_tag = original_conflict_tag
+            .unwrap_or_else(|| format!("{CONFLICT_BATCH_PREFIX}{run_id}"));
 
         let (valid_claimed, disallowed_claimed) =
             partition_allowlisted_rows_async(state, claimed).await;
@@ -2308,7 +2347,7 @@ impl GitAutomationService {
         {
             Ok(built) => built,
             Err(err) => {
-                let _ = quarantine_claimed_mutations(&batch_id, run_id).await;
+                let _ = restore_conflict_batch_tag(&batch_id, &restore_conflict_tag).await;
                 return self
                     .record_and_return_error(
                         state,
@@ -2565,8 +2604,9 @@ impl GitAutomationService {
                 Ok(report)
             }
             Err(err) => {
-                // Keep quarantined rows intact on failure so the conflict can be retried safely.
-                let _ = quarantine_claimed_mutations(&batch_id, run_id).await;
+                // Keep quarantined rows intact under their original `conflict:<orig_run_id>` tag
+                // on failure so `activeConflict` remains visible and recoverable.
+                let _ = restore_conflict_batch_tag(&batch_id, &restore_conflict_tag).await;
                 self.record_and_return_error(
                     state,
                     run_id,
@@ -3118,6 +3158,42 @@ pub async fn list_pending_mutations(limit: usize) -> Vec<PendingMutationSummary>
     .unwrap_or_default()
 }
 
+/// Returns active quarantined conflict metadata (`(conflict_run_id, distinct_paths)`) if any
+/// `git_pending_mutations` rows are currently quarantined under `conflict:<run_id>`.
+pub async fn load_active_quarantined_conflict_info() -> Option<(String, Vec<String>)> {
+    #[derive(FromRow)]
+    struct ConflictRow {
+        batch_id: String,
+        path: String,
+    }
+    let rows = db::query!(
+        "SELECT batch_id, path FROM git_pending_mutations \
+         WHERE batch_id LIKE 'conflict:%' ORDER BY id ASC LIMIT 500"
+    )
+    .select_as::<ConflictRow>()
+    .await
+    .ok()?;
+    if rows.is_empty() {
+        return None;
+    }
+    let mut latest_run_id: Option<String> = None;
+    let mut paths: BTreeSet<String> = BTreeSet::new();
+    for row in rows {
+        if let Some(stripped) = row.batch_id.strip_prefix(CONFLICT_BATCH_PREFIX)
+            && !stripped.is_empty()
+        {
+            latest_run_id = Some(stripped.to_owned());
+        }
+        if !row.path.trim().is_empty() {
+            paths.insert(row.path);
+        }
+    }
+    Some((
+        latest_run_id.unwrap_or_else(|| "quarantined".to_owned()),
+        paths.into_iter().collect(),
+    ))
+}
+
 /// Loads a lightweight summary of the latest `git_sync_runs` status for the CP Studio Rail footer.
 ///
 /// Fails gracefully to default (`syncing: false, has_conflict: false`) if the database or
@@ -3132,7 +3208,17 @@ pub async fn load_latest_git_sync_snapshot() -> LatestGitSyncSnapshot {
         return LatestGitSyncSnapshot::default();
     };
 
+    let has_quarantined_conflict = load_active_quarantined_conflict_info().await.is_some();
+
     let Some(latest) = rows.first() else {
+        if has_quarantined_conflict {
+            return LatestGitSyncSnapshot {
+                status: Some("conflict".to_owned()),
+                syncing: false,
+                has_conflict: true,
+                pr_url: None,
+            };
+        }
         return LatestGitSyncSnapshot::default();
     };
 
@@ -3140,8 +3226,9 @@ pub async fn load_latest_git_sync_snapshot() -> LatestGitSyncSnapshot {
         .iter()
         .any(|r| matches!(r.status.as_str(), "queued" | "running"));
 
-    // Determine unresolved conflict status from the latest push-capable run directly in SQL so
-    // >10 local `commit_only` runs never mask an unresolved remote conflict.
+    // Determine unresolved conflict status from the latest push-capable run directly in SQL AND
+    // from live quarantined `conflict:*` pending rows so unrelated pushes/retries never hide an
+    // active GitHub API conflict.
     let latest_push_run = GitSyncRun::query()
         .filter(GitSyncRun::mode.ne("commit_only"))
         .order_by(GitSyncRun::id.desc())
@@ -3149,9 +3236,10 @@ pub async fn load_latest_git_sync_snapshot() -> LatestGitSyncSnapshot {
         .await
         .ok()
         .flatten();
-    let has_conflict = latest_push_run
-        .as_ref()
-        .is_some_and(|r| r.status == "conflict");
+    let has_conflict = has_quarantined_conflict
+        || latest_push_run
+            .as_ref()
+            .is_some_and(|r| r.status == "conflict");
     let pr_url = latest_push_run
         .as_ref()
         .filter(|r| r.status == "pr_opened")
@@ -3553,15 +3641,28 @@ pub async fn prune_orphaned_git_staging_objects(state: &AppState, dry_run: bool)
     struct StagingKeyRow {
         content_storage_key: String,
     }
-    let referenced: HashSet<String> = db::query!(
+    // Fail closed on SQL error: never treat a failed query as "zero referenced keys", which would
+    // delete actively queued >512 KiB staged mutation payloads.
+    let referenced_rows = match db::query!(
         "SELECT content_storage_key FROM git_pending_mutations WHERE content_storage_key IS NOT NULL"
     )
     .select_as::<StagingKeyRow>()
     .await
-    .unwrap_or_default()
-    .into_iter()
-    .map(|row| row.content_storage_key)
-    .collect();
+    {
+        Ok(rows) => rows,
+        Err(err) => {
+            tracing::warn!(
+                target: "stoke::git",
+                error = %err,
+                "aborting orphaned Git staging prune because referenced keys could not be queried"
+            );
+            return 0;
+        }
+    };
+    let referenced: HashSet<String> = referenced_rows
+        .into_iter()
+        .map(|row| row.content_storage_key)
+        .collect();
 
     let cutoff_ms = u64::try_from((Utc::now() - chrono::Duration::hours(1)).timestamp_millis())
         .unwrap_or(0);
@@ -3770,7 +3871,12 @@ async fn capture_mutation_snapshots(
                         Err(err) => return Err(err),
                     };
                     if !meta.file_type().is_file() {
-                        return Ok(None);
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::InvalidInput,
+                            format!(
+                                "refusing to snapshot non-regular file '{normalized}' for Git mutation"
+                            ),
+                        ));
                     }
                     if meta.len() > MAX_API_BLOB_BYTES as u64 {
                         return Err(std::io::Error::new(
@@ -3886,11 +3992,46 @@ async fn persist_pending_mutation_snapshots(
     let author_email = author.email.clone();
     let actor_type_owned = clean_token(actor_type);
 
-    let res = db::transaction(async move |_tx| {
+    let res = db::transaction(async move |tx| {
+        if tx.driver() == laravel::db::Driver::Postgres {
+            let mut sorted_paths: Vec<&str> = snapshots.iter().map(|s| s.path.as_str()).collect();
+            sorted_paths.sort_unstable();
+            sorted_paths.dedup();
+            for lock_path in sorted_paths {
+                let lock_key = format!("stoke:git:snap:{lock_path}");
+                db::query!(
+                    tx,
+                    "SELECT pg_advisory_xact_lock(hashtextextended({lock_key}, 0))"
+                )
+                .statement()
+                .await?;
+            }
+        }
+
+        // Preserve conflict quarantine per path: if an active `conflict:<run_id>` row exists for
+        // a path, attach the follow-up save to that conflict batch so normal sync cannot silently
+        // fast-forward over the conflicting remote commit.
+        #[derive(FromRow)]
+        struct ConflictPathRow {
+            path: String,
+            batch_id: String,
+        }
+        let existing_conflicts: HashMap<String, String> = db::query!(
+            "SELECT path, batch_id FROM git_pending_mutations \
+             WHERE batch_id LIKE 'conflict:%' ORDER BY id ASC"
+        )
+        .select_as::<ConflictPathRow>()
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .map(|row| (row.path, row.batch_id))
+        .collect();
+
         let mut count = 0usize;
         for snap in snapshots {
+            let batch_id = existing_conflicts.get(&snap.path).cloned();
             create!(GitPendingMutation {
-                batch_id: None,
+                batch_id: batch_id,
                 path: snap.path,
                 collection: collection_owned.clone(),
                 action: action_owned.clone(),
@@ -4207,45 +4348,37 @@ async fn persist_pending_mutations(
 }
 
 /// Atomically reclaims any stale batch from a crashed worker and claims all unclaimed mutations
-/// under `batch_id` inside a single SQL transaction, leaving quarantined `conflict:*` rows intact
-/// so unrelated edits never silently fast-forward over a conflicting remote commit.
+/// under `batch_id` inside a single SQL transaction, excluding quarantined `conflict:*` rows
+/// **directly in SQL** so `>= 500` quarantined rows can never starve normal pending edits.
 async fn claim_pending_mutations(batch_id: &str) -> laravel::Result<Vec<GitPendingMutation>> {
-    claim_pending_mutations_inner(batch_id, false).await
-}
-
-/// Claims both normal pending mutations AND quarantined `conflict:*` rows for explicit conflict-PR
-/// recovery (`push_conflict_branch_and_open_pr`).
-async fn claim_conflict_or_pending_mutations(
-    batch_id: &str,
-) -> laravel::Result<Vec<GitPendingMutation>> {
-    claim_pending_mutations_inner(batch_id, true).await
-}
-
-async fn claim_pending_mutations_inner(
-    batch_id: &str,
-    include_quarantined_conflicts: bool,
-) -> laravel::Result<Vec<GitPendingMutation>> {
     let batch_id_owned = batch_id.to_owned();
     db::transaction(async move |_tx| {
-        // Because the caller already holds the cross-process `stoke:git:sync` cache lock, any row
-        // bearing a non-conflict `batch_id` belongs to a previously crashed/timed-out worker.
-        let mut rows = GitPendingMutation::query()
-            .order_by(GitPendingMutation::id.asc())
-            .limit(500)
-            .get()
-            .await?;
-
-        if !include_quarantined_conflicts {
-            rows.retain(|r| {
-                !r.batch_id
-                    .as_deref()
-                    .is_some_and(|b| b.starts_with(CONFLICT_BATCH_PREFIX))
-            });
+        #[derive(FromRow)]
+        struct IdRow {
+            id: i64,
         }
+        // Filter `conflict:%` directly in SQL BEFORE `LIMIT 500` so quarantined rows never
+        // occupy the 500-row claim window and wedge normal syncs.
+        let ids: Vec<i64> = db::query!(
+            "SELECT id FROM git_pending_mutations \
+             WHERE batch_id IS NULL OR batch_id NOT LIKE 'conflict:%' \
+             ORDER BY id ASC LIMIT 500"
+        )
+        .select_as::<IdRow>()
+        .await?
+        .into_iter()
+        .map(|r| r.id)
+        .collect();
 
-        if rows.is_empty() {
+        if ids.is_empty() {
             return Ok::<Vec<GitPendingMutation>, laravel::Error>(Vec::new());
         }
+
+        let mut rows = GitPendingMutation::query()
+            .filter(GitPendingMutation::id.is_in(ids))
+            .order_by(GitPendingMutation::id.asc())
+            .get()
+            .await?;
 
         for row in &mut rows {
             update!(row {
@@ -4258,18 +4391,77 @@ async fn claim_pending_mutations_inner(
     .await
 }
 
-async fn quarantine_claimed_mutations(batch_id: &str, run_id: &str) -> laravel::Result<()> {
+/// Claims ONLY quarantined `conflict:*` rows for explicit conflict-PR recovery
+/// (`push_conflict_branch_and_open_pr`), returning `(claimed_rows, original_conflict_batch_tag)`
+/// so unrelated pending mutations are never swept into a conflict recovery branch and transient
+/// PR errors restore the exact original quarantine tag.
+async fn claim_quarantined_conflict_mutations(
+    batch_id: &str,
+) -> laravel::Result<(Vec<GitPendingMutation>, Option<String>)> {
     let batch_id_owned = batch_id.to_owned();
-    let conflict_tag = format!("{CONFLICT_BATCH_PREFIX}{run_id}");
+    db::transaction(async move |_tx| {
+        #[derive(FromRow)]
+        struct IdRow {
+            id: i64,
+        }
+        let ids: Vec<i64> = db::query!(
+            "SELECT id FROM git_pending_mutations \
+             WHERE batch_id LIKE 'conflict:%' \
+             ORDER BY id ASC LIMIT 500"
+        )
+        .select_as::<IdRow>()
+        .await?
+        .into_iter()
+        .map(|r| r.id)
+        .collect();
+
+        if ids.is_empty() {
+            return Ok::<(Vec<GitPendingMutation>, Option<String>), laravel::Error>((
+                Vec::new(),
+                None,
+            ));
+        }
+
+        let mut rows = GitPendingMutation::query()
+            .filter(GitPendingMutation::id.is_in(ids))
+            .order_by(GitPendingMutation::id.asc())
+            .get()
+            .await?;
+
+        let original_tag = rows
+            .iter()
+            .rev()
+            .find_map(|r| r.batch_id.clone())
+            .filter(|b| b.starts_with(CONFLICT_BATCH_PREFIX));
+
+        for row in &mut rows {
+            update!(row {
+                batch_id: Some(batch_id_owned.clone()),
+            })
+            .await?;
+        }
+        Ok((rows, original_tag))
+    })
+    .await
+}
+
+async fn restore_conflict_batch_tag(batch_id: &str, conflict_tag: &str) -> laravel::Result<()> {
+    let batch_id_owned = batch_id.to_owned();
+    let tag_owned = conflict_tag.to_owned();
     db::transaction(async move |_tx| {
         db::query!(
-            "UPDATE git_pending_mutations SET batch_id = {conflict_tag} WHERE batch_id = {batch_id_owned}"
+            "UPDATE git_pending_mutations SET batch_id = {tag_owned} WHERE batch_id = {batch_id_owned}"
         )
         .update()
         .await?;
         Ok::<(), laravel::Error>(())
     })
     .await
+}
+
+async fn quarantine_claimed_mutations(batch_id: &str, run_id: &str) -> laravel::Result<()> {
+    let conflict_tag = format!("{CONFLICT_BATCH_PREFIX}{run_id}");
+    restore_conflict_batch_tag(batch_id, &conflict_tag).await
 }
 
 async fn delete_claimed_mutations(batch_id: &str) -> laravel::Result<u64> {

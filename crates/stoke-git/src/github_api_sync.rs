@@ -330,43 +330,60 @@ async fn sync_via_github_api_with_token(
     // Cache uploaded blob SHAs keyed by local Git blob SHA-1 OID so conflict retries never re-upload.
     let mut uploaded_blobs: HashMap<String, String> = HashMap::new();
     let mutated_paths: BTreeSet<String> = coalesced.keys().cloned().collect();
+    // Carry the already-inspected `(tip_sha, branch_is_new, commit, tree)` across conflict retries
+    // so a concurrent commit landing between conflict inspection and retry cannot slip past
+    // conflict detection (eliminates the `T1 -> T2` TOCTOU overwrite window).
+    let mut prefetched_base: Option<(
+        String,
+        bool,
+        crate::github::GitHubCommitObject,
+        crate::github::GitHubTreeResponse,
+    )> = None;
 
     let mut attempt = 0usize;
     loop {
-        let (tip_sha, branch_is_new) = match client.get_ref(token, repo, target_branch).await? {
-            Some(sha) => (sha, false),
-            None if push_mode == GitPushMode::PullRequest => {
-                let base_tip = client
-                    .get_ref(token, repo, base_branch)
-                    .await?
-                    .ok_or_else(|| GitRemoteError::GitHubApi {
-                        status: Some(404),
-                        message: format!(
-                            "base branch '{base_branch}' was not found on repository '{remote_label}'"
-                        ),
-                    })?;
-                (base_tip, true)
-            }
-            None => {
-                return Err(GitRemoteError::GitHubApi {
-                    status: Some(404),
-                    message: format!(
-                        "target branch '{target_branch}' was not found on repository '{remote_label}'"
-                    ),
-                });
-            }
-        };
-
-        let tip_commit = client.get_commit(token, repo, &tip_sha).await?;
-        let base_tree_sha = tip_commit.tree_sha;
-        let remote_tree = client
-            .get_tree_recursive(token, repo, &base_tree_sha)
-            .await?;
+        let (tip_sha, branch_is_new, tip_commit, remote_tree) =
+            if let Some(base) = prefetched_base.take() {
+                base
+            } else {
+                let (tip_sha, branch_is_new) =
+                    match client.get_ref(token, repo, target_branch).await? {
+                        Some(sha) => (sha, false),
+                        None if push_mode == GitPushMode::PullRequest => {
+                            let base_tip = client
+                                .get_ref(token, repo, base_branch)
+                                .await?
+                                .ok_or_else(|| GitRemoteError::GitHubApi {
+                                    status: Some(404),
+                                    message: format!(
+                                        "base branch '{base_branch}' was not found on repository '{remote_label}'"
+                                    ),
+                                })?;
+                            (base_tip, true)
+                        }
+                        None => {
+                            return Err(GitRemoteError::GitHubApi {
+                                status: Some(404),
+                                message: format!(
+                                    "target branch '{target_branch}' was not found on repository '{remote_label}'"
+                                ),
+                            });
+                        }
+                    };
+                let tip_commit = client.get_commit(token, repo, &tip_sha).await?;
+                let remote_tree = client
+                    .get_tree_recursive(token, repo, &tip_commit.tree_sha)
+                    .await?;
+                (tip_sha, branch_is_new, tip_commit, remote_tree)
+            };
+        let base_tree_sha = tip_commit.tree_sha.clone();
 
         let mut remote_blobs: HashMap<String, String> =
             HashMap::with_capacity(remote_tree.tree.len());
         for entry in &remote_tree.tree {
-            if entry.entry_type == "blob" {
+            // Exclude Git symlinks (`mode == "120000"`) so symlink targets are never treated as
+            // regular CMS file blobs.
+            if entry.entry_type == "blob" && entry.mode != "120000" {
                 remote_blobs.insert(entry.path.clone(), entry.sha.clone());
             }
         }
@@ -393,11 +410,14 @@ async fn sync_via_github_api_with_token(
                     });
                 }
                 ApiFileChange::Delete => {
-                    // GitHub returns 422 if `sha: null` targets a path absent from `base_tree`.
+                    // GitHub returns 422 if `sha: null` targets a path absent from `base_tree` or
+                    // a directory. Verify regular-file existence before emitting delete entries.
                     let exists_on_remote = if remote_blobs.contains_key(path) {
                         true
                     } else if remote_tree.truncated {
-                        client.path_exists_at_ref(token, repo, path, &tip_sha).await?
+                        client
+                            .is_regular_file_at_ref(token, repo, path, &tip_sha)
+                            .await?
                     } else {
                         false
                     };
@@ -515,49 +535,60 @@ async fn sync_via_github_api_with_token(
                     GitConflictStrategy::RebaseOrFail | GitConflictStrategy::RebaseThenPr => {
                         let new_tip = client.get_ref(token, repo, target_branch).await?;
                         let mut overlapping_set: BTreeSet<String> = BTreeSet::new();
-                        if let Some(ref latest_tip) = new_tip {
+                        let mut verified_next_base: Option<(
+                            String,
+                            bool,
+                            crate::github::GitHubCommitObject,
+                            crate::github::GitHubTreeResponse,
+                        )> = None;
+
+                        if let Some(latest_tip) = new_tip {
                             // 1. Direct tree-OID diff catches >300-file pushes and force-push
                             //    reverts that GitHub's 300-file 3-dot Compare API can miss.
-                            let mut tree_diff_truncated = remote_tree.truncated;
-                            if let Ok(latest_commit) =
-                                client.get_commit(token, repo, latest_tip).await
-                                && let Ok(latest_tree) = client
-                                    .get_tree_recursive(token, repo, &latest_commit.tree_sha)
-                                    .await
-                            {
-                                tree_diff_truncated |= latest_tree.truncated;
-                                let latest_blobs: HashMap<&str, &str> = latest_tree
-                                    .tree
-                                    .iter()
-                                    .filter(|e| e.entry_type == "blob")
-                                    .map(|e| (e.path.as_str(), e.sha.as_str()))
-                                    .collect();
-                                for path in &mutated_paths {
-                                    let prev_oid = remote_blobs.get(path).map(String::as_str);
-                                    let curr_oid = latest_blobs.get(path.as_str()).copied();
-                                    if prev_oid != curr_oid {
-                                        overlapping_set.insert(path.clone());
-                                    }
+                            //    Never swallow commit/tree fetch errors into a fail-open path.
+                            let latest_commit =
+                                client.get_commit(token, repo, &latest_tip).await?;
+                            let latest_tree = client
+                                .get_tree_recursive(token, repo, &latest_commit.tree_sha)
+                                .await?;
+                            let tree_diff_truncated =
+                                remote_tree.truncated || latest_tree.truncated;
+                            let latest_blobs: HashMap<&str, &str> = latest_tree
+                                .tree
+                                .iter()
+                                .filter(|e| e.entry_type == "blob" && e.mode != "120000")
+                                .map(|e| (e.path.as_str(), e.sha.as_str()))
+                                .collect();
+                            for path in &mutated_paths {
+                                let prev_oid = remote_blobs.get(path).map(String::as_str);
+                                let curr_oid = latest_blobs.get(path.as_str()).copied();
+                                if prev_oid != curr_oid {
+                                    overlapping_set.insert(path.clone());
                                 }
-                            } else {
-                                tree_diff_truncated = true;
                             }
 
-                            // 2. Also union Compare API results (handles identical-tree edge cases
-                            //    and fails closed if Compare hits GitHub's 300-file cap on a
-                            //    truncated recursive tree).
-                            let remote_changed = client
-                                .compare_changed_files(token, repo, &tip_sha, latest_tip)
+                            // 2. Union Compare API results and fail closed on truncated trees when
+                            //    Compare hits its 300-file cap OR reports a backward/diverged
+                            //    force-push (`behind_by > 0` / `"behind"` / `"diverged"`), where
+                            //    3-dot Compare returns an empty `files` array for reverted edits.
+                            let compare = client
+                                .compare_commits(token, repo, &tip_sha, &latest_tip)
                                 .await?;
-                            if tree_diff_truncated && remote_changed.len() >= 300 {
+                            let compare_reverted_or_diverged = compare.behind_by > 0
+                                || matches!(compare.status.as_str(), "behind" | "diverged");
+                            if tree_diff_truncated
+                                && (compare.files.len() >= 300 || compare_reverted_or_diverged)
+                            {
                                 overlapping_set.extend(mutated_paths.iter().cloned());
                             } else {
-                                for p in remote_changed {
+                                for p in compare.files {
                                     if mutated_paths.contains(&p) {
                                         overlapping_set.insert(p);
                                     }
                                 }
                             }
+                            verified_next_base =
+                                Some((latest_tip, false, latest_commit, latest_tree));
                         }
                         let overlapping: Vec<String> = overlapping_set.into_iter().collect();
 
@@ -585,6 +616,7 @@ async fn sync_via_github_api_with_token(
                         }
 
                         if attempt < MAX_API_CONFLICT_RETRIES {
+                            prefetched_base = verified_next_base;
                             attempt += 1;
                             continue;
                         }
@@ -833,8 +865,68 @@ pub async fn resolve_remote_branch_tip(
     }
 }
 
-/// Filters `removed` paths to ONLY those verified absent at `git_ref` on GitHub, preventing
-/// stale or replayed webhook deliveries from deleting files that were re-added in a newer commit.
+/// Compares two commit SHAs on GitHub (`GET /repos/{owner}/{repo}/compare/{base}...{head}`)
+/// with transparent cached-IAT retry.
+pub async fn compare_commits_api(
+    opts: &GitRemoteOptions,
+    base: &str,
+    head: &str,
+) -> Result<crate::github::GitHubCompareResult, GitRemoteError> {
+    let repo = require_api_repo_and_auth(opts)?;
+    let client = opts.github_client()?;
+    let (token, was_cached) = resolve_https_api_token(opts).await?;
+    match client.compare_commits(&token, &repo, base, head).await {
+        Err(GitRemoteError::AuthFailed { .. }) if was_cached => {
+            invalidate_cached_iat(opts).await;
+            let (fresh, _) = resolve_https_api_token(opts).await?;
+            client.compare_commits(&fresh, &repo, base, head).await
+        }
+        other => other,
+    }
+}
+
+async fn resolve_verified_regular_blobs_for_ref(
+    opts: &GitRemoteOptions,
+    client: &crate::github::GitHubClient,
+    token: &mut String,
+    was_cached: &mut bool,
+    repo: &GitHubRepoSlug,
+    git_ref: &str,
+) -> Result<(BTreeSet<String>, bool), GitRemoteError> {
+    let commit = match client.get_commit(token, repo, git_ref).await {
+        Err(GitRemoteError::AuthFailed { .. }) if *was_cached => {
+            invalidate_cached_iat(opts).await;
+            let (fresh, _) = resolve_https_api_token(opts).await?;
+            *token = fresh;
+            *was_cached = false;
+            client.get_commit(token, repo, git_ref).await?
+        }
+        other => other?,
+    };
+    let tree = match client.get_tree_recursive(token, repo, &commit.tree_sha).await {
+        Err(GitRemoteError::AuthFailed { .. }) if *was_cached => {
+            invalidate_cached_iat(opts).await;
+            let (fresh, _) = resolve_https_api_token(opts).await?;
+            *token = fresh;
+            *was_cached = false;
+            client
+                .get_tree_recursive(token, repo, &commit.tree_sha)
+                .await?
+        }
+        other => other?,
+    };
+    let blobs = tree
+        .tree
+        .into_iter()
+        .filter(|e| e.entry_type == "blob" && e.mode != "120000")
+        .map(|e| e.path)
+        .collect::<BTreeSet<_>>();
+    Ok((blobs, tree.truncated))
+}
+
+/// Filters `removed` paths to ONLY those verified absent (as regular file blobs) at `git_ref` on
+/// GitHub, preventing stale/replayed webhooks from deleting re-added files while capping API work
+/// at [`MAX_WEBHOOK_SYNC_PATHS`].
 pub async fn filter_absent_remote_paths(
     opts: &GitRemoteOptions,
     allowed_media_prefix: Option<&str>,
@@ -844,27 +936,98 @@ pub async fn filter_absent_remote_paths(
     if removed.is_empty() {
         return Ok(Vec::new());
     }
+    let mut unique_removed: BTreeSet<String> = BTreeSet::new();
+    for raw in removed {
+        if let Ok(clean) = validate_allowlisted_path_lexical_with_media(raw, allowed_media_prefix) {
+            unique_removed.insert(clean);
+        }
+    }
+    if unique_removed.is_empty() {
+        return Ok(Vec::new());
+    }
+    if unique_removed.len() > MAX_WEBHOOK_SYNC_PATHS {
+        return Err(GitRemoteError::GitHubApi {
+            status: None,
+            message: format!(
+                "push event removes {} allowlisted files, exceeding webhook sync cap ({MAX_WEBHOOK_SYNC_PATHS})",
+                unique_removed.len()
+            ),
+        });
+    }
+
     let repo = require_api_repo_and_auth(opts)?;
     let client = opts.github_client()?;
     let (mut token, mut was_cached) = resolve_https_api_token(opts).await?;
+
+    // Resolve the target commit's Git tree once (O(1) API calls) so regular blobs vs directories /
+    // symlinks are distinguished without burning O(N) sequential HEAD requests.
+    let (verified_blobs, truncated) = resolve_verified_regular_blobs_for_ref(
+        opts,
+        &client,
+        &mut token,
+        &mut was_cached,
+        &repo,
+        git_ref,
+    )
+    .await?;
+
+    if !truncated {
+        return Ok(unique_removed
+            .into_iter()
+            .filter(|path| !verified_blobs.contains(path))
+            .collect());
+    }
+
+    let to_probe: Vec<String> = unique_removed
+        .into_iter()
+        .filter(|path| !verified_blobs.contains(path))
+        .collect();
     let mut confirmed_absent = Vec::new();
-    for raw in removed {
-        let Ok(clean) = validate_allowlisted_path_lexical_with_media(raw, allowed_media_prefix)
-        else {
-            continue;
-        };
-        let exists = match client.path_exists_at_ref(&token, &repo, &clean, git_ref).await {
-            Err(GitRemoteError::AuthFailed { .. }) if was_cached => {
-                invalidate_cached_iat(opts).await;
-                let (fresh, _) = resolve_https_api_token(opts).await?;
-                token = fresh;
-                was_cached = false;
-                client.path_exists_at_ref(&token, &repo, &clean, git_ref).await?
+    const MAX_PROBE_CONCURRENCY: usize = 6;
+    for chunk in to_probe.chunks(MAX_PROBE_CONCURRENCY) {
+        let mut join_set = tokio::task::JoinSet::new();
+        for (idx, clean) in chunk.iter().enumerate() {
+            let client_c = client.clone();
+            let token_c = token.clone();
+            let repo_c = repo.clone();
+            let path_c = clean.clone();
+            let ref_c = git_ref.to_owned();
+            join_set.spawn(async move {
+                let res = client_c
+                    .is_regular_file_at_ref(&token_c, &repo_c, &path_c, &ref_c)
+                    .await;
+                (idx, path_c, res)
+            });
+        }
+        let mut indexed = Vec::with_capacity(chunk.len());
+        while let Some(joined) = join_set.join_next().await {
+            let item = joined.map_err(|err| GitRemoteError::Network {
+                message: format!("GitHub path existence probe task failed: {err}"),
+            })?;
+            indexed.push(item);
+        }
+        indexed.sort_by_key(|(idx, _, _)| *idx);
+
+        let mut chunk_refreshed = false;
+        for (_, clean, res) in indexed {
+            let exists = match res {
+                Err(GitRemoteError::AuthFailed { .. }) if was_cached || chunk_refreshed => {
+                    if was_cached {
+                        invalidate_cached_iat(opts).await;
+                        let (fresh, _) = resolve_https_api_token(opts).await?;
+                        token = fresh;
+                        was_cached = false;
+                        chunk_refreshed = true;
+                    }
+                    client
+                        .is_regular_file_at_ref(&token, &repo, &clean, git_ref)
+                        .await?
+                }
+                other => other?,
+            };
+            if !exists {
+                confirmed_absent.push(clean);
             }
-            other => other?,
-        };
-        if !exists {
-            confirmed_absent.push(clean);
         }
     }
     Ok(confirmed_absent)
@@ -873,8 +1036,8 @@ pub async fn filter_absent_remote_paths(
 /// Pulls ONLY allowlisted changed/deleted flat files from GitHub into `root` using [`SafePath`]
 /// and atomic writes (`T12.13` inbound push webhook).
 ///
-/// Any non-allowlisted or traversal path (`.env`, `storage/`, `../`, etc.) is cleanly skipped
-/// without making an HTTP request or touching disk.
+/// Any non-allowlisted, traversal, Git symlink (`mode == "120000"`), directory, or submodule path
+/// is cleanly skipped without writing to disk.
 pub async fn fetch_changed_allowlisted_files_from_github(
     opts: &GitRemoteOptions,
     root: &Path,
@@ -882,6 +1045,27 @@ pub async fn fetch_changed_allowlisted_files_from_github(
     added_or_modified: &[String],
     removed: &[String],
     git_ref: Option<&str>,
+) -> Result<RemoteFileSyncReport, GitRemoteError> {
+    fetch_changed_allowlisted_files_with_tree(
+        opts,
+        root,
+        allowed_media_prefix,
+        added_or_modified,
+        removed,
+        git_ref,
+        None,
+    )
+    .await
+}
+
+async fn fetch_changed_allowlisted_files_with_tree(
+    opts: &GitRemoteOptions,
+    root: &Path,
+    allowed_media_prefix: Option<&str>,
+    added_or_modified: &[String],
+    removed: &[String],
+    git_ref: Option<&str>,
+    preverified_tree: Option<(&BTreeSet<String>, bool)>,
 ) -> Result<RemoteFileSyncReport, GitRemoteError> {
     let repo = require_api_repo_and_auth(opts)?;
     let target_ref = git_ref
@@ -945,13 +1129,90 @@ pub async fn fetch_changed_allowlisted_files_from_github(
     let client = opts.github_client()?;
     let (mut token, mut was_cached) = resolve_https_api_token(opts).await?;
 
-    // Separate upserts (fetched with bounded concurrency reusing the pinned HTTP client) and deletes.
-    let mut upsert_paths: Vec<String> = Vec::new();
+    // Separate upserts (verified against the remote Git tree so in-repo symlinks `120000`,
+    // directories `040000`, and submodules `160000` can never be downloaded or written to disk).
+    let mut candidate_upserts: Vec<String> = Vec::new();
     let mut delete_paths: Vec<String> = Vec::new();
     for (rel_path, op) in ops {
         match op {
-            Op::Upsert => upsert_paths.push(rel_path),
+            Op::Upsert => candidate_upserts.push(rel_path),
             Op::Delete => delete_paths.push(rel_path),
+        }
+    }
+
+    let mut upsert_paths: Vec<String> = Vec::with_capacity(candidate_upserts.len());
+    if !candidate_upserts.is_empty() {
+        let owned_tree: Option<(BTreeSet<String>, bool)> = if preverified_tree.is_some() {
+            None
+        } else {
+            let resolved_commit_ref =
+                if (target_ref.len() == 40 || target_ref.len() == 64)
+                    && target_ref.bytes().all(|b| b.is_ascii_hexdigit())
+                {
+                    target_ref.to_owned()
+                } else {
+                    match client.get_ref(&token, &repo, target_ref).await {
+                        Ok(Some(sha)) => sha,
+                        Ok(None) => target_ref.to_owned(),
+                        Err(GitRemoteError::AuthFailed { .. }) if was_cached => {
+                            invalidate_cached_iat(opts).await;
+                            let (fresh, _) = resolve_https_api_token(opts).await?;
+                            token = fresh;
+                            was_cached = false;
+                            client
+                                .get_ref(&token, &repo, target_ref)
+                                .await?
+                                .unwrap_or_else(|| target_ref.to_owned())
+                        }
+                        Err(_) => target_ref.to_owned(),
+                    }
+                };
+            Some(
+                resolve_verified_regular_blobs_for_ref(
+                    opts,
+                    &client,
+                    &mut token,
+                    &mut was_cached,
+                    &repo,
+                    &resolved_commit_ref,
+                )
+                .await?,
+            )
+        };
+        let (verified_blobs, tree_truncated) = match (&preverified_tree, &owned_tree) {
+            (Some((set, trunc)), _) => (*set, *trunc),
+            (None, Some((set, trunc))) => (set, *trunc),
+            (None, None) => unreachable!(),
+        };
+
+        for rel_path in candidate_upserts {
+            if verified_blobs.contains(&rel_path) {
+                upsert_paths.push(rel_path);
+            } else if tree_truncated {
+                let is_file = match client
+                    .is_regular_file_at_ref(&token, &repo, &rel_path, target_ref)
+                    .await
+                {
+                    Err(GitRemoteError::AuthFailed { .. }) if was_cached => {
+                        invalidate_cached_iat(opts).await;
+                        let (fresh, _) = resolve_https_api_token(opts).await?;
+                        token = fresh;
+                        was_cached = false;
+                        client
+                            .is_regular_file_at_ref(&token, &repo, &rel_path, target_ref)
+                            .await?
+                    }
+                    other => other?,
+                };
+                if is_file {
+                    upsert_paths.push(rel_path);
+                } else {
+                    report.skipped_files.push(rel_path);
+                }
+            } else {
+                // Path is absent, a Git symlink (`120000`), a directory (`040000`), or a submodule.
+                report.skipped_files.push(rel_path);
+            }
         }
     }
 
@@ -985,13 +1246,17 @@ pub async fn fetch_changed_allowlisted_files_from_github(
         }
         indexed.sort_by_key(|(idx, _, _)| *idx);
 
+        let mut chunk_refreshed = false;
         for (_, rel_path, res) in indexed {
             let fetched = match res {
-                Err(GitRemoteError::AuthFailed { .. }) if was_cached => {
-                    invalidate_cached_iat(opts).await;
-                    let (fresh, _) = resolve_https_api_token(opts).await?;
-                    token = fresh;
-                    was_cached = false;
+                Err(GitRemoteError::AuthFailed { .. }) if was_cached || chunk_refreshed => {
+                    if was_cached {
+                        invalidate_cached_iat(opts).await;
+                        let (fresh, _) = resolve_https_api_token(opts).await?;
+                        token = fresh;
+                        was_cached = false;
+                        chunk_refreshed = true;
+                    }
                     client
                         .get_file_contents_at_ref(
                             &token,
@@ -1146,6 +1411,9 @@ pub async fn sync_allowlisted_tree_from_github(
                 else {
                     return false;
                 };
+                if !exact_disk_path_matches(&root_buf, &normalized) {
+                    return false;
+                }
                 let Ok(safe) = stoke_core::fs::SafePath::resolve(&root_buf, &normalized) else {
                     return false;
                 };
@@ -1169,7 +1437,7 @@ pub async fn sync_allowlisted_tree_from_github(
     let deleted_paths: Vec<String> = if !tree.truncated && !remote_allowlisted_paths.is_empty() {
         let root_buf = root.to_path_buf();
         let mp_clone = media_prefix_owned.clone();
-        let remote_set = remote_allowlisted_paths;
+        let remote_set = remote_allowlisted_paths.clone();
         tokio::task::spawn_blocking(move || {
             collect_local_deleted_allowlisted_paths(
                 &root_buf,
@@ -1196,32 +1464,61 @@ pub async fn sync_allowlisted_tree_from_github(
         ..RemoteFileSyncReport::default()
     };
     for chunk in changed_paths.chunks(MAX_WEBHOOK_SYNC_PATHS) {
-        let partial = fetch_changed_allowlisted_files_from_github(
+        let partial = fetch_changed_allowlisted_files_with_tree(
             opts,
             root,
             allowed_media_prefix,
             chunk,
             &[],
             Some(&tip_sha),
+            Some((&remote_allowlisted_paths, tree.truncated)),
         )
         .await?;
         report.updated_files.extend(partial.updated_files);
         report.skipped_files.extend(partial.skipped_files);
     }
     for chunk in deleted_paths.chunks(MAX_WEBHOOK_SYNC_PATHS) {
-        let partial = fetch_changed_allowlisted_files_from_github(
+        let partial = fetch_changed_allowlisted_files_with_tree(
             opts,
             root,
             allowed_media_prefix,
             &[],
             chunk,
             Some(&tip_sha),
+            Some((&remote_allowlisted_paths, tree.truncated)),
         )
         .await?;
         report.deleted_files.extend(partial.deleted_files);
         report.skipped_files.extend(partial.skipped_files);
     }
     Ok(report)
+}
+
+/// Verifies that every component of `normalized_rel` exists on disk under `root` with the EXACT
+/// filename bytes (so case-only renames on APFS/NTFS or NFD/NFC mismatches are not misclassified
+/// as unchanged).
+fn exact_disk_path_matches(root: &Path, normalized_rel: &str) -> bool {
+    let mut current = root.to_path_buf();
+    for segment in normalized_rel.split('/') {
+        if segment.is_empty() {
+            return false;
+        }
+        let Ok(entries) = std::fs::read_dir(&current) else {
+            return false;
+        };
+        let mut found_exact = false;
+        for entry in entries.flatten() {
+            if entry.file_name().to_str() == Some(segment) {
+                found_exact = true;
+                break;
+            }
+        }
+        if !found_exact {
+            return false;
+        }
+        current.push(segment);
+    }
+    true
 }
 
 fn collect_local_deleted_allowlisted_paths(
@@ -1234,6 +1531,27 @@ fn collect_local_deleted_allowlisted_paths(
     if let Some(mp) = allowed_media_prefix.map(str::trim).filter(|s| !s.is_empty()) {
         roots.push(mp.to_owned());
     }
+
+    // Track underlying file identities (`(dev, ino)` on Unix) and case-folded names for all
+    // remote paths so case-only renames on APFS/NTFS or NFC/NFD Unicode filenames on macOS never
+    // delete the sole local copy of a synced file.
+    #[cfg(unix)]
+    let remote_inodes: std::collections::HashSet<(u64, u64)> = {
+        use std::os::unix::fs::MetadataExt as _;
+        remote_paths
+            .iter()
+            .filter_map(|p| {
+                let meta = std::fs::symlink_metadata(root.join(p)).ok()?;
+                meta.file_type().is_file().then_some((meta.dev(), meta.ino()))
+            })
+            .collect()
+    };
+    #[cfg(not(unix))]
+    let remote_lower: std::collections::HashSet<String> = remote_paths
+        .iter()
+        .map(|p| p.to_ascii_lowercase())
+        .collect();
+
     let mut deleted = Vec::new();
     let mut stack: Vec<(std::path::PathBuf, String)> = Vec::new();
     for prefix in roots {
@@ -1272,14 +1590,27 @@ fn collect_local_deleted_allowlisted_paths(
                     validate_allowlisted_path_with_media(root, &rel_path, allowed_media_prefix)
                 && !remote_paths.contains(&normalized)
             {
-                deleted.push(normalized);
-                if deleted.len() >= limit {
-                    return deleted;
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::MetadataExt as _;
+                    if let Ok(meta) = std::fs::symlink_metadata(entry.path())
+                        && remote_inodes.contains(&(meta.dev(), meta.ino()))
+                    {
+                        continue;
+                    }
                 }
+                #[cfg(not(unix))]
+                {
+                    if remote_lower.contains(&normalized.to_ascii_lowercase()) {
+                        continue;
+                    }
+                }
+                deleted.push(normalized);
             }
         }
     }
     deleted.sort();
+    deleted.truncate(limit);
     deleted
 }
 
@@ -1912,6 +2243,221 @@ mod tests {
         assert!(
             dir.path().join(".env").is_file(),
             "non-allowlisted .env must never be deleted by boot sync"
+        );
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn nff_retry_reuses_verified_tip_preventing_toctou_overwrite_and_fails_closed_on_truncated_revert() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        // 1. TOCTOU regression: T0 -> T1 is disjoint, then T2 modifies our same file right before
+        //    Attempt 1. Because Attempt 1 reuses T1 as parent instead of re-reading T2 blindly,
+        //    PATCH fails again against T2, triggering a real conflict check that detects T2!
+        let ref_reads = Arc::new(AtomicUsize::new(0));
+        let ref_reads_srv = Arc::clone(&ref_reads);
+        let (base_url, _, server) = spawn_mock_github_api(Arc::new(move |req| {
+            match (req.method.as_str(), req.path.as_str()) {
+                ("GET", "/repos/acme/fieldnotes/git/ref/heads/main") => {
+                    let n = ref_reads_srv.fetch_add(1, Ordering::SeqCst);
+                    let sha = match n {
+                        0 => "tip_0",
+                        1 => "tip_1",
+                        _ => "tip_2",
+                    };
+                    ("200 OK", format!(r#"{{"object":{{"sha":"{sha}"}}}}"#))
+                }
+                ("GET", "/repos/acme/fieldnotes/git/commits/tip_0") => (
+                    "200 OK",
+                    r#"{"sha":"tip_0","tree":{"sha":"tree_0"},"parents":[],"message":"t0"}"#.to_owned(),
+                ),
+                ("GET", "/repos/acme/fieldnotes/git/commits/tip_1") => (
+                    "200 OK",
+                    r#"{"sha":"tip_1","tree":{"sha":"tree_1"},"parents":[{"sha":"tip_0"}],"message":"t1"}"#.to_owned(),
+                ),
+                ("GET", "/repos/acme/fieldnotes/git/commits/tip_2") => (
+                    "200 OK",
+                    r#"{"sha":"tip_2","tree":{"sha":"tree_2"},"parents":[{"sha":"tip_1"}],"message":"t2"}"#.to_owned(),
+                ),
+                ("GET", "/repos/acme/fieldnotes/git/trees/tree_0?recursive=1")
+                | ("GET", "/repos/acme/fieldnotes/git/trees/tree_1?recursive=1") => (
+                    "200 OK",
+                    r#"{"sha":"tree_0","truncated":false,"tree":[{"path":"content/collections/pages/mine.md","mode":"100644","type":"blob","sha":"blob_orig"}]}"#.to_owned(),
+                ),
+                ("GET", "/repos/acme/fieldnotes/git/trees/tree_2?recursive=1") => (
+                    "200 OK",
+                    r#"{"sha":"tree_2","truncated":false,"tree":[{"path":"content/collections/pages/mine.md","mode":"100644","type":"blob","sha":"blob_from_t2"}]}"#.to_owned(),
+                ),
+                ("POST", "/repos/acme/fieldnotes/git/blobs") => {
+                    ("201 Created", r#"{"sha":"blob_local"}"#.to_owned())
+                }
+                ("POST", "/repos/acme/fieldnotes/git/trees") => {
+                    ("201 Created", r#"{"sha":"tree_new"}"#.to_owned())
+                }
+                ("POST", "/repos/acme/fieldnotes/git/commits") => {
+                    ("201 Created", r#"{"sha":"commit_new"}"#.to_owned())
+                }
+                ("PATCH", "/repos/acme/fieldnotes/git/refs/heads/main") => (
+                    "422 Unprocessable Entity",
+                    r#"{"message":"Update is not a fast forward"}"#.to_owned(),
+                ),
+                ("GET", "/repos/acme/fieldnotes/compare/tip_0...tip_1") => (
+                    "200 OK",
+                    r#"{"status":"ahead","behind_by":0,"ahead_by":1,"files":[{"filename":"content/collections/pages/other.md"}]}"#.to_owned(),
+                ),
+                ("GET", "/repos/acme/fieldnotes/compare/tip_1...tip_2") => (
+                    "200 OK",
+                    r#"{"status":"ahead","behind_by":0,"ahead_by":1,"files":[{"filename":"content/collections/pages/mine.md"}]}"#.to_owned(),
+                ),
+                other => ("404 Not Found", format!(r#"{{"message":"unexpected {other:?}"}}"#)),
+            }
+        }))
+        .await;
+
+        let mut opts = base_api_opts(&base_url, "ghp_toctou_secret");
+        opts.git_config.conflict_strategy = GitConflictStrategy::RebaseOrFail;
+        let err = sync_via_github_api(
+            &opts,
+            &ApiSyncRequest {
+                mutations: vec![ApiFileMutation {
+                    path: "content/collections/pages/mine.md".to_owned(),
+                    change: ApiFileChange::Upsert {
+                        bytes: b"local edit".to_vec(),
+                    },
+                }],
+                message: "update mine".to_owned(),
+                author: GitAuthor::stoke_default(),
+                committer: None,
+                allowed_media_prefix: None,
+                push_mode_override: None,
+            },
+        )
+        .await
+        .expect_err("T2 overlapping edit must be caught as RebaseConflict");
+        assert!(
+            matches!(err, GitRemoteError::RebaseConflict { .. }),
+            "expected RebaseConflict, got {err:?}"
+        );
+        server.abort();
+
+        // 2. Truncated tree + backward force-push revert (`status: "behind"`, `files: []`) MUST fail closed!
+        let (rev_url, _, rev_srv) = spawn_mock_github_api(Arc::new(move |req| {
+            match (req.method.as_str(), req.path.as_str()) {
+                ("GET", "/repos/acme/fieldnotes/git/ref/heads/main") => (
+                    "200 OK",
+                    r#"{"object":{"sha":"tip_rev"}}"#.to_owned(),
+                ),
+                ("GET", "/repos/acme/fieldnotes/git/commits/tip_rev") => (
+                    "200 OK",
+                    r#"{"sha":"tip_rev","tree":{"sha":"tree_rev"},"parents":[],"message":"r"}"#.to_owned(),
+                ),
+                ("GET", "/repos/acme/fieldnotes/git/trees/tree_rev?recursive=1") => (
+                    "200 OK",
+                    r#"{"sha":"tree_rev","truncated":true,"tree":[]}"#.to_owned(),
+                ),
+                ("POST", "/repos/acme/fieldnotes/git/blobs") => {
+                    ("201 Created", r#"{"sha":"blob_rev"}"#.to_owned())
+                }
+                ("POST", "/repos/acme/fieldnotes/git/trees") => {
+                    ("201 Created", r#"{"sha":"tree_rev_new"}"#.to_owned())
+                }
+                ("POST", "/repos/acme/fieldnotes/git/commits") => {
+                    ("201 Created", r#"{"sha":"commit_rev_new"}"#.to_owned())
+                }
+                ("PATCH", "/repos/acme/fieldnotes/git/refs/heads/main") => (
+                    "422 Unprocessable Entity",
+                    r#"{"message":"Update is not a fast forward"}"#.to_owned(),
+                ),
+                ("GET", p) if p.starts_with("/repos/acme/fieldnotes/compare/") => (
+                    "200 OK",
+                    r#"{"status":"behind","behind_by":2,"ahead_by":0,"files":[]}"#.to_owned(),
+                ),
+                other => ("404 Not Found", format!(r#"{{"message":"unexpected {other:?}"}}"#)),
+            }
+        }))
+        .await;
+        let mut rev_opts = base_api_opts(&rev_url, "ghp_rev_secret");
+        rev_opts.git_config.conflict_strategy = GitConflictStrategy::RebaseOrFail;
+        let rev_err = sync_via_github_api(
+            &rev_opts,
+            &ApiSyncRequest {
+                mutations: vec![ApiFileMutation {
+                    path: "content/collections/pages/mine.md".to_owned(),
+                    change: ApiFileChange::Upsert {
+                        bytes: b"local".to_vec(),
+                    },
+                }],
+                message: "update mine".to_owned(),
+                author: GitAuthor::stoke_default(),
+                committer: None,
+                allowed_media_prefix: None,
+                push_mode_override: None,
+            },
+        )
+        .await
+        .expect_err("truncated tree + backward force-push revert must fail closed as RebaseConflict");
+        assert!(
+            matches!(rev_err, GitRemoteError::RebaseConflict { .. }),
+            "expected RebaseConflict on force-push revert, got {rev_err:?}"
+        );
+        rev_srv.abort();
+    }
+
+    #[tokio::test]
+    async fn filter_absent_remote_paths_enforces_cap_before_network_and_case_rename_preserves_file() {
+        let opts = base_api_opts("http://127.0.0.1:1", "ghp_unused");
+        let too_many: Vec<String> = (0..=MAX_WEBHOOK_SYNC_PATHS)
+            .map(|i| format!("content/collections/articles/p-{i}.md"))
+            .collect();
+        let err = filter_absent_remote_paths(&opts, None, &too_many, "abc1234")
+            .await
+            .expect_err("filter_absent_remote_paths must reject > MAX_WEBHOOK_SYNC_PATHS before network");
+        assert!(
+            err.to_string().contains("exceeding webhook sync cap"),
+            "unexpected error: {err}"
+        );
+
+        // Case-only difference (`About.md` on disk vs `about.md` remotely): must NEVER delete the
+        // sole local copy on case-insensitive filesystems (macOS APFS / Windows NTFS).
+        let dir = tempfile::TempDir::new().expect("temp ws");
+        std::fs::create_dir_all(dir.path().join("content/collections/pages")).unwrap();
+        let body = "---\ntitle: About\n---\nHello.\n";
+        std::fs::write(dir.path().join("content/collections/pages/About.md"), body).unwrap();
+        let oid = compute_git_blob_sha1_hex(body.as_bytes());
+        let oid_srv = oid.clone();
+        let body_srv = body.to_owned();
+        let (base_url, _, server) = spawn_mock_github_api(Arc::new(move |req| {
+            match (req.method.as_str(), req.path.as_str()) {
+                ("GET", "/repos/acme/fieldnotes/git/ref/heads/main") => (
+                    "200 OK",
+                    r#"{"ref":"refs/heads/main","object":{"sha":"tip_case_1"}}"#.to_owned(),
+                ),
+                ("GET", "/repos/acme/fieldnotes/git/commits/tip_case_1") => (
+                    "200 OK",
+                    r#"{"sha":"tip_case_1","tree":{"sha":"tree_case_1"},"parents":[],"message":"case"}"#.to_owned(),
+                ),
+                ("GET", "/repos/acme/fieldnotes/git/trees/tree_case_1?recursive=1") => (
+                    "200 OK",
+                    format!(
+                        r#"{{"sha":"tree_case_1","truncated":false,"tree":[{{"path":"content/collections/pages/about.md","mode":"100644","type":"blob","sha":"{oid_srv}"}}]}}"#
+                    ),
+                ),
+                (
+                    "GET",
+                    "/repos/acme/fieldnotes/contents/content/collections/pages/about.md?ref=tip_case_1",
+                ) => ("200 OK", body_srv.clone()),
+                other => ("404 Not Found", format!(r#"{{"message":"unexpected {other:?}"}}"#)),
+            }
+        }))
+        .await;
+        let case_opts = base_api_opts(&base_url, "ghp_case_secret");
+        let _report = sync_allowlisted_tree_from_github(&case_opts, dir.path(), None)
+            .await
+            .expect("boot sync with case difference succeeds");
+        assert!(
+            dir.path().join("content/collections/pages/about.md").is_file()
+                || dir.path().join("content/collections/pages/About.md").is_file(),
+            "case-only rename must never delete the sole local copy of the file"
         );
         server.abort();
     }

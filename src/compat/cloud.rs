@@ -12,8 +12,9 @@ use std::time::Duration;
 use laravel::config::database::{
     ConnectionConfig as DbConnectionConfig, PostgresOptions, Source as DbSource, SslMode,
 };
-use laravel::config::filesystems::{DiskConfig, S3Disk};
+use laravel::config::filesystems::{DiskConfig, Filesystems, S3Disk};
 use laravel::config::{Config, Env};
+use laravel::foundation::ServiceProvider;
 use stoke_core::config::StokeConfig;
 use url::Url;
 
@@ -199,25 +200,50 @@ impl ResolvedStorageTopology {
         let media = resolve_media_target(config, env, stoke_config)?;
         let private_uploads = resolve_private_uploads_target(config, env, stoke_config)?;
 
+        let has_explicit_private_disk =
+            trim_non_empty(env.get::<String>("STOKE_FORMS_UPLOAD_DISK").as_deref())
+                .or_else(|| trim_non_empty(stoke_config.storage.private_uploads_disk.as_deref()))
+                .is_some();
+
         // Fail closed: private visitor PII uploads must NEVER share a disk or underlying bucket
-        // with a public media target (prevents anonymous `/img/*` or bucket-level exposure).
-        if media.is_public()
-            && let PrivateUploadsTarget::Remote {
-                disk_name: ref priv_disk_name,
+        // with a public media target (prevents anonymous `/img/*` or bucket-level exposure), and
+        // local private uploads must never live inside `public/` or overlap public local media.
+        let mut private_uploads = private_uploads;
+        match &private_uploads {
+            PrivateUploadsTarget::Remote {
+                disk_name: priv_disk_name,
                 ..
-            } = private_uploads
-        {
-            let media_disk_name = media.disk_name();
-            if priv_disk_name == media_disk_name
-                || disks_share_remote_bucket(
-                    config.filesystems.disks.get(media_disk_name),
-                    config.filesystems.disks.get(priv_disk_name),
-                )
-            {
-                return Err(format!(
-                    "private form uploads disk '{priv_disk_name}' cannot share a public media bucket ('{media_disk_name}'); attach a separate private bucket instead"
-                ));
+            } if media.is_public() => {
+                let media_disk_name = media.disk_name();
+                if priv_disk_name == media_disk_name
+                    || disks_share_remote_bucket(
+                        config.filesystems.disks.get(media_disk_name),
+                        config.filesystems.disks.get(priv_disk_name),
+                    )
+                {
+                    return Err(format!(
+                        "private form uploads disk '{priv_disk_name}' cannot share a public media bucket ('{media_disk_name}'); attach a separate private bucket instead"
+                    ));
+                }
             }
+            PrivateUploadsTarget::Local { root_rel: priv_root } => {
+                if let Err(err) = validate_local_private_uploads_isolation(priv_root, &media) {
+                    if has_explicit_private_disk {
+                        return Err(err);
+                    }
+                    // When no explicit `private_uploads_disk` was configured and the workspace's
+                    // public local media root overlaps the default private uploads folder (e.g.
+                    // `root: storage`), fail closed on private form uploads instead of aborting
+                    // unrelated sites or exposing PII under the public media root.
+                    tracing::warn!(
+                        target: "stoke::storage",
+                        reason = %err,
+                        "disabling private form uploads because public local media overlaps default private uploads root"
+                    );
+                    private_uploads = PrivateUploadsTarget::UnavailableOnEphemeralCloud;
+                }
+            }
+            _ => {}
         }
 
         let raw_url_prefix = match &media {
@@ -483,7 +509,7 @@ fn resolve_private_uploads_target(
 
         match fs_disk {
             Some(DiskConfig::LaravelCloud(cloud)) => {
-                if cloud.public_url.is_some() {
+                if trim_non_empty(cloud.public_url.as_deref()).is_some() {
                     return Err(format!(
                         "private form uploads disk '{disk_name}' is a public Laravel Cloud bucket (public_url is set); attach a private Object Storage bucket instead"
                     ));
@@ -499,7 +525,7 @@ fn resolve_private_uploads_target(
                         "private form uploads S3 disk '{disk_name}' has no bucket configured"
                     ));
                 }
-                if s3.public_url.is_some() {
+                if trim_non_empty(s3.public_url.as_deref()).is_some() {
                     return Err(format!(
                         "private form uploads disk '{disk_name}' configures a public_url; private visitor uploads require a private bucket without a public URL"
                     ));
@@ -556,16 +582,21 @@ fn resolve_private_uploads_target(
         }
     }
 
-    // 2. Auto-detect a private Laravel Cloud Object Storage bucket (`public_url.is_none()`).
-    let private_cloud_disk = config
+    // 2. Auto-detect a private Laravel Cloud Object Storage bucket (`public_url` unset/blank).
+    let mut private_cloud_disk = config
         .filesystems
         .disks
         .iter()
         .filter_map(|(name, cfg)| match cfg {
-            DiskConfig::LaravelCloud(cloud) if cloud.public_url.is_none() => Some(name),
+            DiskConfig::LaravelCloud(cloud)
+                if trim_non_empty(cloud.public_url.as_deref()).is_none() =>
+            {
+                Some(name)
+            }
             _ => None,
         })
         .collect::<Vec<_>>();
+    private_cloud_disk.sort();
 
     if !private_cloud_disk.is_empty() {
         let selected = private_cloud_disk
@@ -632,16 +663,145 @@ pub fn extract_clean_csp_origin(raw: &str) -> Option<String> {
     Some(origin)
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum NormalizedS3Endpoint {
+    /// Standard AWS S3 endpoint (`None` or `https://s3[.<region>].amazonaws.com[/...]`).
+    AwsDefault,
+    /// Normalized custom S3-compatible endpoint (`scheme://host[:non_default_port][/path]`).
+    Custom(String),
+}
+
+fn normalize_s3_endpoint(raw: Option<&str>) -> NormalizedS3Endpoint {
+    let Some(trimmed) = trim_non_empty(raw) else {
+        return NormalizedS3Endpoint::AwsDefault;
+    };
+    if let Ok(parsed) = Url::parse(&trimmed)
+        && let Some(host) = parsed.host_str()
+    {
+        let scheme = parsed.scheme().to_ascii_lowercase();
+        let host_lower = host.trim_end_matches('.').to_ascii_lowercase();
+        let default_port = match scheme.as_str() {
+            "https" => Some(443),
+            "http" => Some(80),
+            _ => None,
+        };
+        let port_suffix = match parsed.port() {
+            Some(p) if Some(p) != default_port => format!(":{p}"),
+            _ => String::new(),
+        };
+        let path = parsed.path().trim_end_matches('/');
+        if port_suffix.is_empty()
+            && path.is_empty()
+            && (host_lower == "s3.amazonaws.com"
+                || (host_lower.starts_with("s3.") && host_lower.ends_with(".amazonaws.com"))
+                || (host_lower.starts_with("s3-") && host_lower.ends_with(".amazonaws.com"))
+                || host_lower.contains(".s3.") && host_lower.ends_with(".amazonaws.com"))
+        {
+            return NormalizedS3Endpoint::AwsDefault;
+        }
+        return NormalizedS3Endpoint::Custom(format!("{scheme}://{host_lower}{port_suffix}{path}"));
+    }
+    NormalizedS3Endpoint::Custom(trimmed.trim_end_matches('/').to_ascii_lowercase())
+}
+
+fn normalize_lexical_rel_segments(raw: &str) -> Result<Option<Vec<String>>, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.contains('\0') || trimmed.chars().any(char::is_control) {
+        return Err(format!("invalid local storage root '{raw}'"));
+    }
+    let slash_norm = trimmed.replace('\\', "/");
+    if slash_norm.starts_with('/') || Path::new(trimmed).is_absolute() {
+        return Ok(None);
+    }
+    let mut segments = Vec::new();
+    for seg in slash_norm.split('/') {
+        match seg {
+            "" | "." => continue,
+            ".." => {
+                return Err(format!(
+                    "local private form uploads root '{raw}' must not contain '..' path traversal"
+                ));
+            }
+            other => segments.push(other.to_owned()),
+        }
+    }
+    if segments.is_empty() {
+        return Err(format!(
+            "local private form uploads root '{raw}' cannot be the workspace root"
+        ));
+    }
+    Ok(Some(segments))
+}
+
+fn segments_overlap(a: &[String], b: &[String]) -> bool {
+    let min_len = a.len().min(b.len());
+    min_len > 0
+        && a[..min_len]
+            .iter()
+            .zip(&b[..min_len])
+            .all(|(x, y)| x.eq_ignore_ascii_case(y))
+}
+
+fn validate_local_private_uploads_isolation(
+    priv_root: &str,
+    media: &MediaStorageTarget,
+) -> Result<(), String> {
+    let Some(priv_segs) = normalize_lexical_rel_segments(priv_root)? else {
+        // Absolute host path (e.g. dedicated external mount or test tempdir): compare directly
+        // against an absolute public local media root if present.
+        if let MediaStorageTarget::Local {
+            root_rel: media_root,
+            is_public: true,
+            ..
+        } = media
+            && Path::new(media_root).is_absolute()
+        {
+            let p_abs = Path::new(priv_root);
+            let m_abs = Path::new(media_root);
+            if p_abs.starts_with(m_abs) || m_abs.starts_with(p_abs) {
+                return Err(format!(
+                    "private form uploads root '{priv_root}' cannot overlap public media root '{media_root}'"
+                ));
+            }
+        }
+        return Ok(());
+    };
+
+    if priv_segs
+        .first()
+        .is_some_and(|first| first.eq_ignore_ascii_case("public"))
+    {
+        return Err(format!(
+            "private form uploads root '{priv_root}' cannot reside inside 'public/' (which is served anonymously)"
+        ));
+    }
+
+    if let MediaStorageTarget::Local {
+        root_rel: media_root,
+        is_public: true,
+        ..
+    } = media
+        && let Ok(Some(media_segs)) = normalize_lexical_rel_segments(media_root)
+        && segments_overlap(&priv_segs, &media_segs)
+    {
+        return Err(format!(
+            "private form uploads root '{priv_root}' cannot overlap public local media root '{media_root}'"
+        ));
+    }
+
+    Ok(())
+}
+
 fn disks_share_remote_bucket(a: Option<&DiskConfig>, b: Option<&DiskConfig>) -> bool {
-    let bucket_and_endpoint = |cfg: &DiskConfig| -> Option<(String, Option<String>)> {
+    let bucket_and_endpoint = |cfg: &DiskConfig| -> Option<(String, NormalizedS3Endpoint)> {
         match cfg {
             DiskConfig::S3(s3) => Some((
                 s3.bucket.trim().to_owned(),
-                trim_non_empty(s3.endpoint.as_deref()),
+                normalize_s3_endpoint(s3.endpoint.as_deref()),
             )),
             DiskConfig::LaravelCloud(cloud) => Some((
                 cloud.bucket.trim().to_owned(),
-                trim_non_empty(Some(cloud.endpoint.as_str())),
+                normalize_s3_endpoint(Some(cloud.endpoint.as_str())),
             )),
             _ => None,
         }
@@ -653,12 +813,13 @@ fn disks_share_remote_bucket(a: Option<&DiskConfig>, b: Option<&DiskConfig>) -> 
     !a.0.is_empty() && a.0 == b.0 && a.1 == b.1
 }
 
-/// Resolves the full storage topology for standalone CLI `--path` workspaces by merging workspace
-/// `.env` entries with process environment variables (process env taking precedence).
-pub fn resolve_storage_topology_for_workspace(
+/// Resolves the full storage topology (plus the synthesized [`Filesystems`] config)
+/// for standalone CLI `--path` workspaces by merging workspace `.env` entries with process
+/// environment variables (process env taking precedence).
+pub fn resolve_workspace_storage_config(
     dotenv: &HashMap<String, String>,
     stoke_config: &StokeConfig,
-) -> Result<ResolvedStorageTopology, String> {
+) -> Result<(ResolvedStorageTopology, Filesystems, bool), String> {
     let mut merged: HashMap<String, String> = dotenv.clone();
     for (k, v) in std::env::vars() {
         merged.insert(k, v);
@@ -666,7 +827,50 @@ pub fn resolve_storage_topology_for_workspace(
     let env = Env::from_iter(merged);
     let mut config = Config::from_env(&env);
     sync_stoke_disks_to_laravel_filesystems(&mut config, &env, stoke_config);
-    ResolvedStorageTopology::resolve(&config, &env, stoke_config)
+    let topology = ResolvedStorageTopology::resolve(&config, &env, stoke_config)?;
+    Ok((topology, config.filesystems, config.app.laravel_cloud))
+}
+
+/// Resolves the full storage topology for standalone CLI `--path` workspaces by merging workspace
+/// `.env` entries with process environment variables (process env taking precedence).
+pub fn resolve_storage_topology_for_workspace(
+    dotenv: &HashMap<String, String>,
+    stoke_config: &StokeConfig,
+) -> Result<ResolvedStorageTopology, String> {
+    resolve_workspace_storage_config(dotenv, stoke_config).map(|(topology, _, _)| topology)
+}
+
+struct IsolatedStorageProvider {
+    root: PathBuf,
+    filesystems: Filesystems,
+}
+
+impl ServiceProvider for IsolatedStorageProvider {
+    fn config(&self, config: &mut Config, _env: &Env) {
+        config.app.base_path = self.root.clone();
+        config.app.env = laravel::config::app::Environment::Local;
+        config.database.connections.clear();
+        config.filesystems = self.filesystems.clone();
+    }
+}
+
+/// Builds a lightweight isolated [`laravel::context::Context`] configured strictly with an
+/// external `--path <DIR>` workspace's `filesystems` (and zero host DB pools) so remote storage
+/// CLI commands targeting another workspace never resolve disks against host CWD's buckets.
+pub async fn build_isolated_storage_context(
+    root: &Path,
+    filesystems: Filesystems,
+) -> Option<laravel::context::Context> {
+    let provider = IsolatedStorageProvider {
+        root: root.to_path_buf(),
+        filesystems,
+    };
+    let app = laravel::Application::configure()
+        .with_providers(move |providers| {
+            providers.add(provider);
+        })
+        .create();
+    app.scope(async || laravel::context::Context::current()).await
 }
 
 pub(crate) fn trim_non_empty(value: Option<&str>) -> Option<String> {

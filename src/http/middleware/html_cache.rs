@@ -765,6 +765,25 @@ impl StaticHtmlCache {
     }
 }
 
+/// Spawns a coalescing background worker inside the booted Laravel `Context` that bumps
+/// [`DISTRIBUTED_HTML_CACHE_EPOCH_KEY`] whenever `rx` is signaled (`stoke serve`).
+///
+/// Handles mutations from BOTH active HTTP requests AND out-of-context tasks (Streamable HTTP
+/// `/mcp`, `ContentWatcher`, detached AI tasks) without calling `context::on_finish_for` on
+/// potentially `Unowned`/`Closed` finish slots.
+pub fn spawn_distributed_epoch_worker(
+    cache: Arc<StaticHtmlCache>,
+    mut rx: watch::Receiver<u64>,
+) -> tokio::task::JoinHandle<()> {
+    laravel::task::spawn(async move {
+        while rx.changed().await.is_ok() {
+            // Drain any bursts by taking the latest observed value before bumping once.
+            let _ = *rx.borrow_and_update();
+            cache.bump_distributed_epoch().await;
+        }
+    })
+}
+
 /// Spawns a background Tokio task subscribing to [`ContentStore::subscribe`] and invalidating
 /// `cache` in real time on every [`StoreEvent`].
 ///
@@ -773,15 +792,39 @@ pub fn spawn_store_invalidation_listener(
     cache: Arc<StaticHtmlCache>,
     store: &ContentStore,
 ) -> tokio::task::JoinHandle<()> {
-    // Register a leak-free synchronous hook that schedules a coalesced distributed epoch bump
-    // inside the mutating caller's active `Context` (`on_finish_for`) without holding a strong
-    // `Context` handle across the long-lived broadcast task (avoids `Context -> ContentStore` cycle).
+    spawn_store_invalidation_listener_with_epoch_tx(cache, store, None)
+}
+
+/// Same as [`spawn_store_invalidation_listener`], optionally forwarding distributed epoch bumps
+/// to a coalescing `watch::Sender<u64>` owned by [`spawn_distributed_epoch_worker`] (active during
+/// `stoke serve` so Streamable HTTP `/mcp` and `ContentWatcher` mutations also invalidate sibling
+/// replicas).
+///
+/// When `epoch_tx` is `None` (standalone CLI/tests), coalesces shared-cache bumps via one-shot
+/// `laravel::task::background` tasks (which allocate their own owned finish queue and never panic
+/// on `Unowned`/`Closed` contexts or create a `Context -> ContentStore` cycle).
+pub fn spawn_store_invalidation_listener_with_epoch_tx(
+    cache: Arc<StaticHtmlCache>,
+    store: &ContentStore,
+    epoch_tx: Option<watch::Sender<u64>>,
+) -> tokio::task::JoinHandle<()> {
     let hook_cache = Arc::clone(&cache);
+    let bg_bump_pending = Arc::new(AtomicBool::new(false));
     store.register_event_hook(Arc::new(move |_event, _graph| {
-        if is_shared_cache_store() {
-            let cache_for_finish = Arc::clone(&hook_cache);
-            laravel::context::on_finish_for("stoke:html_cache:bump_epoch", move || async move {
-                cache_for_finish.bump_distributed_epoch().await;
+        if let Some(ref tx) = epoch_tx {
+            tx.send_modify(|seq| *seq = seq.wrapping_add(1));
+        } else if is_shared_cache_store()
+            && bg_bump_pending
+                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+        {
+            let cache_for_bg = Arc::clone(&hook_cache);
+            let pending_flag = Arc::clone(&bg_bump_pending);
+            let _ = laravel::task::background(async move {
+                // Reset the coalescing flag BEFORE performing the async put so any mutation that
+                // lands while `bump_distributed_epoch` is in flight schedules a follow-up bump.
+                pending_flag.store(false, Ordering::Release);
+                cache_for_bg.bump_distributed_epoch().await;
                 Ok(())
             });
         }

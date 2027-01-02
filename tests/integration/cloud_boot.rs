@@ -656,4 +656,69 @@ storage:
         extract_clean_csp_origin("https://media.fieldnotes.laravel.cloud/assets"),
         Some("https://media.fieldnotes.laravel.cloud".to_owned())
     );
+
+    // 6. Distinct disk handles sharing a bucket via differently formatted endpoints (trailing slash,
+    //    uppercase host, explicit :443, or AWS default None vs s3.<region>.amazonaws.com) MUST fail closed!
+    let stoke_same_bucket_diff_handles: StokeConfig = serde_saphyr::from_str(
+        r#"
+storage:
+  default_disk: media_s3
+  private_uploads_disk: forms_s3
+  disks:
+    media_s3:
+      driver: s3
+      bucket: acme-shared-norm
+      region: auto
+      endpoint: "https://ACCT.R2.CLOUDFLARESTORAGE.COM:443/"
+      visibility: public
+    forms_s3:
+      driver: s3
+      bucket: acme-shared-norm
+      region: auto
+      endpoint: "https://acct.r2.cloudflarestorage.com"
+      visibility: private
+"#,
+    )
+    .expect("parse dual handle config");
+    let env_norm = Env::from_iter([
+        ("AWS_ACCESS_KEY_ID", "k"),
+        ("AWS_SECRET_ACCESS_KEY", "s"),
+    ]);
+    let mut cfg_norm = Config::from_env(&env_norm);
+    sync_stoke_disks_to_laravel_filesystems(&mut cfg_norm, &env_norm, &stoke_same_bucket_diff_handles);
+    let norm_err = ResolvedStorageTopology::resolve(
+        &cfg_norm,
+        &env_norm,
+        &stoke_same_bucket_diff_handles,
+    )
+    .expect_err("distinct disk handles targeting same bucket with different endpoint casing/slash/:443 must fail closed");
+    assert!(norm_err.contains("cannot share a public media bucket"), "{norm_err}");
+
+    // 7. Local private uploads root inside `public/` or overlapping public local media MUST fail closed!
+    let stoke_local_public_leak: StokeConfig = serde_saphyr::from_str(
+        r#"
+storage:
+  default_disk: public
+  private_uploads_disk: bad_private
+  disks:
+    public:
+      driver: local
+      root: storage/app/public/assets
+      visibility: public
+    bad_private:
+      driver: local
+      root: public/uploads
+      visibility: private
+"#,
+    )
+    .expect("parse local leak config");
+    let env_empty = Env::from_iter(std::iter::empty::<(&str, &str)>());
+    let cfg_empty = Config::from_env(&env_empty);
+    let local_err = ResolvedStorageTopology::resolve(
+        &cfg_empty,
+        &env_empty,
+        &stoke_local_public_leak,
+    )
+    .expect_err("private uploads inside public/ must fail closed");
+    assert!(local_err.contains("public/"), "{local_err}");
 }

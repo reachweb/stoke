@@ -1589,6 +1589,32 @@ async fn stoke_init_deploy_laravel_cloud_scaffolds_installer_guide_and_passes_st
     );
     let merged_ignore = fs::read_to_string(existing_ws.path().join(".gitignore")).unwrap();
     assert!(merged_ignore.contains("/bin/stoke"));
+
+    // 4. In-workspace symlinks (e.g. `.gitignore -> .env`) MUST be rejected fail-closed by
+    //    `stoke init --deploy laravel-cloud` so `.env` can never be overwritten or chmod'd.
+    #[cfg(unix)]
+    {
+        let symlink_ws = TempDir::new().expect("symlink trap workspace");
+        fs::write(symlink_ws.path().join(".env"), "APP_KEY=secret-must-survive\n").unwrap();
+        std::os::unix::fs::symlink(
+            symlink_ws.path().join(".env"),
+            symlink_ws.path().join(".gitignore"),
+        )
+        .expect("create .gitignore -> .env symlink");
+        let res = stoke_core::scaffold::init_workspace_with_deploy(
+            symlink_ws.path(),
+            &stoke_core::scaffold::ScaffoldOptions::default(),
+            stoke_core::scaffold::ScaffoldDeployTarget::LaravelCloud,
+        );
+        assert!(
+            res.is_err(),
+            "init_workspace_with_deploy must reject in-workspace symlink .gitignore -> .env"
+        );
+        assert_eq!(
+            fs::read_to_string(symlink_ws.path().join(".env")).unwrap(),
+            "APP_KEY=secret-must-survive\n"
+        );
+    }
 }
 
 #[cfg(unix)]

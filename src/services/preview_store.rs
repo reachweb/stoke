@@ -533,9 +533,15 @@ impl PreviewStore {
                 }
                 return None;
             }
-            Err(_) => {
-                // Transient shared cache error: degrade gracefully to local RAM copy if present.
-                local
+            Err(err) => {
+                // Fail closed on shared-cache read errors so a sibling replica's revocation can
+                // never be bypassed by stale local RAM.
+                tracing::warn!(
+                    target: "stoke::cp::preview",
+                    error = %err,
+                    "failed reading preview snapshot from shared cache; failing closed"
+                );
+                return None;
             }
         };
 

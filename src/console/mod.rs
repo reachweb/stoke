@@ -265,10 +265,16 @@ pub(crate) fn normalized_lock_id(path: &std::path::Path) -> String {
 
 /// Loads a standalone [`crate::state::AppState`] for an explicit CLI `--path <DIR>` workspace
 /// override, validating directory existence and reading `<DIR>/.env` + `<DIR>/config/stoke.yaml`
-/// with process env overrides and workspace signing key resolution (matching `mcp.rs` & `reindex.rs`).
+/// with process env overrides, workspace signing key, and storage topology resolution.
 pub(crate) fn load_cli_workspace_state(
     dir: &std::path::Path,
 ) -> Result<crate::state::AppState, String> {
+    load_cli_workspace_state_parts(dir).map(|(state, _)| state)
+}
+
+fn load_cli_workspace_state_parts(
+    dir: &std::path::Path,
+) -> Result<(crate::state::AppState, laravel::config::filesystems::Filesystems), String> {
     if !dir.is_dir() {
         return Err(format!(
             "workspace directory '{}' does not exist or is not a directory",
@@ -284,11 +290,22 @@ pub(crate) fn load_cli_workspace_state(
     .map_err(|err| format!("invalid Stoke config: {err}"))?;
     let signing_key = workspace_db::resolve_workspace_signing_key(&dotenv);
     let asset_url = workspace_db::resolve_workspace_asset_url(&dotenv);
+    let (topology, filesystems, _) =
+        crate::compat::cloud::resolve_workspace_storage_config(&dotenv, &config).map_err(
+            |err| {
+                format!(
+                    "failed to resolve storage topology at '{}': {err}",
+                    dir.display()
+                )
+            },
+        )?;
     let state = crate::state::AppState::try_from_config_with_options(
         dir,
         config,
         signing_key,
-        crate::state::AppStateOptions::default().with_asset_url(asset_url),
+        crate::state::AppStateOptions::default()
+            .with_asset_url(asset_url)
+            .with_storage_topology(topology),
     )?;
     let dotenv_for_reload = std::sync::Arc::new(dotenv);
     state
@@ -298,6 +315,39 @@ pub(crate) fn load_cli_workspace_state(
                 .ok()
                 .or_else(|| dotenv_for_reload.get(key).cloned())
         }));
+    Ok((state, filesystems))
+}
+
+/// Async workspace loader for CLI commands supporting `--path <DIR>` (`forms`, `mcp`, `git`, AI).
+///
+/// When remote object storage is configured:
+/// - If `dir` matches the currently booted workspace, attaches host `Context::current()` as a
+///   fallback context (preserving booted config and `storage::fake(...)` test scopes).
+/// - If `dir` targets a different external workspace (`--path <OTHER_DIR>`), builds and **pins**
+///   an isolated [`laravel::context::Context`] seeded strictly with `<DIR>`'s `filesystems` so
+///   remote operations never target host CWD's S3/R2 buckets.
+pub(crate) async fn load_cli_workspace_state_async(
+    dir: &std::path::Path,
+) -> Result<crate::state::AppState, String> {
+    let (state, filesystems) = load_cli_workspace_state_parts(dir)?;
+    if state.uses_any_remote_storage() {
+        if let Some(ctx) = laravel::context::Context::current()
+            && workspace_db::is_same_workspace(dir).await
+        {
+            state.attach_storage_context(ctx);
+        } else {
+            let isolated =
+                crate::compat::cloud::build_isolated_storage_context(dir, filesystems)
+                    .await
+                    .ok_or_else(|| {
+                        format!(
+                            "failed to initialize isolated remote storage context for '{}'",
+                            dir.display()
+                        )
+                    })?;
+            state.pin_storage_context(isolated);
+        }
+    }
     Ok(state)
 }
 

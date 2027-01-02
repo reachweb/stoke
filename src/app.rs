@@ -35,7 +35,9 @@ use crate::http::errors::{
     log_reported_server_error,
 };
 use crate::http::handlers::cp::shared::ReverbPublicUrl;
-use crate::http::middleware::html_cache::spawn_store_invalidation_listener;
+use crate::http::middleware::html_cache::{
+    spawn_distributed_epoch_worker, spawn_store_invalidation_listener_with_epoch_tx,
+};
 use crate::http::middleware::mcp_auth::McpAuthState;
 use crate::http::middleware::reverb_hardening::{
     ReverbHardeningEnv, ReverbHardeningMiddleware, parse_trusted_forwarded_headers_env,
@@ -513,12 +515,21 @@ impl ServiceProvider for StokeCoreProvider {
                 state.attach_storage_context(ctx);
             }
 
-            let _html_cache_task = spawn_store_invalidation_listener(
+            let is_serve = crate::console::is_serve_invocation(std::env::args_os());
+            let html_cache_epoch_tx = if is_serve {
+                let (tx, rx) = tokio::sync::watch::channel(0u64);
+                let _epoch_worker =
+                    spawn_distributed_epoch_worker(Arc::clone(&state.html_cache), rx);
+                Some(tx)
+            } else {
+                None
+            };
+            let _html_cache_task = spawn_store_invalidation_listener_with_epoch_tx(
                 Arc::clone(&state.html_cache),
                 &state.content_store,
+                html_cache_epoch_tx,
             );
 
-            let is_serve = crate::console::is_serve_invocation(std::env::args_os());
             if is_serve {
                 if let Err(err) = state.search_index().await {
                     tracing::warn!(error = %err, "failed to pre-warm Control Panel FTS5 search index at boot");

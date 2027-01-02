@@ -34,7 +34,7 @@ use stoke_core::config::{
 };
 use stoke_core::search::{SearchError, SearchIndex, SemanticSearchIndex};
 use stoke_core::store::StoreError;
-use stoke_git::{EffectiveGitTransport, GitSummary, resolve_effective_transport};
+use stoke_git::{EffectiveGitTransport, GitSummary};
 use stoke_templates::{FilesystemAssetChecker, ProjectValidator};
 
 use crate::ai::ensure_daily_budget_available;
@@ -601,7 +601,9 @@ pub async fn index(
     });
 
     let secret_presence = automation.resolve_secrets(&state.root_dir).presence();
-    let resolved_transport = resolve_effective_transport(state.root(), &config.git);
+    let resolved_transport =
+        crate::services::git_automation::resolve_effective_transport_for_state(&state, &config.git)
+            .await;
     let git = project_push_config(&config.git, resolved_transport, secret_presence);
     let git_settings_url = format!("{cp_prefix}/settings/git");
 
@@ -1828,7 +1830,9 @@ pub async fn git_index(
     let cp_prefix = config.brand.cp_prefix.trim_end_matches('/');
 
     let secret_presence = automation.resolve_secrets(&state.root_dir).presence();
-    let resolved_transport = resolve_effective_transport(state.root(), &config.git);
+    let resolved_transport =
+        crate::services::git_automation::resolve_effective_transport_for_state(&state, &config.git)
+            .await;
     let git_settings = project_push_config(&config.git, resolved_transport, secret_presence);
     let raw_summary = if resolved_transport == EffectiveGitTransport::GithubApi {
         GitSummary {
@@ -2149,7 +2153,12 @@ pub async fn git_update(
         .await;
 
     let secret_presence = automation.resolve_secrets(&state.root_dir).presence();
-    let resolved_transport = resolve_effective_transport(state.root(), &effective.git);
+    let resolved_transport =
+        crate::services::git_automation::resolve_effective_transport_for_state(
+            &state,
+            &effective.git,
+        )
+        .await;
     let git_settings = project_push_config(&effective.git, resolved_transport, secret_presence);
 
     let cp_prefix = original_cp_prefix.trim_end_matches('/');

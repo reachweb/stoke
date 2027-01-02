@@ -273,3 +273,37 @@ async fn shutdown_escalates_sigkill_to_process_group_including_sigterm_ignoring_
         "grandchild PID {grandchild_pid} must be terminated when process group is killed"
     );
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn fatal_exit_receiver_notifies_on_circuit_broken_and_slow_crashes_escalate_backoff() {
+    let mut supervisor = ChildSupervisor::new(Duration::from_secs(1));
+    let mut fatal_rx = supervisor.fatal_exit_receiver();
+    supervisor.spawn(SupervisedChildSpec {
+        label: "fatal-worker",
+        program: PathBuf::from("/bin/sh"),
+        args: vec!["-c".to_owned(), "exit 7".to_owned()],
+        cwd: None,
+        env: Vec::new(),
+        log_mode: ChildLogMode::Prefixed("fatal-worker"),
+        restart: RestartPolicy {
+            enabled: true,
+            initial_backoff: Duration::from_millis(10),
+            max_backoff: Duration::from_millis(40),
+            rapid_crash_window: Duration::from_secs(3),
+            max_rapid_crashes: 2,
+        },
+    });
+
+    let fatal = tokio::time::timeout(
+        Duration::from_secs(3),
+        app::console::supervisor::wait_for_fatal_exit(&mut fatal_rx),
+    )
+    .await
+    .expect("fatal_exit_receiver must notify when circuit breaker trips");
+    assert_eq!(
+        fatal,
+        ("fatal-worker", SupervisorStopReason::CircuitBroken { rapid_crashes: 2 })
+    );
+    let _ = supervisor.shutdown().await;
+}

@@ -341,7 +341,7 @@ pub fn init_workspace_with_deploy(
     let mut report = ScaffoldReport::default();
 
     for file in build_starter_files_with_deploy(&options.name, options.preset, options.frontend, deploy) {
-        let safe = SafePath::resolve(root, &file.rel_path)?;
+        let safe = resolve_non_symlink_scaffold_path(root, &file.rel_path)?;
         let path = safe.as_path();
 
         let mut wrote = false;
@@ -486,7 +486,7 @@ pub fn init_workspace_with_deploy(
     // Create a local `.env` with a fresh CSPRNG `APP_KEY` and SQLite defaults so
     // `stoke migrate --force` and `stoke serve` work immediately after `stoke init`.
     // Never overwrite an existing `.env` (even when `--force` is passed) to protect secrets.
-    let env_safe = SafePath::resolve(root, ".env")?;
+    let env_safe = resolve_non_symlink_scaffold_path(root, ".env")?;
     if env_safe.as_path().exists() {
         report.skipped.push(".env".to_owned());
     } else {

@@ -426,7 +426,8 @@ This adds `scripts/install-stoke.sh` (which downloads and SHA-256-verifies the p
 
 **Laravel Cloud Application Commands:**
 
-- **Build command:** `npm ci && npm run build:cloud` *(fetches + verifies `./bin/stoke` in seconds and compiles Vite/Tailwind site assets without Rust/`nasm`/`cmake`)*
+- **Prerequisite (Vite frontend sites):** Run `npm install` locally and commit `package-lock.json` before your first deploy so `npm ci` has a lockfile (or use `npm install && npm run build:cloud` if you do not commit a lockfile). Sites scaffolded with `--frontend none` have zero npm dependencies and only need `npm run build:cloud`.
+- **Build command:** `npm ci && npm run build:cloud` *(or `npm run build:cloud` for `--frontend none`; fetches + verifies `./bin/stoke` in seconds and compiles Vite/Tailwind site assets without Rust/`nasm`/`cmake`)*
 - **Deploy command:** `./bin/stoke migrate --force`
 - **Start command:** `./bin/stoke serve --worker` *(supervises HTTP + `queue:work` + `schedule:work` inside one container with coordinated `SIGTERM` draining)*
 - **Health check path:** `/up` (`200 OK`, zero session or DB overhead)

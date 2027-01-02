@@ -308,7 +308,16 @@ impl PreviewOverlayStore {
                 let _ = self.remove(token_id);
                 None
             }
-            Err(_) => self.get(token_id, now),
+            Err(err) => {
+                // Fail closed when shared cache is unavailable so a sibling replica's revocation
+                // can never be bypassed by stale local RAM.
+                tracing::warn!(
+                    target: "stoke::cp::preview",
+                    error = %err,
+                    "failed reading preview overlay from shared cache; failing closed"
+                );
+                None
+            }
         }
     }
 
@@ -349,7 +358,16 @@ impl PreviewOverlayStore {
                 let _ = self.remove_owned(token_id, user_id, session_id, now);
                 None
             }
-            Err(_) => self.authorize_owner(token_id, user_id, session_id, now),
+            Err(err) => {
+                // Fail closed when shared cache is unavailable so revoked sessions can never be
+                // authorized or resurrected via stale local RAM.
+                tracing::warn!(
+                    target: "stoke::cp::preview",
+                    error = %err,
+                    "failed authorizing preview overlay from shared cache; failing closed"
+                );
+                None
+            }
         }
     }
 
@@ -402,11 +420,26 @@ impl PreviewOverlayStore {
             laravel::cache::forget(&key).await?;
             return Ok(true);
         }
-        if self
-            .authorize_owner_shared(token_id, user_id, session_id, now)
-            .await
-            .is_some()
-        {
+        let owned_remotely = laravel::cache::get::<CachedPreviewOverlay>(&key)
+            .await?
+            .map(CachedPreviewOverlay::into_overlay)
+            .is_some_and(|remote| {
+                if remote.expires_at <= now || remote.owner_user_id != Some(user_id) {
+                    return false;
+                }
+                if let Some(expected_hash) = remote.owner_session_hash {
+                    let Some(actual_sid) = session_id.map(str::trim).filter(|s| !s.is_empty())
+                    else {
+                        return false;
+                    };
+                    let actual_hash = hash_preview_session_id(actual_sid);
+                    if !bool::from(actual_hash.ct_eq(&expected_hash)) {
+                        return false;
+                    }
+                }
+                true
+            });
+        if owned_remotely {
             let _ = self.remove(token_id);
             laravel::cache::forget(&key).await?;
             return Ok(true);
@@ -1800,6 +1833,9 @@ pub struct AppState {
     /// Optional fallback `laravel::context::Context` cell shared with [`LaravelStorageDisk`] so
     /// S3-backed media operations succeed inside spawned tasks (e.g. `rmcp::LocalSessionManager`).
     storage_fallback_context: Arc<OnceLock<laravel::context::Context>>,
+    /// Optional pinned `laravel::context::Context` cell for isolated CLI `--path <DIR>` commands
+    /// targeting a different workspace's remote buckets (overrides ambient `Context::current()`).
+    storage_pinned_context: Arc<OnceLock<laravel::context::Context>>,
     /// Lazily initialized, auto-synced SQLite FTS5 search index backing `/cp/api/search`.
     search_index: Arc<OnceCell<Arc<SqliteFts5Search>>>,
     /// Validated trusted proxy / forwarded-header settings resolved from `.env` + environment.
@@ -2004,6 +2040,7 @@ impl AppState {
 
         let cache_dir = root_dir.join(&config.storage.image_cache_dir);
         let storage_fallback_context = Arc::new(OnceLock::new());
+        let storage_pinned_context = Arc::new(OnceLock::new());
         let storage_topology = Arc::new(
             options
                 .storage_topology
@@ -2026,11 +2063,12 @@ impl AppState {
             MediaStorageTarget::Remote { disk_name, .. } => {
                 // Non-local disks (`LaravelCloudDisk` or `S3Disk`) resolve lazily through
                 // Laravel's configured storage manager (`LaravelStorageDisk` ->
-                // `StokeDiskMediaAdapter`), with a fallback `Context` cell populated at boot
-                // for spawned MCP / background tasks.
-                Arc::new(LaravelStorageDisk::with_fallback_context(
+                // `StokeDiskMediaAdapter`), with fallback/pinned `Context` cells for spawned
+                // tasks and external CLI `--path` workspaces.
+                Arc::new(LaravelStorageDisk::with_contexts(
                     disk_name.clone(),
                     Arc::clone(&storage_fallback_context),
+                    Arc::clone(&storage_pinned_context),
                 ))
             }
         };
@@ -2097,6 +2135,7 @@ impl AppState {
             &root_dir,
             &storage_topology,
             Arc::clone(&storage_fallback_context),
+            Arc::clone(&storage_pinned_context),
         ));
         let git_webhook_secret = Arc::new(options.git_webhook_secret);
         let webhook_sync_lock = Arc::new(tokio::sync::Mutex::new(()));
@@ -2126,6 +2165,7 @@ impl AppState {
             assets_count_epoch,
             asset_etag_cache,
             storage_fallback_context,
+            storage_pinned_context,
             search_index,
             trusted_proxies,
             storage_topology,
@@ -2174,6 +2214,15 @@ impl AppState {
     pub fn attach_storage_context(&self, ctx: laravel::context::Context) {
         if self.uses_any_remote_storage() {
             let _ = self.storage_fallback_context.set(ctx);
+        }
+    }
+
+    /// Pins an isolated [`laravel::context::Context`] for external CLI `--path <DIR>` commands so
+    /// remote storage operations ALWAYS resolve disks against the target workspace's `filesystems`
+    /// rather than host CWD's active `Context::current()`.
+    pub fn pin_storage_context(&self, ctx: laravel::context::Context) {
+        if self.uses_any_remote_storage() {
+            let _ = self.storage_pinned_context.set(ctx);
         }
     }
 
@@ -2549,7 +2598,9 @@ impl AppState {
             return;
         }
 
-        let resolved_transport = stoke_git::resolve_effective_transport(self.root(), &git_cfg);
+        let resolved_transport =
+            crate::services::git_automation::resolve_effective_transport_for_state(self, &git_cfg)
+                .await;
         let use_automation = git_cfg.queue.enabled
             || git_cfg.auto_push
             || resolved_transport == stoke_git::EffectiveGitTransport::GithubApi;

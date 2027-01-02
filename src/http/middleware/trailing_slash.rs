@@ -66,16 +66,18 @@ impl TrailingSlashLayerState {
                     }
                 }
             }
-            for site in &app_state.config.sites {
-                if let Ok(parsed) = url::Url::parse(&site.url)
-                    && let Some(host) = parsed.host_str()
-                {
-                    let lower = host
-                        .trim_start_matches('[')
-                        .trim_end_matches(']')
-                        .to_ascii_lowercase();
-                    if !lower.is_empty() && !hosts.contains(&lower) {
-                        hosts.push(lower);
+            if !is_laravel_cloud {
+                for site in &app_state.config.sites {
+                    if let Ok(parsed) = url::Url::parse(&site.url)
+                        && let Some(host) = parsed.host_str()
+                    {
+                        let lower = host
+                            .trim_start_matches('[')
+                            .trim_end_matches(']')
+                            .to_ascii_lowercase();
+                        if !lower.is_empty() && !hosts.contains(&lower) {
+                            hosts.push(lower);
+                        }
                     }
                 }
             }
@@ -142,34 +144,69 @@ impl TrailingSlashLayerState {
         request: Option<&AxumRequest>,
         host_with_optional_port: &str,
     ) -> bool {
+        let has_any_forwarded_host = request.is_some_and(|req| {
+            req.headers()
+                .get_all(&HEADER_X_FORWARDED_HOST)
+                .iter()
+                .any(|val| !val.as_bytes().iter().all(u8::is_ascii_whitespace))
+        });
+
         // Mirror `laravel-rust`'s `TrustHosts::is_off`: on Laravel Cloud, platform ingress only
-        // routes the environment's own domains, so bypass host allowlist ONLY when the visitor
-        // has NOT supplied a non-empty `X-Forwarded-Host` header.
-        if self.is_laravel_cloud
-            && request.is_some_and(|req| {
-                req.headers()
-                    .get(&HEADER_X_FORWARDED_HOST)
-                    .is_none_or(|val| val.is_empty())
-            })
-        {
+        // routes the environment's own domains, so bypass host allowlist ONLY when EVERY
+        // `X-Forwarded-Host` header line is absent or blank (preventing duplicate-header bypass).
+        if self.is_laravel_cloud && !has_any_forwarded_host {
             return true;
         }
         let Some(ref allowed) = self.trusted_hosts else {
             return true;
         };
-        let Some((host, _port)) = parse_authority(host_with_optional_port) else {
-            return false;
-        };
-        if host.is_empty() {
-            return false;
-        }
-        allowed.iter().any(|pattern| {
-            if let Some(suffix) = pattern.strip_prefix("*.") {
-                host.ends_with(&format!(".{suffix}")) && host.len() > suffix.len() + 1
-            } else {
-                host == *pattern
+
+        let host_matches_allowed = |candidate: &str| -> bool {
+            let Some((host, _port)) = parse_authority(candidate) else {
+                return false;
+            };
+            if host.is_empty() {
+                return false;
             }
-        })
+            allowed.iter().any(|pattern| {
+                if let Some(suffix) = pattern.strip_prefix("*.") {
+                    host.ends_with(&format!(".{suffix}")) && host.len() > suffix.len() + 1
+                } else {
+                    host == *pattern
+                }
+            })
+        };
+
+        // When a trusted proxy forwards `X-Forwarded-Host`, also verify the leftmost non-empty
+        // token (matching `laravel-rust`'s `TrustHosts` / `request::lazy_origin` parsing) and
+        // reject non-UTF-8 / disagreeing forwarded headers so we never emit a `301` for a request
+        // that `TrustHosts` would reject with `400 Bad Request`.
+        if let Some(req) = request
+            && has_any_forwarded_host
+            && self.peer_is_trusted_proxy(req)
+        {
+            let mut first_non_empty: Option<&str> = None;
+            for raw_hdr in req.headers().get_all(&HEADER_X_FORWARDED_HOST) {
+                let Ok(hdr_str) = raw_hdr.to_str() else {
+                    return false;
+                };
+                for token in hdr_str.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                    if token.chars().any(|c| c.is_control() || c.is_whitespace()) {
+                        return false;
+                    }
+                    if first_non_empty.is_none() {
+                        first_non_empty = Some(token);
+                    }
+                }
+            }
+            if let Some(leftmost) = first_non_empty
+                && !host_matches_allowed(leftmost)
+            {
+                return false;
+            }
+        }
+
+        host_matches_allowed(host_with_optional_port)
     }
 }
 
@@ -544,5 +581,36 @@ mod tests {
         assert!(strict_layer.host_is_trusted("fieldnotes.dev:443"));
         assert!(!strict_layer.host_is_trusted("[fieldnotes.dev]evil.com"));
         assert!(!strict_layer.host_is_trusted("fieldnotes.dev:"));
+
+        // 5. On Laravel Cloud, duplicate empty + attacker `X-Forwarded-Host` MUST NOT bypass
+        //    host allowlist, and leftmost untrusted token MUST fail closed to match `TrustHosts`.
+        let mut cloud_layer = strict_layer.clone();
+        cloud_layer.is_laravel_cloud = true;
+        cloud_layer.trusted_proxies = vec![TrustedProxyEntry::All];
+        cloud_layer.trust_forwarded_host = true;
+
+        let mut dup_xfh_req = AxumRequest::builder()
+            .uri("/about/")
+            .header(HOST, "fieldnotes.dev")
+            .header(&HEADER_X_FORWARDED_HOST, "")
+            .header(&HEADER_X_FORWARDED_HOST, "attacker.example")
+            .body(laravel::axum::body::Body::empty())
+            .unwrap();
+        dup_xfh_req
+            .extensions_mut()
+            .insert(ConnectInfo(SocketAddr::new(mapped_v6, 51234)));
+        let dup_host = extract_effective_host(&dup_xfh_req, &cloud_layer);
+        assert_eq!(dup_host, "attacker.example");
+        assert!(
+            !cloud_layer.host_is_trusted_for_request(Some(&dup_xfh_req), &dup_host),
+            "empty first X-Forwarded-Host + attacker second X-Forwarded-Host must NOT bypass Laravel Cloud host check"
+        );
+
+        let leftmost_spoof_host = extract_effective_host(&req_mapped_v6, &cloud_layer);
+        assert_eq!(leftmost_spoof_host, "fieldnotes.dev");
+        assert!(
+            !cloud_layer.host_is_trusted_for_request(Some(&req_mapped_v6), &leftmost_spoof_host),
+            "leftmost untrusted X-Forwarded-Host token must fail closed to align with laravel-rust TrustHosts"
+        );
     }
 }

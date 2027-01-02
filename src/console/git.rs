@@ -9,10 +9,10 @@ use laravel::console::{Console, clap};
 use serde::{Deserialize, Serialize};
 use stoke_git::{
     EffectiveGitTransport, GitRemoteInfo, GitSecretPresence, GitSummary, PushOutcome,
-    resolve_effective_transport, sanitize_git_error_message,
+    sanitize_git_error_message,
 };
 
-use crate::console::load_cli_workspace_state;
+use crate::console::load_cli_workspace_state_async;
 use crate::console::workspace_db::is_same_workspace;
 use crate::models::GitSyncRun;
 use crate::services::git_automation::{
@@ -413,7 +413,9 @@ impl GitPushCommand {
         }
 
         // Isolated push against an external `--path <OTHER_DIR>` workspace.
-        if resolve_effective_transport(state.root(), &git_cfg) == EffectiveGitTransport::GithubApi {
+        if resolve_effective_transport_for_state(&state, &git_cfg).await
+            == EffectiveGitTransport::GithubApi
+        {
             return emit_cli_error(
                 console,
                 self.json,
@@ -553,7 +555,9 @@ async fn run_isolated_cli_sync(
     should_push: bool,
 ) -> laravel::Result<u8> {
     let git_cfg = state.content_store.config().git.clone();
-    if resolve_effective_transport(state.root(), &git_cfg) == EffectiveGitTransport::GithubApi {
+    if resolve_effective_transport_for_state(state, &git_cfg).await
+        == EffectiveGitTransport::GithubApi
+    {
         return emit_cli_error(
             console,
             as_json,
@@ -793,7 +797,7 @@ async fn resolve_workspace_state(path: Option<&std::path::Path>) -> Result<(AppS
         {
             return Ok(((*state).clone(), true));
         }
-        let state = load_cli_workspace_state(dir)?;
+        let state = load_cli_workspace_state_async(dir).await?;
         return Ok((state, false));
     }
     match laravel::resolve::<AppState>().await {
@@ -801,7 +805,7 @@ async fn resolve_workspace_state(path: Option<&std::path::Path>) -> Result<(AppS
         Err(_) => {
             let cwd = std::env::current_dir()
                 .map_err(|err| format!("failed to determine current directory: {err}"))?;
-            let state = load_cli_workspace_state(&cwd)?;
+            let state = load_cli_workspace_state_async(&cwd).await?;
             Ok((state, false))
         }
     }

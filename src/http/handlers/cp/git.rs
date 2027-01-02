@@ -36,7 +36,7 @@ use stoke_core::config::{GitAuthMethod, GitConfig, GitPushMode};
 use stoke_git::{
     ChangedFile, CommitRecord, DEFAULT_LOG_LIMIT, EffectiveGitTransport, FileDiff, GitAuthor,
     GitError, GitRemoteError, GitRemoteInfo, GitSecretPresence, GitSummary,
-    resolve_effective_transport, sanitize_git_error_message,
+    sanitize_git_error_message,
 };
 
 use crate::compat::inertia::{FieldError, live_on_private, render_cp, to_invalid_input};
@@ -52,7 +52,7 @@ use crate::models::{AuditLog, GitSyncRun, McpToken, User};
 use crate::services::git_automation::{
     GitAutomationService, GitSyncMode, GitWorkerHealth, PendingMutationSummary,
     check_git_worker_health, count_pending_mutations, list_pending_mutations,
-    resolve_effective_transport_for_state,
+    load_active_quarantined_conflict_info, resolve_effective_transport_for_state,
 };
 use crate::state::AppState;
 
@@ -486,42 +486,6 @@ async fn load_active_conflict(
     remote: Option<&GitRemoteInfo>,
     git_cfg: &GitConfig,
 ) -> Option<GitActiveConflictDto> {
-    // Filter `mode != 'commit_only'` directly in SQL so >10 local `commit_only` runs never hide
-    // an unresolved remote conflict or protected-branch rejection.
-    let latest_push = GitSyncRun::query()
-        .filter(GitSyncRun::mode.ne("commit_only"))
-        .order_by(GitSyncRun::id.desc())
-        .first()
-        .await
-        .ok()??;
-    if latest_push.status != "conflict" {
-        return None;
-    }
-
-    let error_code = latest_push
-        .error_code
-        .clone()
-        .unwrap_or_else(|| "non_fast_forward".to_owned());
-    let kind = match error_code.as_str() {
-        "protected_branch" => "protected_branch",
-        "rebase_conflict" => "rebase_conflict",
-        _ => "non_fast_forward",
-    }
-    .to_owned();
-    let message = latest_push.error_message.clone().unwrap_or_else(|| {
-        if kind == "protected_branch" {
-            format!(
-                "Branch '{}' is protected and rejected direct pushes.",
-                latest_push.branch
-            )
-        } else {
-            format!(
-                "Push to '{}' could not fast-forward because the remote branch has newer commits.",
-                latest_push.branch
-            )
-        }
-    });
-
     let can_open_pr = (remote.is_some_and(|r| r.github_repo.is_some())
         || git_cfg.repository.is_some())
         && matches!(
@@ -529,23 +493,108 @@ async fn load_active_conflict(
             GitAuthMethod::GithubApp | GitAuthMethod::Pat
         );
 
-    let now = Utc::now();
-    let occurred_dt = jiff_to_chrono(latest_push.completed_at.unwrap_or(latest_push.dispatched_at))
-        .unwrap_or_else(|_| Utc::now());
+    // Filter `mode != 'commit_only'` directly in SQL so >10 local `commit_only` runs never hide
+    // an unresolved remote conflict or protected-branch rejection.
+    let latest_push = GitSyncRun::query()
+        .filter(GitSyncRun::mode.ne("commit_only"))
+        .order_by(GitSyncRun::id.desc())
+        .first()
+        .await
+        .ok()
+        .flatten();
 
+    let quarantined = load_active_quarantined_conflict_info().await;
+
+    let active_run = if let Some(ref latest) = latest_push
+        && latest.status == "conflict"
+    {
+        Some(latest.clone())
+    } else if let Some((ref conflict_run_id, _)) = quarantined {
+        // Unrelated syncs, retries, or transient 5xx failures may have recorded a newer run while
+        // quarantined `conflict:<run_id>` rows remain in SQL; preserve the conflict banner so the
+        // editor always retains the "Push conflict branch & open PR" recovery path.
+        GitSyncRun::query()
+            .filter(GitSyncRun::run_id.eq(conflict_run_id.as_str()))
+            .first()
+            .await
+            .ok()
+            .flatten()
+    } else {
+        None
+    };
+
+    if let Some(conflict_run) = active_run {
+        let error_code = conflict_run
+            .error_code
+            .clone()
+            .unwrap_or_else(|| "non_fast_forward".to_owned());
+        let kind = match error_code.as_str() {
+            "protected_branch" => "protected_branch",
+            "rebase_conflict" => "rebase_conflict",
+            _ => "non_fast_forward",
+        }
+        .to_owned();
+        let message = conflict_run.error_message.clone().unwrap_or_else(|| {
+            if kind == "protected_branch" {
+                format!(
+                    "Branch '{}' is protected and rejected direct pushes.",
+                    conflict_run.branch
+                )
+            } else {
+                format!(
+                    "Push to '{}' could not fast-forward because the remote branch has newer commits.",
+                    conflict_run.branch
+                )
+            }
+        });
+        let mut conflicted_files = parse_conflicted_files(conflict_run.conflicted_files.as_deref());
+        if conflicted_files.is_empty()
+            && let Some((_, q_paths)) = quarantined
+        {
+            conflicted_files = q_paths;
+        }
+        let now = Utc::now();
+        let occurred_dt =
+            jiff_to_chrono(conflict_run.completed_at.unwrap_or(conflict_run.dispatched_at))
+                .unwrap_or_else(|_| Utc::now());
+
+        return Some(GitActiveConflictDto {
+            push_branch_url: format!("{cp_prefix}/git/conflict/push-branch"),
+            retry_url: format!("{cp_prefix}/git/sync/{}/retry", conflict_run.run_id),
+            run_id: conflict_run.run_id,
+            kind,
+            branch: conflict_run.branch,
+            remote: conflict_run.remote,
+            error_code,
+            message,
+            conflicted_files,
+            can_open_pr,
+            occurred_at: occurred_dt.to_rfc3339(),
+            occurred_relative: format_relative_time(occurred_dt, now),
+        });
+    }
+
+    let (conflict_run_id, q_paths) = quarantined?;
+    let now = Utc::now();
     Some(GitActiveConflictDto {
         push_branch_url: format!("{cp_prefix}/git/conflict/push-branch"),
-        retry_url: format!("{cp_prefix}/git/sync/{}/retry", latest_push.run_id),
-        run_id: latest_push.run_id,
-        kind,
-        branch: latest_push.branch,
-        remote: latest_push.remote,
-        error_code,
-        message,
-        conflicted_files: parse_conflicted_files(latest_push.conflicted_files.as_deref()),
+        retry_url: format!("{cp_prefix}/git/sync/{conflict_run_id}/retry"),
+        run_id: conflict_run_id,
+        kind: "rebase_conflict".to_owned(),
+        branch: git_cfg.branch.clone(),
+        remote: git_cfg
+            .repository
+            .clone()
+            .unwrap_or_else(|| git_cfg.remote.clone()),
+        error_code: "rebase_conflict".to_owned(),
+        message: format!(
+            "Quarantined content changes conflict with newer remote commits on '{}'. Push them to a recovery branch and open a Pull Request.",
+            git_cfg.branch
+        ),
+        conflicted_files: q_paths,
         can_open_pr,
-        occurred_at: occurred_dt.to_rfc3339(),
-        occurred_relative: format_relative_time(occurred_dt, now),
+        occurred_at: now.to_rfc3339(),
+        occurred_relative: format_relative_time(now, now),
     })
 }
 
@@ -1282,7 +1331,7 @@ pub async fn commit(
     let payload: CommitPayload = read_json_payload(&mut request).await?;
 
     let git_cfg = state.content_store.config().git.clone();
-    let resolved_transport = resolve_effective_transport(state.root(), &git_cfg);
+    let resolved_transport = resolve_effective_transport_for_state(&state, &git_cfg).await;
 
     // Fail closed BEFORE staging/committing if caller requested `push: true` (or is in `github_api`
     // mode, which pushes directly to GitHub) without `git.push`.
@@ -1791,7 +1840,8 @@ pub async fn fetch(
 
     match automation.fetch_remote(&state).await {
         Ok(fetch_result) => {
-            let resolved_transport = resolve_effective_transport(state.root(), &config.git);
+            let resolved_transport =
+                resolve_effective_transport_for_state(&state, &config.git).await;
             let raw_summary = state.git_service.summary(&config.git.branch).await;
             let summary = project_summary(&raw_summary, &config.git, resolved_transport);
 
@@ -1861,6 +1911,26 @@ pub async fn conflict_push_branch(
 ) -> laravel::Result<Response> {
     let config = state.content_store.config();
     let cp_prefix = config.brand.cp_prefix.trim_end_matches('/').to_owned();
+    let resolved_transport = resolve_effective_transport_for_state(&state, &config.git).await;
+
+    // In `github_api` mode, conflict branch recovery creates a brand-new remote commit from
+    // quarantined SQL mutations, so enforce `git.commit` alongside route-level `git.push`.
+    if resolved_transport == EffectiveGitTransport::GithubApi {
+        let roles = load_user_roles(&user).await;
+        if !roles_allow_any(&user, &roles, GIT_COMMIT_PERMISSIONS, None) {
+            return Ok(forbidden_response(
+                &user,
+                &request,
+                &cp_prefix,
+                "git.commit",
+                None,
+                "Git",
+                "commit flat-file changes",
+                Some("git"),
+            )
+            .await);
+        }
+    }
 
     if let Err(resp) = enforce_git_rate_limit(
         user.id,
@@ -2066,7 +2136,50 @@ pub async fn retry_sync(
     let orig_mode = GitSyncMode::from_str_lossy(&existing.mode);
     let roles = load_user_roles(&user).await;
     let can_commit = roles_allow_any(&user, &roles, GIT_COMMIT_PERMISSIONS, None);
-    let configured_push_mode = state.content_store.config().git.push_mode;
+    let git_cfg = state.content_store.config().git.clone();
+    let configured_push_mode = git_cfg.push_mode;
+    let resolved_transport = resolve_effective_transport_for_state(&state, &git_cfg).await;
+
+    // In stateless `github_api` mode, retrying a push commits pending SQL mutations directly to
+    // GitHub; fail closed unless the caller holds `git.commit` as well as `git.push`.
+    if resolved_transport == EffectiveGitTransport::GithubApi && !can_commit {
+        return Ok(forbidden_response(
+            &user,
+            &request,
+            &cp_prefix,
+            "git.commit",
+            None,
+            "Git",
+            "commit flat-file changes",
+            Some("git"),
+        )
+        .await);
+    }
+
+    // In `github_api` mode, quarantined `RebaseConflict` mutations are skipped by normal pushes;
+    // fail closed directing the operator to conflict-branch PR recovery instead of running a no-op
+    // `up_to_date` push that would mask the unresolved conflict.
+    if resolved_transport == EffectiveGitTransport::GithubApi
+        && existing.status == "conflict"
+        && existing.error_code.as_deref() == Some("rebase_conflict")
+        && load_active_quarantined_conflict_info().await.is_some()
+    {
+        let msg = "Conflicting GitHub API edits are quarantined; use 'Push to branch & open PR' to resolve the conflict without overwriting remote commits.";
+        if wants_json_api(&request) {
+            return Ok(json_no_store(
+                StatusCode::CONFLICT,
+                json!({
+                    "ok": false,
+                    "error": "rebase_conflict_requires_pr",
+                    "message": msg,
+                }),
+            ));
+        }
+        inertia.flash("error", msg);
+        return Ok(Redirect::to(format!("{cp_prefix}/git"))
+            .status(StatusCode::SEE_OTHER)
+            .into_response());
+    }
 
     let retry_mode = match orig_mode {
         GitSyncMode::CommitOnly if !can_commit => {

@@ -10,46 +10,20 @@ use chrono::Utc;
 use laravel::console::{Console, clap};
 use serde::Serialize;
 use serde_json::json;
-use stoke_core::config::StokeConfig;
 use stoke_core::models::validate_form_handle;
 
-use crate::compat::cloud::resolve_storage_topology_for_workspace;
-use crate::console::workspace_db::{
-    parse_dotenv_file, probe_workspace_sql_connection, resolve_workspace_asset_url,
-    resolve_workspace_signing_key,
-};
+use crate::console::load_cli_workspace_state_async;
+use crate::console::workspace_db::probe_workspace_sql_connection;
 use crate::services::form_submissions::{
     FormPruneSummary, FormSubmissionCounts, FormSubmissionService, SubmissionQueryParams,
 };
-use crate::state::{AppState, AppStateOptions};
+use crate::state::AppState;
 
 const FORMS_CLI_CONN_PREFIX: &str = "stoke_forms_cli";
 
 async fn resolve_state_for_path(path: Option<&Path>) -> Result<AppState, String> {
     if let Some(root) = path {
-        let dotenv = parse_dotenv_file(&root.join(".env"));
-        let config_path = root.join("config/stoke.yaml");
-        let config = StokeConfig::load_from_file_or_default_with_env(&config_path, |key| {
-            std::env::var(key).ok().or_else(|| dotenv.get(key).cloned())
-        })
-        .map_err(|err| format!("failed to load workspace config at '{}': {err}", root.display()))?;
-        let signing_key = resolve_workspace_signing_key(&dotenv);
-        let asset_url = resolve_workspace_asset_url(&dotenv);
-        let topology = resolve_storage_topology_for_workspace(&dotenv, &config)
-            .map_err(|err| format!("failed to resolve storage topology at '{}': {err}", root.display()))?;
-        let state = AppState::try_from_config_with_options(
-            root.to_path_buf(),
-            config,
-            signing_key,
-            AppStateOptions::default()
-                .with_asset_url(asset_url)
-                .with_storage_topology(topology),
-        )
-        .map_err(|err| format!("failed to load content store at '{}': {err}", root.display()))?;
-        if let Some(ctx) = laravel::context::Context::current() {
-            state.attach_storage_context(ctx);
-        }
-        return Ok(state);
+        return load_cli_workspace_state_async(root).await;
     }
 
     if let Ok(state) = laravel::resolve::<AppState>().await {
@@ -57,29 +31,7 @@ async fn resolve_state_for_path(path: Option<&Path>) -> Result<AppState, String>
     }
 
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-    let dotenv = parse_dotenv_file(&cwd.join(".env"));
-    let config_path = cwd.join("config/stoke.yaml");
-    let config = StokeConfig::load_from_file_or_default_with_env(&config_path, |key| {
-        std::env::var(key).ok().or_else(|| dotenv.get(key).cloned())
-    })
-    .map_err(|err| format!("failed to load workspace config at '{}': {err}", cwd.display()))?;
-    let signing_key = resolve_workspace_signing_key(&dotenv);
-    let asset_url = resolve_workspace_asset_url(&dotenv);
-    let topology = resolve_storage_topology_for_workspace(&dotenv, &config)
-        .map_err(|err| format!("failed to resolve storage topology at '{}': {err}", cwd.display()))?;
-    let state = AppState::try_from_config_with_options(
-        cwd,
-        config,
-        signing_key,
-        AppStateOptions::default()
-            .with_asset_url(asset_url)
-            .with_storage_topology(topology),
-    )
-    .map_err(|err| format!("failed to load content store: {err}"))?;
-    if let Some(ctx) = laravel::context::Context::current() {
-        state.attach_storage_context(ctx);
-    }
-    Ok(state)
+    load_cli_workspace_state_async(&cwd).await
 }
 
 async fn run_on_workspace_db<T, F, Fut>(

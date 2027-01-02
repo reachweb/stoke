@@ -648,6 +648,7 @@ impl FormUploadService {
         root_dir: &Path,
         topology: &ResolvedStorageTopology,
         fallback_context: Arc<OnceLock<Context>>,
+        pinned_context: Arc<OnceLock<Context>>,
     ) -> Self {
         let backend = match &topology.private_uploads {
             PrivateUploadsTarget::Local { root_rel } => {
@@ -666,9 +667,10 @@ impl FormUploadService {
                 disk_name,
                 key_prefix,
             } => FormUploadBackend::Disk {
-                disk: Arc::new(LaravelStorageDisk::with_fallback_context(
+                disk: Arc::new(LaravelStorageDisk::with_contexts(
                     disk_name.clone(),
                     fallback_context,
+                    pinned_context,
                 )),
                 key_prefix: key_prefix.clone(),
                 is_remote: true,

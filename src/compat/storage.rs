@@ -108,6 +108,7 @@ pub trait StokeDisk: Send + Sync {
 pub struct LaravelStorageDisk {
     disk_name: String,
     fallback_context: Arc<OnceLock<Context>>,
+    pinned_context: Arc<OnceLock<Context>>,
 }
 
 impl LaravelStorageDisk {
@@ -117,6 +118,7 @@ impl LaravelStorageDisk {
         Self {
             disk_name: disk_name.into(),
             fallback_context: Arc::new(OnceLock::new()),
+            pinned_context: Arc::new(OnceLock::new()),
         }
     }
 
@@ -130,12 +132,36 @@ impl LaravelStorageDisk {
         Self {
             disk_name: disk_name.into(),
             fallback_context,
+            pinned_context: Arc::new(OnceLock::new()),
+        }
+    }
+
+    /// Create an adapter sharing both fallback and pinned [`Context`] cells.
+    ///
+    /// When `pinned_context` is populated (e.g., an external CLI `--path <DIR>` workspace),
+    /// storage operations ALWAYS execute inside `pinned_context` instead of host CWD's active
+    /// `Context::current()`, preventing cross-workspace bucket targeting.
+    #[must_use]
+    pub fn with_contexts(
+        disk_name: impl Into<String>,
+        fallback_context: Arc<OnceLock<Context>>,
+        pinned_context: Arc<OnceLock<Context>>,
+    ) -> Self {
+        Self {
+            disk_name: disk_name.into(),
+            fallback_context,
+            pinned_context,
         }
     }
 
     /// Attaches a fallback [`Context`] for spawned tasks lacking task-local context propagation.
     pub fn attach_fallback_context(&self, ctx: Context) {
         let _ = self.fallback_context.set(ctx);
+    }
+
+    /// Pins an isolated [`Context`] that takes precedence over task-local `Context::current()`.
+    pub fn pin_context(&self, ctx: Context) {
+        let _ = self.pinned_context.set(ctx);
     }
 
     /// The configured `laravel::storage` disk name.
@@ -153,6 +179,15 @@ impl LaravelStorageDisk {
         F: FnOnce(Disk) -> Fut,
         Fut: Future<Output = laravel::Result<T>>,
     {
+        if let Some(pinned) = self.pinned_context.get().cloned() {
+            let disk_name = self.disk_name.clone();
+            return pinned
+                .scope(async move {
+                    let disk = storage::disk(&disk_name)?;
+                    op(disk).await
+                })
+                .await;
+        }
         if Context::current().is_some() {
             let disk = self.resolve_in_current_context()?;
             return op(disk).await;
@@ -274,6 +309,9 @@ impl StokeDisk for LaravelStorageDisk {
     }
 
     fn local_path(&self, path: &str) -> laravel::Result<Option<PathBuf>> {
+        if self.pinned_context.get().is_some() {
+            return Ok(None);
+        }
         if Context::current().is_some() {
             return self.resolve_in_current_context()?.path(path);
         }
