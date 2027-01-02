@@ -278,7 +278,7 @@ pub async fn sync_via_github_api(
     )
     .await
     {
-        Err(GitRemoteError::AuthFailed { .. }) if was_cached => {
+        Err(ref err) if was_cached && err.is_retryable_cached_token_auth_error() => {
             invalidate_cached_iat(opts).await;
             let (fresh_token, _) = resolve_https_api_token(opts).await?;
             sync_via_github_api_with_token(
@@ -432,22 +432,38 @@ async fn sync_via_github_api_with_token(
         }
 
         if tree_entries.is_empty() {
-            return Ok(PushOutcome::UpToDate {
-                remote: remote_label,
-                branch: target_branch.to_owned(),
-                head_hash: tip_sha,
-            });
+            return ensure_pull_request_or_up_to_date(
+                &client,
+                opts,
+                repo,
+                token,
+                push_mode,
+                branch_is_new,
+                base_branch,
+                target_branch,
+                &tip_sha,
+                message,
+            )
+            .await;
         }
 
         let new_tree_sha = client
             .create_tree(token, repo, &base_tree_sha, &tree_entries)
             .await?;
         if new_tree_sha == base_tree_sha {
-            return Ok(PushOutcome::UpToDate {
-                remote: remote_label,
-                branch: target_branch.to_owned(),
-                head_hash: tip_sha,
-            });
+            return ensure_pull_request_or_up_to_date(
+                &client,
+                opts,
+                repo,
+                token,
+                push_mode,
+                branch_is_new,
+                base_branch,
+                target_branch,
+                &tip_sha,
+                message,
+            )
+            .await;
         }
 
         let new_commit_sha = client
@@ -650,6 +666,78 @@ async fn sync_via_github_api_with_token(
 }
 
 #[allow(clippy::too_many_arguments)]
+async fn ensure_pull_request_or_up_to_date(
+    client: &crate::github::GitHubClient,
+    opts: &GitRemoteOptions,
+    repo: &GitHubRepoSlug,
+    token: &str,
+    push_mode: GitPushMode,
+    branch_is_new: bool,
+    base_branch: &str,
+    target_branch: &str,
+    tip_sha: &str,
+    message: &str,
+) -> Result<PushOutcome, GitRemoteError> {
+    let remote_label = repo.full_name();
+    if push_mode == GitPushMode::PullRequest && !branch_is_new && target_branch != base_branch {
+        let base_tip = client.get_ref(token, repo, base_branch).await?;
+        if base_tip.as_deref() != Some(tip_sha) {
+            let title = opts.pr_title.clone().unwrap_or_else(|| {
+                message
+                    .lines()
+                    .next()
+                    .unwrap_or("Stoke CMS content update")
+                    .to_owned()
+            });
+            let body = opts
+                .pr_body
+                .clone()
+                .unwrap_or_else(|| format!("Automated content sync from Stoke CMS.\n\n{message}"));
+            match client
+                .create_or_update_pull_request(
+                    token,
+                    &PullRequestRequest {
+                        repo: repo.clone(),
+                        head_branch: target_branch.to_owned(),
+                        base_branch: base_branch.to_owned(),
+                        title,
+                        body,
+                        draft: opts.git_config.pr_draft,
+                    },
+                )
+                .await
+            {
+                Ok(pr) => {
+                    return Ok(PushOutcome::PullRequestOpened {
+                        remote: remote_label,
+                        branch: target_branch.to_owned(),
+                        target_branch: base_branch.to_owned(),
+                        head_hash: tip_sha.to_owned(),
+                        commits_pushed: 0,
+                        pr_url: pr.html_url,
+                        pr_number: pr.number,
+                        created: pr.created,
+                        is_conflict_fallback: false,
+                        conflicted_files: Vec::new(),
+                    });
+                }
+                Err(GitRemoteError::GitHubApi {
+                    status: Some(422),
+                    ref message,
+                }) if message.to_ascii_lowercase().contains("no commits between") => {}
+                Err(err) => return Err(err),
+            }
+        }
+    }
+
+    Ok(PushOutcome::UpToDate {
+        remote: remote_label,
+        branch: target_branch.to_owned(),
+        head_hash: tip_sha.to_owned(),
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn open_api_conflict_pr(
     client: &crate::github::GitHubClient,
     opts: &GitRemoteOptions,
@@ -733,7 +821,7 @@ pub async fn test_remote_connection_api(
     let info_res = client.test_connection(&token, &repo).await;
     let (token, info) = match info_res {
         Ok(info) => (token, info),
-        Err(GitRemoteError::AuthFailed { .. }) if was_cached => {
+        Err(ref err) if was_cached && err.is_retryable_cached_token_auth_error() => {
             invalidate_cached_iat(opts).await;
             let (fresh, _) = resolve_https_api_token(opts).await?;
             let info = client.test_connection(&fresh, &repo).await?;
@@ -786,7 +874,7 @@ pub async fn list_commits_api(
     let client = opts.github_client()?;
     let (token, was_cached) = resolve_https_api_token(opts).await?;
     match client.list_commits(&token, &repo, branch, limit).await {
-        Err(GitRemoteError::AuthFailed { .. }) if was_cached => {
+        Err(ref err) if was_cached && err.is_retryable_cached_token_auth_error() => {
             invalidate_cached_iat(opts).await;
             let (fresh, _) = resolve_https_api_token(opts).await?;
             client.list_commits(&fresh, &repo, branch, limit).await
@@ -856,7 +944,7 @@ pub async fn resolve_remote_branch_tip(
     let client = opts.github_client()?;
     let (token, was_cached) = resolve_https_api_token(opts).await?;
     match client.get_ref(&token, &repo, branch).await {
-        Err(GitRemoteError::AuthFailed { .. }) if was_cached => {
+        Err(ref err) if was_cached && err.is_retryable_cached_token_auth_error() => {
             invalidate_cached_iat(opts).await;
             let (fresh, _) = resolve_https_api_token(opts).await?;
             client.get_ref(&fresh, &repo, branch).await
@@ -876,7 +964,7 @@ pub async fn compare_commits_api(
     let client = opts.github_client()?;
     let (token, was_cached) = resolve_https_api_token(opts).await?;
     match client.compare_commits(&token, &repo, base, head).await {
-        Err(GitRemoteError::AuthFailed { .. }) if was_cached => {
+        Err(ref err) if was_cached && err.is_retryable_cached_token_auth_error() => {
             invalidate_cached_iat(opts).await;
             let (fresh, _) = resolve_https_api_token(opts).await?;
             client.compare_commits(&fresh, &repo, base, head).await
@@ -894,7 +982,7 @@ async fn resolve_verified_regular_blobs_for_ref(
     git_ref: &str,
 ) -> Result<(BTreeSet<String>, bool), GitRemoteError> {
     let commit = match client.get_commit(token, repo, git_ref).await {
-        Err(GitRemoteError::AuthFailed { .. }) if *was_cached => {
+        Err(ref err) if *was_cached && err.is_retryable_cached_token_auth_error() => {
             invalidate_cached_iat(opts).await;
             let (fresh, _) = resolve_https_api_token(opts).await?;
             *token = fresh;
@@ -904,7 +992,7 @@ async fn resolve_verified_regular_blobs_for_ref(
         other => other?,
     };
     let tree = match client.get_tree_recursive(token, repo, &commit.tree_sha).await {
-        Err(GitRemoteError::AuthFailed { .. }) if *was_cached => {
+        Err(ref err) if *was_cached && err.is_retryable_cached_token_auth_error() => {
             invalidate_cached_iat(opts).await;
             let (fresh, _) = resolve_https_api_token(opts).await?;
             *token = fresh;
@@ -1011,7 +1099,10 @@ pub async fn filter_absent_remote_paths(
         let mut chunk_refreshed = false;
         for (_, clean, res) in indexed {
             let exists = match res {
-                Err(GitRemoteError::AuthFailed { .. }) if was_cached || chunk_refreshed => {
+                Err(ref err)
+                    if (was_cached || chunk_refreshed)
+                        && err.is_retryable_cached_token_auth_error() =>
+                {
                     if was_cached {
                         invalidate_cached_iat(opts).await;
                         let (fresh, _) = resolve_https_api_token(opts).await?;
@@ -1033,11 +1124,84 @@ pub async fn filter_absent_remote_paths(
     Ok(confirmed_absent)
 }
 
+/// Verified remote file mutations downloaded into memory from GitHub, ready to be applied
+/// atomically to disk under `ContentStore::lock_writes()` with pre-write/pre-delete self-echo
+/// suppression (`T12.13`).
+#[derive(Debug, Clone, Default)]
+pub struct PreparedRemoteSyncBatch {
+    pub ref_name: String,
+    /// `(normalized_rel_path, bytes)` verified as regular blobs against the pinned Git tree.
+    pub upserts: Vec<(String, Vec<u8>)>,
+    /// Normalized relative paths to remove from local disk BEFORE writing `upserts`.
+    pub deletes: Vec<String>,
+    pub skipped_files: Vec<String>,
+}
+
+impl PreparedRemoteSyncBatch {
+    /// Returns `true` when there are no files to write or delete.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.upserts.is_empty() && self.deletes.is_empty()
+    }
+
+    /// Removes any path in `excluded` from both `upserts` and `deletes` (recording them in
+    /// `skipped_files`) so unpushed local edits are never overwritten or wiped on disk.
+    pub fn exclude_paths(&mut self, excluded: &BTreeSet<String>) {
+        if excluded.is_empty() {
+            return;
+        }
+        let mut skipped = Vec::new();
+        self.upserts.retain(|(path, _)| {
+            if excluded.contains(path) {
+                skipped.push(path.clone());
+                false
+            } else {
+                true
+            }
+        });
+        self.deletes.retain(|path| {
+            if excluded.contains(path) {
+                skipped.push(path.clone());
+                false
+            } else {
+                true
+            }
+        });
+        self.skipped_files.extend(skipped);
+    }
+}
+
+/// Fetches ONLY allowlisted changed/deleted flat files from GitHub into memory (without mutating
+/// local disk yet), verifying every upsert against the pinned remote commit's Git tree so
+/// symlinks (`120000`), directories (`040000`), submodules (`160000`), and `exclude_paths` are
+/// cleanly skipped.
+pub async fn prepare_changed_allowlisted_files_from_github(
+    opts: &GitRemoteOptions,
+    allowed_media_prefix: Option<&str>,
+    added_or_modified: &[String],
+    removed: &[String],
+    git_ref: Option<&str>,
+    exclude_paths: &BTreeSet<String>,
+) -> Result<PreparedRemoteSyncBatch, GitRemoteError> {
+    prepare_changed_allowlisted_files_with_tree(
+        opts,
+        allowed_media_prefix,
+        added_or_modified,
+        removed,
+        git_ref,
+        None,
+        exclude_paths,
+        None,
+    )
+    .await
+}
+
 /// Pulls ONLY allowlisted changed/deleted flat files from GitHub into `root` using [`SafePath`]
 /// and atomic writes (`T12.13` inbound push webhook).
 ///
-/// Any non-allowlisted, traversal, Git symlink (`mode == "120000"`), directory, or submodule path
-/// is cleanly skipped without writing to disk.
+/// Downloads all remote blobs into memory before touching disk, executes deletes (plus empty
+/// parent directory pruning) BEFORE upserts so file↔directory replacements and case-only renames
+/// on case-insensitive filesystems succeed cleanly, and skips non-allowlisted / symlink paths.
 pub async fn fetch_changed_allowlisted_files_from_github(
     opts: &GitRemoteOptions,
     root: &Path,
@@ -1046,27 +1210,30 @@ pub async fn fetch_changed_allowlisted_files_from_github(
     removed: &[String],
     git_ref: Option<&str>,
 ) -> Result<RemoteFileSyncReport, GitRemoteError> {
-    fetch_changed_allowlisted_files_with_tree(
+    let empty_excluded = BTreeSet::new();
+    let batch = prepare_changed_allowlisted_files_from_github(
         opts,
-        root,
         allowed_media_prefix,
         added_or_modified,
         removed,
         git_ref,
-        None,
+        &empty_excluded,
     )
-    .await
+    .await?;
+    apply_prepared_remote_sync_batch(root, allowed_media_prefix, batch, |_, _| {}, |_| {}).await
 }
 
-async fn fetch_changed_allowlisted_files_with_tree(
+#[allow(clippy::too_many_arguments)]
+async fn prepare_changed_allowlisted_files_with_tree(
     opts: &GitRemoteOptions,
-    root: &Path,
     allowed_media_prefix: Option<&str>,
     added_or_modified: &[String],
     removed: &[String],
     git_ref: Option<&str>,
     preverified_tree: Option<(&BTreeSet<String>, bool)>,
-) -> Result<RemoteFileSyncReport, GitRemoteError> {
+    exclude_paths: &BTreeSet<String>,
+    existing_client: Option<&crate::github::GitHubClient>,
+) -> Result<PreparedRemoteSyncBatch, GitRemoteError> {
     let repo = require_api_repo_and_auth(opts)?;
     let target_ref = git_ref
         .map(str::trim)
@@ -1079,9 +1246,9 @@ async fn fetch_changed_allowlisted_files_with_tree(
         });
     }
 
-    let mut report = RemoteFileSyncReport {
+    let mut batch = PreparedRemoteSyncBatch {
         ref_name: target_ref.to_owned(),
-        ..RemoteFileSyncReport::default()
+        ..PreparedRemoteSyncBatch::default()
     };
 
     // Coalesce path operations (upsert vs delete) while validating strictly against the allowlist.
@@ -1094,26 +1261,34 @@ async fn fetch_changed_allowlisted_files_with_tree(
     for raw in added_or_modified {
         match validate_allowlisted_path_lexical_with_media(raw, allowed_media_prefix) {
             Ok(clean) => {
-                ops.insert(clean, Op::Upsert);
+                if exclude_paths.contains(&clean) {
+                    batch.skipped_files.push(clean);
+                } else {
+                    ops.insert(clean, Op::Upsert);
+                }
             }
             Err(_) => {
-                report.skipped_files.push(raw.clone());
+                batch.skipped_files.push(raw.clone());
             }
         }
     }
     for raw in removed {
         match validate_allowlisted_path_lexical_with_media(raw, allowed_media_prefix) {
             Ok(clean) => {
-                ops.insert(clean, Op::Delete);
+                if exclude_paths.contains(&clean) {
+                    batch.skipped_files.push(clean);
+                } else {
+                    ops.insert(clean, Op::Delete);
+                }
             }
             Err(_) => {
-                report.skipped_files.push(raw.clone());
+                batch.skipped_files.push(raw.clone());
             }
         }
     }
 
     if ops.is_empty() {
-        return Ok(report);
+        return Ok(batch);
     }
 
     if ops.len() > MAX_WEBHOOK_SYNC_PATHS {
@@ -1126,7 +1301,10 @@ async fn fetch_changed_allowlisted_files_with_tree(
         });
     }
 
-    let client = opts.github_client()?;
+    let client = match existing_client {
+        Some(c) => c.clone(),
+        None => opts.github_client()?,
+    };
     let (mut token, mut was_cached) = resolve_https_api_token(opts).await?;
 
     // Separate upserts (verified against the remote Git tree so in-repo symlinks `120000`,
@@ -1140,6 +1318,7 @@ async fn fetch_changed_allowlisted_files_with_tree(
         }
     }
 
+    let mut effective_ref = target_ref.to_owned();
     let mut upsert_paths: Vec<String> = Vec::with_capacity(candidate_upserts.len());
     if !candidate_upserts.is_empty() {
         let owned_tree: Option<(BTreeSet<String>, bool)> = if preverified_tree.is_some() {
@@ -1151,22 +1330,22 @@ async fn fetch_changed_allowlisted_files_with_tree(
                 {
                     target_ref.to_owned()
                 } else {
-                    match client.get_ref(&token, &repo, target_ref).await {
-                        Ok(Some(sha)) => sha,
-                        Ok(None) => target_ref.to_owned(),
-                        Err(GitRemoteError::AuthFailed { .. }) if was_cached => {
+                    let ref_opt = match client.get_ref(&token, &repo, target_ref).await {
+                        Err(ref err)
+                            if was_cached && err.is_retryable_cached_token_auth_error() =>
+                        {
                             invalidate_cached_iat(opts).await;
                             let (fresh, _) = resolve_https_api_token(opts).await?;
                             token = fresh;
                             was_cached = false;
-                            client
-                                .get_ref(&token, &repo, target_ref)
-                                .await?
-                                .unwrap_or_else(|| target_ref.to_owned())
+                            client.get_ref(&token, &repo, target_ref).await?
                         }
-                        Err(_) => target_ref.to_owned(),
-                    }
+                        other => other?,
+                    };
+                    ref_opt.unwrap_or_else(|| target_ref.to_owned())
                 };
+            effective_ref = resolved_commit_ref.clone();
+            batch.ref_name = effective_ref.clone();
             Some(
                 resolve_verified_regular_blobs_for_ref(
                     opts,
@@ -1190,16 +1369,16 @@ async fn fetch_changed_allowlisted_files_with_tree(
                 upsert_paths.push(rel_path);
             } else if tree_truncated {
                 let is_file = match client
-                    .is_regular_file_at_ref(&token, &repo, &rel_path, target_ref)
+                    .is_regular_file_at_ref(&token, &repo, &rel_path, &effective_ref)
                     .await
                 {
-                    Err(GitRemoteError::AuthFailed { .. }) if was_cached => {
+                    Err(ref err) if was_cached && err.is_retryable_cached_token_auth_error() => {
                         invalidate_cached_iat(opts).await;
                         let (fresh, _) = resolve_https_api_token(opts).await?;
                         token = fresh;
                         was_cached = false;
                         client
-                            .is_regular_file_at_ref(&token, &repo, &rel_path, target_ref)
+                            .is_regular_file_at_ref(&token, &repo, &rel_path, &effective_ref)
                             .await?
                     }
                     other => other?,
@@ -1207,28 +1386,26 @@ async fn fetch_changed_allowlisted_files_with_tree(
                 if is_file {
                     upsert_paths.push(rel_path);
                 } else {
-                    report.skipped_files.push(rel_path);
+                    batch.skipped_files.push(rel_path);
                 }
             } else {
                 // Path is absent, a Git symlink (`120000`), a directory (`040000`), or a submodule.
-                report.skipped_files.push(rel_path);
+                batch.skipped_files.push(rel_path);
             }
         }
     }
 
-    // Fetch & atomically write upserted files in bounded concurrent chunks (max 6 in flight)
-    // while strictly rejecting in-workspace symlinks via `validate_allowlisted_path_with_media`.
+    // Fetch all upserted file contents in bounded concurrent chunks (max 6 in flight) BEFORE
+    // mutating any local files so transient network errors leave disk untouched.
     const MAX_FETCH_CONCURRENCY: usize = 6;
-    let media_prefix_owned = allowed_media_prefix.map(str::to_owned);
     for chunk in upsert_paths.chunks(MAX_FETCH_CONCURRENCY) {
-        let mut fetched_batch: Vec<(String, Option<Vec<u8>>)> = Vec::with_capacity(chunk.len());
         let mut join_set = tokio::task::JoinSet::new();
         for (idx, rel_path) in chunk.iter().enumerate() {
             let client_c = client.clone();
             let token_c = token.clone();
             let repo_c = repo.clone();
             let rel_c = rel_path.clone();
-            let ref_c = target_ref.to_owned();
+            let ref_c = effective_ref.clone();
             join_set.spawn(async move {
                 let res = client_c
                     .get_file_contents_at_ref(&token_c, &repo_c, &rel_c, &ref_c, MAX_API_BLOB_BYTES)
@@ -1249,7 +1426,10 @@ async fn fetch_changed_allowlisted_files_with_tree(
         let mut chunk_refreshed = false;
         for (_, rel_path, res) in indexed {
             let fetched = match res {
-                Err(GitRemoteError::AuthFailed { .. }) if was_cached || chunk_refreshed => {
+                Err(ref err)
+                    if (was_cached || chunk_refreshed)
+                        && err.is_retryable_cached_token_auth_error() =>
+                {
                     if was_cached {
                         invalidate_cached_iat(opts).await;
                         let (fresh, _) = resolve_https_api_token(opts).await?;
@@ -1262,93 +1442,178 @@ async fn fetch_changed_allowlisted_files_with_tree(
                             &token,
                             &repo,
                             &rel_path,
-                            target_ref,
+                            &effective_ref,
                             MAX_API_BLOB_BYTES,
                         )
                         .await?
                 }
                 other => other?,
             };
-            fetched_batch.push((rel_path, fetched));
-        }
-
-        for (rel_path, fetched) in fetched_batch {
-            let Some(bytes) = fetched else {
-                report.skipped_files.push(rel_path);
-                continue;
-            };
-
-            let root_buf = root.to_path_buf();
-            let rel_clone = rel_path.clone();
-            let mp_clone = media_prefix_owned.clone();
-            tokio::task::spawn_blocking(move || -> Result<(), GitError> {
-                let normalized =
-                    validate_allowlisted_path_with_media(&root_buf, &rel_clone, mp_clone.as_deref())?;
-                let safe = stoke_core::fs::SafePath::resolve(&root_buf, &normalized).map_err(
-                    |err| GitError::DisallowedPath {
-                        path: rel_clone.clone(),
-                        reason: err.to_string(),
-                    },
-                )?;
-                stoke_core::fs::atomic_write_bytes(safe.as_path(), &bytes)
-                    .map(|_| ())
-                    .map_err(|err| GitError::Io(std::io::Error::other(err.to_string())))
-            })
-            .await
-            .map_err(|err| GitRemoteError::Network {
-                message: format!("failed writing synced file '{rel_path}': {err}"),
-            })?
-            .map_err(GitRemoteError::Local)?;
-
-            report.updated_files.push(rel_path);
+            match fetched {
+                Some(bytes) => batch.upserts.push((rel_path, bytes)),
+                None => batch.skipped_files.push(rel_path),
+            }
         }
     }
 
-    for rel_path in delete_paths {
-        let root_buf = root.to_path_buf();
-        let rel_clone = rel_path.clone();
-        let mp_clone = media_prefix_owned.clone();
-        let deleted = tokio::task::spawn_blocking(move || -> Result<bool, GitError> {
-            let normalized =
-                validate_allowlisted_path_with_media(&root_buf, &rel_clone, mp_clone.as_deref())?;
+    batch.deletes = delete_paths;
+    Ok(batch)
+}
+
+/// Applies a [`PreparedRemoteSyncBatch`] to `root` inside one `spawn_blocking` unit:
+/// 1. Deletes all `batch.deletes` FIRST (invoking `on_before_delete` prior to `remove_file` and
+///    pruning empty parent directories strictly below the allowlisted prefix root).
+/// 2. Atomically writes all `batch.upserts` SECOND (invoking `on_before_write` prior to
+///    `atomic_write_bytes`).
+///
+/// Running deletes before upserts ensures file↔directory replacements and case-only renames on
+/// case-insensitive filesystems (APFS/NTFS) succeed without collisions or data loss.
+pub async fn apply_prepared_remote_sync_batch<FW, FD>(
+    root: &Path,
+    allowed_media_prefix: Option<&str>,
+    batch: PreparedRemoteSyncBatch,
+    on_before_write: FW,
+    on_before_delete: FD,
+) -> Result<RemoteFileSyncReport, GitRemoteError>
+where
+    FW: Fn(&str, &[u8]) + Send + Sync + 'static,
+    FD: Fn(&str) + Send + Sync + 'static,
+{
+    let root_buf = root.to_path_buf();
+    let media_prefix_owned = allowed_media_prefix.map(str::to_owned);
+    tokio::task::spawn_blocking(move || -> Result<RemoteFileSyncReport, GitError> {
+        let mut report = RemoteFileSyncReport {
+            ref_name: batch.ref_name,
+            skipped_files: batch.skipped_files,
+            ..RemoteFileSyncReport::default()
+        };
+
+        // 1. Apply deletions first + prune newly emptied parent directories strictly below
+        //    the allowlisted prefix root so directory->file replacements and APFS/NTFS
+        //    case-only renames never collide or wipe newly written files.
+        for rel_path in batch.deletes {
+            let normalized = validate_allowlisted_path_with_media(
+                &root_buf,
+                &rel_path,
+                media_prefix_owned.as_deref(),
+            )?;
             let safe = stoke_core::fs::SafePath::resolve(&root_buf, &normalized).map_err(|err| {
                 GitError::DisallowedPath {
-                    path: rel_clone.clone(),
+                    path: rel_path.clone(),
                     reason: err.to_string(),
                 }
             })?;
-            match std::fs::symlink_metadata(safe.as_path()) {
+            let deleted = match std::fs::symlink_metadata(safe.as_path()) {
                 Ok(meta) if meta.file_type().is_file() => {
+                    on_before_delete(&normalized);
                     std::fs::remove_file(safe.as_path()).map_err(GitError::Io)?;
-                    Ok(true)
+                    prune_empty_parent_dirs(
+                        &root_buf,
+                        safe.as_path(),
+                        &normalized,
+                        media_prefix_owned.as_deref(),
+                    );
+                    true
                 }
-                Ok(_) => Ok(false),
-                Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
-                Err(err) => Err(GitError::Io(err)),
+                Ok(_) => false,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
+                Err(err) => return Err(GitError::Io(err)),
+            };
+            if deleted {
+                report.deleted_files.push(rel_path);
             }
-        })
-        .await
-        .map_err(|err| GitRemoteError::Network {
-            message: format!("failed deleting synced file '{rel_path}': {err}"),
-        })?
-        .map_err(GitRemoteError::Local)?;
-
-        if deleted {
-            report.deleted_files.push(rel_path);
         }
-    }
 
-    Ok(report)
+        // 2. Apply upserts second, invoking `on_before_write` before each atomic write so
+        //    `ContentWatcher` echo suppression is armed prior to OS filesystem events.
+        for (rel_path, bytes) in batch.upserts {
+            let normalized = validate_allowlisted_path_with_media(
+                &root_buf,
+                &rel_path,
+                media_prefix_owned.as_deref(),
+            )?;
+            let safe = stoke_core::fs::SafePath::resolve(&root_buf, &normalized).map_err(|err| {
+                GitError::DisallowedPath {
+                    path: rel_path.clone(),
+                    reason: err.to_string(),
+                }
+            })?;
+            on_before_write(&normalized, &bytes);
+            stoke_core::fs::atomic_write_bytes(safe.as_path(), &bytes)
+                .map(|_| ())
+                .map_err(|err| GitError::Io(std::io::Error::other(err.to_string())))?;
+            report.updated_files.push(rel_path);
+        }
+
+        Ok(report)
+    })
+    .await
+    .map_err(|err| GitRemoteError::Network {
+        message: format!("failed applying synced workspace files: {err}"),
+    })?
+    .map_err(GitRemoteError::Local)
 }
 
-/// Refreshes any changed allowlisted flat files on `opts.git_config.branch` from GitHub into
-/// `root` by comparing remote Git blob SHA-1 OIDs against local files (`STOKE_GIT_SYNC_ON_BOOT`),
-/// and removes local allowlisted files that no longer exist in the remote tree (when not truncated).
-pub async fn sync_allowlisted_tree_from_github(
+fn allowlisted_prefix_root_for(
+    normalized_rel: &str,
+    allowed_media_prefix: Option<&str>,
+) -> Option<String> {
+    if let Some(mp) = allowed_media_prefix {
+        let trimmed = mp.trim().trim_matches('/');
+        if !trimmed.is_empty()
+            && (normalized_rel == trimmed
+                || normalized_rel
+                    .strip_prefix(trimmed)
+                    .is_some_and(|rest| rest.starts_with('/')))
+        {
+            return Some(trimmed.to_owned());
+        }
+    }
+    for prefix in crate::repo::ALLOWED_PREFIXES {
+        if normalized_rel.starts_with(prefix) {
+            return Some(prefix.trim_end_matches('/').to_owned());
+        }
+    }
+    None
+}
+
+fn prune_empty_parent_dirs(
+    root: &Path,
+    file_abs: &Path,
+    normalized_rel: &str,
+    allowed_media_prefix: Option<&str>,
+) {
+    let Some(protected_rel) = allowlisted_prefix_root_for(normalized_rel, allowed_media_prefix)
+    else {
+        return;
+    };
+    let Ok(protected_safe) = stoke_core::fs::SafePath::resolve(root, &protected_rel) else {
+        return;
+    };
+    let stop_dir = protected_safe.as_path();
+    let mut cursor = file_abs.parent();
+    while let Some(dir) = cursor {
+        if dir == stop_dir || !dir.starts_with(stop_dir) {
+            break;
+        }
+        // `remove_dir` (`rmdir`) never follows symlinks and fails safely on non-empty dirs.
+        if std::fs::remove_dir(dir).is_err() {
+            break;
+        }
+        cursor = dir.parent();
+    }
+}
+
+/// Computes the allowlisted file diff between `opts.git_config.branch` on GitHub and local disk
+/// (`root`) and downloads all changed blobs into a [`PreparedRemoteSyncBatch`] without mutating
+/// local disk yet. Any path in `exclude_paths` (such as unpushed local CP edits in
+/// `git_pending_mutations`) is excluded from both upserts and deletes.
+pub async fn prepare_allowlisted_tree_sync_from_github(
     opts: &GitRemoteOptions,
     root: &Path,
     allowed_media_prefix: Option<&str>,
-) -> Result<RemoteFileSyncReport, GitRemoteError> {
+    exclude_paths: &BTreeSet<String>,
+) -> Result<PreparedRemoteSyncBatch, GitRemoteError> {
     let repo = require_api_repo_and_auth(opts)?;
     let branch = opts.git_config.branch.trim();
     if !is_valid_git_branch_name(branch) {
@@ -1361,7 +1626,7 @@ pub async fn sync_allowlisted_tree_from_github(
     let client = opts.github_client()?;
     let (mut token, was_cached) = resolve_https_api_token(opts).await?;
     let tip_opt = match client.get_ref(&token, &repo, branch).await {
-        Err(GitRemoteError::AuthFailed { .. }) if was_cached => {
+        Err(ref err) if was_cached && err.is_retryable_cached_token_auth_error() => {
             invalidate_cached_iat(opts).await;
             let (fresh, _) = resolve_https_api_token(opts).await?;
             token = fresh;
@@ -1370,9 +1635,9 @@ pub async fn sync_allowlisted_tree_from_github(
         other => other?,
     };
     let Some(tip_sha) = tip_opt else {
-        return Ok(RemoteFileSyncReport {
+        return Ok(PreparedRemoteSyncBatch {
             ref_name: branch.to_owned(),
-            ..RemoteFileSyncReport::default()
+            ..PreparedRemoteSyncBatch::default()
         });
     };
 
@@ -1390,6 +1655,7 @@ pub async fn sync_allowlisted_tree_from_github(
     let media_prefix_owned = allowed_media_prefix.map(str::to_owned);
     let mut remote_allowlisted_paths: BTreeSet<String> = BTreeSet::new();
     let mut changed_paths = Vec::new();
+    let mut skipped_excluded = Vec::new();
     for entry in tree.tree {
         // Skip non-blobs AND Git symlinks (`mode == "120000"`).
         if entry.entry_type != "blob" || entry.mode == "120000" {
@@ -1400,6 +1666,10 @@ pub async fn sync_allowlisted_tree_from_github(
             continue;
         };
         remote_allowlisted_paths.insert(clean.clone());
+        if exclude_paths.contains(&clean) {
+            skipped_excluded.push(clean);
+            continue;
+        }
         let local_matches = {
             let root_buf = root.to_path_buf();
             let path_clone = clean.clone();
@@ -1434,7 +1704,7 @@ pub async fn sync_allowlisted_tree_from_github(
     // allowlisted file (guarding against wiping baked content if pointed at an uninitialized
     // branch), also find local allowlisted files that were deleted remotely so newly booted
     // replicas do not serve stale baked content.
-    let deleted_paths: Vec<String> = if !tree.truncated && !remote_allowlisted_paths.is_empty() {
+    let mut deleted_paths: Vec<String> = if !tree.truncated && !remote_allowlisted_paths.is_empty() {
         let root_buf = root.to_path_buf();
         let mp_clone = media_prefix_owned.clone();
         let remote_set = remote_allowlisted_paths.clone();
@@ -1452,46 +1722,60 @@ pub async fn sync_allowlisted_tree_from_github(
         Vec::new()
     };
 
+    deleted_paths.retain(|path| {
+        if exclude_paths.contains(path) {
+            skipped_excluded.push(path.clone());
+            false
+        } else {
+            true
+        }
+    });
+
     if changed_paths.is_empty() && deleted_paths.is_empty() {
-        return Ok(RemoteFileSyncReport {
+        return Ok(PreparedRemoteSyncBatch {
             ref_name: tip_sha,
-            ..RemoteFileSyncReport::default()
+            skipped_files: skipped_excluded,
+            ..PreparedRemoteSyncBatch::default()
         });
     }
 
-    let mut report = RemoteFileSyncReport {
+    let mut combined = PreparedRemoteSyncBatch {
         ref_name: tip_sha.clone(),
-        ..RemoteFileSyncReport::default()
+        deletes: deleted_paths,
+        skipped_files: skipped_excluded,
+        ..PreparedRemoteSyncBatch::default()
     };
     for chunk in changed_paths.chunks(MAX_WEBHOOK_SYNC_PATHS) {
-        let partial = fetch_changed_allowlisted_files_with_tree(
+        let partial = prepare_changed_allowlisted_files_with_tree(
             opts,
-            root,
             allowed_media_prefix,
             chunk,
             &[],
             Some(&tip_sha),
             Some((&remote_allowlisted_paths, tree.truncated)),
+            exclude_paths,
+            Some(&client),
         )
         .await?;
-        report.updated_files.extend(partial.updated_files);
-        report.skipped_files.extend(partial.skipped_files);
+        combined.upserts.extend(partial.upserts);
+        combined.skipped_files.extend(partial.skipped_files);
     }
-    for chunk in deleted_paths.chunks(MAX_WEBHOOK_SYNC_PATHS) {
-        let partial = fetch_changed_allowlisted_files_with_tree(
-            opts,
-            root,
-            allowed_media_prefix,
-            &[],
-            chunk,
-            Some(&tip_sha),
-            Some((&remote_allowlisted_paths, tree.truncated)),
-        )
-        .await?;
-        report.deleted_files.extend(partial.deleted_files);
-        report.skipped_files.extend(partial.skipped_files);
-    }
-    Ok(report)
+    Ok(combined)
+}
+
+/// Refreshes any changed allowlisted flat files on `opts.git_config.branch` from GitHub into
+/// `root` by comparing remote Git blob SHA-1 OIDs against local files (`STOKE_GIT_SYNC_ON_BOOT`),
+/// and removes local allowlisted files that no longer exist in the remote tree (when not truncated).
+pub async fn sync_allowlisted_tree_from_github(
+    opts: &GitRemoteOptions,
+    root: &Path,
+    allowed_media_prefix: Option<&str>,
+) -> Result<RemoteFileSyncReport, GitRemoteError> {
+    let empty_excluded = BTreeSet::new();
+    let batch =
+        prepare_allowlisted_tree_sync_from_github(opts, root, allowed_media_prefix, &empty_excluded)
+            .await?;
+    apply_prepared_remote_sync_batch(root, allowed_media_prefix, batch, |_, _| {}, |_| {}).await
 }
 
 /// Verifies that every component of `normalized_rel` exists on disk under `root` with the EXACT
@@ -2459,6 +2743,222 @@ mod tests {
                 || dir.path().join("content/collections/pages/About.md").is_file(),
             "case-only rename must never delete the sole local copy of the file"
         );
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn p1_pull_request_403_not_masked_as_up_to_date_and_retry_still_opens_pr() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        let deny_pr = Arc::new(AtomicBool::new(true));
+        let branch_pushed = Arc::new(AtomicBool::new(false));
+        let pr_attempts = Arc::new(AtomicUsize::new(0));
+        let new_bytes = b"---\ntitle: PR Test\n---\nHello PR\n";
+        let new_oid = compute_git_blob_sha1_hex(new_bytes);
+
+        let deny_pr_s = Arc::clone(&deny_pr);
+        let branch_pushed_s = Arc::clone(&branch_pushed);
+        let pr_attempts_s = Arc::clone(&pr_attempts);
+        let new_oid_s = new_oid.clone();
+
+        let (base_url, _, server) = spawn_mock_github_api(Arc::new(move |req| {
+            match (req.method.as_str(), req.path.as_str()) {
+                ("GET", "/repos/acme/fieldnotes/git/ref/heads/main") => (
+                    "200 OK",
+                    r#"{"ref":"refs/heads/main","object":{"sha":"base_tip_1"}}"#.to_owned(),
+                ),
+                ("GET", "/repos/acme/fieldnotes/git/ref/heads/stoke/content") => {
+                    if branch_pushed_s.load(Ordering::SeqCst) {
+                        (
+                            "200 OK",
+                            r#"{"ref":"refs/heads/stoke/content","object":{"sha":"pr_tip_2"}}"#
+                                .to_owned(),
+                        )
+                    } else {
+                        ("404 Not Found", r#"{"message":"Not Found"}"#.to_owned())
+                    }
+                }
+                ("GET", "/repos/acme/fieldnotes/git/commits/base_tip_1") => (
+                    "200 OK",
+                    r#"{"sha":"base_tip_1","tree":{"sha":"tree_base"},"parents":[],"message":"base"}"#
+                        .to_owned(),
+                ),
+                ("GET", "/repos/acme/fieldnotes/git/commits/pr_tip_2") => (
+                    "200 OK",
+                    r#"{"sha":"pr_tip_2","tree":{"sha":"tree_pr"},"parents":[{"sha":"base_tip_1"}],"message":"pr"}"#
+                        .to_owned(),
+                ),
+                ("GET", "/repos/acme/fieldnotes/git/trees/tree_base?recursive=1") => (
+                    "200 OK",
+                    r#"{"sha":"tree_base","truncated":false,"tree":[]}"#.to_owned(),
+                ),
+                ("GET", "/repos/acme/fieldnotes/git/trees/tree_pr?recursive=1") => (
+                    "200 OK",
+                    format!(
+                        r#"{{"sha":"tree_pr","truncated":false,"tree":[{{"path":"content/collections/pages/pr.md","mode":"100644","type":"blob","sha":"{new_oid_s}"}}]}}"#
+                    ),
+                ),
+                ("POST", "/repos/acme/fieldnotes/git/blobs") => {
+                    ("201 Created", format!(r#"{{"sha":"{new_oid_s}"}}"#))
+                }
+                ("POST", "/repos/acme/fieldnotes/git/trees") => {
+                    ("201 Created", r#"{"sha":"tree_pr"}"#.to_owned())
+                }
+                ("POST", "/repos/acme/fieldnotes/git/commits") => {
+                    ("201 Created", r#"{"sha":"pr_tip_2"}"#.to_owned())
+                }
+                ("POST", "/repos/acme/fieldnotes/git/refs") => {
+                    branch_pushed_s.store(true, Ordering::SeqCst);
+                    ("201 Created", r#"{"ref":"refs/heads/stoke/content"}"#.to_owned())
+                }
+                ("GET", p) if p.starts_with("/repos/acme/fieldnotes/pulls?") => {
+                    pr_attempts_s.fetch_add(1, Ordering::SeqCst);
+                    if deny_pr_s.load(Ordering::SeqCst) {
+                        (
+                            "403 Forbidden",
+                            r#"{"message":"Resource not accessible by integration"}"#.to_owned(),
+                        )
+                    } else {
+                        ("200 OK", "[]".to_owned())
+                    }
+                }
+                ("POST", "/repos/acme/fieldnotes/pulls") => (
+                    "201 Created",
+                    r#"{"number":77,"html_url":"https://github.com/acme/fieldnotes/pull/77"}"#
+                        .to_owned(),
+                ),
+                other => ("404 Not Found", format!(r#"{{"message":"unexpected {other:?}"}}"#)),
+            }
+        }))
+        .await;
+
+        let mut opts = base_api_opts(&base_url, "ghp_pr_test");
+        opts.git_config.push_mode = GitPushMode::PullRequest;
+        opts.git_config.pr_branch = "stoke/content".to_owned();
+
+        let req = ApiSyncRequest {
+            mutations: vec![ApiFileMutation {
+                path: "content/collections/pages/pr.md".to_owned(),
+                change: ApiFileChange::Upsert {
+                    bytes: new_bytes.to_vec(),
+                },
+            }],
+            message: "PR content update".to_owned(),
+            author: GitAuthor::stoke_default(),
+            committer: None,
+            allowed_media_prefix: None,
+            push_mode_override: None,
+        };
+
+        // 1. 403 on PR permission must return AuthFailed (never UpToDate) and is NOT retryable as cached IAT.
+        let err = sync_via_github_api(&opts, &req)
+            .await
+            .expect_err("403 PR permission error must propagate instead of UpToDate");
+        assert!(matches!(err, GitRemoteError::AuthFailed { .. }), "{err:?}");
+        assert!(!err.is_retryable_cached_token_auth_error());
+        assert_eq!(pr_attempts.load(Ordering::SeqCst), 1);
+
+        // 2. Once permissions/transient outage clears, retrying with the exact same mutation
+        //    (where `stoke/content` already holds the blob -> `tree_entries.is_empty()`) MUST
+        //    still open the Pull Request instead of returning `PushOutcome::UpToDate`!
+        deny_pr.store(false, Ordering::SeqCst);
+        let outcome = sync_via_github_api(&opts, &req)
+            .await
+            .expect("retry must open the missing Pull Request");
+        match outcome {
+            PushOutcome::PullRequestOpened {
+                pr_number,
+                branch,
+                target_branch,
+                ..
+            } => {
+                assert_eq!(pr_number, 77);
+                assert_eq!(branch, "stoke/content");
+                assert_eq!(target_branch, "main");
+            }
+            other => panic!("expected PullRequestOpened, got {other:?}"),
+        }
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn p1_inbound_sync_handles_file_dir_replacements_and_case_only_renames() {
+        let dir = tempfile::TempDir::new().expect("temp ws");
+        std::fs::create_dir_all(dir.path().join("content/collections/pages")).unwrap();
+        // Scenario A: regular file `content/about` will be replaced by `content/about/index.md`.
+        std::fs::write(dir.path().join("content/about"), "old file").unwrap();
+        // Scenario B: directory `content/legacy/sub/old.md` will be replaced by file `content/legacy`.
+        std::fs::create_dir_all(dir.path().join("content/legacy/sub")).unwrap();
+        std::fs::write(dir.path().join("content/legacy/sub/old.md"), "old nested").unwrap();
+        // Scenario C: case-only rename `About.md` -> `about.md` on APFS/NTFS.
+        std::fs::write(dir.path().join("content/collections/pages/About.md"), "old case").unwrap();
+
+        let (base_url, _, server) = spawn_mock_github_api(Arc::new(move |req| {
+            match (req.method.as_str(), req.path.as_str()) {
+                ("GET", "/repos/acme/fieldnotes/git/commits/0123456789abcdef0123456789abcdef01234567") => (
+                    "200 OK",
+                    r#"{"sha":"0123456789abcdef0123456789abcdef01234567","tree":{"sha":"tree_swap"},"parents":[],"message":"swap"}"#.to_owned(),
+                ),
+                ("GET", "/repos/acme/fieldnotes/git/trees/tree_swap?recursive=1") => (
+                    "200 OK",
+                    r#"{"sha":"tree_swap","truncated":false,"tree":[
+                        {"path":"content/about/index.md","mode":"100644","type":"blob","sha":"b1"},
+                        {"path":"content/legacy","mode":"100644","type":"blob","sha":"b2"},
+                        {"path":"content/collections/pages/about.md","mode":"100644","type":"blob","sha":"b3"}
+                    ]}"#.to_owned(),
+                ),
+                ("GET", "/repos/acme/fieldnotes/contents/content/about/index.md?ref=0123456789abcdef0123456789abcdef01234567") => (
+                    "200 OK",
+                    "new nested index".to_owned(),
+                ),
+                ("GET", "/repos/acme/fieldnotes/contents/content/legacy?ref=0123456789abcdef0123456789abcdef01234567") => (
+                    "200 OK",
+                    "new file replacing dir".to_owned(),
+                ),
+                ("GET", "/repos/acme/fieldnotes/contents/content/collections/pages/about.md?ref=0123456789abcdef0123456789abcdef01234567") => (
+                    "200 OK",
+                    "new lowercase about".to_owned(),
+                ),
+                other => ("404 Not Found", format!(r#"{{"message":"unexpected {other:?}"}}"#)),
+            }
+        }))
+        .await;
+
+        let opts = base_api_opts(&base_url, "ghp_swap");
+        let report = fetch_changed_allowlisted_files_from_github(
+            &opts,
+            dir.path(),
+            None,
+            &[
+                "content/about/index.md".to_owned(),
+                "content/legacy".to_owned(),
+                "content/collections/pages/about.md".to_owned(),
+            ],
+            &[
+                "content/about".to_owned(),
+                "content/legacy/sub/old.md".to_owned(),
+                "content/collections/pages/About.md".to_owned(),
+            ],
+            Some("0123456789abcdef0123456789abcdef01234567"),
+        )
+        .await
+        .expect("file<->dir replacement and case-only rename must succeed cleanly");
+
+        assert_eq!(report.deleted_files.len(), 3);
+        assert_eq!(report.updated_files.len(), 3);
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("content/about/index.md")).unwrap(),
+            "new nested index"
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("content/legacy")).unwrap(),
+            "new file replacing dir"
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("content/collections/pages/about.md")).unwrap(),
+            "new lowercase about"
+        );
+        assert!(dir.path().join("content").is_dir(), "allowlisted root dir must never be pruned");
         server.abort();
     }
 }

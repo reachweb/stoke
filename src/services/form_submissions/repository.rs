@@ -834,7 +834,10 @@ impl FormSubmissionService {
                 return Ok(None);
             };
             let files = FormSubmissionFile::query()
-                .filter(FormSubmissionFile::submission_id.eq(row.id))
+                .filter(
+                    FormSubmissionFile::submission_id.eq(row.id)
+                        & FormSubmissionFile::deleted_at.is_null(),
+                )
                 .get()
                 .await?;
             let paths: Vec<String> = files.into_iter().map(|f| f.stored_path).collect();
@@ -889,7 +892,10 @@ impl FormSubmissionService {
             }
             let db_ids: Vec<i64> = rows.iter().map(|r| r.id).collect();
             let files = FormSubmissionFile::query()
-                .filter(FormSubmissionFile::submission_id.is_in(db_ids.clone()))
+                .filter(
+                    FormSubmissionFile::submission_id.is_in(db_ids.clone())
+                        & FormSubmissionFile::deleted_at.is_null(),
+                )
                 .get()
                 .await?;
             let paths: Vec<String> = files.into_iter().map(|f| f.stored_path).collect();
@@ -932,7 +938,10 @@ impl FormSubmissionService {
             }
             let db_ids: Vec<i64> = spam_rows.iter().map(|r| r.id).collect();
             let files = FormSubmissionFile::query()
-                .filter(FormSubmissionFile::submission_id.is_in(db_ids.clone()))
+                .filter(
+                    FormSubmissionFile::submission_id.is_in(db_ids.clone())
+                        & FormSubmissionFile::deleted_at.is_null(),
+                )
                 .get()
                 .await?;
             let paths: Vec<String> = files.into_iter().map(|f| f.stored_path).collect();
@@ -964,7 +973,10 @@ impl FormSubmissionService {
         let form_owned = form_handle.to_owned();
         let (deleted_subs, stored_paths): (u64, Vec<String>) = db::transaction(async move |_tx| {
             let files = FormSubmissionFile::query()
-                .filter(FormSubmissionFile::form_handle.eq(form_owned.as_str()))
+                .filter(
+                    FormSubmissionFile::form_handle.eq(form_owned.as_str())
+                        & FormSubmissionFile::deleted_at.is_null(),
+                )
                 .get()
                 .await?;
             let paths: Vec<String> = files.into_iter().map(|f| f.stored_path).collect();

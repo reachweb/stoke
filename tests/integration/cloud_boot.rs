@@ -722,3 +722,184 @@ storage:
     .expect_err("private uploads inside public/ must fail closed");
     assert!(local_err.contains("public/"), "{local_err}");
 }
+
+#[tokio::test]
+async fn p0_p1_isolated_storage_context_local_root_guards_and_remote_media_git_prefix() {
+    use app::compat::cloud::{
+        ResolvedStorageTopology, build_isolated_storage_context,
+        resolve_workspace_storage_config, sync_stoke_disks_to_laravel_filesystems,
+    };
+    use app::state::{AppState, AppStateOptions};
+    use laravel::config::{Config, Env};
+    use std::collections::HashMap;
+    use stoke_core::config::StokeConfig;
+
+    // 1. Absolute private root overlapping `<root>/public`, overlapping default relative media
+    //    root, containing `..`, or symlinked into `<root>/public` MUST all fail closed (#5).
+    let ws = tempfile::TempDir::new().expect("temp ws");
+    std::fs::create_dir_all(ws.path().join("public/uploads")).unwrap();
+    std::fs::create_dir_all(ws.path().join("storage/app/public/assets")).unwrap();
+    std::fs::create_dir_all(ws.path().join("storage/app/private")).unwrap();
+
+    let env_empty = Env::from_iter(std::iter::empty::<(&str, &str)>());
+    let cfg_empty = Config::from_env(&env_empty);
+
+    // 1a. Absolute path inside `<root>/public/uploads`
+    let abs_public_path = ws.path().join("public/uploads");
+    let stoke_abs_pub: StokeConfig = serde_saphyr::from_str(&format!(
+        r#"
+storage:
+  default_disk: public
+  private_uploads_disk: abs_priv
+  disks:
+    public:
+      driver: local
+      root: storage/app/public/assets
+      visibility: public
+    abs_priv:
+      driver: local
+      root: "{}"
+      visibility: private
+"#,
+        abs_public_path.display()
+    ))
+    .expect("parse abs public leak");
+    let err = ResolvedStorageTopology::resolve_with_root(
+        ws.path(),
+        &cfg_empty,
+        &env_empty,
+        &stoke_abs_pub,
+    )
+    .expect_err("absolute private root inside <root>/public/ must fail closed");
+    assert!(err.contains("public/"), "{err}");
+
+    // 1b. Absolute path overlapping default relative public media root
+    let abs_media_overlap = ws.path().join("storage/app/public/assets/nested");
+    let stoke_abs_media: StokeConfig = serde_saphyr::from_str(&format!(
+        r#"
+storage:
+  default_disk: public
+  private_uploads_disk: abs_priv
+  disks:
+    public:
+      driver: local
+      root: storage/app/public/assets
+      visibility: public
+    abs_priv:
+      driver: local
+      root: "{}"
+      visibility: private
+"#,
+        abs_media_overlap.display()
+    ))
+    .expect("parse abs media overlap");
+    let err = ResolvedStorageTopology::resolve_with_root(
+        ws.path(),
+        &cfg_empty,
+        &env_empty,
+        &stoke_abs_media,
+    )
+    .expect_err("absolute private root overlapping relative public media root must fail closed");
+    assert!(err.contains("overlap public local media root"), "{err}");
+
+    // 1c. Absolute path containing `..` traversal
+    let stoke_abs_dotdot: StokeConfig = serde_saphyr::from_str(
+        r#"
+storage:
+  default_disk: public
+  private_uploads_disk: abs_priv
+  disks:
+    public:
+      driver: local
+      root: storage/app/public/assets
+      visibility: public
+    abs_priv:
+      driver: local
+      root: "/srv/media/../media/uploads"
+      visibility: private
+"#,
+    )
+    .expect("parse abs dotdot");
+    let err = ResolvedStorageTopology::resolve_with_root(
+        ws.path(),
+        &cfg_empty,
+        &env_empty,
+        &stoke_abs_dotdot,
+    )
+    .expect_err("absolute private root with `..` must fail closed");
+    assert!(err.contains(".."), "{err}");
+
+    // 1d. Symlinked local private root pointing into `<root>/public/uploads`
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(
+            ws.path().join("public/uploads"),
+            ws.path().join("storage/app/private/form-uploads"),
+        )
+        .expect("create symlink");
+        let stoke_symlink_priv: StokeConfig = serde_saphyr::from_str(
+            r#"
+storage:
+  default_disk: public
+  private_uploads_disk: local_priv
+  disks:
+    public:
+      driver: local
+      root: storage/app/public/assets
+      visibility: public
+    local_priv:
+      driver: local
+      root: storage/app/private/form-uploads
+      visibility: private
+"#,
+        )
+        .expect("parse symlink priv");
+        let err = ResolvedStorageTopology::resolve_with_root(
+            ws.path(),
+            &cfg_empty,
+            &env_empty,
+            &stoke_symlink_priv,
+        )
+        .expect_err("symlinked local private root pointing into public/ must fail closed");
+        assert!(err.contains("public/"), "{err}");
+    }
+
+    // 2. `build_isolated_storage_context` uses `replace_env` and never panics on custom host env (#2).
+    let cloud_disk_json = r#"[{"disk":"r2_pub","driver":"s3","bucket":"pub-bucket","access_key_id":"k","access_key_secret":"s","endpoint":"https://acct.r2.cloudflarestorage.com","url":"https://cdn.example.com","is_default":true}]"#;
+    let mut target_env = HashMap::new();
+    target_env.insert("LARAVEL_CLOUD".to_owned(), "1".to_owned());
+    target_env.insert("LARAVEL_CLOUD_DISK_CONFIG".to_owned(), cloud_disk_json.to_owned());
+    target_env.insert("MAIL_MAILER".to_owned(), "smtp".to_owned());
+    let mut stoke_remote_track = StokeConfig::default();
+    stoke_remote_track.git.track_media = true;
+    let (topology, filesystems, is_cloud) =
+        resolve_workspace_storage_config(ws.path(), &target_env, &stoke_remote_track)
+            .expect("resolve remote cloud storage config");
+    assert!(is_cloud);
+    assert!(topology.media_is_remote);
+    let isolated_ctx = build_isolated_storage_context(ws.path(), filesystems)
+        .await
+        .expect("isolated storage context must succeed cleanly");
+    let has_r2_pub = isolated_ctx
+        .scope(async { laravel::storage::disk("r2_pub").is_ok() })
+        .await;
+    assert!(has_r2_pub, "isolated context must expose target workspace's r2_pub disk");
+
+    // 3. `build_git_service` returns `None` media prefix when `storage_topology.media_is_remote`
+    //    is true, even though `config/stoke.yaml` keeps default local disk + `git.track_media: true` (#4).
+    let state = AppState::try_from_config_with_options(
+        ws.path(),
+        stoke_remote_track,
+        std::sync::Arc::from(&b"test-signing-key-32-bytes-minimum"[..]),
+        AppStateOptions::default().with_storage_topology(topology),
+    )
+    .expect("build AppState with remote media topology");
+    assert_eq!(
+        state.git_service.allowed_media_prefix_async().await,
+        None,
+        "remote media storage must disable local git media tracking prefix"
+    );
+
+    // Keep sync_stoke_disks_to_laravel_filesystems referenced in this test scope.
+    let _ = sync_stoke_disks_to_laravel_filesystems;
+}

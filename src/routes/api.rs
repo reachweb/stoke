@@ -1,5 +1,5 @@
 use laravel::container::Inject;
-use laravel::http::middleware::{LimitBody, LimitUploads};
+use laravel::http::middleware::{LimitBody, LimitUploads, Timeout};
 use laravel::http::{Json, Method, Request, Response};
 use laravel::prelude::*;
 use stoke_core::config::DEFAULT_MAX_UPLOAD_BYTES;
@@ -56,7 +56,8 @@ pub fn routes_with_upload_limit(route: &mut Router, max_upload_bytes: u64) {
             webhooks_inbound::github_content_sync,
         )
         .middleware(LimitBody::bytes(1024 * 1024))
-        .middleware(LimitUploads::bytes(1024 * 1024));
+        .middleware(LimitUploads::bytes(1024 * 1024))
+        .middleware(Timeout::after(2.minutes()));
 }
 
 /// Mount the authenticated Streamable HTTP MCP endpoint at `http_path` (default `"/mcp"`)

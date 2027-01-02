@@ -2666,7 +2666,12 @@ fn validate_safe_asset_rel_path(decoded: &str, raw_url: &str) -> Result<String, 
 
     let mut clean_segments = Vec::new();
     for seg in decoded.split('/') {
-        if seg.is_empty() || seg == "." || seg == ".." || seg.starts_with('.') || seg.contains(':')
+        if seg.is_empty()
+            || seg == "."
+            || seg == ".."
+            || seg.starts_with('.')
+            || seg.contains(':')
+            || seg.eq_ignore_ascii_case("_private")
         {
             return Err(StaticExportError::UnsafePath {
                 path: raw_url.to_owned(),

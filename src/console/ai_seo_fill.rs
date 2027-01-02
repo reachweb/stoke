@@ -29,7 +29,7 @@ use crate::ai::agents::generate_seo_meta_for_entry;
 use crate::ai::{AiServiceError, ensure_daily_budget_available};
 use crate::compat::ai::{AiCapability, build_ai_config_for_workspace, ensure_ai_capability};
 use crate::console::workspace_db::{self, ScopedDatabaseConnection};
-use crate::console::{load_cli_workspace_state, normalized_lock_id};
+use crate::console::{load_cli_workspace_state_async, normalized_lock_id};
 use crate::events::McpActionLogged;
 use crate::http::handlers::cp::ai_proposals::{
     apply_seo_field_target, entry_is_missing_seo, entry_requires_publish_permission,
@@ -250,7 +250,7 @@ async fn execute_ai_seo_fill(
         .map(str::to_owned);
 
     let (state, workspace_override) = match &cmd.path {
-        Some(dir) => match load_cli_workspace_state(dir) {
+        Some(dir) => match load_cli_workspace_state_async(dir).await {
             Ok(s) => (s, true),
             Err(err) => {
                 return emit_seo_fill_error(

@@ -7,7 +7,7 @@ use rmcp::ErrorData;
 use rmcp::model::{
     CompleteRequestParams, CompleteResult, CompletionContext, CompletionInfo, Reference,
 };
-use stoke_media::is_sidecar_path;
+use stoke_media::{is_reserved_private_path, is_sidecar_path};
 
 use crate::prompts::{
     PROMPT_EDITORIAL_AUDIT, PROMPT_FILL_SEO_METADATA, PROMPT_GENERATE_ALT_TEXT,
@@ -146,7 +146,13 @@ async fn complete_resource_template_argument(
                             None,
                         )
                     })?;
-                paths.retain(|p| !p.is_empty() && !p.ends_with('/') && !is_sidecar_path(p));
+                paths.retain(|p| {
+                    !p.is_empty()
+                        && !p.ends_with('/')
+                        && !is_sidecar_path(p)
+                        && !is_reserved_private_path(p)
+                        && !p.split('/').any(|seg| seg.starts_with('.'))
+                });
                 paths.sort();
                 paginate_completions(filter_prefix(paths, arg_value.trim().trim_start_matches('/')))
             }
@@ -367,7 +373,11 @@ async fn collect_asset_folders(server: &StokeMcpServer) -> Result<Vec<String>, E
     let mut folders = BTreeSet::new();
     for dir in dirs {
         let trimmed = dir.trim_matches('/');
-        if !trimmed.is_empty() && !is_sidecar_path(trimmed) {
+        if !trimmed.is_empty()
+            && !is_sidecar_path(trimmed)
+            && !is_reserved_private_path(trimmed)
+            && !trimmed.split('/').any(|seg| seg.starts_with('.'))
+        {
             folders.insert(trimmed.to_owned());
         }
     }
@@ -383,12 +393,21 @@ async fn collect_asset_folders(server: &StokeMcpServer) -> Result<Vec<String>, E
             ErrorData::internal_error("Failed to list media folders for completion.", None)
         })?;
         for path in files {
-            if path.is_empty() || path.ends_with('/') || is_sidecar_path(&path) {
+            if path.is_empty()
+                || path.ends_with('/')
+                || is_sidecar_path(&path)
+                || is_reserved_private_path(&path)
+                || path.split('/').any(|seg| seg.starts_with('.'))
+            {
                 continue;
             }
             let mut cursor = path.as_str();
             while let Some((dir, _)) = cursor.rsplit_once('/') {
-                if !dir.is_empty() && !is_sidecar_path(dir) {
+                if !dir.is_empty()
+                    && !is_sidecar_path(dir)
+                    && !is_reserved_private_path(dir)
+                    && !dir.split('/').any(|seg| seg.starts_with('.'))
+                {
                     folders.insert(dir.to_owned());
                 }
                 cursor = dir;

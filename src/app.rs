@@ -212,7 +212,12 @@ impl ServiceProvider for StokeCoreProvider {
                     let _ = self.resolved_config_env.set(Arc::new(map));
                 }
                 sync_stoke_disks_to_laravel_filesystems(config, env, &resolved_cfg);
-                match ResolvedStorageTopology::resolve(config, env, &resolved_cfg) {
+                match ResolvedStorageTopology::resolve_with_root(
+                    &self.root_dir,
+                    config,
+                    env,
+                    &resolved_cfg,
+                ) {
                     Ok(topology) => {
                         let _ = self.resolved_storage_topology.set(topology);
                     }
@@ -974,78 +979,83 @@ pub fn configure_with_root(root_dir: impl Into<PathBuf>) -> ApplicationBuilder {
 }
 
 /// Spawns the boot-time GitHub API content refresh task (`STOKE_GIT_SYNC_ON_BOOT=true`) via
-/// `laravel::task::background`, which allocates an owned finish queue so `reload_full()`'s
-/// `on_finish_for` HTML cache epoch bump never panics on `Context::unowned` when
-/// `CACHE_STORE=redis|database`.
+/// `laravel::task::background`, fetching changed allowlisted blobs into memory before acquiring
+/// `ContentStore::lock_writes()`, preserving any unpushed local edits in `git_pending_mutations`,
+/// registering self-echo hashes prior to atomic writes/deletes, reloading templates and
+/// `ContentStore`, and recording THIS replica's synced commit tip.
 pub fn spawn_boot_git_sync_task(boot_state: AppState, boot_automation: GitAutomationService) {
     let _ = laravel::task::background(async move {
         let _sync_guard = boot_state.webhook_sync_lock().lock().await;
         let live_cfg = boot_state.content_store.config();
+        let tip_repo = live_cfg
+            .git
+            .repository
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("default")
+            .to_ascii_lowercase();
+        let tip_branch = live_cfg.git.branch.trim().to_owned();
         let media_prefix = boot_state
             .git_service
             .allowed_media_prefix_async()
             .await;
         let opts = boot_automation
             .build_remote_options(&boot_state.root_dir, live_cfg.git.clone());
-        match stoke_git::sync_allowlisted_tree_from_github(
+        let pending_paths =
+            crate::services::git_automation::list_pending_mutation_paths().await;
+        match stoke_git::prepare_allowlisted_tree_sync_from_github(
             &opts,
             boot_state.root(),
             media_prefix.as_deref(),
+            &pending_paths,
         )
         .await
         {
-            Ok(report)
-                if !report.updated_files.is_empty() || !report.deleted_files.is_empty() =>
-            {
-                tracing::info!(
-                    target: "stoke::git::boot_sync",
-                    updated = report.updated_files.len(),
-                    deleted = report.deleted_files.len(),
-                    "boot GitHub content refresh updated workspace files; reloading ContentStore"
-                );
-                let root_for_hash = boot_state.root().to_path_buf();
-                let updated_for_hash = report.updated_files.clone();
-                let hashed_updates = tokio::task::spawn_blocking(move || {
-                    updated_for_hash
-                        .into_iter()
-                        .filter_map(|rel| {
-                            let bytes = std::fs::read(root_for_hash.join(&rel)).ok()?;
-                            let hash = blake3::hash(&bytes).to_hex().to_string();
-                            Some((rel, hash))
-                        })
-                        .collect::<Vec<_>>()
-                })
+            Ok(batch) => {
+                let synced_ref = batch.ref_name.clone();
+                match crate::http::handlers::webhooks_inbound::apply_prepared_sync_batch_and_reload(
+                    &boot_state,
+                    media_prefix.as_deref(),
+                    batch,
+                )
                 .await
-                .unwrap_or_default();
-                for (rel, hash) in &hashed_updates {
-                    boot_state
-                        .content_store
-                        .record_self_write(Path::new(rel), hash);
-                }
-                for rel in &report.deleted_files {
-                    boot_state
-                        .content_store
-                        .record_self_delete(Path::new(rel));
-                }
-                let _ = boot_state.content_store.reload_full().await;
-                let _ = boot_state.templates.reload();
-                boot_state.html_cache.clear();
-                if let Some(ref mp) = media_prefix {
-                    let touched_media = report
-                        .updated_files
-                        .iter()
-                        .chain(report.deleted_files.iter())
-                        .any(|p| p.starts_with(mp.as_str()));
-                    if touched_media {
-                        boot_state.invalidate_assets_count_cache();
+                {
+                    Ok((report, reloaded)) => {
+                        if reloaded {
+                            tracing::info!(
+                                target: "stoke::git::boot_sync",
+                                updated = report.updated_files.len(),
+                                deleted = report.deleted_files.len(),
+                                "boot GitHub content refresh updated workspace files and reloaded ContentStore"
+                            );
+                        } else {
+                            tracing::debug!(
+                                target: "stoke::git::boot_sync",
+                                "boot GitHub content refresh found workspace already up to date"
+                            );
+                        }
+                        if (synced_ref.len() == 40 || synced_ref.len() == 64)
+                            && synced_ref.bytes().all(|b| b.is_ascii_hexdigit())
+                        {
+                            boot_state.record_last_synced_tip(&tip_repo, &tip_branch, &synced_ref);
+                        }
+                    }
+                    Err(crate::http::handlers::webhooks_inbound::ApplySyncBatchError::Disk(err)) => {
+                        tracing::warn!(
+                            target: "stoke::git::boot_sync",
+                            error_code = err.error_code(),
+                            "boot GitHub content refresh failed writing files to disk (continuing with baked container content)"
+                        );
+                    }
+                    Err(crate::http::handlers::webhooks_inbound::ApplySyncBatchError::Reload(err)) => {
+                        tracing::error!(
+                            target: "stoke::git::boot_sync",
+                            error = %err,
+                            "boot GitHub content refresh updated files on disk but failed reloading ContentStore"
+                        );
                     }
                 }
-            }
-            Ok(_) => {
-                tracing::debug!(
-                    target: "stoke::git::boot_sync",
-                    "boot GitHub content refresh found workspace already up to date"
-                );
             }
             Err(err) => {
                 tracing::warn!(

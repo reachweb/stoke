@@ -2453,6 +2453,22 @@ impl ContentStore {
         self.reload_full_locked().await
     }
 
+    /// Acquires `self.write_lock` so external disk sync pipelines (such as inbound GitHub
+    /// webhooks or boot-time content refresh) can register self-echo hashes, apply atomic disk
+    /// writes/deletes, and invoke [`Self::reload_full_with_lock`] without interleaving with
+    /// `ContentWatcher` or concurrent Control Panel / MCP mutations.
+    pub async fn lock_writes(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.write_lock.lock().await
+    }
+
+    /// Rebuilds the entire [`ContentGraph`] while the caller already holds [`Self::lock_writes`].
+    pub async fn reload_full_with_lock(
+        &self,
+        _guard: &tokio::sync::MutexGuard<'_, ()>,
+    ) -> Result<u64, StoreError> {
+        self.reload_full_locked().await
+    }
+
     /// Serializes a read-modify-write update to `config/stoke.yaml` under `self.write_lock`,
     /// patches only the changed keys while preserving existing key order, quoting, and comments,
     /// validates the resulting [`StokeConfig`], writes atomically via [`SafePath`], and runs a

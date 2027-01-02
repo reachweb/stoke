@@ -150,6 +150,21 @@ impl GitRemoteError {
         }
     }
 
+    /// Returns `true` when this error represents a potentially expired/revoked cached GitHub App
+    /// installation access token (`HTTP 401` or CLI credential rejection) where invalidating the
+    /// cached IAT and minting a fresh token once may recover.
+    ///
+    /// Returns `false` for `HTTP 403 Forbidden` permission rejections (such as a GitHub App
+    /// missing `Pull requests: Read and write`), where re-minting the same installation token
+    /// cannot grant new permissions and re-running a write flow could mask the failure.
+    #[must_use]
+    pub fn is_retryable_cached_token_auth_error(&self) -> bool {
+        match self {
+            Self::AuthFailed { message } => !message.starts_with("GitHub API HTTP 403"),
+            _ => false,
+        }
+    }
+
     /// Stable machine-readable error code persisted in `git_sync_runs.error_code`.
     #[must_use]
     pub const fn error_code(&self) -> &'static str {

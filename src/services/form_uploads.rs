@@ -962,6 +962,9 @@ impl FormUploadService {
 
     /// Removes a batch of physical upload objects using [`StokeDisk::delete_many`] (batched S3
     /// `DeleteObjects` on remote buckets) so bulk deletes and pruning avoid `2 * N` serial RTTs.
+    ///
+    /// Fails closed on `UnconfiguredPrivateCloud`, while skipping individual malformed legacy
+    /// paths with a warning so one bad row never orphans the remaining PII files in the batch.
     pub async fn remove_physical_files_batch(
         &self,
         rels_inside_uploads: &[String],
@@ -969,16 +972,37 @@ impl FormUploadService {
         if rels_inside_uploads.is_empty() {
             return Ok(0);
         }
+        if matches!(self.backend, FormUploadBackend::UnconfiguredPrivateCloud) {
+            return Err(FormUploadError::PrivateStorageUnavailable(
+                "private visitor form uploads require an attached private Object Storage bucket (without a public URL) on Laravel Cloud, or an explicit private STOKE_FORMS_UPLOAD_DISK"
+                    .to_owned(),
+            ));
+        }
         let mut keys = Vec::with_capacity(rels_inside_uploads.len());
         let mut target_disk: Option<&Arc<dyn StokeDisk>> = None;
         for rel in rels_inside_uploads {
-            let (disk, key) = self.resolve_disk_and_key(rel, None)?;
-            target_disk = Some(disk);
-            keys.push(key);
+            match self.resolve_disk_and_key(rel, None) {
+                Ok((disk, key)) => {
+                    target_disk = Some(disk);
+                    keys.push(key);
+                }
+                Err(FormUploadError::UnsafePath(reason)) => {
+                    tracing::warn!(
+                        target: "stoke::forms::uploads",
+                        path = %rel,
+                        reason = %reason,
+                        "skipping invalid form upload stored_path during batch deletion"
+                    );
+                }
+                Err(err) => return Err(err),
+            }
         }
         let Some(disk) = target_disk else {
             return Ok(0);
         };
+        if keys.is_empty() {
+            return Ok(0);
+        }
         disk.delete_many(&keys)
             .await
             .map_err(|err| map_disk_error(err, "batch_delete", 0))?;

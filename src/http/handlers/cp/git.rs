@@ -2015,12 +2015,16 @@ pub async fn conflict_push_branch(
             )
             .await;
 
-            let message = match report.pr_number {
-                Some(num) => format!(
-                    "Pushed branch '{}' and opened Pull Request #{num}.",
-                    report.branch
-                ),
-                None => format!("Pushed conflict recovery branch '{}'.", report.branch),
+            let message = if report.status == "up_to_date" {
+                "No pending changes to push to a recovery branch.".to_owned()
+            } else {
+                match report.pr_number {
+                    Some(num) => format!(
+                        "Pushed branch '{}' and opened Pull Request #{num}.",
+                        report.branch
+                    ),
+                    None => format!("Pushed conflict recovery branch '{}'.", report.branch),
+                }
             };
 
             if wants_json_api(&request) {

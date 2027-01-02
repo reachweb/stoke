@@ -197,6 +197,17 @@ impl ResolvedStorageTopology {
         env: &Env,
         stoke_config: &StokeConfig,
     ) -> Result<Self, String> {
+        Self::resolve_with_root(&config.app.base_path, config, env, stoke_config)
+    }
+
+    /// Resolves the full boot-time storage topology anchored at explicit workspace `root_dir`
+    /// (used to verify absolute, relative, and symlinked local private upload root isolation).
+    pub fn resolve_with_root(
+        root_dir: &Path,
+        config: &Config,
+        env: &Env,
+        stoke_config: &StokeConfig,
+    ) -> Result<Self, String> {
         let media = resolve_media_target(config, env, stoke_config)?;
         let private_uploads = resolve_private_uploads_target(config, env, stoke_config)?;
 
@@ -227,7 +238,9 @@ impl ResolvedStorageTopology {
                 }
             }
             PrivateUploadsTarget::Local { root_rel: priv_root } => {
-                if let Err(err) = validate_local_private_uploads_isolation(priv_root, &media) {
+                if let Err(err) =
+                    validate_local_private_uploads_isolation(root_dir, priv_root, &media)
+                {
                     if has_explicit_private_disk {
                         return Err(err);
                     }
@@ -704,75 +717,125 @@ fn normalize_s3_endpoint(raw: Option<&str>) -> NormalizedS3Endpoint {
     NormalizedS3Endpoint::Custom(trimmed.trim_end_matches('/').to_ascii_lowercase())
 }
 
-fn normalize_lexical_rel_segments(raw: &str) -> Result<Option<Vec<String>>, String> {
+fn reject_invalid_private_root_syntax(raw: &str) -> Result<(), String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed.contains('\0') || trimmed.chars().any(char::is_control) {
         return Err(format!("invalid local storage root '{raw}'"));
     }
     let slash_norm = trimmed.replace('\\', "/");
-    if slash_norm.starts_with('/') || Path::new(trimmed).is_absolute() {
-        return Ok(None);
-    }
-    let mut segments = Vec::new();
-    for seg in slash_norm.split('/') {
-        match seg {
-            "" | "." => continue,
-            ".." => {
-                return Err(format!(
-                    "local private form uploads root '{raw}' must not contain '..' path traversal"
-                ));
-            }
-            other => segments.push(other.to_owned()),
-        }
-    }
-    if segments.is_empty() {
+    if slash_norm.split('/').any(|seg| seg == "..") {
         return Err(format!(
-            "local private form uploads root '{raw}' cannot be the workspace root"
+            "local private form uploads root '{raw}' must not contain '..' path traversal"
         ));
     }
-    Ok(Some(segments))
+    if Path::new(trimmed)
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return Err(format!(
+            "local private form uploads root '{raw}' must not contain '..' path traversal"
+        ));
+    }
+    Ok(())
 }
 
-fn segments_overlap(a: &[String], b: &[String]) -> bool {
-    let min_len = a.len().min(b.len());
-    min_len > 0
-        && a[..min_len]
-            .iter()
-            .zip(&b[..min_len])
-            .all(|(x, y)| x.eq_ignore_ascii_case(y))
+/// Resolves `raw` relative to `base_dir`, collapsing `.`/`..` lexically and canonicalizing the
+/// longest existing ancestor so symlinks are followed even when leaf directories do not yet exist.
+fn resolve_canonical_or_lexical(base_dir: &Path, raw: &str) -> PathBuf {
+    let abs_base = if base_dir.as_os_str().is_empty() {
+        std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
+    } else if base_dir.is_absolute() {
+        base_dir.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .unwrap_or_else(|_| PathBuf::from("."))
+            .join(base_dir)
+    };
+
+    let candidate = Path::new(raw.trim());
+    let joined = if candidate.is_absolute() {
+        candidate.to_path_buf()
+    } else {
+        abs_base.join(candidate)
+    };
+
+    // Collapse `.` and `..` lexically first so ancestor canonicalization handles `..` in
+    // non-private media roots cleanly too.
+    let mut normalized = PathBuf::new();
+    for comp in joined.components() {
+        match comp {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                normalized.pop();
+            }
+            other => normalized.push(other.as_os_str()),
+        }
+    }
+
+    // Walk up to the longest existing ancestor and canonicalize it (following any symlinks),
+    // then re-append the non-existent tail components.
+    let mut tail: Vec<std::ffi::OsString> = Vec::new();
+    let mut cursor = normalized.as_path();
+    while !cursor.exists() {
+        let Some(name) = cursor.file_name() else {
+            break;
+        };
+        tail.push(name.to_os_string());
+        let Some(parent) = cursor.parent() else {
+            break;
+        };
+        cursor = parent;
+    }
+
+    let mut resolved = std::fs::canonicalize(cursor).unwrap_or_else(|_| cursor.to_path_buf());
+    for part in tail.into_iter().rev() {
+        resolved.push(part);
+    }
+    resolved
+}
+
+fn normalized_path_tokens(path: &Path) -> Vec<String> {
+    path.components()
+        .filter_map(|comp| match comp {
+            std::path::Component::Prefix(p) => {
+                Some(p.as_os_str().to_string_lossy().to_ascii_lowercase())
+            }
+            std::path::Component::RootDir => Some("/".to_owned()),
+            std::path::Component::Normal(seg) => {
+                Some(seg.to_string_lossy().to_ascii_lowercase())
+            }
+            std::path::Component::CurDir | std::path::Component::ParentDir => None,
+        })
+        .collect()
+}
+
+fn canonical_paths_overlap(a: &Path, b: &Path) -> bool {
+    let ta = normalized_path_tokens(a);
+    let tb = normalized_path_tokens(b);
+    let min_len = ta.len().min(tb.len());
+    // Require at least one normal segment beyond a root `/` token unless both paths are identical.
+    min_len > 0 && ta[..min_len] == tb[..min_len] && (min_len > 1 || ta.len() == tb.len())
 }
 
 fn validate_local_private_uploads_isolation(
+    root_dir: &Path,
     priv_root: &str,
     media: &MediaStorageTarget,
 ) -> Result<(), String> {
-    let Some(priv_segs) = normalize_lexical_rel_segments(priv_root)? else {
-        // Absolute host path (e.g. dedicated external mount or test tempdir): compare directly
-        // against an absolute public local media root if present.
-        if let MediaStorageTarget::Local {
-            root_rel: media_root,
-            is_public: true,
-            ..
-        } = media
-            && Path::new(media_root).is_absolute()
-        {
-            let p_abs = Path::new(priv_root);
-            let m_abs = Path::new(media_root);
-            if p_abs.starts_with(m_abs) || m_abs.starts_with(p_abs) {
-                return Err(format!(
-                    "private form uploads root '{priv_root}' cannot overlap public media root '{media_root}'"
-                ));
-            }
-        }
-        return Ok(());
-    };
+    reject_invalid_private_root_syntax(priv_root)?;
 
-    if priv_segs
-        .first()
-        .is_some_and(|first| first.eq_ignore_ascii_case("public"))
-    {
+    let resolved_workspace = resolve_canonical_or_lexical(root_dir, ".");
+    let resolved_priv = resolve_canonical_or_lexical(root_dir, priv_root);
+    if normalized_path_tokens(&resolved_priv) == normalized_path_tokens(&resolved_workspace) {
         return Err(format!(
-            "private form uploads root '{priv_root}' cannot reside inside 'public/' (which is served anonymously)"
+            "local private form uploads root '{priv_root}' cannot be the workspace root"
+        ));
+    }
+
+    let resolved_public = resolve_canonical_or_lexical(root_dir, "public");
+    if canonical_paths_overlap(&resolved_priv, &resolved_public) {
+        return Err(format!(
+            "private form uploads root '{priv_root}' cannot reside inside or overlap 'public/' (which is served anonymously)"
         ));
     }
 
@@ -781,12 +844,13 @@ fn validate_local_private_uploads_isolation(
         is_public: true,
         ..
     } = media
-        && let Ok(Some(media_segs)) = normalize_lexical_rel_segments(media_root)
-        && segments_overlap(&priv_segs, &media_segs)
     {
-        return Err(format!(
-            "private form uploads root '{priv_root}' cannot overlap public local media root '{media_root}'"
-        ));
+        let resolved_media = resolve_canonical_or_lexical(root_dir, media_root);
+        if canonical_paths_overlap(&resolved_priv, &resolved_media) {
+            return Err(format!(
+                "private form uploads root '{priv_root}' cannot overlap public local media root '{media_root}'"
+            ));
+        }
     }
 
     Ok(())
@@ -814,30 +878,20 @@ fn disks_share_remote_bucket(a: Option<&DiskConfig>, b: Option<&DiskConfig>) -> 
 }
 
 /// Resolves the full storage topology (plus the synthesized [`Filesystems`] config)
-/// for standalone CLI `--path` workspaces by merging workspace `.env` entries with process
-/// environment variables (process env taking precedence).
+/// for standalone CLI `--path <DIR>` workspaces using an already-isolated workspace environment
+/// map (target `<DIR>/.env` overlaid with true inherited process env, excluding host CWD `.env`).
 pub fn resolve_workspace_storage_config(
-    dotenv: &HashMap<String, String>,
+    root_dir: &Path,
+    merged_env: &HashMap<String, String>,
     stoke_config: &StokeConfig,
 ) -> Result<(ResolvedStorageTopology, Filesystems, bool), String> {
-    let mut merged: HashMap<String, String> = dotenv.clone();
-    for (k, v) in std::env::vars() {
-        merged.insert(k, v);
-    }
-    let env = Env::from_iter(merged);
+    let env = Env::from_iter(merged_env.iter().map(|(k, v)| (k.as_str(), v.as_str())));
     let mut config = Config::from_env(&env);
+    config.app.base_path = root_dir.to_path_buf();
     sync_stoke_disks_to_laravel_filesystems(&mut config, &env, stoke_config);
-    let topology = ResolvedStorageTopology::resolve(&config, &env, stoke_config)?;
+    let topology =
+        ResolvedStorageTopology::resolve_with_root(root_dir, &config, &env, stoke_config)?;
     Ok((topology, config.filesystems, config.app.laravel_cloud))
-}
-
-/// Resolves the full storage topology for standalone CLI `--path` workspaces by merging workspace
-/// `.env` entries with process environment variables (process env taking precedence).
-pub fn resolve_storage_topology_for_workspace(
-    dotenv: &HashMap<String, String>,
-    stoke_config: &StokeConfig,
-) -> Result<ResolvedStorageTopology, String> {
-    resolve_workspace_storage_config(dotenv, stoke_config).map(|(topology, _, _)| topology)
 }
 
 struct IsolatedStorageProvider {
@@ -855,8 +909,9 @@ impl ServiceProvider for IsolatedStorageProvider {
 }
 
 /// Builds a lightweight isolated [`laravel::context::Context`] configured strictly with an
-/// external `--path <DIR>` workspace's `filesystems` (and zero host DB pools) so remote storage
-/// CLI commands targeting another workspace never resolve disks against host CWD's buckets.
+/// external `--path <DIR>` workspace's `filesystems` (and zero host DB pools or host `.env`
+/// drivers like custom `MAIL_MAILER=smtp`) so remote storage CLI commands targeting another
+/// workspace never resolve disks against host CWD's buckets or panic on host `.env` settings.
 pub async fn build_isolated_storage_context(
     root: &Path,
     filesystems: Filesystems,
@@ -866,10 +921,12 @@ pub async fn build_isolated_storage_context(
         filesystems,
     };
     let app = laravel::Application::configure()
+        .replace_env(Env::from_iter([("APP_ENV", "local")]))
         .with_providers(move |providers| {
             providers.add(provider);
         })
-        .create();
+        .try_create()
+        .ok()?;
     app.scope(async || laravel::context::Context::current()).await
 }
 

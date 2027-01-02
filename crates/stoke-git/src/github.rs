@@ -902,12 +902,21 @@ impl GitHubClient {
         if status == StatusCode::NOT_FOUND {
             return Ok(None);
         }
-        let body = read_bounded_text(response, &[token]).await?;
+        // `application/vnd.github.object+json` returns inline base64 `"content"` (~1.38x expansion)
+        // for files up to 1 MiB and full entry lists for large directories, so enforce the larger
+        // tree response cap (8 MiB) instead of the 1 MiB metadata cap.
+        let body =
+            read_bounded_text_with_limit(response, &[token], MAX_GITHUB_TREE_RESPONSE_BYTES)
+                .await?;
         if status == StatusCode::FORBIDDEN && body.to_ascii_lowercase().contains("too_large") {
             return Ok(Some("file".to_owned()));
         }
         if !status.is_success() {
             return Err(map_github_http_error(status, &headers, &body, &[token]));
+        }
+
+        if body.trim_start().starts_with('[') {
+            return Ok(Some("dir".to_owned()));
         }
 
         #[derive(Deserialize)]
@@ -2135,5 +2144,60 @@ mod tests {
                 "expected strict OID rejection in prod mode for {bad_oid:?}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn get_content_object_type_handles_over_1mib_base64_json_and_array_dirs() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let large_base64 = "A".repeat(1_250_000); // > 1 MiB JSON response (e.g. ~900 KiB file)
+        let large_json = format!(r#"{{"type":"file","encoding":"base64","content":"{large_base64}"}}"#);
+        let dir_array_json = r#"[{"type":"file","name":"child.md"}]"#.to_owned();
+
+        let server = tokio::spawn(async move {
+            for _ in 0..2 {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = vec![0u8; 4096];
+                let n = stream.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let body = if req.contains("large.png") {
+                    &large_json
+                } else {
+                    &dir_array_json
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let client = GitHubClient::for_loopback_test(&format!("http://{addr}")).expect("test client");
+        let repo = GitHubRepoSlug {
+            owner: "acme".to_owned(),
+            repo: "site".to_owned(),
+        };
+        assert_eq!(
+            client
+                .get_content_object_type_at_ref("ghp_tok", &repo, "content/large.png", "abc123")
+                .await
+                .expect("must not hit 1 MiB response cap on ~900 KiB base64 object+json"),
+            Some("file".to_owned())
+        );
+        assert_eq!(
+            client
+                .get_content_object_type_at_ref("ghp_tok", &repo, "content/dir", "abc123")
+                .await
+                .expect("must classify array response as dir"),
+            Some("dir".to_owned())
+        );
+        server.abort();
     }
 }

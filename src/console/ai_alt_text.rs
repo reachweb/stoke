@@ -21,7 +21,7 @@ use crate::ai::media::{
     generate_asset_alt_text, is_alt_text_raster_mime, sanitize_destination_folder,
 };
 use crate::compat::ai::{build_ai_config_for_workspace, ensure_ai_alt_text_enabled};
-use crate::console::{load_cli_workspace_state, normalized_lock_id};
+use crate::console::{load_cli_workspace_state_async, normalized_lock_id};
 use crate::state::AppState;
 
 const DEFAULT_BULK_CONCURRENCY: usize = 4;
@@ -182,7 +182,7 @@ async fn execute_ai_alt_text(
 ) -> laravel::Result<u8> {
     let dry_run = !cmd.apply;
     let (state, workspace_override) = match &cmd.path {
-        Some(dir) => match load_cli_workspace_state(dir) {
+        Some(dir) => match load_cli_workspace_state_async(dir).await {
             Ok(s) => (s, true),
             Err(err) => {
                 return emit_alt_text_error(

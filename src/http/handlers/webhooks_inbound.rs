@@ -29,14 +29,15 @@ use serde::Deserialize;
 use serde_json::json;
 use sha2::Sha256;
 use stoke_git::{
-    MAX_WEBHOOK_SYNC_PATHS, fetch_changed_allowlisted_files_from_github,
-    filter_absent_remote_paths, resolve_remote_branch_tip, sync_allowlisted_tree_from_github,
-    validate_allowlisted_path_lexical_with_media,
+    MAX_WEBHOOK_SYNC_PATHS, PreparedRemoteSyncBatch, RemoteFileSyncReport,
+    apply_prepared_remote_sync_batch, filter_absent_remote_paths,
+    prepare_allowlisted_tree_sync_from_github, prepare_changed_allowlisted_files_from_github,
+    resolve_remote_branch_tip, validate_allowlisted_path_lexical_with_media,
 };
 use subtle::ConstantTimeEq as _;
 
 use crate::http::handlers::cp::entries::json_no_store;
-use crate::services::git_automation::GitAutomationService;
+use crate::services::git_automation::{GitAutomationService, list_pending_mutation_paths};
 use crate::state::AppState;
 
 /// Environment variable configuring the shared HMAC-SHA256 webhook secret for GitHub push sync.
@@ -54,12 +55,6 @@ const WEBHOOK_SYNC_RATE_LIMIT_RPM: u32 = 60;
 /// Cache key prefix for deduplicating verified `X-GitHub-Delivery` UUIDs (24h replay window).
 const WEBHOOK_DELIVERY_DEDUP_PREFIX: &str = "stoke:git:webhook_delivery:";
 
-/// Cache key prefix tracking the last successfully synced commit SHA per `(repo, branch)` so
-/// replayed current-tip deliveries (even with stripped/mutated `X-GitHub-Delivery` headers) are
-/// short-circuited without hitting GitHub or reloading `ContentStore`, and consecutive/out-of-order
-/// pushes detect missed gaps cleanly.
-const WEBHOOK_LAST_TIP_PREFIX: &str = "stoke:git:webhook_last_tip:";
-
 /// GitHub push webhooks truncate `payload.commits` at 20 commits.
 const GITHUB_WEBHOOK_COMMIT_TRUNCATION_LIMIT: usize = 20;
 
@@ -75,6 +70,8 @@ struct GitHubPushWebhookPayload {
     after: Option<String>,
     #[serde(default)]
     deleted: bool,
+    #[serde(default)]
+    forced: bool,
     #[serde(default)]
     repository: Option<GitHubWebhookRepository>,
     #[serde(default)]
@@ -263,8 +260,9 @@ pub async fn github_content_sync(
     }
 
     // 5. Deduplicate verified `X-GitHub-Delivery` UUIDs to prevent replay attacks.
-    //    Fail closed on cache errors, and track the claimed key so transient `5xx`/`502` errors
-    //    release it rather than permanently dropping retries for 24h.
+    //    Fail closed on cache errors, and wrap the claimed key in an RAII drop guard so
+    //    transient `5xx` errors OR mid-flight request cancellation/timeout release the key
+    //    rather than permanently dropping retries for 24h.
     let claimed_dedup_key: Option<String> = if let Some(ref delivery) = delivery_id {
         let dedup_key = format!("{WEBHOOK_DELIVERY_DEDUP_PREFIX}{delivery}");
         match laravel::cache::add(&dedup_key, &true, 24.hours()).await {
@@ -299,8 +297,10 @@ pub async fn github_content_sync(
     } else {
         None
     };
+    let mut dedup_guard = DeliveryDedupGuard::new(claimed_dedup_key);
 
     if event_name == "ping" {
+        dedup_guard.disarm();
         return Ok(json_no_store(
             StatusCode::OK,
             json!({
@@ -311,6 +311,7 @@ pub async fn github_content_sync(
     }
 
     if event_name != "push" {
+        dedup_guard.disarm();
         return Ok(json_no_store(
             StatusCode::ACCEPTED,
             json!({
@@ -325,6 +326,7 @@ pub async fn github_content_sync(
     let payload: GitHubPushWebhookPayload = match serde_json::from_slice(&raw_body) {
         Ok(p) => p,
         Err(err) => {
+            dedup_guard.disarm();
             return Ok(json_no_store(
                 StatusCode::BAD_REQUEST,
                 json!({
@@ -339,6 +341,7 @@ pub async fn github_content_sync(
     let git_cfg = live_cfg.git.clone();
     let expected_ref = format!("refs/heads/{}", git_cfg.branch.trim());
     if payload.git_ref.trim() != expected_ref {
+        dedup_guard.disarm();
         return Ok(json_no_store(
             StatusCode::OK,
             json!({
@@ -363,6 +366,7 @@ pub async fn github_content_sync(
             .map(|r| r.full_name.trim())
             .filter(|s| !s.is_empty());
         if !incoming_repo.is_some_and(|r| r.eq_ignore_ascii_case(expected_repo)) {
+            dedup_guard.disarm();
             return Ok(json_no_store(
                 StatusCode::FORBIDDEN,
                 json!({
@@ -376,6 +380,7 @@ pub async fn github_content_sync(
 
     // Never process branch-deletion events (`deleted: true` / all-zero `after`) as content deletes.
     if payload.deleted {
+        dedup_guard.disarm();
         return Ok(json_no_store(
             StatusCode::OK,
             json!({
@@ -387,6 +392,7 @@ pub async fn github_content_sync(
     }
 
     let Some(expected_after) = parse_non_zero_git_sha(payload.after.as_deref()) else {
+        dedup_guard.disarm();
         return Ok(json_no_store(
             StatusCode::BAD_REQUEST,
             json!({
@@ -397,6 +403,11 @@ pub async fn github_content_sync(
         ));
     };
     let payload_before = parse_non_zero_git_sha(payload.before.as_deref());
+    let before_is_all_zeros = payload
+        .before
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|s| !s.is_empty() && s.bytes().all(|b| b == b'0'));
 
     // Collect changed/removed paths in chronological commit order so add->delete or delete->add
     // within a multi-commit push resolves to the final state.
@@ -432,6 +443,7 @@ pub async fn github_content_sync(
         })
         .count();
     if allowlisted_path_count > MAX_WEBHOOK_SYNC_PATHS {
+        dedup_guard.disarm();
         return Ok(json_no_store(
             StatusCode::UNPROCESSABLE_ENTITY,
             json!({
@@ -451,10 +463,7 @@ pub async fn github_content_sync(
         .filter(|s| !s.is_empty())
         .unwrap_or("default")
         .to_ascii_lowercase();
-    let last_tip_key = format!(
-        "{WEBHOOK_LAST_TIP_PREFIX}{tip_cache_repo}:{}",
-        git_cfg.branch.trim()
-    );
+    let tip_cache_branch = git_cfg.branch.trim().to_owned();
 
     // Serialize disk writes + ContentStore reloads so concurrent webhook deliveries and boot sync
     // never interleave writes or leave torn workspace state.
@@ -467,7 +476,7 @@ pub async fn github_content_sync(
     let live_tip = match resolve_remote_branch_tip(&remote_opts).await {
         Ok(tip) => tip,
         Err(err) => {
-            release_delivery_dedup_key(claimed_dedup_key.as_deref()).await;
+            dedup_guard.release_now().await;
             tracing::warn!(
                 target: "stoke::git::webhook",
                 error_code = err.error_code(),
@@ -487,6 +496,7 @@ pub async fn github_content_sync(
     // Fail closed when the target branch does not exist on GitHub (never fall back to unverified
     // deletes or mutations against a nonexistent branch).
     let Some(current_tip) = live_tip else {
+        dedup_guard.disarm();
         return Ok(json_no_store(
             StatusCode::OK,
             json!({
@@ -497,15 +507,16 @@ pub async fn github_content_sync(
         ));
     };
 
-    let last_synced_tip = laravel::cache::get::<String>(&last_tip_key)
-        .await
-        .ok()
-        .flatten();
+    // Track `last_synced_tip` strictly in THIS replica's process memory (`AppState`), never in
+    // cluster-shared `laravel::cache`, so multi-replica pods with independent ephemeral disks and
+    // freshly restarted containers never skip commits or split-brain.
+    let last_synced_tip = state.last_synced_tip(&tip_cache_repo, &tip_cache_branch);
     let already_at_current_tip = last_synced_tip
         .as_deref()
         .is_some_and(|prev| prev.eq_ignore_ascii_case(&current_tip));
 
     if !current_tip.eq_ignore_ascii_case(expected_after) && already_at_current_tip {
+        dedup_guard.disarm();
         return Ok(json_no_store(
             StatusCode::OK,
             json!({
@@ -522,6 +533,7 @@ pub async fn github_content_sync(
     // randomizes the unsigned `X-GitHub-Delivery` header) so replays trigger zero file fetches or
     // `ContentStore` reloads.
     if already_at_current_tip {
+        dedup_guard.disarm();
         return Ok(json_no_store(
             StatusCode::OK,
             json!({
@@ -534,28 +546,35 @@ pub async fn github_content_sync(
         ));
     }
 
-    // Detect missed/truncated commit history (consecutive pushes arriving out of order where
-    // `expected_after != current_tip`, a gap between `last_synced_tip` and `payload.before`, or
-    // GitHub's 20-commit webhook truncation ceiling) and reconcile the full allowlisted tree at
-    // `current_tip` so no changed or deleted files are permanently dropped.
-    let has_missed_commit_gap = !current_tip.eq_ignore_ascii_case(expected_after)
+    // Detect force-push rollbacks / history rewrites (`forced: true`, empty `commits`, or all-zero
+    // `before`), out-of-order consecutive pushes (`expected_after != current_tip`), a gap between
+    // this replica's `last_synced_tip` and `payload.before`, or GitHub's 20-commit truncation
+    // ceiling, and reconcile the full allowlisted tree at `current_tip`.
+    let has_missed_commit_gap = payload.forced
+        || payload.commits.is_empty()
+        || before_is_all_zeros
+        || !current_tip.eq_ignore_ascii_case(expected_after)
         || payload.commits.len() >= GITHUB_WEBHOOK_COMMIT_TRUNCATION_LIMIT
         || match (last_synced_tip.as_deref(), payload_before) {
             (Some(prev), Some(before)) => !prev.eq_ignore_ascii_case(before),
             _ => false,
         };
 
-    let sync_report = if has_missed_commit_gap {
-        match sync_allowlisted_tree_from_github(
+    // Never overwrite or delete files that have unpushed local CP/MCP edits queued in SQL.
+    let pending_paths = list_pending_mutation_paths().await;
+
+    let prepared_batch = if has_missed_commit_gap {
+        match prepare_allowlisted_tree_sync_from_github(
             &remote_opts,
             state.root(),
             allowed_media_prefix.as_deref(),
+            &pending_paths,
         )
         .await
         {
-            Ok(report) => report,
+            Ok(batch) => batch,
             Err(err) => {
-                release_delivery_dedup_key(claimed_dedup_key.as_deref()).await;
+                dedup_guard.release_now().await;
                 tracing::warn!(
                     target: "stoke::git::webhook",
                     error_code = err.error_code(),
@@ -583,7 +602,7 @@ pub async fn github_content_sync(
             {
                 Ok(confirmed) => confirmed,
                 Err(err) => {
-                    release_delivery_dedup_key(claimed_dedup_key.as_deref()).await;
+                    dedup_guard.release_now().await;
                     tracing::warn!(
                         target: "stoke::git::webhook",
                         error_code = err.error_code(),
@@ -603,19 +622,19 @@ pub async fn github_content_sync(
             Vec::new()
         };
 
-        match fetch_changed_allowlisted_files_from_github(
+        match prepare_changed_allowlisted_files_from_github(
             &remote_opts,
-            state.root(),
             allowed_media_prefix.as_deref(),
             &final_upsert,
             &verified_deletes,
             Some(&current_tip),
+            &pending_paths,
         )
         .await
         {
-            Ok(report) => report,
+            Ok(batch) => batch,
             Err(err) => {
-                release_delivery_dedup_key(claimed_dedup_key.as_deref()).await;
+                dedup_guard.release_now().await;
                 tracing::warn!(
                     target: "stoke::git::webhook",
                     error_code = err.error_code(),
@@ -633,35 +652,32 @@ pub async fn github_content_sync(
         }
     };
 
-    let mutated = !sync_report.updated_files.is_empty() || !sync_report.deleted_files.is_empty();
-    let mut reloaded = false;
-    if mutated {
-        let root_for_hash = state.root().to_path_buf();
-        let updated_for_hash = sync_report.updated_files.clone();
-        let hashed_updates = tokio::task::spawn_blocking(move || {
-            updated_for_hash
-                .into_iter()
-                .filter_map(|rel| {
-                    let bytes = std::fs::read(root_for_hash.join(&rel)).ok()?;
-                    let hash = blake3::hash(&bytes).to_hex().to_string();
-                    Some((rel, hash))
-                })
-                .collect::<Vec<_>>()
-        })
-        .await
-        .unwrap_or_default();
-        for (rel, hash) in &hashed_updates {
-            state
-                .content_store
-                .record_self_write(std::path::Path::new(rel), hash);
+    let (sync_report, reloaded) = match apply_prepared_sync_batch_and_reload(
+        &state,
+        allowed_media_prefix.as_deref(),
+        prepared_batch,
+    )
+    .await
+    {
+        Ok(res) => res,
+        Err(ApplySyncBatchError::Disk(err)) => {
+            dedup_guard.release_now().await;
+            tracing::warn!(
+                target: "stoke::git::webhook",
+                error_code = err.error_code(),
+                "inbound GitHub content-sync webhook failed writing synced files to disk"
+            );
+            return Ok(json_no_store(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                json!({
+                    "ok": false,
+                    "error": err.error_code(),
+                    "message": "Failed writing synced content files to disk.",
+                }),
+            ));
         }
-        for rel in &sync_report.deleted_files {
-            state
-                .content_store
-                .record_self_delete(std::path::Path::new(rel));
-        }
-        if let Err(err) = state.content_store.reload_full().await {
-            release_delivery_dedup_key(claimed_dedup_key.as_deref()).await;
+        Err(ApplySyncBatchError::Reload(err)) => {
+            dedup_guard.release_now().await;
             tracing::error!(
                 target: "stoke::git::webhook",
                 error = %err,
@@ -676,23 +692,10 @@ pub async fn github_content_sync(
                 }),
             ));
         }
-        reloaded = true;
-        let _ = state.templates.reload();
-        state.html_cache.clear();
-        state.invalidate_git_summary_cache();
-        if let Some(ref mp) = allowed_media_prefix {
-            let touched_media = sync_report
-                .updated_files
-                .iter()
-                .chain(sync_report.deleted_files.iter())
-                .any(|p| p.starts_with(mp.as_str()));
-            if touched_media {
-                state.invalidate_assets_count_cache();
-            }
-        }
-    }
+    };
 
-    let _ = laravel::cache::put(&last_tip_key, &current_tip, 7.days()).await;
+    state.record_last_synced_tip(&tip_cache_repo, &tip_cache_branch, &current_tip);
+    dedup_guard.disarm();
 
     Ok(json_no_store(
         StatusCode::OK,
@@ -705,4 +708,143 @@ pub async fn github_content_sync(
             "reloaded": reloaded,
         }),
     ))
+}
+
+/// Errors produced when applying a pre-fetched remote sync batch to disk and reloading
+/// `ContentStore`.
+pub(crate) enum ApplySyncBatchError {
+    Disk(stoke_git::GitRemoteError),
+    Reload(stoke_core::store::StoreError),
+}
+
+/// Applies a pre-fetched [`PreparedRemoteSyncBatch`] atomically under `ContentStore::lock_writes()`:
+/// 1. Re-reads pending SQL mutation paths under the lock so CP/MCP edits saved during the remote
+///    download are never overwritten or deleted.
+/// 2. Registers `record_self_delete` / `record_self_write` BEFORE every disk delete/write so
+///    `ContentWatcher` never reloads half-applied commits.
+/// 3. Reloads templates BEFORE `reload_full_with_lock`, then clears HTML, Git summary, and media
+///    count caches.
+pub(crate) async fn apply_prepared_sync_batch_and_reload(
+    state: &AppState,
+    allowed_media_prefix: Option<&str>,
+    mut batch: PreparedRemoteSyncBatch,
+) -> Result<(RemoteFileSyncReport, bool), ApplySyncBatchError> {
+    if batch.is_empty() {
+        return Ok((
+            RemoteFileSyncReport {
+                ref_name: batch.ref_name,
+                skipped_files: batch.skipped_files,
+                ..RemoteFileSyncReport::default()
+            },
+            false,
+        ));
+    }
+
+    let write_guard = state.content_store.lock_writes().await;
+    let fresh_pending = list_pending_mutation_paths().await;
+    batch.exclude_paths(&fresh_pending);
+    if batch.is_empty() {
+        return Ok((
+            RemoteFileSyncReport {
+                ref_name: batch.ref_name,
+                skipped_files: batch.skipped_files,
+                ..RemoteFileSyncReport::default()
+            },
+            false,
+        ));
+    }
+
+    let store_for_writes = std::sync::Arc::clone(&state.content_store);
+    let store_for_deletes = std::sync::Arc::clone(&state.content_store);
+    let sync_report = apply_prepared_remote_sync_batch(
+        state.root(),
+        allowed_media_prefix,
+        batch,
+        move |rel, bytes| {
+            let hash = blake3::hash(bytes).to_hex().to_string();
+            store_for_writes.record_self_write(std::path::Path::new(rel), &hash);
+        },
+        move |rel| {
+            store_for_deletes.record_self_delete(std::path::Path::new(rel));
+        },
+    )
+    .await
+    .map_err(ApplySyncBatchError::Disk)?;
+
+    let mutated = !sync_report.updated_files.is_empty() || !sync_report.deleted_files.is_empty();
+    let mut reloaded = false;
+    if mutated {
+        let _ = state.templates.reload();
+        state
+            .content_store
+            .reload_full_with_lock(&write_guard)
+            .await
+            .map_err(ApplySyncBatchError::Reload)?;
+        reloaded = true;
+    }
+    drop(write_guard);
+
+    if reloaded {
+        state.html_cache.clear();
+        state.invalidate_git_summary_cache();
+        if let Some(mp) = allowed_media_prefix {
+            let touched_media = sync_report
+                .updated_files
+                .iter()
+                .chain(sync_report.deleted_files.iter())
+                .any(|p| p.starts_with(mp));
+            if touched_media {
+                state.invalidate_assets_count_cache();
+            }
+        }
+    }
+
+    Ok((sync_report, reloaded))
+}
+
+/// RAII drop guard ensuring an `X-GitHub-Delivery` deduplication key is released if the webhook
+/// handler future is cancelled/dropped mid-flight (e.g. request timeout or client disconnect)
+/// before reaching a terminal `2xx`/`4xx` response.
+struct DeliveryDedupGuard {
+    key: Option<String>,
+    ctx: Option<laravel::context::Context>,
+}
+
+impl DeliveryDedupGuard {
+    fn new(key: Option<String>) -> Self {
+        let ctx = key.as_ref().and_then(|_| laravel::context::Context::current());
+        Self { key, ctx }
+    }
+
+    fn disarm(&mut self) {
+        self.key = None;
+        self.ctx = None;
+    }
+
+    async fn release_now(&mut self) {
+        if let Some(key) = self.key.take() {
+            self.ctx = None;
+            release_delivery_dedup_key(Some(&key)).await;
+        }
+    }
+}
+
+impl Drop for DeliveryDedupGuard {
+    fn drop(&mut self) {
+        if let Some(key) = self.key.take() {
+            let ctx = self.ctx.take();
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                handle.spawn(async move {
+                    if let Some(ctx) = ctx {
+                        ctx.scope(async move {
+                            release_delivery_dedup_key(Some(&key)).await;
+                        })
+                        .await;
+                    } else {
+                        release_delivery_dedup_key(Some(&key)).await;
+                    }
+                });
+            }
+        }
+    }
 }

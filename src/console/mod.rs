@@ -263,13 +263,10 @@ pub(crate) fn normalized_lock_id(path: &std::path::Path) -> String {
     digest[..16].to_owned()
 }
 
-/// Loads a standalone [`crate::state::AppState`] for an explicit CLI `--path <DIR>` workspace
-/// override, validating directory existence and reading `<DIR>/.env` + `<DIR>/config/stoke.yaml`
-/// with process env overrides, workspace signing key, and storage topology resolution.
-pub(crate) fn load_cli_workspace_state(
-    dir: &std::path::Path,
-) -> Result<crate::state::AppState, String> {
-    load_cli_workspace_state_parts(dir).map(|(state, _)| state)
+/// Captures the true inherited process environment once at startup before Laravel exports CWD's
+/// `.env` into `std::env`, preventing cross-workspace bucket/credential leakage on `--path`.
+pub fn capture_inherited_process_env() {
+    workspace_db::capture_inherited_process_env();
 }
 
 fn load_cli_workspace_state_parts(
@@ -282,16 +279,17 @@ fn load_cli_workspace_state_parts(
         ));
     }
     let dotenv = workspace_db::parse_dotenv_file(&dir.join(".env"));
+    let merged_env = workspace_db::merge_workspace_env(dir, &dotenv);
     let config_path = dir.join("config/stoke.yaml");
     let config = stoke_core::config::StokeConfig::load_from_file_or_default_with_env(
         &config_path,
-        |key| std::env::var(key).ok().or_else(|| dotenv.get(key).cloned()),
+        |key| merged_env.get(key).cloned(),
     )
     .map_err(|err| format!("invalid Stoke config: {err}"))?;
-    let signing_key = workspace_db::resolve_workspace_signing_key(&dotenv);
-    let asset_url = workspace_db::resolve_workspace_asset_url(&dotenv);
+    let signing_key = workspace_db::resolve_workspace_signing_key_with_env(&merged_env);
+    let asset_url = workspace_db::resolve_workspace_asset_url_with_env(&merged_env);
     let (topology, filesystems, _) =
-        crate::compat::cloud::resolve_workspace_storage_config(&dotenv, &config).map_err(
+        crate::compat::cloud::resolve_workspace_storage_config(dir, &merged_env, &config).map_err(
             |err| {
                 format!(
                     "failed to resolve storage topology at '{}': {err}",
@@ -307,13 +305,11 @@ fn load_cli_workspace_state_parts(
             .with_asset_url(asset_url)
             .with_storage_topology(topology),
     )?;
-    let dotenv_for_reload = std::sync::Arc::new(dotenv);
+    let env_for_reload = std::sync::Arc::new(merged_env);
     state
         .content_store
         .set_config_env_lookup(std::sync::Arc::new(move |key| {
-            std::env::var(key)
-                .ok()
-                .or_else(|| dotenv_for_reload.get(key).cloned())
+            env_for_reload.get(key).cloned()
         }));
     Ok((state, filesystems))
 }
@@ -808,8 +804,8 @@ mod tests {
         assert!(!is_readonly_diagnostic_cli_invocation(["stoke", "--", "ai:status"]));
     }
 
-    #[test]
-    fn load_cli_workspace_state_reads_target_dotenv_overrides() {
+    #[tokio::test]
+    async fn load_cli_workspace_state_reads_target_dotenv_overrides() {
         let dir = tempfile::TempDir::new().expect("temp dir");
         std::fs::create_dir_all(dir.path().join("config")).expect("create config dir");
         std::fs::write(
@@ -823,7 +819,9 @@ mod tests {
         )
         .expect("write .env");
 
-        let state = super::load_cli_workspace_state(dir.path()).expect("load cli workspace state");
+        let state = super::load_cli_workspace_state_async(dir.path())
+            .await
+            .expect("load cli workspace state");
         assert_eq!(state.config.brand.name, "Dotenv Workspace Brand");
     }
 

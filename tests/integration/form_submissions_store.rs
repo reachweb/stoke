@@ -664,6 +664,51 @@ async fn form_uploads_support_remote_laravel_storage_disk_and_fail_closed_on_unc
             FormUploadError::PrivateStorageUnavailable(_)
         ));
 
+        // 3. `assets_count_cached()` MUST exclude `_private/form-uploads/*` on shared buckets (#3).
+        let eph_keep = remote_uploads
+            .store_upload("contact", &private_field, "keep.pdf", pdf_bytes, None)
+            .await
+            .expect("store private upload");
+        state.invalidate_assets_count_cache();
+        assert_eq!(
+            state.assets_count_cached().await,
+            0,
+            "CP sidebar asset count must not count _private/form-uploads/* objects"
+        );
+
+        // 4. `remove_physical_files_batch` MUST skip malformed stored_path rows instead of
+        //    aborting deletion of the remaining valid PII files in the batch (#6).
+        let eph_keep_2 = remote_uploads
+            .store_upload("contact", &private_field, "keep2.pdf", pdf_bytes, None)
+            .await
+            .expect("store second private upload");
+        let k1 = format!("_private/form-uploads/{}", eph_keep.record.stored_path);
+        let k2 = format!("_private/form-uploads/{}", eph_keep_2.record.stored_path);
+        assert!(fake_disk.exists(&k1).await?);
+        assert!(fake_disk.exists(&k2).await?);
+
+        let batch_removed = remote_uploads
+            .remove_physical_files_batch(&[
+                eph_keep.record.stored_path.clone(),
+                "../malformed/escape.pdf".to_owned(),
+                eph_keep_2.record.stored_path.clone(),
+            ])
+            .await
+            .expect("one bad stored_path must not abort remaining batch deletes");
+        assert_eq!(batch_removed, 2);
+        assert!(!fake_disk.exists(&k1).await?);
+        assert!(!fake_disk.exists(&k2).await?);
+
+        // UnconfiguredPrivateCloud still fails closed on batch deletion.
+        let uncfg_batch_err = cloud_unconfigured
+            .remove_physical_files_batch(std::slice::from_ref(&eph_keep.record.stored_path))
+            .await
+            .expect_err("UnconfiguredPrivateCloud batch delete must fail closed");
+        assert!(matches!(
+            uncfg_batch_err,
+            FormUploadError::PrivateStorageUnavailable(_)
+        ));
+
         Ok(())
     })
     .await

@@ -109,7 +109,10 @@ impl FormSubmissionService {
                             }
                             let confirmed_ids: Vec<i64> = locked.iter().map(|r| r.id).collect();
                             let files = FormSubmissionFile::query()
-                                .filter(FormSubmissionFile::submission_id.is_in(confirmed_ids.clone()))
+                                .filter(
+                                    FormSubmissionFile::submission_id.is_in(confirmed_ids.clone())
+                                        & FormSubmissionFile::deleted_at.is_null(),
+                                )
                                 .get()
                                 .await?;
                             let paths: Vec<String> =
@@ -185,7 +188,10 @@ impl FormSubmissionService {
                             }
                             let confirmed_ids: Vec<i64> = locked.iter().map(|r| r.id).collect();
                             let files = FormSubmissionFile::query()
-                                .filter(FormSubmissionFile::submission_id.is_in(confirmed_ids.clone()))
+                                .filter(
+                                    FormSubmissionFile::submission_id.is_in(confirmed_ids.clone())
+                                        & FormSubmissionFile::deleted_at.is_null(),
+                                )
                                 .get()
                                 .await?;
                             let paths: Vec<String> =

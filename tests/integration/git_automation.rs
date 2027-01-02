@@ -2224,3 +2224,422 @@ async fn github_api_quarantine_sql_exclusion_never_starves_500_rows_and_preserve
     server.abort();
     Ok(())
 }
+
+#[laravel::test]
+async fn p1_protected_branch_pr_recovery_and_conflict_claiming_invariants() -> laravel::Result<()> {
+    use base64::Engine as _;
+    use sha2::Digest as _;
+    use std::sync::Arc;
+
+    let ws = build_gitless_api_workspace("direct", "rebase_or_fail");
+    let (mock_url, _recorded, server) = spawn_mock_github_api_server(Arc::new(move |req| {
+        match (req.method.as_str(), req.path.as_str()) {
+            ("GET", "/repos/acme/fieldnotes/git/ref/heads/main") => (
+                "200 OK",
+                r#"{"ref":"refs/heads/main","object":{"sha":"base_tip_prot"}}"#.to_owned(),
+            ),
+            ("GET", p) if p.starts_with("/repos/acme/fieldnotes/git/ref/heads/stoke/conflict-") => {
+                ("404 Not Found", r#"{"message":"Not Found"}"#.to_owned())
+            }
+            ("GET", "/repos/acme/fieldnotes/git/commits/base_tip_prot") => (
+                "200 OK",
+                r#"{"sha":"base_tip_prot","tree":{"sha":"tree_prot"},"parents":[],"message":"init"}"#
+                    .to_owned(),
+            ),
+            ("GET", "/repos/acme/fieldnotes/git/trees/tree_prot?recursive=1") => (
+                "200 OK",
+                r#"{"sha":"tree_prot","truncated":false,"tree":[]}"#.to_owned(),
+            ),
+            ("POST", "/repos/acme/fieldnotes/git/blobs") => {
+                ("201 Created", r#"{"sha":"blob_prot_1"}"#.to_owned())
+            }
+            ("POST", "/repos/acme/fieldnotes/git/trees") => {
+                ("201 Created", r#"{"sha":"tree_prot_2"}"#.to_owned())
+            }
+            ("POST", "/repos/acme/fieldnotes/git/commits") => {
+                ("201 Created", r#"{"sha":"commit_prot_2"}"#.to_owned())
+            }
+            ("PATCH", "/repos/acme/fieldnotes/git/refs/heads/main") => (
+                "422 Unprocessable Entity",
+                r#"{"message":"Repository rule violations found: GH006 protected branch"}"#
+                    .to_owned(),
+            ),
+            ("POST", "/repos/acme/fieldnotes/git/refs") => (
+                "201 Created",
+                r#"{"ref":"refs/heads/stoke/conflict-rec"}"#.to_owned(),
+            ),
+            ("GET", p) if p.starts_with("/repos/acme/fieldnotes/pulls?") => {
+                ("200 OK", "[]".to_owned())
+            }
+            ("POST", "/repos/acme/fieldnotes/pulls") => (
+                "201 Created",
+                r#"{"number":55,"html_url":"https://github.com/acme/fieldnotes/pull/55"}"#.to_owned(),
+            ),
+            other => ("404 Not Found", format!(r#"{{"message":"unexpected {other:?}"}}"#)),
+        }
+    }))
+    .await;
+
+    let app = git_api_app(ws.path(), "sqlite::memory:", &mock_url, "ghp_prot_1234", "sync");
+    app.command("migrate --force").await.assert_successful();
+
+    app.scope(async || {
+        let state = laravel::resolve::<AppState>().await?;
+        let automation = laravel::resolve::<GitAutomationService>().await?;
+
+        // 1. ProtectedBranch releases pending mutations (`batch_id = NULL`), yet clicking
+        //    `push_conflict_branch_and_open_pr` MUST still claim them and open a PR (#10).
+        write_file(
+            ws.path(),
+            "content/collections/articles/prot.md",
+            "---\nid: 01JPROT0000000000000000001\nblueprint: article\ntitle: Protected\nslug: prot\nstatus: published\n---\nBody.\n",
+        );
+        let err = automation
+            .enqueue_auto_mutation(
+                &state,
+                &state.content_store.config().git,
+                &["content/collections/articles/prot.md".to_owned()],
+                "articles",
+                "create",
+                "prot",
+                &GitAuthor::new("Ada", "ada@fieldnotes.dev"),
+                "cp_user",
+            )
+            .await;
+        // Direct push hit ProtectedBranch, releasing rows to `batch_id = NULL`.
+        assert!(err.is_ok(), "enqueue absorbs sync error into sync_run cleanly: {err:?}");
+        let null_pending = GitPendingMutation::query()
+            .filter(GitPendingMutation::batch_id.is_null())
+            .count()
+            .await?;
+        assert_eq!(null_pending, 1);
+
+        let rec = automation
+            .push_conflict_branch_and_open_pr(
+                &state,
+                &["content/collections/articles/prot.md".to_owned()],
+                Some("protected_branch"),
+                None,
+            )
+            .await
+            .expect("conflict PR recovery must claim released ProtectedBranch rows");
+        assert_eq!(rec.status, "pr_opened");
+        assert_eq!(rec.pr_number, Some(55));
+        assert_eq!(GitPendingMutation::query().count().await?, 0);
+
+        // 2. Simulate crashed in-flight PR recovery (`conflict:claiming:<orig_run>:<ulid>`):
+        //    - MUST remain visible in `load_active_quarantined_conflict_info()` with `<orig_run>`
+        //    - MUST NOT be reclaimed by normal `enqueue_auto_mutation`
+        //    - Concurrent re-save on the same path MUST attach to canonical `conflict:<orig_run>`
+        //      (NOT `conflict:claiming:...`) so finishing PR recovery does not drop the newer save (#11).
+        write_file(
+            ws.path(),
+            "content/collections/articles/crashed.md",
+            "---\nid: 01JCRSH0000000000000000001\nblueprint: article\ntitle: Crashed v1\nslug: crashed\nstatus: published\n---\nv1.\n",
+        );
+        let v1_bytes = std::fs::read(ws.path().join("content/collections/articles/crashed.md")).unwrap();
+        let v1_b64 = base64::engine::general_purpose::STANDARD.encode(&v1_bytes);
+        let v1_sha = hex::encode(sha2::Sha256::digest(&v1_bytes));
+        create!(GitPendingMutation {
+            batch_id: Some("conflict:claiming:01JORIGRUN0000000000000001:01JCRASHED0000000000000001".to_owned()),
+            path: "content/collections/articles/crashed.md".to_owned(),
+            collection: "articles".to_owned(),
+            action: "update".to_owned(),
+            slug: "crashed".to_owned(),
+            author_name: "Ada".to_owned(),
+            author_email: "ada@fieldnotes.dev".to_owned(),
+            actor_type: "cp_user".to_owned(),
+            operation: Some("upsert".to_owned()),
+            content_base64: Some(v1_b64),
+            content_storage_key: None,
+            content_sha256: Some(v1_sha),
+        })
+        .await?;
+
+        let active_q = app::services::git_automation::load_active_quarantined_conflict_info()
+            .await
+            .expect("crashed conflict:claiming:* batch must stay visible as active conflict");
+        assert_eq!(active_q.0, "01JORIGRUN0000000000000001");
+        assert_eq!(active_q.1, vec!["content/collections/articles/crashed.md"]);
+
+        // Re-save `crashed.md` while `conflict:claiming:*` exists -> must get canonical `conflict:<orig>`!
+        write_file(
+            ws.path(),
+            "content/collections/articles/crashed.md",
+            "---\nid: 01JCRSH0000000000000000001\nblueprint: article\ntitle: Crashed v2\nslug: crashed\nstatus: published\n---\nv2.\n",
+        );
+        let _ = automation
+            .enqueue_auto_mutation(
+                &state,
+                &state.content_store.config().git,
+                &["content/collections/articles/crashed.md".to_owned()],
+                "articles",
+                "update",
+                "crashed",
+                &GitAuthor::new("Ada", "ada@fieldnotes.dev"),
+                "cp_user",
+            )
+            .await?;
+        let all_rows = GitPendingMutation::query()
+            .order_by(GitPendingMutation::id.asc())
+            .get()
+            .await?;
+        assert_eq!(all_rows.len(), 2);
+        assert_eq!(
+            all_rows[1].batch_id.as_deref(),
+            Some("conflict:01JORIGRUN0000000000000001"),
+            "follow-up edit during in-flight conflict:claiming:* must bind to canonical conflict:<orig_run>"
+        );
+
+        // PR recovery reclaims BOTH crashed `conflict:claiming:*` and canonical `conflict:*` rows cleanly.
+        let rec2 = automation
+            .push_conflict_branch_and_open_pr(
+                &state,
+                &["content/collections/articles/crashed.md".to_owned()],
+                Some("rebase_conflict"),
+                None,
+            )
+            .await
+            .expect("PR recovery reclaims crashed conflict:claiming:* rows");
+        assert_eq!(rec2.status, "pr_opened");
+        assert_eq!(GitPendingMutation::query().count().await?, 0);
+
+        Ok::<_, laravel::Error>(())
+    })
+    .await?;
+
+    server.abort();
+    Ok(())
+}
+
+#[laravel::test]
+async fn p1_webhook_per_replica_tips_force_push_rollback_and_pending_mutation_protection()
+-> laravel::Result<()> {
+    use std::sync::Arc;
+
+    let tip = Arc::new(std::sync::Mutex::new(
+        "2222222222222222222222222222222222222222".to_owned(),
+    ));
+    let tip_s = Arc::clone(&tip);
+    let c2_doc = "---\nid: 01JROLLBK00000000000000001\nblueprint: article\ntitle: Version C2\nslug: rollback-post\nstatus: published\n---\nBody C2.\n";
+    let c1_doc = "---\nid: 01JROLLBK00000000000000001\nblueprint: article\ntitle: Version C1\nslug: rollback-post\nstatus: published\n---\nBody C1.\n";
+    let c2_oid = stoke_git::compute_git_blob_sha1_hex(c2_doc.as_bytes());
+    let c1_oid = stoke_git::compute_git_blob_sha1_hex(c1_doc.as_bytes());
+    let c2_oid_s = c2_oid.clone();
+    let c1_oid_s = c1_oid.clone();
+
+    let (mock_url, _, server) = spawn_mock_github_api_server(Arc::new(move |req| {
+        match (req.method.as_str(), req.path.as_str()) {
+            ("GET", "/repos/acme/fieldnotes/git/ref/heads/main") => {
+                let sha = tip_s.lock().unwrap().clone();
+                (
+                    "200 OK",
+                    format!(r#"{{"ref":"refs/heads/main","object":{{"sha":"{sha}"}}}}"#),
+                )
+            }
+            ("GET", "/repos/acme/fieldnotes/git/commits/2222222222222222222222222222222222222222") => (
+                "200 OK",
+                r#"{"sha":"2222222222222222222222222222222222222222","tree":{"sha":"tree_c2"},"parents":[],"message":"c2"}"#.to_owned(),
+            ),
+            ("GET", "/repos/acme/fieldnotes/git/trees/tree_c2?recursive=1") => (
+                "200 OK",
+                format!(
+                    r#"{{"sha":"tree_c2","truncated":false,"tree":[{{"path":"content/collections/articles/rollback-post.md","mode":"100644","type":"blob","sha":"{c2_oid_s}"}}]}}"#
+                ),
+            ),
+            ("GET", "/repos/acme/fieldnotes/contents/content/collections/articles/rollback-post.md?ref=2222222222222222222222222222222222222222") => (
+                "200 OK",
+                c2_doc.to_owned(),
+            ),
+            ("GET", "/repos/acme/fieldnotes/git/commits/1111111111111111111111111111111111111111") => (
+                "200 OK",
+                r#"{"sha":"1111111111111111111111111111111111111111","tree":{"sha":"tree_c1"},"parents":[],"message":"c1"}"#.to_owned(),
+            ),
+            ("GET", "/repos/acme/fieldnotes/git/trees/tree_c1?recursive=1") => (
+                "200 OK",
+                format!(
+                    r#"{{"sha":"tree_c1","truncated":false,"tree":[{{"path":"content/collections/articles/rollback-post.md","mode":"100644","type":"blob","sha":"{c1_oid_s}"}}]}}"#
+                ),
+            ),
+            ("GET", "/repos/acme/fieldnotes/contents/content/collections/articles/rollback-post.md?ref=1111111111111111111111111111111111111111") => (
+                "200 OK",
+                c1_doc.to_owned(),
+            ),
+            other => ("404 Not Found", format!(r#"{{"message":"unexpected {other:?}"}}"#)),
+        }
+    }))
+    .await;
+
+    let db_dir = tempfile::TempDir::new().unwrap();
+    let db_file = db_dir.path().join("shared_webhook.sqlite");
+    std::fs::write(&db_file, []).unwrap();
+    let db_url = format!("sqlite://{}", db_file.display());
+    let webhook_secret = "whsec_p1_multireplica_test_1234";
+
+    let ws_a = build_gitless_api_workspace("direct", "rebase_or_fail");
+    let ws_b = build_gitless_api_workspace("direct", "rebase_or_fail");
+    for ws in [&ws_a, &ws_b] {
+        write_file(
+            ws.path(),
+            "content/collections/articles/collection.yaml",
+            "title: Articles\nroute: /articles/{slug}\ntemplate: default.html\ndefault_blueprint: article\n",
+        );
+    }
+
+    let make_replica = |root: &Path| {
+        let automation = GitAutomationService::new();
+        automation.set_overrides(GitAutomationOverrides {
+            allow_local_remotes_for_tests: false,
+            github_client_override: Some(
+                stoke_git::GitHubClient::for_loopback_test(&mock_url).expect("loopback client"),
+            ),
+            secrets_override: Some(GitAuthSecrets::default().with_token("ghp_webhook_replica_tok")),
+        });
+        app::app::configure_with_root(root)
+            .for_testing(root)
+            .with_envs([
+                ("APP_ENV", "testing"),
+                ("APP_KEY", "base64:dGVzdC1zdG9rZS1naXQtYXBpLWF1dG8tcmVwbGljYQ=="),
+                ("DB_CONNECTION", "sqlite"),
+                ("DATABASE_URL", db_url.as_str()),
+                ("CACHE_STORE", "database"),
+                ("QUEUE_CONNECTION", "sync"),
+                ("STOKE_GIT_WEBHOOK_SECRET", webhook_secret),
+            ])
+            .with_services(move |services| {
+                services.instance(automation);
+            })
+            .create()
+    };
+
+    let replica_a = make_replica(ws_a.path());
+    replica_a.command("migrate --force").await.assert_successful();
+    let replica_b = make_replica(ws_b.path());
+
+    // 1. Push C2 lands on Replica A -> updates Replica A's disk.
+    let push_c2 = serde_json::to_vec(&serde_json::json!({
+        "ref": "refs/heads/main",
+        "before": "1111111111111111111111111111111111111111",
+        "after": "2222222222222222222222222222222222222222",
+        "repository": { "full_name": "acme/fieldnotes" },
+        "commits": [{ "added": ["content/collections/articles/rollback-post.md"], "modified": [], "removed": [] }]
+    }))
+    .unwrap();
+    let resp_a = replica_a
+        .post("/api/v1/webhooks/github-content-sync")
+        .header("x-github-event", "push")
+        .header("x-github-delivery", "deliv-replica-a-c2")
+        .header("content-type", "application/json")
+        .header("x-hub-signature-256", sign_github_webhook_body(webhook_secret, &push_c2))
+        .body(push_c2.clone())
+        .await;
+    resp_a.assert_ok();
+    assert_eq!(resp_a.json()["reloaded"], true);
+
+    // 2. Replica B (sharing the same `CACHE_STORE=database`!) MUST NOT see Replica A's tip as
+    //    `already_synced` — it must sync C2 onto its own disk (#12)!
+    let resp_b = replica_b
+        .post("/api/v1/webhooks/github-content-sync")
+        .header("x-github-event", "push")
+        .header("x-github-delivery", "deliv-replica-b-c2")
+        .header("content-type", "application/json")
+        .header("x-hub-signature-256", sign_github_webhook_body(webhook_secret, &push_c2))
+        .body(push_c2)
+        .await;
+    resp_b.assert_ok();
+    assert_eq!(
+        resp_b.json()["reloaded"],
+        true,
+        "Replica B must sync onto its own disk instead of reading Replica A's tip from shared cache"
+    );
+    assert!(
+        std::fs::read_to_string(ws_b.path().join("content/collections/articles/rollback-post.md"))
+            .unwrap()
+            .contains("Version C2")
+    );
+
+    // 3. Force-push rollback `C2 -> C1` (`forced: true`, `commits: []`) MUST reconcile the tree
+    //    and roll back Replica A's disk + ContentStore to Version C1 (#13)!
+    *tip.lock().unwrap() = "1111111111111111111111111111111111111111".to_owned();
+    let rollback_body = serde_json::to_vec(&serde_json::json!({
+        "ref": "refs/heads/main",
+        "before": "2222222222222222222222222222222222222222",
+        "after": "1111111111111111111111111111111111111111",
+        "forced": true,
+        "deleted": false,
+        "repository": { "full_name": "acme/fieldnotes" },
+        "commits": []
+    }))
+    .unwrap();
+    let resp_rb = replica_a
+        .post("/api/v1/webhooks/github-content-sync")
+        .header("x-github-event", "push")
+        .header("x-github-delivery", "deliv-rollback-c1")
+        .header("content-type", "application/json")
+        .header("x-hub-signature-256", sign_github_webhook_body(webhook_secret, &rollback_body))
+        .body(rollback_body)
+        .await;
+    resp_rb.assert_ok();
+    assert_eq!(resp_rb.json()["reloaded"], true);
+    assert!(
+        std::fs::read_to_string(ws_a.path().join("content/collections/articles/rollback-post.md"))
+            .unwrap()
+            .contains("Version C1"),
+        "force-push rollback with empty commits must revert local content to C1"
+    );
+
+    // 4. Unpushed local CP edit queued in `git_pending_mutations` MUST NOT be deleted or
+    //    overwritten by tree reconciliation (#16)!
+    write_file(
+        ws_b.path(),
+        "content/collections/articles/local-unpushed.md",
+        "---\nid: 01JUNPUSH00000000000000001\nblueprint: article\ntitle: Unpushed Draft\nslug: local-unpushed\nstatus: draft\n---\nKeep me.\n",
+    );
+    replica_b
+        .scope(async || {
+            create!(GitPendingMutation {
+                batch_id: None,
+                path: "content/collections/articles/local-unpushed.md".to_owned(),
+                collection: "articles".to_owned(),
+                action: "create".to_owned(),
+                slug: "local-unpushed".to_owned(),
+                author_name: "Ada".to_owned(),
+                author_email: "ada@fieldnotes.dev".to_owned(),
+                actor_type: "cp_user".to_owned(),
+                operation: Some("upsert".to_owned()),
+                content_base64: None,
+                content_storage_key: None,
+                content_sha256: None,
+            })
+            .await?;
+            Ok::<_, laravel::Error>(())
+        })
+        .await?;
+
+    let rollback_body_b = serde_json::to_vec(&serde_json::json!({
+        "ref": "refs/heads/main",
+        "before": "2222222222222222222222222222222222222222",
+        "after": "1111111111111111111111111111111111111111",
+        "forced": true,
+        "deleted": false,
+        "repository": { "full_name": "acme/fieldnotes" },
+        "commits": []
+    }))
+    .unwrap();
+    let resp_rb_b = replica_b
+        .post("/api/v1/webhooks/github-content-sync")
+        .header("x-github-event", "push")
+        .header("x-github-delivery", "deliv-rollback-b-c1")
+        .header("content-type", "application/json")
+        .header("x-hub-signature-256", sign_github_webhook_body(webhook_secret, &rollback_body_b))
+        .body(rollback_body_b)
+        .await;
+    resp_rb_b.assert_ok();
+    assert!(
+        ws_b.path().join("content/collections/articles/local-unpushed.md").is_file(),
+        "unpushed local CP file queued in git_pending_mutations must NOT be deleted by remote tree sync"
+    );
+
+    server.abort();
+    Ok(())
+}

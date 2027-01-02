@@ -56,13 +56,29 @@ pub trait StokeDisk: Send + Sync {
     fn delete<'a>(&'a self, path: &'a str) -> BoxFuture<'a, laravel::Result<()>>;
 
     /// Delete several files in a single batch where supported (e.g. S3 `DeleteObjects`).
-    /// Missing files succeed silently. Defaults to sequential [`Self::delete`] calls.
+    /// Missing files succeed silently. Defaults to best-effort sequential [`Self::delete`] calls
+    /// that attempt every path before returning the first error so a single failure never orphans
+    /// remaining objects in the batch.
     fn delete_many<'a>(&'a self, paths: &'a [String]) -> BoxFuture<'a, laravel::Result<()>> {
         Box::pin(async move {
+            let mut first_err = None;
             for path in paths {
-                self.delete(path).await?;
+                if let Err(err) = self.delete(path).await {
+                    tracing::warn!(
+                        target: "stoke::storage",
+                        path = %path,
+                        error = %err,
+                        "failed deleting object during batch delete_many; continuing remaining paths"
+                    );
+                    if first_err.is_none() {
+                        first_err = Some(err);
+                    }
+                }
             }
-            Ok(())
+            match first_err {
+                Some(err) => Err(err),
+                None => Ok(()),
+            }
         })
     }
 

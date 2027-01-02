@@ -493,6 +493,231 @@ impl PreviewOverlayStore {
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(tag = "t", content = "v", rename_all = "snake_case")]
+enum CachedFieldValue {
+    Null,
+    Bool(bool),
+    Integer(i64),
+    Float(f64),
+    Date(chrono::NaiveDate),
+    DateTime(DateTime<Utc>),
+    String(String),
+    Aesop(Vec<CachedAesopNode>),
+    Replicator(Vec<CachedReplicatorBlock>),
+    List(Vec<CachedFieldValue>),
+    Map(indexmap::IndexMap<String, CachedFieldValue>),
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+enum CachedAesopNode {
+    Prose {
+        node: serde_json::Value,
+    },
+    Set {
+        id: String,
+        #[serde(rename = "type")]
+        block_type: String,
+        enabled: bool,
+        values: indexmap::IndexMap<String, CachedFieldValue>,
+    },
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+struct CachedReplicatorBlock {
+    id: String,
+    #[serde(rename = "type")]
+    block_type: String,
+    enabled: bool,
+    values: indexmap::IndexMap<String, CachedFieldValue>,
+}
+
+impl CachedFieldValue {
+    fn from_value(value: &stoke_core::schema::FieldValue) -> Self {
+        use stoke_core::schema::{AesopNode, FieldValue};
+        match value {
+            FieldValue::Null => Self::Null,
+            FieldValue::Bool(b) => Self::Bool(*b),
+            FieldValue::Integer(i) => Self::Integer(*i),
+            FieldValue::Float(f) => Self::Float(*f),
+            FieldValue::Date(d) => Self::Date(*d),
+            FieldValue::DateTime(dt) => Self::DateTime(*dt),
+            FieldValue::String(s) => Self::String(s.clone()),
+            FieldValue::Aesop(nodes) => Self::Aesop(
+                nodes
+                    .iter()
+                    .map(|n| match n {
+                        AesopNode::Prose { node } => CachedAesopNode::Prose { node: node.clone() },
+                        AesopNode::Set {
+                            id,
+                            block_type,
+                            enabled,
+                            values,
+                        } => CachedAesopNode::Set {
+                            id: id.clone(),
+                            block_type: block_type.clone(),
+                            enabled: *enabled,
+                            values: values
+                                .iter()
+                                .map(|(k, v)| (k.clone(), Self::from_value(v)))
+                                .collect(),
+                        },
+                    })
+                    .collect(),
+            ),
+            FieldValue::Replicator(blocks) => Self::Replicator(
+                blocks
+                    .iter()
+                    .map(|b| CachedReplicatorBlock {
+                        id: b.id.clone(),
+                        block_type: b.block_type.clone(),
+                        enabled: b.enabled,
+                        values: b
+                            .values
+                            .iter()
+                            .map(|(k, v)| (k.clone(), Self::from_value(v)))
+                            .collect(),
+                    })
+                    .collect(),
+            ),
+            FieldValue::List(items) => Self::List(items.iter().map(Self::from_value).collect()),
+            FieldValue::Map(map) => Self::Map(
+                map.iter()
+                    .map(|(k, v)| (k.clone(), Self::from_value(v)))
+                    .collect(),
+            ),
+        }
+    }
+
+    fn into_value(self) -> stoke_core::schema::FieldValue {
+        use stoke_core::schema::{AesopNode, FieldValue, ReplicatorBlock};
+        match self {
+            Self::Null => FieldValue::Null,
+            Self::Bool(b) => FieldValue::Bool(b),
+            Self::Integer(i) => FieldValue::Integer(i),
+            Self::Float(f) => FieldValue::Float(f),
+            Self::Date(d) => FieldValue::Date(d),
+            Self::DateTime(dt) => FieldValue::DateTime(dt),
+            Self::String(s) => FieldValue::String(s),
+            Self::Aesop(nodes) => FieldValue::Aesop(
+                nodes
+                    .into_iter()
+                    .map(|n| match n {
+                        CachedAesopNode::Prose { node } => AesopNode::Prose { node },
+                        CachedAesopNode::Set {
+                            id,
+                            block_type,
+                            enabled,
+                            values,
+                        } => AesopNode::Set {
+                            id,
+                            block_type,
+                            enabled,
+                            values: values
+                                .into_iter()
+                                .map(|(k, v)| (k, v.into_value()))
+                                .collect(),
+                        },
+                    })
+                    .collect(),
+            ),
+            Self::Replicator(blocks) => FieldValue::Replicator(
+                blocks
+                    .into_iter()
+                    .map(|b| ReplicatorBlock {
+                        id: b.id,
+                        block_type: b.block_type,
+                        enabled: b.enabled,
+                        values: b
+                            .values
+                            .into_iter()
+                            .map(|(k, v)| (k, v.into_value()))
+                            .collect(),
+                    })
+                    .collect(),
+            ),
+            Self::List(items) => {
+                FieldValue::List(items.into_iter().map(Self::into_value).collect())
+            }
+            Self::Map(map) => FieldValue::Map(
+                map.into_iter()
+                    .map(|(k, v)| (k, v.into_value()))
+                    .collect(),
+            ),
+        }
+    }
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+struct CachedEntry {
+    id: String,
+    collection: String,
+    blueprint: String,
+    site: String,
+    origin_id: Option<String>,
+    slug: String,
+    uri: Option<String>,
+    status: stoke_core::schema::EntryStatus,
+    published_at: Option<DateTime<Utc>>,
+    updated_at: DateTime<Utc>,
+    updated_by: Option<String>,
+    data: indexmap::IndexMap<String, CachedFieldValue>,
+    body_markdown: Option<String>,
+    source_path: PathBuf,
+    content_hash: String,
+}
+
+impl CachedEntry {
+    fn from_entry(entry: &Entry) -> Self {
+        Self {
+            id: entry.id.clone(),
+            collection: entry.collection.clone(),
+            blueprint: entry.blueprint.clone(),
+            site: entry.site.clone(),
+            origin_id: entry.origin_id.clone(),
+            slug: entry.slug.clone(),
+            uri: entry.uri.clone(),
+            status: entry.status,
+            published_at: entry.published_at,
+            updated_at: entry.updated_at,
+            updated_by: entry.updated_by.clone(),
+            data: entry
+                .data
+                .iter()
+                .map(|(k, v)| (k.clone(), CachedFieldValue::from_value(v)))
+                .collect(),
+            body_markdown: entry.body_markdown.clone(),
+            source_path: entry.source_path.clone(),
+            content_hash: entry.content_hash.clone(),
+        }
+    }
+
+    fn into_entry(self) -> Entry {
+        Entry {
+            id: self.id,
+            collection: self.collection,
+            blueprint: self.blueprint,
+            site: self.site,
+            origin_id: self.origin_id,
+            slug: self.slug,
+            uri: self.uri,
+            status: self.status,
+            published_at: self.published_at,
+            updated_at: self.updated_at,
+            updated_by: self.updated_by,
+            data: self
+                .data
+                .into_iter()
+                .map(|(k, v)| (k, v.into_value()))
+                .collect(),
+            body_markdown: self.body_markdown,
+            source_path: self.source_path,
+            content_hash: self.content_hash,
+        }
+    }
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 struct CachedPreviewOverlay {
     token_id: String,
     owner_user_id: Option<i64>,
@@ -500,7 +725,7 @@ struct CachedPreviewOverlay {
     collection: Option<String>,
     site: Option<String>,
     uri: Option<String>,
-    entry: Option<Entry>,
+    entry: Option<CachedEntry>,
     expires_at: DateTime<Utc>,
 }
 
@@ -513,7 +738,7 @@ impl CachedPreviewOverlay {
             collection: overlay.collection.clone(),
             site: overlay.site.clone(),
             uri: overlay.uri.clone(),
-            entry: overlay.entry.as_deref().cloned(),
+            entry: overlay.entry.as_deref().map(CachedEntry::from_entry),
             expires_at: overlay.expires_at,
         }
     }
@@ -526,7 +751,7 @@ impl CachedPreviewOverlay {
             collection: self.collection,
             site: self.site,
             uri: self.uri,
-            entry: self.entry.map(Arc::new),
+            entry: self.entry.map(|e| Arc::new(e.into_entry())),
             expires_at: self.expires_at,
         }
     }
@@ -1848,6 +2073,10 @@ pub struct AppState {
     git_webhook_secret: Arc<Option<String>>,
     /// Async mutex serializing inbound GitHub content-sync webhooks & boot refreshes.
     webhook_sync_lock: Arc<tokio::sync::Mutex<()>>,
+    /// Per-replica local-disk commit tip map (`(repo_lower, branch) -> tip_sha`) updated strictly
+    /// after THIS replica's disk + `ContentStore` sync completes (never stored in cluster-shared
+    /// cache so multi-replica pods and restarted containers cannot split-brain or skip commits).
+    webhook_last_synced_tips: Arc<RwLock<HashMap<(String, String), String>>>,
 }
 
 /// Lightweight on-disk metadata fingerprint used to cache BLAKE3 ETags for local media files
@@ -2121,7 +2350,12 @@ impl AppState {
         let sitemap_cache = Arc::new(RwLock::new(HashMap::new()));
         let rss_cache = Arc::new(RwLock::new(HashMap::new()));
         let html_cache = Arc::new(StaticHtmlCache::from_config(&config.cache));
-        let git_service = build_git_service(&root_dir, &config.storage, &content_store);
+        let git_service = build_git_service(
+            &root_dir,
+            &config.storage,
+            storage_topology.media_is_remote,
+            &content_store,
+        );
         let git_summary_cache = Arc::new(RwLock::new(None));
         let git_summary_epoch = Arc::new(AtomicU64::new(0));
         let git_summary_refresh_lock = Arc::new(tokio::sync::Mutex::new(()));
@@ -2139,6 +2373,7 @@ impl AppState {
         ));
         let git_webhook_secret = Arc::new(options.git_webhook_secret);
         let webhook_sync_lock = Arc::new(tokio::sync::Mutex::new(()));
+        let webhook_last_synced_tips = Arc::new(RwLock::new(HashMap::new()));
 
         Ok(Self {
             root_dir: Arc::new(root_dir),
@@ -2172,6 +2407,7 @@ impl AppState {
             form_uploads,
             git_webhook_secret,
             webhook_sync_lock,
+            webhook_last_synced_tips,
         })
     }
 
@@ -2185,6 +2421,34 @@ impl AppState {
     #[must_use]
     pub fn webhook_sync_lock(&self) -> &Arc<tokio::sync::Mutex<()>> {
         &self.webhook_sync_lock
+    }
+
+    /// Returns the last commit SHA synced onto THIS replica's local disk for `(repo, branch)`.
+    #[must_use]
+    pub fn last_synced_tip(&self, repo_key: &str, branch: &str) -> Option<String> {
+        let key = (
+            repo_key.trim().to_ascii_lowercase(),
+            branch.trim().to_owned(),
+        );
+        self.webhook_last_synced_tips
+            .read()
+            .ok()
+            .and_then(|map| map.get(&key).cloned())
+    }
+
+    /// Records the latest commit SHA synced onto THIS replica's local disk for `(repo, branch)`.
+    pub fn record_last_synced_tip(&self, repo_key: &str, branch: &str, tip_sha: &str) {
+        let trimmed_tip = tip_sha.trim();
+        if trimmed_tip.is_empty() {
+            return;
+        }
+        let key = (
+            repo_key.trim().to_ascii_lowercase(),
+            branch.trim().to_owned(),
+        );
+        if let Ok(mut map) = self.webhook_last_synced_tips.write() {
+            map.insert(key, trimmed_tip.to_owned());
+        }
     }
 
     /// Returns the validated trusted proxy & forwarded-header settings resolved at boot.
@@ -2252,7 +2516,12 @@ impl AppState {
     /// Overrides the [`ContentStore`] instance (useful in integration tests).
     #[must_use]
     pub fn with_content_store(mut self, content_store: Arc<ContentStore>) -> Self {
-        self.git_service = build_git_service(&self.root_dir, &self.config.storage, &content_store);
+        self.git_service = build_git_service(
+            &self.root_dir,
+            &self.config.storage,
+            self.storage_topology.media_is_remote,
+            &content_store,
+        );
         self.content_store = content_store;
         self.search_index = Arc::new(OnceCell::new());
         self
@@ -2394,6 +2663,8 @@ impl AppState {
                         !path.is_empty()
                             && !path.ends_with('/')
                             && !stoke_media::is_sidecar_path(path)
+                            && !stoke_media::is_reserved_private_path(path)
+                            && !path.split('/').any(|seg| seg.starts_with('.'))
                     })
                     .count();
                 self.set_assets_count_cache_if_epoch(count, epoch_before);
@@ -2655,6 +2926,7 @@ impl AppState {
 fn build_git_service(
     root_dir: &Path,
     boot_storage: &stoke_core::config::StorageConfig,
+    media_is_remote: bool,
     content_store: &Arc<ContentStore>,
 ) -> Arc<GitService> {
     let git_root = root_dir.to_path_buf();
@@ -2663,6 +2935,9 @@ fn build_git_service(
     Arc::new(GitService::with_media_prefix_resolver(
         root_dir.to_path_buf(),
         Arc::new(move || {
+            if media_is_remote {
+                return None;
+            }
             // Keep `storage` anchored to boot-time `AppState::media_service` while honoring live
             // hot-reloads of `git.track_media` from `ContentStore`.
             let mut effective = (*store_for_git.config()).clone();
